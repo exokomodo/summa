@@ -21,19 +21,20 @@ Two distinct kinds of output live here:
 **The library headers must have no third-party dependencies — ever.**
 
 - Only the C23 standard library is permitted inside `include/summa/`.
-- Applications may use summa headers as building blocks, but still no third-party
-  runtime deps. Write the utility code you need as a summa header first, then use it.
-- Do not add a `bazel_dep` for anything but `rules_cc` (build rules, not code). The answer to
-  "can I pull in lib X?" is always "write it as a summa header instead."
+- Library tests, examples, and benchmarks stay zero-dep against `//:summa`.
+- Hardware-facing applications (`komodo/`, `bred/`) may depend on `@sdl3//:sdl3`
+  exclusively for OS windowing, input, and SDL3 GPU backend access.
+- Do not add other external dependencies. The answer to "can I pull in utility
+  lib X?" is always "write it as a summa header instead."
 - The test framework is `summa/test/test.h` — in-repo, zero external deps.
 
 ### C23, No Extensions
 
-- `-std=c2x` (C23; the `c2x` spelling so GCC 13 accepts it), set once in `.bazelrc`.
+- `-std=c2x` (C23; the `c2x` spelling so GCC 13 accepts it), set in `defs.bzl` (`SUMMA_COPTS`).
 - No compiler-specific extensions (`__attribute__`, `#pragma once`, etc.) unless
   guarded by a feature macro and with a portable fallback.
-- All code must compile clean under `-Wall -Wextra -Wpedantic -Werror` (also
-  `.bazelrc`, so every target gets them).
+- All first-party code must compile clean under `-Wall -Wextra -Wpedantic -Werror`
+  (also via `SUMMA_COPTS` in `defs.bzl`).
 
 ---
 

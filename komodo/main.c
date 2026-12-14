@@ -1,0 +1,249 @@
+#include <SDL3/SDL.h>
+#include <komodo/km_cartridge.h>
+#include <komodo/km_engine.h>
+#include <komodo/km_mcp.h>
+#include <komodo/km_sdl3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char* KM_BUILTIN_PAINT_SCM =
+    "(define spv-words 0)\n"
+    "(define strokes '())\n"
+    "(define brush-size 10.0)\n"
+    "(define mirror-mode #t)\n"
+    "(define shader-src \"(shader :fragment (inputs (0 :vec4 v-color)) (outputs (0 :vec4 frag-color)) (body (set! "
+    "frag-color v-color)))\")\n"
+    "(define (seed-constellation!)\n"
+    "  (define cx (+ 186.0 (* 0.5 (- (km/width) 194.0))))\n"
+    "  (define cy (* 0.5 (km/height)))\n"
+    "  (define (loop i)\n"
+    "    (when (< i 30)\n"
+    "      (let* ((t (* i 0.3)) (rad (+ 20.0 (* i 4.0))))\n"
+    "        (set! strokes (cons (list (+ cx (* rad (cos t))) (+ cy (* rad (sin t))) (+ 4.0 (* 0.2 i)) 92 184 255) "
+    "strokes))\n"
+    "        (loop (+ i 1)))))\n"
+    "  (loop 0))\n"
+    "(define (km-init) (set! spv-words (km/compile-spirv shader-src)) (seed-constellation!))\n"
+    "(define (km-update dt)\n"
+    "  (when (and (km/mouse-down? 0) (not (km/ui-pointer-over?)) (> (km/mouse-x) 186.0))\n"
+    "    (set! strokes (cons (list (km/mouse-x) (km/mouse-y) brush-size 255 107 107) strokes)))\n"
+    "  (km/set-state! \"strokes\" (length strokes)))\n"
+    "(define (draw-strokes xs)\n"
+    "  (when (pair? xs)\n"
+    "    (let ((d (car xs)))\n"
+    "      (km/circle (list-ref d 0) (list-ref d 1) (list-ref d 2) (list-ref d 3) (list-ref d 4) (list-ref d 5) 240)\n"
+    "      (draw-strokes (cdr xs)))))\n"
+    "(define (km-draw)\n"
+    "  (km/clear 15 18 25 255)\n"
+    "  (km/rect 186.0 8.0 (- (km/width) 194.0) (- (km/height) 16.0) 22 26 36 255)\n"
+    "  (draw-strokes strokes)\n"
+    "  (when (km/ui-begin-panel \"KOMODO PAINT\" 8.0 8.0 170.0 (- (km/height) 16.0))\n"
+    "    (km/ui-row 24.0 1)\n"
+    "    (set! brush-size (km/ui-slider \"brush\" \"Size\" brush-size 3.0 28.0))\n"
+    "    (set! mirror-mode (km/ui-checkbox \"mirror\" \"Mirror-X\" mirror-mode))\n"
+    "    (when (km/ui-button \"clear\" \"Clear\") (set! strokes '()))\n"
+    "    (km/ui-label (string-append \"Dabs: \" (number->string (length strokes))))\n"
+    "    (km/ui-end-panel))\n"
+    "  (km/text \"Komodo Paint Showcase\" 196.0 16.0 2.0 210 225 245 255))\n";
+
+static void print_usage(void) {
+    printf("Usage:\n");
+    printf("  komodo run <cartridge.scm> [options]\n");
+    printf("  komodo paint [options]\n");
+    printf("  komodo mcp [--cartridge <file.scm>] [--seed N] [--width W] [--height H]\n");
+    printf("Options:\n");
+    printf("  --headless       Run without opening an SDL3 window\n");
+    printf("  --seed N         Deterministic RNG seed (default: 1)\n");
+    printf("  --frames N       Number of frames to step (headless default: 1)\n");
+    printf("  --width W        Viewport width (default: 800)\n");
+    printf("  --height H       Viewport height (default: 600)\n");
+    printf("  --dt F           Fixed timestep in seconds (default: 0.016667)\n");
+    printf("  --capture FILE   Write final rasterized frame to PNG\n");
+    printf("  --dump-dron      Print DRON state snapshot to stdout\n");
+}
+
+static bool load_paint_cartridge(KmCartridge* cart, char* err, size_t err_cap) {
+    const char* candidates[] = {
+        "komodo/cartridges/paint/main.scm",
+        "cartridges/paint/main.scm",
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        FILE* f = fopen(candidates[i], "rb");
+        if (f) {
+            fclose(f);
+            return km_cartridge_load_file(cart, candidates[i], err, err_cap);
+        }
+    }
+    return km_cartridge_load_cstr(cart, KM_BUILTIN_PAINT_SCM, err, err_cap);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage();
+        return 1;
+    }
+
+    const char* cmd      = argv[1];
+    bool        is_paint = (strcmp(cmd, "paint") == 0);
+    bool        is_run   = (strcmp(cmd, "run") == 0);
+    bool        is_mcp   = (strcmp(cmd, "mcp") == 0);
+    if (!is_paint && !is_run && !is_mcp) {
+        print_usage();
+        return 1;
+    }
+
+    const char* cart_path = nullptr;
+    int         arg_start = 2;
+    if (is_run) {
+        if (argc < 3) {
+            print_usage();
+            return 1;
+        }
+        cart_path = argv[2];
+        arg_start = 3;
+    }
+
+    bool        headless     = false;
+    bool        dump_dron    = false;
+    uint64_t    seed         = 1;
+    int64_t     frames       = -1;
+    uint32_t    width        = 800;
+    uint32_t    height       = 600;
+    float       dt           = 1.0f / 60.0f;
+    const char* capture_path = nullptr;
+
+    for (int i = arg_start; i < argc; ++i) {
+        if (strcmp(argv[i], "--headless") == 0) {
+            headless = true;
+        } else if (strcmp(argv[i], "--dump-dron") == 0) {
+            dump_dron = true;
+        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            seed = strtoull(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            frames = strtoll(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            width = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            height = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--dt") == 0 && i + 1 < argc) {
+            dt = strtof(argv[++i], nullptr);
+        } else if (strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
+            capture_path = argv[++i];
+        } else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc) {
+            cart_path = argv[++i];
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    KmEngine engine = {0};
+    if (!km_engine_init(&engine, width, height, seed)) {
+        fprintf(stderr, "Failed to initialize Komodo engine\n");
+        return 1;
+    }
+    KmCartridge* cart = km_cartridge_create(&engine);
+    if (!cart) {
+        km_engine_free(&engine);
+        return 1;
+    }
+
+    char err[256] = {0};
+    if (is_paint) {
+        if (!load_paint_cartridge(cart, err, sizeof(err))) {
+            fprintf(stderr, "Failed to load paint cartridge: %s\n", err);
+            km_cartridge_destroy(cart);
+            km_engine_free(&engine);
+            return 1;
+        }
+    } else if (cart_path) {
+        if (!km_cartridge_load_file(cart, cart_path, err, sizeof(err))) {
+            fprintf(stderr, "Failed to load %s: %s\n", cart_path, err);
+            km_cartridge_destroy(cart);
+            km_engine_free(&engine);
+            return 1;
+        }
+    }
+
+    if (is_mcp) {
+        KmMcpServer srv = {0};
+        km_mcp_init(&srv, &engine, cart);
+        int rc = km_mcp_run_stdio(&srv);
+        km_cartridge_destroy(cart);
+        km_engine_free(&engine);
+        return rc;
+    }
+
+    int exit_code = 0;
+    if (headless) {
+        if (frames <= 0)
+            frames = 1;
+        for (int64_t f = 0; f < frames; ++f) {
+            bool rasterize = (f + 1 == frames) && (capture_path != nullptr);
+            if (!km_cartridge_step(cart, dt, rasterize, err, sizeof(err))) {
+                fprintf(stderr, "Cartridge error on frame %lld: %s\n", (long long)f, err);
+                exit_code = 1;
+                break;
+            }
+        }
+        if (exit_code == 0 && capture_path) {
+            if (!km_png_write_file(&engine.fb, capture_path)) {
+                fprintf(stderr, "Failed to write PNG: %s\n", capture_path);
+                exit_code = 1;
+            }
+        }
+        if (exit_code == 0 && dump_dron) {
+            char* snap = km_engine_snapshot_dron(&engine, true, nullptr);
+            if (snap) {
+                printf("%s\n", snap);
+                free(snap);
+            }
+        }
+    } else {
+        KmWindow* win = km_window_open(is_paint ? "komodo paint" : "komodo", width, height, err, sizeof(err));
+        if (!win) {
+            fprintf(stderr, "Failed to open SDL3 GPU window: %s\n", err);
+            exit_code = 1;
+        } else {
+            const char* c_vs = nullptr;
+            const char* c_fs = nullptr;
+            if (km_cartridge_has_custom_shader(cart, &c_vs, &c_fs)) {
+                km_window_set_shaders(win, c_vs, c_fs, err, sizeof(err));
+            }
+            int64_t f = 0;
+            while (!engine.quit_requested && (frames < 0 || f < frames)) {
+                km_window_poll(win, &engine);
+                if (engine.quit_requested)
+                    break;
+                if (!km_cartridge_step(cart, dt, false, err, sizeof(err))) {
+                    fprintf(stderr, "Cartridge error: %s\n", err);
+                    exit_code = 1;
+                    break;
+                }
+                if (!km_window_present(win, &engine, err, sizeof(err))) {
+                    fprintf(stderr, "Present error: %s\n", err);
+                    exit_code = 1;
+                    break;
+                }
+                SDL_Delay(16);
+                f++;
+            }
+            if (exit_code == 0 && capture_path) {
+                km_engine_snapshot_png(&engine, capture_path);
+            }
+            if (exit_code == 0 && dump_dron) {
+                char* snap = km_engine_snapshot_dron(&engine, true, nullptr);
+                if (snap) {
+                    printf("%s\n", snap);
+                    free(snap);
+                }
+            }
+            km_window_close(win);
+        }
+    }
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&engine);
+    return exit_code;
+}

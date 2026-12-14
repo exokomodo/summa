@@ -1,14 +1,5 @@
-# C23, no extensions, warnings are errors. c2x rather than c23 so GCC 13 accepts it.
-build --conlyopt=-std=c2x --conlyopt=-Wall --conlyopt=-Wextra --conlyopt=-Wpedantic --conlyopt=-Werror
-# summa/array.h's SUMMA_ARRAY_GENERATE_TYPE_* macros give every generated
-# collection type (SummaList, SummaHashMapKeys, ...) the same field layout as
-# SummaArray_t and reinterpret-cast between them. Legal by layout, not by
-# strict aliasing: GCC's TBAA can cache a read across a write made through the
-# other type's pointer and go stale under -O2/-O3 (observed as
-# summa_hash_map_copy's length update not being visible to the caller). Every
-# consumer of the headers needs this, and Bazel can't propagate copts from a
-# cc_library, so it lives here.
-build --conlyopt=-fno-strict-aliasing
+# First-party C23 compiler flags live in defs.bzl (SUMMA_COPTS) so external
+# Bazel dependencies (such as @sdl3 for komodo/) build with their own flags.
 
 test --test_output=errors
 

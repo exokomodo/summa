@@ -1,0 +1,98 @@
+#ifndef KOMODO_KM_DRAW_H
+#define KOMODO_KM_DRAW_H
+
+/*
+ * komodo/km_draw.h — Love2D / Raylib-inspired immediate 2D draw command list.
+ */
+
+#include <komodo/km_types.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    KM_CMD_CLEAR = 0,
+    KM_CMD_RECT,
+    KM_CMD_LINE,
+    KM_CMD_CIRCLE,
+    KM_CMD_TEXT,
+    KM_CMD_CLIP,
+} KmDrawCmdKind;
+
+typedef struct {
+    KmDrawCmdKind kind;
+    KmColor       color;
+    union {
+        struct {
+            KmRect rect;
+            bool   filled;
+            float  thickness;
+        } rect;
+        struct {
+            float x0;
+            float y0;
+            float x1;
+            float y1;
+            float thickness;
+        } line;
+        struct {
+            float cx;
+            float cy;
+            float radius;
+            bool  filled;
+            float thickness;
+        } circle;
+        struct {
+            float  x;
+            float  y;
+            float  scale;
+            size_t offset;
+            size_t len;
+        } text;
+        struct {
+            KmRect rect;
+            bool   enabled;
+        } clip;
+    } as;
+} KmDrawCmd;
+
+enum {
+    KM_DRAW_CLIP_STACK_CAP = 32
+};
+
+typedef struct {
+    KmDrawCmd* cmds;
+    size_t     count;
+    size_t     capacity;
+    char*      str_buf;
+    size_t     str_len;
+    size_t     str_cap;
+    KmRect     clip_stack[KM_DRAW_CLIP_STACK_CAP];
+    size_t     clip_depth;
+} KmDrawList;
+
+void km_draw_init(KmDrawList* dl);
+void km_draw_free(KmDrawList* dl);
+void km_draw_reset(KmDrawList* dl);
+
+void km_clear(KmDrawList* dl, KmColor color);
+void km_draw_rect(KmDrawList* dl, KmRect rect, KmColor color);
+void km_draw_rect_lines(KmDrawList* dl, KmRect rect, float thickness, KmColor color);
+void km_draw_line(KmDrawList* dl, float x0, float y0, float x1, float y1, float thickness, KmColor color);
+void km_draw_circle(KmDrawList* dl, float cx, float cy, float radius, KmColor color);
+void km_draw_circle_lines(KmDrawList* dl, float cx, float cy, float radius, float thickness, KmColor color);
+void km_draw_text(KmDrawList* dl, const char* text, float x, float y, float scale, KmColor color);
+void km_draw_text_n(KmDrawList* dl, const char* text, size_t len, float x, float y, float scale, KmColor color);
+
+void km_draw_push_clip(KmDrawList* dl, KmRect rect);
+void km_draw_pop_clip(KmDrawList* dl);
+
+KmVec2 km_measure_text(const char* text, float scale);
+
+inline static const char* km_draw_cmd_text_ptr(const KmDrawList* dl, const KmDrawCmd* cmd) {
+    if (!dl || !cmd || cmd->kind != KM_CMD_TEXT || cmd->as.text.offset > dl->str_len)
+        return "";
+    return dl->str_buf + cmd->as.text.offset;
+}
+
+#endif /* KOMODO_KM_DRAW_H */

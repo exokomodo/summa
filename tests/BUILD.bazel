@@ -1,4 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
 
 # Every *.test.c anywhere under tests/ becomes a test named after its file
 # (tests/array.test.c -> //tests:array, tests/scheme/euler/scheme.euler.001.test.c
@@ -7,6 +8,7 @@ load("@rules_cc//cc:defs.bzl", "cc_test")
     cc_test(
         name = src.split("/")[-1].removesuffix(".test.c"),
         srcs = [src] + glob(["**/*.h"]),
+        copts = SUMMA_COPTS,
         # Threaded cases use <threads.h> (glibc) or <pthread.h> (macOS).
         linkopts = ["-pthread"],
         deps = ["//:summa"],

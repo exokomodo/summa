@@ -1,0 +1,169 @@
+#define SUMMA_TEST_IMPLEMENTATION
+#include <komodo/km_cartridge.h>
+#include <komodo/km_engine.h>
+#include <komodo/km_mcp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <summa/test/test.h>
+
+static uint64_t run_seeded_script(uint64_t seed) {
+    static const char* SRC = "(define px 40.0)\n"
+                             "(define py 40.0)\n"
+                             "(define (km-init) (km/set-state! \"mode\" \"seeded\"))\n"
+                             "(define (km-update dt)\n"
+                             "  (set! px (+ px (km/rand-range -3.0 3.0)))\n"
+                             "  (set! py (+ py (km/rand-range -3.0 3.0)))\n"
+                             "  (km/set-state! \"px\" px))\n"
+                             "(define (km-draw)\n"
+                             "  (km/clear 12 16 24 255)\n"
+                             "  (km/circle px py 10.0 92 184 255 255)\n"
+                             "  (km/text \"KM\" 4.0 4.0 1.0 255 255 255 255))\n";
+
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 96, 96, seed));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+    char err[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_cstr(cart, SRC, err, sizeof(err)));
+    for (int i = 0; i < 8; ++i) {
+        SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, i == 7, err, sizeof(err)));
+    }
+    uint64_t csum = km_fb_checksum(&eng.fb);
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+    return csum;
+}
+
+static void test_deterministic_seeded_replay(void) {
+    uint64_t a = run_seeded_script(1337);
+    uint64_t b = run_seeded_script(1337);
+    uint64_t c = run_seeded_script(42);
+    SUMMA_TEST_ASSERT_EQ(a, b);
+    SUMMA_TEST_ASSERT(a != c);
+}
+
+static void test_paint_cartridge_and_shader_ffi(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 480, 320, 42));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    char err[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_file(cart, "komodo/cartridges/paint/main.scm", err, sizeof(err)));
+
+    /* Paint one dab on the canvas and step */
+    km_engine_inject_mouse(&eng, 320.0f, 160.0f, KM_MOUSE_LEFT, true);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, true, err, sizeof(err)));
+
+    const SummaDron* strokes = km_engine_get_state(&eng, "strokes");
+    SUMMA_TEST_ASSERT(strokes != nullptr);
+    SUMMA_TEST_ASSERT(strokes->as.integer > 36);
+
+    const SummaDron* spv_w = km_engine_get_state(&eng, "shader-words");
+    SUMMA_TEST_ASSERT(spv_w != nullptr);
+    SUMMA_TEST_ASSERT(spv_w->as.integer > 20);
+
+    /* Validate km/set-shader! compiles both SPIR-V and MSL */
+    char out[4096] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_eval(
+        cart,
+        "(km/set-shader! "
+        "\"(shader :vertex (uniforms (0 :mat4 mvp)) (inputs (0 :vec2 pos) (1 :vec4 color)) (outputs (0 :vec4 "
+        "v-color)) "
+        "(body (set! gl-position (* mvp (vec4 pos 0.0 1.0))) (set! v-color color)))\" "
+        "\"(shader :fragment (inputs (0 :vec4 v-color)) (outputs (0 :vec4 frag-color)) (body (set! frag-color "
+        "v-color)))\")",
+        out,
+        sizeof(out),
+        err,
+        sizeof(err)));
+    SUMMA_TEST_ASSERT(strcmp(out, "#t") == 0);
+    SUMMA_TEST_ASSERT(km_cartridge_has_custom_shader(cart, nullptr, nullptr));
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
+static void test_mcp_jsonrpc_roundtrip(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 160, 120, 7));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    KmMcpServer srv = {0};
+    km_mcp_init(&srv, &eng, cart);
+
+    char out[16384] = {0};
+    SUMMA_TEST_ASSERT(km_mcp_handle_line(
+        &srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(out, "\"name\":\"komodo\"") != nullptr);
+
+    SUMMA_TEST_ASSERT(
+        !km_mcp_handle_line(&srv, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(srv.initialized);
+
+    SUMMA_TEST_ASSERT(
+        km_mcp_handle_line(&srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(out, "komodo_load_cartridge") != nullptr);
+    SUMMA_TEST_ASSERT(strstr(out, "komodo_capture_png") != nullptr);
+
+    SUMMA_TEST_ASSERT(km_mcp_handle_line(
+        &srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"komodo_load_cartridge\","
+        "\"arguments\":{\"seed\":11,\"source\":\"(define score 10) (define (km-update dt) (set! score (+ score 1)) "
+        "(km/set-state! \\\"score\\\" score)) (define (km-draw) (km/clear 8 10 16 255) (km/circle 40.0 40.0 8.0 255 0 "
+        "0 255))\"}}}",
+        out,
+        sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(out, "cartridge loaded") != nullptr);
+
+    SUMMA_TEST_ASSERT(km_mcp_handle_line(
+        &srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"komodo_step\","
+        "\"arguments\":{\"frames\":3}}}",
+        out,
+        sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(out, "frame=3") != nullptr);
+
+    SUMMA_TEST_ASSERT(km_mcp_handle_line(
+        &srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"komodo_eval\","
+        "\"arguments\":{\"expr\":\"(+ score 29)\"}}}",
+        out,
+        sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(out, "42") != nullptr);
+
+    SUMMA_TEST_ASSERT(km_mcp_handle_line(
+        &srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"komodo_inspect\"}}",
+        out,
+        sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(out, ":score 13") != nullptr);
+
+    const char* png_path = "komodo_mcp_test.png";
+    char        req[1024];
+    snprintf(req,
+             sizeof(req),
+             "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"komodo_capture_png\","
+             "\"arguments\":{\"path\":\"%s\"}}}",
+             png_path);
+    SUMMA_TEST_ASSERT(km_mcp_handle_line(&srv, req, out, sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(out, "captured 160x120 PNG") != nullptr);
+    FILE* check_png = fopen(png_path, "rb");
+    SUMMA_TEST_ASSERT(check_png != nullptr);
+    if (check_png)
+        fclose(check_png);
+    remove(png_path);
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
+int main(int argc, char** argv) {
+    summa_test_begin("komodo_scheme", argc, argv);
+    SUMMA_TEST_RUN(test_deterministic_seeded_replay);
+    SUMMA_TEST_RUN(test_paint_cartridge_and_shader_ffi);
+    SUMMA_TEST_RUN(test_mcp_jsonrpc_roundtrip);
+    return summa_test_end();
+}

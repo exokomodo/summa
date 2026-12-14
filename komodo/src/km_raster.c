@@ -1,0 +1,434 @@
+#include <komodo/km_font.h>
+#include <komodo/km_raster.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+} KmClipBox;
+
+static int km_clamp_int(int v, int lo, int hi) {
+    if (v < lo)
+        return lo;
+    if (v > hi)
+        return hi;
+    return v;
+}
+
+static KmClipBox km_make_clip_box(uint32_t w, uint32_t h, bool has_clip, KmRect r) {
+    int iw = (int)w;
+    int ih = (int)h;
+    if (!has_clip)
+        return (KmClipBox){0, 0, iw, ih};
+    int x0 = (int)floorf(r.x);
+    int y0 = (int)floorf(r.y);
+    int x1 = (int)ceilf(r.x + r.w);
+    int y1 = (int)ceilf(r.y + r.h);
+    return (KmClipBox){
+        km_clamp_int(x0, 0, iw),
+        km_clamp_int(y0, 0, ih),
+        km_clamp_int(x1, 0, iw),
+        km_clamp_int(y1, 0, ih),
+    };
+}
+
+inline static void km_blend_pixel(KmFramebuffer* fb, int x, int y, KmColor c) {
+    if (c.a == 0)
+        return;
+    size_t idx = ((size_t)y * (size_t)fb->width + (size_t)x) * 4u;
+    if (c.a == 255) {
+        fb->pixels[idx + 0] = c.r;
+        fb->pixels[idx + 1] = c.g;
+        fb->pixels[idx + 2] = c.b;
+        fb->pixels[idx + 3] = 255;
+        return;
+    }
+    uint32_t a          = c.a;
+    uint32_t inv        = 255u - a;
+    fb->pixels[idx + 0] = (uint8_t)((c.r * a + fb->pixels[idx + 0] * inv + 127u) / 255u);
+    fb->pixels[idx + 1] = (uint8_t)((c.g * a + fb->pixels[idx + 1] * inv + 127u) / 255u);
+    fb->pixels[idx + 2] = (uint8_t)((c.b * a + fb->pixels[idx + 2] * inv + 127u) / 255u);
+    uint32_t out_a      = a + (fb->pixels[idx + 3] * inv + 127u) / 255u;
+    fb->pixels[idx + 3] = out_a > 255u ? 255u : (uint8_t)out_a;
+}
+
+static void km_raster_fill_rect(KmFramebuffer* fb, KmClipBox clip, KmRect rect, KmColor color) {
+    int x0 = km_clamp_int((int)floorf(rect.x), clip.x0, clip.x1);
+    int y0 = km_clamp_int((int)floorf(rect.y), clip.y0, clip.y1);
+    int x1 = km_clamp_int((int)ceilf(rect.x + rect.w), clip.x0, clip.x1);
+    int y1 = km_clamp_int((int)ceilf(rect.y + rect.h), clip.y0, clip.y1);
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            km_blend_pixel(fb, x, y, color);
+        }
+    }
+}
+
+static void km_raster_stroke_rect(KmFramebuffer* fb, KmClipBox clip, KmRect r, float t, KmColor color) {
+    if (t * 2.0f >= r.w || t * 2.0f >= r.h) {
+        km_raster_fill_rect(fb, clip, r, color);
+        return;
+    }
+    km_raster_fill_rect(fb, clip, (KmRect){r.x, r.y, r.w, t}, color);
+    km_raster_fill_rect(fb, clip, (KmRect){r.x, r.y + r.h - t, r.w, t}, color);
+    km_raster_fill_rect(fb, clip, (KmRect){r.x, r.y + t, t, r.h - 2.0f * t}, color);
+    km_raster_fill_rect(fb, clip, (KmRect){r.x + r.w - t, r.y + t, t, r.h - 2.0f * t}, color);
+}
+
+static void km_raster_circle(
+    KmFramebuffer* fb, KmClipBox clip, float cx, float cy, float radius, bool filled, float thickness, KmColor color) {
+    float half_t   = filled ? 0.0f : thickness * 0.5f;
+    float outer_r  = radius + half_t;
+    float inner_r  = filled ? 0.0f : (radius - half_t > 0.0f ? radius - half_t : 0.0f);
+    int   x0       = km_clamp_int((int)floorf(cx - outer_r - 1.0f), clip.x0, clip.x1);
+    int   y0       = km_clamp_int((int)floorf(cy - outer_r - 1.0f), clip.y0, clip.y1);
+    int   x1       = km_clamp_int((int)ceilf(cx + outer_r + 1.0f), clip.x0, clip.x1);
+    int   y1       = km_clamp_int((int)ceilf(cy + outer_r + 1.0f), clip.y0, clip.y1);
+    float outer_sq = outer_r * outer_r;
+    float inner_sq = inner_r * inner_r;
+    for (int y = y0; y < y1; ++y) {
+        float dy = ((float)y + 0.5f) - cy;
+        for (int x = x0; x < x1; ++x) {
+            float dx = ((float)x + 0.5f) - cx;
+            float d2 = dx * dx + dy * dy;
+            if (d2 <= outer_sq && (filled || d2 >= inner_sq)) {
+                km_blend_pixel(fb, x, y, color);
+            }
+        }
+    }
+}
+
+static void km_raster_line(
+    KmFramebuffer* fb, KmClipBox clip, float x0f, float y0f, float x1f, float y1f, float thickness, KmColor color) {
+    float r = thickness * 0.5f;
+    if (r < 0.5f)
+        r = 0.5f;
+    float min_x = (x0f < x1f ? x0f : x1f) - r - 1.0f;
+    float min_y = (y0f < y1f ? y0f : y1f) - r - 1.0f;
+    float max_x = (x0f > x1f ? x0f : x1f) + r + 1.0f;
+    float max_y = (y0f > y1f ? y0f : y1f) + r + 1.0f;
+    int   ix0   = km_clamp_int((int)floorf(min_x), clip.x0, clip.x1);
+    int   iy0   = km_clamp_int((int)floorf(min_y), clip.y0, clip.y1);
+    int   ix1   = km_clamp_int((int)ceilf(max_x), clip.x0, clip.x1);
+    int   iy1   = km_clamp_int((int)ceilf(max_y), clip.y0, clip.y1);
+    float vx    = x1f - x0f;
+    float vy    = y1f - y0f;
+    float vlen2 = vx * vx + vy * vy;
+    float r2    = r * r;
+    for (int y = iy0; y < iy1; ++y) {
+        float py = (float)y + 0.5f;
+        for (int x = ix0; x < ix1; ++x) {
+            float px = (float)x + 0.5f;
+            float t  = vlen2 > 1e-6f ? ((px - x0f) * vx + (py - y0f) * vy) / vlen2 : 0.0f;
+            if (t < 0.0f)
+                t = 0.0f;
+            if (t > 1.0f)
+                t = 1.0f;
+            float dx = px - (x0f + t * vx);
+            float dy = py - (y0f + t * vy);
+            if (dx * dx + dy * dy <= r2) {
+                km_blend_pixel(fb, x, y, color);
+            }
+        }
+    }
+}
+
+static void km_raster_text(KmFramebuffer* fb,
+                           KmClipBox      clip,
+                           const char*    text,
+                           size_t         len,
+                           float          start_x,
+                           float          start_y,
+                           float          scale,
+                           KmColor        color) {
+    float cx = start_x;
+    float cy = start_y;
+    for (size_t i = 0; i < len; ++i) {
+        char ch = text[i];
+        if (ch == '\n') {
+            cx = start_x;
+            cy += 9.0f * scale;
+            continue;
+        }
+        for (int row = 0; row < 7; ++row) {
+            for (int col = 0; col < 5; ++col) {
+                if (km_font_pixel(ch, col, row)) {
+                    KmRect px_rect = {
+                        cx + (float)col * scale,
+                        cy + (float)row * scale,
+                        scale,
+                        scale,
+                    };
+                    km_raster_fill_rect(fb, clip, px_rect, color);
+                }
+            }
+        }
+        cx += 6.0f * scale;
+    }
+}
+
+bool km_fb_init(KmFramebuffer* fb, uint32_t width, uint32_t height) {
+    if (!fb || width == 0 || height == 0)
+        return false;
+    size_t   total = (size_t)width * (size_t)height * 4u;
+    uint8_t* px    = calloc(1, total);
+    if (!px)
+        return false;
+    fb->width  = width;
+    fb->height = height;
+    fb->pixels = px;
+    return true;
+}
+
+void km_fb_free(KmFramebuffer* fb) {
+    if (!fb)
+        return;
+    free(fb->pixels);
+    fb->pixels = nullptr;
+    fb->width  = 0;
+    fb->height = 0;
+}
+
+bool km_fb_resize(KmFramebuffer* fb, uint32_t width, uint32_t height) {
+    if (!fb || width == 0 || height == 0)
+        return false;
+    if (fb->width == width && fb->height == height && fb->pixels)
+        return true;
+    size_t   total = (size_t)width * (size_t)height * 4u;
+    uint8_t* px    = calloc(1, total);
+    if (!px)
+        return false;
+    free(fb->pixels);
+    fb->width  = width;
+    fb->height = height;
+    fb->pixels = px;
+    return true;
+}
+
+KmColor km_fb_get_pixel(const KmFramebuffer* fb, uint32_t x, uint32_t y) {
+    if (!fb || !fb->pixels || x >= fb->width || y >= fb->height)
+        return (KmColor){0, 0, 0, 0};
+    size_t idx = ((size_t)y * (size_t)fb->width + (size_t)x) * 4u;
+    return (KmColor){fb->pixels[idx], fb->pixels[idx + 1], fb->pixels[idx + 2], fb->pixels[idx + 3]};
+}
+
+uint64_t km_fb_checksum(const KmFramebuffer* fb) {
+    if (!fb || !fb->pixels)
+        return 0;
+    uint64_t h     = 14695981039346656037ULL;
+    size_t   total = (size_t)fb->width * (size_t)fb->height * 4u;
+    for (size_t i = 0; i < total; ++i) {
+        h ^= (uint64_t)fb->pixels[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void km_raster_draw_list(KmFramebuffer* fb, const KmDrawList* dl) {
+    if (!fb || !fb->pixels || !dl)
+        return;
+    bool      has_clip  = false;
+    KmRect    clip_rect = {0, 0, (float)fb->width, (float)fb->height};
+    KmClipBox clip      = km_make_clip_box(fb->width, fb->height, false, clip_rect);
+
+    for (size_t i = 0; i < dl->count; ++i) {
+        const KmDrawCmd* cmd = &dl->cmds[i];
+        switch (cmd->kind) {
+        case KM_CMD_CLEAR: {
+            size_t npx = (size_t)fb->width * (size_t)fb->height;
+            for (size_t p = 0; p < npx; ++p) {
+                fb->pixels[p * 4u + 0] = cmd->color.r;
+                fb->pixels[p * 4u + 1] = cmd->color.g;
+                fb->pixels[p * 4u + 2] = cmd->color.b;
+                fb->pixels[p * 4u + 3] = cmd->color.a;
+            }
+            break;
+        }
+        case KM_CMD_CLIP:
+            has_clip  = cmd->as.clip.enabled;
+            clip_rect = cmd->as.clip.rect;
+            clip      = km_make_clip_box(fb->width, fb->height, has_clip, clip_rect);
+            break;
+        case KM_CMD_RECT:
+            if (cmd->as.rect.filled) {
+                km_raster_fill_rect(fb, clip, cmd->as.rect.rect, cmd->color);
+            } else {
+                km_raster_stroke_rect(fb, clip, cmd->as.rect.rect, cmd->as.rect.thickness, cmd->color);
+            }
+            break;
+        case KM_CMD_LINE:
+            km_raster_line(fb,
+                           clip,
+                           cmd->as.line.x0,
+                           cmd->as.line.y0,
+                           cmd->as.line.x1,
+                           cmd->as.line.y1,
+                           cmd->as.line.thickness,
+                           cmd->color);
+            break;
+        case KM_CMD_CIRCLE:
+            km_raster_circle(fb,
+                             clip,
+                             cmd->as.circle.cx,
+                             cmd->as.circle.cy,
+                             cmd->as.circle.radius,
+                             cmd->as.circle.filled,
+                             cmd->as.circle.thickness,
+                             cmd->color);
+            break;
+        case KM_CMD_TEXT: {
+            const char* s = km_draw_cmd_text_ptr(dl, cmd);
+            km_raster_text(
+                fb, clip, s, cmd->as.text.len, cmd->as.text.x, cmd->as.text.y, cmd->as.text.scale, cmd->color);
+            break;
+        }
+        }
+    }
+}
+
+static void km_write_be32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xffu);
+    p[1] = (uint8_t)((v >> 16) & 0xffu);
+    p[2] = (uint8_t)((v >> 8) & 0xffu);
+    p[3] = (uint8_t)(v & 0xffu);
+}
+
+static uint32_t km_crc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = -(crc & 1u);
+            crc           = (crc >> 1) ^ (0xedb88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+static uint32_t km_adler32(const uint8_t* data, size_t len) {
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    for (size_t i = 0; i < len; ++i) {
+        s1 = (s1 + data[i]) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    return (s2 << 16) | s1;
+}
+
+static bool km_append_png_chunk(uint8_t* buf, size_t* pos, const char tag[4], const uint8_t* payload, uint32_t len) {
+    km_write_be32(buf + *pos, len);
+    *pos += 4;
+    size_t crc_start = *pos;
+    memcpy(buf + *pos, tag, 4);
+    *pos += 4;
+    if (len > 0 && payload) {
+        memcpy(buf + *pos, payload, len);
+        *pos += len;
+    }
+    uint32_t crc = km_crc32(buf + crc_start, 4u + (size_t)len);
+    km_write_be32(buf + *pos, crc);
+    *pos += 4;
+    return true;
+}
+
+bool km_png_encode(uint32_t width, uint32_t height, const uint8_t* rgba, uint8_t** out_bytes, size_t* out_len) {
+    if (!rgba || !out_bytes || !out_len || width == 0 || height == 0)
+        return false;
+    *out_bytes = nullptr;
+    *out_len   = 0;
+
+    size_t   stride  = (size_t)width * 4u;
+    size_t   raw_len = ((size_t)height) * (1u + stride);
+    uint8_t* raw     = malloc(raw_len);
+    if (!raw)
+        return false;
+    for (uint32_t y = 0; y < height; ++y) {
+        size_t row_off = (size_t)y * (1u + stride);
+        raw[row_off]   = 0; /* filter type None */
+        memcpy(raw + row_off + 1u, rgba + (size_t)y * stride, stride);
+    }
+
+    size_t block_count = (raw_len + 65534u) / 65535u;
+    if (block_count == 0)
+        block_count = 1;
+    size_t   zlib_len = 2u + block_count * 5u + raw_len + 4u;
+    uint8_t* zlib_buf = malloc(zlib_len);
+    if (!zlib_buf) {
+        free(raw);
+        return false;
+    }
+
+    size_t zp      = 0;
+    zlib_buf[zp++] = 0x78u; /* CMF: Deflate, 32K window */
+    zlib_buf[zp++] = 0x01u; /* FLG: FCHECK makes 0x7801 % 31 == 0 */
+    size_t rem     = raw_len;
+    size_t rp      = 0;
+    while (rem > 0) {
+        uint16_t chunk  = (rem > 65535u) ? 65535u : (uint16_t)rem;
+        bool     last   = (rem == (size_t)chunk);
+        zlib_buf[zp++]  = last ? 0x01u : 0x00u;
+        zlib_buf[zp++]  = (uint8_t)(chunk & 0xffu);
+        zlib_buf[zp++]  = (uint8_t)((chunk >> 8) & 0xffu);
+        uint16_t nchunk = (uint16_t)(~chunk);
+        zlib_buf[zp++]  = (uint8_t)(nchunk & 0xffu);
+        zlib_buf[zp++]  = (uint8_t)((nchunk >> 8) & 0xffu);
+        memcpy(zlib_buf + zp, raw + rp, chunk);
+        zp += chunk;
+        rp += chunk;
+        rem -= chunk;
+    }
+    km_write_be32(zlib_buf + zp, km_adler32(raw, raw_len));
+    zp += 4;
+    free(raw);
+
+    size_t   total_png = 8u + (12u + 13u) + (12u + zp) + 12u;
+    uint8_t* png       = malloc(total_png);
+    if (!png) {
+        free(zlib_buf);
+        return false;
+    }
+
+    static const uint8_t PNG_SIG[8] = {137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u};
+    memcpy(png, PNG_SIG, 8);
+    size_t pos = 8;
+
+    uint8_t ihdr[13];
+    km_write_be32(ihdr + 0, width);
+    km_write_be32(ihdr + 4, height);
+    ihdr[8]  = 8u; /* bit depth */
+    ihdr[9]  = 6u; /* RGBA */
+    ihdr[10] = 0u;
+    ihdr[11] = 0u;
+    ihdr[12] = 0u;
+    km_append_png_chunk(png, &pos, "IHDR", ihdr, 13u);
+    km_append_png_chunk(png, &pos, "IDAT", zlib_buf, (uint32_t)zp);
+    km_append_png_chunk(png, &pos, "IEND", nullptr, 0u);
+
+    free(zlib_buf);
+    *out_bytes = png;
+    *out_len   = pos;
+    return true;
+}
+
+bool km_png_write_file(const KmFramebuffer* fb, const char* path) {
+    if (!fb || !fb->pixels || !path)
+        return false;
+    uint8_t* png     = nullptr;
+    size_t   png_len = 0;
+    if (!km_png_encode(fb->width, fb->height, fb->pixels, &png, &png_len))
+        return false;
+    FILE* f = fopen(path, "wb");
+    if (!f) {
+        free(png);
+        return false;
+    }
+    size_t written = fwrite(png, 1, png_len, f);
+    int    rc      = fclose(f);
+    free(png);
+    return written == png_len && rc == 0;
+}
