@@ -876,6 +876,301 @@ km_ffi_host_call(const SummaSchemeEnvironment env, const SummaList args, void* u
     return summa_success();
 }
 
+/* ── Media Host FFI (Textures, TTF Fonts, Audio) ────────────────────────── */
+
+static KmTextureFilter km_parse_filter_arg(SummaSchemeValue v, KmTextureFilter fallback) {
+    const char* s = km_scm_cstr(v);
+    if (!s) {
+        if (v.type == SummaSchemeBooleanType)
+            return v.value.boolean.value ? KM_FILTER_LINEAR : KM_FILTER_NEAREST;
+        return fallback;
+    }
+    if (strcmp(s, "nearest") == 0 || strcmp(s, ":nearest") == 0)
+        return KM_FILTER_NEAREST;
+    if (strcmp(s, "linear") == 0 || strcmp(s, ":linear") == 0)
+        return KM_FILTER_LINEAR;
+    return fallback;
+}
+
+static KmWaveKind km_parse_wave_arg(SummaSchemeValue v) {
+    const char* s = km_scm_cstr(v);
+    if (!s)
+        return KM_WAVE_SINE;
+    if (strcmp(s, "square") == 0 || strcmp(s, ":square") == 0)
+        return KM_WAVE_SQUARE;
+    if (strcmp(s, "triangle") == 0 || strcmp(s, ":triangle") == 0)
+        return KM_WAVE_TRIANGLE;
+    if (strcmp(s, "saw") == 0 || strcmp(s, ":saw") == 0)
+        return KM_WAVE_SAW;
+    if (strcmp(s, "noise") == 0 || strcmp(s, ":noise") == 0)
+        return KM_WAVE_NOISE;
+    return KM_WAVE_SINE;
+}
+
+static SummaSchemeError
+km_ffi_load_texture(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c    = ud;
+    const char*  path = args->length >= 1 ? km_scm_cstr(args->value[0]) : nullptr;
+    if (!path || args->length < 1 || args->length > 2)
+        return summa_make_error("km/load-texture expects (path [filter])");
+    KmTextureFilter flt = args->length == 2 ? km_parse_filter_arg(args->value[1], KM_FILTER_LINEAR) : KM_FILTER_LINEAR;
+    KmTextureId     id  = km_texture_load_file(&c->engine->textures, path, flt);
+    *out                = summa_make_scheme_integer((int64_t)id);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_create_texture(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    int64_t      w = 0, h = 0;
+    if (args->length < 2 || args->length > 3 || !km_scm_int(args->value[0], &w) || !km_scm_int(args->value[1], &h) ||
+        w <= 0 || h <= 0) {
+        return summa_make_error("km/create-texture expects (width height [filter])");
+    }
+    KmTextureFilter flt =
+        args->length == 3 ? km_parse_filter_arg(args->value[2], KM_FILTER_NEAREST) : KM_FILTER_NEAREST;
+    KmTextureId id = km_texture_create_rgba(&c->engine->textures, (uint32_t)w, (uint32_t)h, nullptr, flt);
+    *out           = summa_make_scheme_integer((int64_t)id);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_texture_set_pixel(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c  = ud;
+    int64_t      id = 0, x = 0, y = 0;
+    KmColor      col = {0};
+    if (args->length < 6 || !km_scm_int(args->value[0], &id) || !km_scm_int(args->value[1], &x) ||
+        !km_scm_int(args->value[2], &y) || x < 0 || y < 0 || !km_scm_parse_color(args, 3, &col)) {
+        return summa_make_error("km/texture-set-pixel! expects (tex-id x y r g b [a])");
+    }
+    bool ok = km_texture_set_pixel(&c->engine->textures, (KmTextureId)id, (uint32_t)x, (uint32_t)y, col);
+    *out    = summa_make_scheme_boolean(ok);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_texture_width(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c  = ud;
+    int64_t      id = 0;
+    if (args->length != 1 || !km_scm_int(args->value[0], &id))
+        return summa_make_error("km/texture-width expects (tex-id)");
+    const KmTexture* t = km_texture_get(&c->engine->textures, (KmTextureId)id);
+    *out               = summa_make_scheme_integer(t ? (int64_t)t->width : 0);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_texture_height(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c  = ud;
+    int64_t      id = 0;
+    if (args->length != 1 || !km_scm_int(args->value[0], &id))
+        return summa_make_error("km/texture-height expects (tex-id)");
+    const KmTexture* t = km_texture_get(&c->engine->textures, (KmTextureId)id);
+    *out               = summa_make_scheme_integer(t ? (int64_t)t->height : 0);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_texture(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c  = ud;
+    int64_t      id = 0;
+    float        x = 0, y = 0, w = 0, h = 0;
+    if (args->length < 5 || !km_scm_int(args->value[0], &id) || !km_scm_float(args->value[1], &x) ||
+        !km_scm_float(args->value[2], &y) || !km_scm_float(args->value[3], &w) || !km_scm_float(args->value[4], &h)) {
+        return summa_make_error("km/texture expects (tex-id x y w h [r g b [a]])");
+    }
+    KmColor tint = km_color_rgba(255, 255, 255, 255);
+    if (args->length > 5 && !km_scm_parse_color(args, 5, &tint))
+        return summa_make_error("km/texture invalid tint color");
+    km_draw_texture_rect(&c->engine->draw, (KmTextureId)id, (KmRect){x, y, w, h}, tint);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_sprite(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c  = ud;
+    int64_t      id = 0;
+    float        sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0, dw = 0, dh = 0;
+    if (args->length < 9 || !km_scm_int(args->value[0], &id) || !km_scm_float(args->value[1], &sx) ||
+        !km_scm_float(args->value[2], &sy) || !km_scm_float(args->value[3], &sw) ||
+        !km_scm_float(args->value[4], &sh) || !km_scm_float(args->value[5], &dx) ||
+        !km_scm_float(args->value[6], &dy) || !km_scm_float(args->value[7], &dw) ||
+        !km_scm_float(args->value[8], &dh)) {
+        return summa_make_error("km/sprite expects (tex-id sx sy sw sh dx dy dw dh [rot flip-x flip-y r g b a])");
+    }
+    float   rot    = 0.0f;
+    bool    flip_x = false;
+    bool    flip_y = false;
+    KmColor tint   = km_color_rgba(255, 255, 255, 255);
+    if (args->length >= 10 && !km_scm_float(args->value[9], &rot))
+        return summa_make_error("km/sprite invalid rotation");
+    if (args->length >= 11)
+        flip_x = summa_scheme_truthy(&args->value[10]);
+    if (args->length >= 12)
+        flip_y = summa_scheme_truthy(&args->value[11]);
+    if (args->length >= 13 && !km_scm_parse_color(args, 12, &tint))
+        return summa_make_error("km/sprite invalid tint color");
+    km_draw_sprite(&c->engine->draw,
+                   (KmTextureId)id,
+                   (KmRect){sx, sy, sw, sh},
+                   (KmRect){dx, dy, dw, dh},
+                   rot,
+                   flip_x,
+                   flip_y,
+                   tint);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_load_font(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c    = ud;
+    const char*  path = args->length >= 1 ? km_scm_cstr(args->value[0]) : nullptr;
+    float        sz   = 16.0f;
+    if (!path || args->length != 2 || !km_scm_float(args->value[1], &sz))
+        return summa_make_error("km/load-font expects (path pixel-height)");
+    KmFontId id = km_font_load_ttf_file(&c->engine->fonts, &c->engine->textures, path, sz);
+    *out        = summa_make_scheme_integer((int64_t)id);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_text_font(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    int64_t      fid = 0;
+    const char*  s   = args->length >= 2 ? km_scm_cstr(args->value[1]) : nullptr;
+    float        x = 0, y = 0;
+    if (!s || args->length < 4 || !km_scm_int(args->value[0], &fid) || !km_scm_float(args->value[2], &x) ||
+        !km_scm_float(args->value[3], &y)) {
+        return summa_make_error("km/text-font expects (font-id str x y [r g b [a]])");
+    }
+    KmColor col = km_color_rgba(255, 255, 255, 255);
+    if (args->length > 4 && !km_scm_parse_color(args, 4, &col))
+        return summa_make_error("km/text-font invalid color");
+    km_draw_text_font(&c->engine->draw, (KmFontId)fid, s, x, y, col);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_measure_text_font(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    int64_t      fid = 0;
+    const char*  s   = args->length == 2 ? km_scm_cstr(args->value[1]) : nullptr;
+    if (!s || !km_scm_int(args->value[0], &fid))
+        return summa_make_error("km/measure-text-font expects (font-id str)");
+    KmVec2           m   = km_font_measure_text(&c->engine->fonts, (KmFontId)fid, s);
+    SummaSchemeValue v[] = {
+        summa_make_scheme_floating((double)m.x),
+        summa_make_scheme_floating((double)m.y),
+    };
+    *out = summa_make_scheme_list(summa_scheme_list_make(v, 2u));
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_load_sound(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c    = ud;
+    const char*  path = args->length == 1 ? km_scm_cstr(args->value[0]) : nullptr;
+    if (!path)
+        return summa_make_error("km/load-sound expects (path)");
+    KmSoundId id = km_audio_load_wav_file(&c->engine->audio, path);
+    *out         = summa_make_scheme_integer((int64_t)id);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_play_sound(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    int64_t      sid = 0;
+    if (args->length < 1 || args->length > 5 || !km_scm_int(args->value[0], &sid))
+        return summa_make_error("km/play-sound expects (sound-id [vol pan pitch loop?])");
+    float vol = 1.0f, pan = 0.0f, pitch = 1.0f;
+    bool  loop = false;
+    if (args->length >= 2 && !km_scm_float(args->value[1], &vol))
+        return summa_make_error("km/play-sound invalid volume");
+    if (args->length >= 3 && !km_scm_float(args->value[2], &pan))
+        return summa_make_error("km/play-sound invalid pan");
+    if (args->length >= 4 && !km_scm_float(args->value[3], &pitch))
+        return summa_make_error("km/play-sound invalid pitch");
+    if (args->length == 5)
+        loop = summa_scheme_truthy(&args->value[4]);
+    KmVoiceId vid = km_audio_play_sound(&c->engine->audio, (KmSoundId)sid, vol, pan, pitch, loop);
+    *out          = summa_make_scheme_integer((int64_t)vid);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_play_tone(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    if (args->length < 3 || args->length > 5)
+        return summa_make_error("km/play-tone expects (wave freq-hz duration-sec [vol pan])");
+    KmWaveKind wave = km_parse_wave_arg(args->value[0]);
+    float      freq = 440.0f;
+    double     dur  = 0.1;
+    float      vol  = 0.5f;
+    float      pan  = 0.0f;
+    if (!km_scm_float(args->value[1], &freq) || !km_scm_num(args->value[2], &dur))
+        return summa_make_error("km/play-tone invalid frequency or duration");
+    if (args->length >= 4 && !km_scm_float(args->value[3], &vol))
+        return summa_make_error("km/play-tone invalid volume");
+    if (args->length == 5 && !km_scm_float(args->value[4], &pan))
+        return summa_make_error("km/play-tone invalid pan");
+    KmVoiceId vid = km_audio_play_tone(&c->engine->audio, wave, freq, dur, vol, pan);
+    *out          = summa_make_scheme_integer((int64_t)vid);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_stop_sound(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    int64_t      vid = 0;
+    if (args->length != 1 || !km_scm_int(args->value[0], &vid))
+        return summa_make_error("km/stop-sound expects (voice-id)");
+    if (vid == 0)
+        km_audio_stop_all(&c->engine->audio);
+    else
+        km_audio_stop_voice(&c->engine->audio, (KmVoiceId)vid);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_audio_volume(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    float        v = 1.0f;
+    if (args->length != 1 || !km_scm_float(args->value[0], &v))
+        return summa_make_error("km/audio-volume! expects (volume)");
+    km_audio_set_master_volume(&c->engine->audio, v);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_audio_voices(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    *out           = summa_make_scheme_integer((int64_t)km_audio_active_voice_count(&c->engine->audio));
+    return summa_success();
+}
+
 typedef struct {
     const char*         name;
     SummaSchemeNativeFn fn;
@@ -941,6 +1236,22 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/set-shader!", km_ffi_set_shader},
         {"km/set-state!", km_ffi_set_state},
         {"km/host-call", km_ffi_host_call},
+        {"km/load-texture", km_ffi_load_texture},
+        {"km/create-texture", km_ffi_create_texture},
+        {"km/texture-set-pixel!", km_ffi_texture_set_pixel},
+        {"km/texture-width", km_ffi_texture_width},
+        {"km/texture-height", km_ffi_texture_height},
+        {"km/texture", km_ffi_texture},
+        {"km/sprite", km_ffi_sprite},
+        {"km/load-font", km_ffi_load_font},
+        {"km/text-font", km_ffi_text_font},
+        {"km/measure-text-font", km_ffi_measure_text_font},
+        {"km/load-sound", km_ffi_load_sound},
+        {"km/play-sound", km_ffi_play_sound},
+        {"km/play-tone", km_ffi_play_tone},
+        {"km/stop-sound", km_ffi_stop_sound},
+        {"km/audio-volume!", km_ffi_audio_volume},
+        {"km/audio-voices", km_ffi_audio_voices},
     };
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
         summa_scheme_environment_define_native(cart->env, NATIVES[i].name, NATIVES[i].fn, cart);

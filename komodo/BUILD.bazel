@@ -1,20 +1,48 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("//:defs.bzl", "SUMMA_COPTS")
 
+exports_files(["tests/data/test_mono.ttf"])
+
+# Isolated translation unit for stb_image + stb_truetype so third-party
+# warnings stay out of strict first-party SUMMA_COPTS targets, and stb_*.h
+# is never leaked into public headers.
+cc_library(
+    name = "stb_impl",
+    srcs = ["src/km_stb_impl.c"],
+    hdrs = ["src/km_stb_bridge.h"],
+    copts = [
+        "-std=c2x",
+        "-Wno-unused-function",
+        "-Wno-sign-compare",
+        "-Wno-missing-field-initializers",
+    ],
+    includes = ["src"],
+    deps = [
+        "@stb//:stb_image",
+        "@stb//:stb_truetype",
+    ],
+)
+
 cc_library(
     name = "core",
     srcs = [
+        "src/km_audio.c",
         "src/km_draw.c",
         "src/km_engine.c",
         "src/km_raster.c",
         "src/km_spirv_impl.c",
+        "src/km_texture.c",
+        "src/km_ttf.c",
         "src/km_ui.c",
     ],
     hdrs = [
+        "include/komodo/km_audio.h",
         "include/komodo/km_draw.h",
         "include/komodo/km_engine.h",
         "include/komodo/km_font.h",
         "include/komodo/km_raster.h",
+        "include/komodo/km_texture.h",
+        "include/komodo/km_ttf.h",
         "include/komodo/km_types.h",
         "include/komodo/km_ui.h",
     ],
@@ -22,7 +50,10 @@ cc_library(
     includes = ["include"],
     linkopts = ["-lm"],
     visibility = ["//visibility:public"],
-    deps = ["//:summa"],
+    deps = [
+        ":stb_impl",
+        "//:summa",
+    ],
 )
 
 cc_library(
@@ -93,10 +124,24 @@ cc_test(
 )
 
 cc_test(
+    name = "komodo_media",
+    srcs = ["tests/komodo_media.test.c"],
+    copts = SUMMA_COPTS,
+    data = ["tests/data/test_mono.ttf"],
+    deps = [
+        ":core",
+        "//:summa",
+    ],
+)
+
+cc_test(
     name = "komodo_scheme",
     srcs = ["tests/komodo_scheme.test.c"],
     copts = SUMMA_COPTS,
-    data = ["cartridges/paint/main.scm"],
+    data = [
+        "cartridges/paint/main.scm",
+        "tests/data/test_mono.ttf",
+    ],
     deps = [
         ":core",
         ":scheme",

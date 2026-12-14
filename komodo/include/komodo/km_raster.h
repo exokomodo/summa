@@ -6,6 +6,8 @@
  */
 
 #include <komodo/km_draw.h>
+#include <komodo/km_texture.h>
+#include <komodo/km_ttf.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -23,6 +25,10 @@ KmColor  km_fb_get_pixel(const KmFramebuffer* fb, uint32_t x, uint32_t y);
 uint64_t km_fb_checksum(const KmFramebuffer* fb);
 
 void km_raster_draw_list(KmFramebuffer* fb, const KmDrawList* dl);
+void km_raster_draw_list_ex(KmFramebuffer*        fb,
+                            const KmDrawList*     dl,
+                            const KmTextureStore* textures,
+                            const KmFontStore*    fonts);
 
 bool km_png_encode(uint32_t width, uint32_t height, const uint8_t* rgba, uint8_t** out_bytes, size_t* out_len);
 bool km_png_write_file(const KmFramebuffer* fb, const char* path);
