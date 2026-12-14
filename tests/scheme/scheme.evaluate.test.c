@@ -54,10 +54,10 @@ void test_scheme_evaluate_character() {
     SummaSchemeError error;
     for (int c = 0; c < 256; c++) {
         SCOPED_GLOBAL_ENV(env) {
-            in    = summa_make_scheme_character((char)c);
+            in    = summa_make_scheme_character((uint32_t)c);
             error = summa_scheme_evaluate(env, in, &out);
             SUMMA_TEST_ASSERT(!error.had);
-            SUMMA_TEST_ASSERT_EQ(out.value.character.value, (char)c);
+            SUMMA_TEST_ASSERT_EQ(out.value.character.value, (uint32_t)c);
         }
     }
 }

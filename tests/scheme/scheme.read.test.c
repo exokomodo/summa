@@ -56,7 +56,7 @@ static void assert_reads_boolean(const char* input, bool expected) {
     summa_scheme_value_free(&out);
 }
 
-static void assert_reads_character(const char* input, char expected) {
+static void assert_reads_character(const char* input, uint32_t expected) {
     SummaSchemeValue       out = {};
     const SummaSchemeError err = read_one(input, &out);
     SUMMA_TEST_ASSERT(!err.had);
@@ -675,6 +675,96 @@ void test_scheme_read_and_print_round_trip() {
     assert_reads_and_prints_as("#(1 (2 3))", "#(1 (2 3))");
 }
 
+void test_scheme_read_r7rs_comments_and_directives() {
+    assert_reads_integer("#| block comment |# 42", 42);
+    assert_reads_integer("#| outer #| inner ; ignored |# still outer |# 99", 99);
+    assert_reads_integer("#;(skipped datum (1 2 3)) 7", 7);
+    assert_reads_and_prints_as("(#;1 2 #;3 4)", "(2 4)");
+    assert_reads_and_prints_as("#!fold-case (FOO Bar #!no-fold-case Baz)", "(foo bar Baz)");
+    assert_reads_and_prints_as("(|Foo| #!fold-case |Bar| Foo)", "(Foo Bar foo)");
+    assert_read_fails("#| unterminated");
+    assert_read_fails("#| outer #| inner |# missing outer");
+    assert_read_fails("#;");
+}
+
+void test_scheme_read_r7rs_pipes_quotes_bytevectors() {
+    assert_reads_symbol("|hello world|", "hello world");
+    assert_reads_symbol("|a\\x20;b\\|c\\\\d|", "a b|c\\d");
+    assert_reads_symbol("||", "");
+    assert_reads_and_prints_as("`(a ,b ,@c)", "(quasiquote (a (unquote b) (unquote-splicing c)))");
+    assert_reads_and_prints_as("#u8(0 1 127 255)", "#u8(0 1 127 255)");
+    assert_reads_and_prints_as("#U8()", "#u8()");
+    assert_read_fails("#u8(256)");
+    assert_read_fails("#u8(-1)");
+    assert_read_fails("#u8(foo)");
+}
+
+void test_scheme_read_r7rs_booleans_chars_strings_numbers() {
+    assert_reads_boolean("#true", true);
+    assert_reads_boolean("#false", false);
+    assert_reads_character("#\\null", 0x00u);
+    assert_reads_character("#\\alarm", 0x07u);
+    assert_reads_character("#\\backspace", 0x08u);
+    assert_reads_character("#\\tab", 0x09u);
+    assert_reads_character("#\\newline", 0x0Au);
+    assert_reads_character("#\\return", 0x0Du);
+    assert_reads_character("#\\escape", 0x1Bu);
+    assert_reads_character("#\\space", 0x20u);
+    assert_reads_character("#\\delete", 0x7Fu);
+    assert_reads_character("#\\x03BB", 0x03BBu);
+    assert_reads_character("#\\λ", 0x03BBu);
+    assert_read_fails("#\\xD800");
+    assert_read_fails("#\\x110000");
+
+    assert_reads_string("\"a\\x03BB;b\"",
+                        "a\xCE\xBB"
+                        "b");
+    assert_reads_string("\"hello\\   \n   world\"", "helloworld");
+    assert_reads_string("\"\\|\"", "|");
+
+    {
+        SummaSchemeValue       out = {};
+        const SummaSchemeError err = read_one("\"a\\x0;b\"", &out);
+        SUMMA_TEST_ASSERT(!err.had);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeStringType, out.type);
+        SUMMA_TEST_ASSERT_EQ(3u, out.value.string.value->length);
+        SUMMA_TEST_ASSERT_EQ('\0', out.value.string.value->value[1]);
+        summa_scheme_value_free(&out);
+    }
+
+    assert_reads_and_prints_as("#b1010", "10");
+    assert_reads_and_prints_as("#o77", "63");
+    assert_reads_and_prints_as("#xff", "255");
+    assert_reads_and_prints_as("#e1.5", "3/2");
+    assert_reads_and_prints_as("#i3/2", "1.5");
+    assert_reads_and_prints_as("+inf.0", "+inf.0");
+    assert_reads_and_prints_as("-inf.0", "-inf.0");
+    assert_reads_and_prints_as("+nan.0", "+nan.0");
+    assert_reads_and_prints_as("1+2i", "1+2i");
+    assert_reads_and_prints_as("1@0", "1");
+    assert_reads_and_prints_as("1.0@0.0", "1.0+0.0i");
+}
+
+void test_scheme_read_r7rs_datum_labels() {
+    assert_reads_and_prints_as("#0=(a . #0#)", "#0=(a . #0#)");
+    assert_reads_and_prints_as("#0=#(1 #0#)", "#0=#(1 #0#)");
+    assert_reads_and_prints_as("#0='#0#", "#0=(quote #0#)");
+    /* `write` omits labels for acyclic shared structure (reserved for cycles
+     * and M5 `write-shared`); verify pointer sharing directly in the AST. */
+    assert_reads_and_prints_as("(let ((x #1=(a b))) (list x #1#))", "(let ((x (a b))) (list x (a b)))");
+    {
+        SummaSchemeValue       out = {};
+        const SummaSchemeError err = read_one("(#1=(a b) #1#)", &out);
+        SUMMA_TEST_ASSERT(!err.had);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, out.type);
+        SUMMA_TEST_ASSERT_EQ(out.value.pair->car.value.pair, out.value.pair->cdr.value.pair->car.value.pair);
+        summa_scheme_value_free(&out);
+    }
+    assert_read_fails("#99#");
+    assert_read_fails("#0=#0#");
+    summa_scheme_collect_cycles();
+}
+
 #pragma endregion round trips
 
 int main(int argc, char** argv) {
@@ -755,6 +845,10 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_read_accepts_what_evaluation_rejects);
     SUMMA_TEST_RUN(test_scheme_read_quoted_list_evaluates_to_itself);
     SUMMA_TEST_RUN(test_scheme_read_and_print_round_trip);
+    SUMMA_TEST_RUN(test_scheme_read_r7rs_comments_and_directives);
+    SUMMA_TEST_RUN(test_scheme_read_r7rs_pipes_quotes_bytevectors);
+    SUMMA_TEST_RUN(test_scheme_read_r7rs_booleans_chars_strings_numbers);
+    SUMMA_TEST_RUN(test_scheme_read_r7rs_datum_labels);
 
     return summa_test_end();
 }

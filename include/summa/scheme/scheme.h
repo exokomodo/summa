@@ -119,12 +119,15 @@ size_t summa_scheme_pair_ref_count(SummaSchemePair pair);
 
 typedef enum {
     SummaSchemeBooleanType,
+    SummaSchemeBytevectorType,
     SummaSchemeCharacterType,
+    SummaSchemeComplexType,
     SummaSchemeFloatingType,
     SummaSchemeIntegerType,
     SummaSchemeNullType,
     SummaSchemePairType,
     SummaSchemeProcedureType,
+    SummaSchemeRationalType,
     SummaSchemeStringType,
     SummaSchemeSymbolType,
     SummaSchemeSyntaxType,
@@ -143,11 +146,11 @@ typedef struct {
 #define SUMMA_SCHEME_FALSE "#f"
 
 typedef struct {
-    char value;
+    uint32_t value;
 } SummaSchemeCharacter;
 
 #define summa_make_scheme_character(val) \
-    ((SummaSchemeValue){.type = SummaSchemeCharacterType, .value.character = {.value = (val)}})
+    ((SummaSchemeValue){.type = SummaSchemeCharacterType, .value.character = {.value = (uint32_t)(val)}})
 
 typedef struct {
     double value;
@@ -162,6 +165,54 @@ typedef struct {
 
 #define summa_make_scheme_integer(val) \
     ((SummaSchemeValue){.type = SummaSchemeIntegerType, .value.integer = {.value = (val)}})
+
+typedef struct {
+    int64_t numerator;
+    int64_t denominator;
+} SummaSchemeRational;
+
+#define summa_make_scheme_rational_raw(num_, den_)                 \
+    ((SummaSchemeValue){.type           = SummaSchemeRationalType, \
+                        .value.rational = {.numerator = (num_), .denominator = (den_)}})
+
+typedef struct {
+    bool is_exact;
+    union {
+        struct {
+            int64_t num;
+            int64_t den;
+        } exact;
+        double inexact;
+    } as;
+} SummaSchemeReal;
+
+typedef struct {
+    SummaSchemeReal real;
+    SummaSchemeReal imag;
+} SummaSchemeComplex;
+
+#define summa_make_scheme_complex(re_, im_) \
+    ((SummaSchemeValue){.type = SummaSchemeComplexType, .value.complex_value = {.real = (re_), .imag = (im_)}})
+
+typedef struct {
+    uint8_t* data;
+    size_t   length;
+} SummaSchemeBytevectorData_t;
+
+typedef SummaSchemeBytevectorData_t* SummaSchemeBytevectorData;
+
+typedef struct {
+    SummaSchemeBytevectorData value;
+} SummaSchemeBytevector;
+
+#define summa_make_scheme_bytevector(val) \
+    ((SummaSchemeValue){.type = SummaSchemeBytevectorType, .value.bytevector = {.value = (val)}})
+
+SummaSchemeBytevectorData summa_scheme_bytevector_make(size_t length, uint8_t fill);
+SummaSchemeBytevectorData summa_scheme_bytevector_make_from_bytes(const uint8_t* bytes, size_t length);
+SummaSchemeBytevectorData summa_scheme_bytevector_retain(SummaSchemeBytevectorData bv);
+void                      summa_scheme_bytevector_release(SummaSchemeBytevectorData bv);
+size_t                    summa_scheme_bytevector_ref_count(SummaSchemeBytevectorData bv);
 
 #define summa_make_scheme_null() ((SummaSchemeValue){.type = SummaSchemeNullType})
 #define summa_make_scheme_unspecified() ((SummaSchemeValue){.type = SummaSchemeUnspecifiedType})
@@ -287,16 +338,19 @@ typedef struct {
                         }})
 
 typedef union {
-    SummaSchemeBoolean   boolean;
-    SummaSchemeCharacter character;
-    SummaSchemeFloating  floating;
-    SummaSchemeInteger   integer;
-    SummaSchemePair      pair;
-    SummaSchemeProcedure procedure;
-    SummaSchemeString    string;
-    SummaSchemeSymbol    symbol;
-    SummaSchemeSyntax    syntax;
-    SummaSchemeVector    vector;
+    SummaSchemeBoolean    boolean;
+    SummaSchemeBytevector bytevector;
+    SummaSchemeCharacter  character;
+    SummaSchemeComplex    complex_value;
+    SummaSchemeFloating   floating;
+    SummaSchemeInteger    integer;
+    SummaSchemePair       pair;
+    SummaSchemeProcedure  procedure;
+    SummaSchemeRational   rational;
+    SummaSchemeString     string;
+    SummaSchemeSymbol     symbol;
+    SummaSchemeSyntax     syntax;
+    SummaSchemeVector     vector;
 } SummaSchemeValueUnion;
 
 struct SummaSchemeValue {
@@ -522,6 +576,930 @@ SummaSchemeError summa_scheme_procedure_dispatch_global(SummaSchemeEnvironment e
 void             summa_scheme_argument_list_free(SummaList args);
 static void      summa_scheme_list_free_deep(SummaList list);
 
+/* ── UTF-8 and Unicode helpers ──────────────────────────────────────────── */
+
+static bool summa_scheme_scalar_valid(uint32_t cp) {
+    return cp <= 0x10FFFFu && (cp < 0xD800u || cp > 0xDFFFu);
+}
+
+static size_t summa_scheme_utf8_encode(uint32_t cp, char out[4]) {
+    if (!summa_scheme_scalar_valid(cp)) {
+        return 0;
+    }
+    if (cp <= 0x7Fu) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp <= 0x7FFu) {
+        out[0] = (char)(0xC0u | (cp >> 6));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp <= 0xFFFFu) {
+        out[0] = (char)(0xE0u | (cp >> 12));
+        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    out[0] = (char)(0xF0u | (cp >> 18));
+    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+static bool summa_scheme_utf8_decode_strict(const char* p, size_t avail, uint32_t* out_cp, size_t* out_len) {
+    if (avail == 0) {
+        return false;
+    }
+    const unsigned char b0 = (unsigned char)p[0];
+    if (b0 <= 0x7Fu) {
+        *out_cp  = b0;
+        *out_len = 1;
+        return true;
+    }
+    if ((b0 & 0xE0u) == 0xC0u) {
+        if (avail < 2) {
+            return false;
+        }
+        const unsigned char b1 = (unsigned char)p[1];
+        if ((b1 & 0xC0u) != 0x80u) {
+            return false;
+        }
+        const uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        if (cp < 0x80u) {
+            return false;
+        }
+        *out_cp  = cp;
+        *out_len = 2;
+        return true;
+    }
+    if ((b0 & 0xF0u) == 0xE0u) {
+        if (avail < 3) {
+            return false;
+        }
+        const unsigned char b1 = (unsigned char)p[1];
+        const unsigned char b2 = (unsigned char)p[2];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+            return false;
+        }
+        const uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+        if (cp < 0x800u || !summa_scheme_scalar_valid(cp)) {
+            return false;
+        }
+        *out_cp  = cp;
+        *out_len = 3;
+        return true;
+    }
+    if ((b0 & 0xF8u) == 0xF0u) {
+        if (avail < 4) {
+            return false;
+        }
+        const unsigned char b1 = (unsigned char)p[1];
+        const unsigned char b2 = (unsigned char)p[2];
+        const unsigned char b3 = (unsigned char)p[3];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+            return false;
+        }
+        const uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) |
+                            ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+        if (cp < 0x10000u || !summa_scheme_scalar_valid(cp)) {
+            return false;
+        }
+        *out_cp  = cp;
+        *out_len = 4;
+        return true;
+    }
+    return false;
+}
+
+static size_t summa_scheme_utf8_decode_one(const char* p, size_t avail, uint32_t* out_cp) {
+    size_t clen = 0;
+    if (summa_scheme_utf8_decode_strict(p, avail, out_cp, &clen)) {
+        return clen;
+    }
+    *out_cp = avail > 0 ? (unsigned char)p[0] : 0u;
+    return avail > 0 ? 1u : 0u;
+}
+
+static size_t summa_scheme_utf8_len(const char* s, size_t bytes) {
+    size_t count = 0;
+    size_t i     = 0;
+    while (i < bytes) {
+        uint32_t cp = 0;
+        i += summa_scheme_utf8_decode_one(s + i, bytes - i, &cp);
+        count++;
+    }
+    return count;
+}
+
+static size_t summa_scheme_utf8_offset(const char* s, size_t bytes, size_t cp_index) {
+    size_t count = 0;
+    size_t i     = 0;
+    while (i < bytes && count < cp_index) {
+        uint32_t cp = 0;
+        i += summa_scheme_utf8_decode_one(s + i, bytes - i, &cp);
+        count++;
+    }
+    return i;
+}
+
+typedef struct {
+    uint32_t from;
+    uint32_t to;
+} SummaSchemeCharPair;
+
+/* Single-codepoint lowercase -> uppercase overrides outside uniform blocks. */
+static const SummaSchemeCharPair SUMMA_SCHEME_UNICODE_UPPER_EXT[] = {
+    {0x00B5u, 0x039Cu}, /* µ -> Μ */
+    {0x00FFu, 0x0178u}, /* ÿ -> Ÿ */
+    {0x0131u, 0x0049u}, /* ı -> I */
+    {0x017Fu, 0x0053u}, /* ſ -> S */
+    {0x0192u, 0x0191u}, /* ƒ -> Ƒ */
+    {0x03C2u, 0x03A3u}, /* ς -> Σ */
+};
+
+/* Single-codepoint uppercase -> lowercase overrides outside uniform blocks. */
+static const SummaSchemeCharPair SUMMA_SCHEME_UNICODE_LOWER_EXT[] = {
+    {0x0130u, 0x0069u}, /* İ -> i (single-char form) */
+    {0x0178u, 0x00FFu}, /* Ÿ -> ÿ */
+    {0x0191u, 0x0192u}, /* Ƒ -> ƒ */
+    {0x039Cu, 0x03BCu}, /* Μ -> μ */
+};
+
+static const struct {
+    uint32_t lo;
+    uint32_t hi;
+} SUMMA_SCHEME_UNICODE_DIGIT_RANGES[] = {
+    {0x0030u, 0x0039u}, /* ASCII 0-9 */
+    {0x0660u, 0x0669u}, /* Arabic-Indic */
+    {0x06F0u, 0x06F9u}, /* Extended Arabic-Indic */
+    {0x07C0u, 0x07C9u}, /* NKo */
+    {0x0966u, 0x096Fu}, /* Devanagari */
+    {0x09E6u, 0x09EFu}, /* Bengali */
+    {0x0A66u, 0x0A6Fu}, /* Gurmukhi */
+    {0x0AE6u, 0x0AEFu}, /* Gujarati */
+    {0x0B66u, 0x0B6Fu}, /* Oriya */
+    {0x0BE6u, 0x0BEFu}, /* Tamil */
+    {0x0C66u, 0x0C6Fu}, /* Telugu */
+    {0x0CE6u, 0x0CEFu}, /* Kannada */
+    {0x0D66u, 0x0D6Fu}, /* Malayalam */
+    {0x0E50u, 0x0E59u}, /* Thai */
+    {0x0ED0u, 0x0ED9u}, /* Lao */
+    {0x0F20u, 0x0F29u}, /* Tibetan */
+    {0x1040u, 0x1049u}, /* Myanmar */
+    {0xFF10u, 0xFF19u}, /* Fullwidth */
+};
+
+static int summa_scheme_char_digit_value(uint32_t cp) {
+    for (size_t i = 0; i < sizeof(SUMMA_SCHEME_UNICODE_DIGIT_RANGES) / sizeof(SUMMA_SCHEME_UNICODE_DIGIT_RANGES[0]);
+         i++) {
+        if (cp >= SUMMA_SCHEME_UNICODE_DIGIT_RANGES[i].lo && cp <= SUMMA_SCHEME_UNICODE_DIGIT_RANGES[i].hi) {
+            return (int)(cp - SUMMA_SCHEME_UNICODE_DIGIT_RANGES[i].lo);
+        }
+    }
+    return -1;
+}
+
+static bool summa_scheme_char_is_whitespace(uint32_t cp) {
+    if (cp == 0x20u || (cp >= 0x09u && cp <= 0x0Du)) {
+        return true;
+    }
+    return cp == 0x0085u || cp == 0x00A0u || cp == 0x1680u || (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u ||
+           cp == 0x2029u || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+static bool summa_scheme_char_is_upper(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') {
+        return true;
+    }
+    if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu)) {
+        return true;
+    }
+    if (cp >= 0x0100u && cp <= 0x017Eu && (cp & 1u) == 0u && cp != 0x0138u) {
+        if (cp < 0x0138u || (cp >= 0x014Au && cp <= 0x0176u)) {
+            return true;
+        }
+    }
+    if (cp >= 0x0139u && cp <= 0x0147u && (cp & 1u) == 1u) {
+        return true;
+    }
+    if (cp == 0x0130u || cp == 0x0178u || cp == 0x0179u || cp == 0x017Bu || cp == 0x017Du) {
+        return true;
+    }
+    if ((cp >= 0x0391u && cp <= 0x03A1u) || (cp >= 0x03A3u && cp <= 0x03ABu)) {
+        return true;
+    }
+    if (cp >= 0x0400u && cp <= 0x042Fu) {
+        return true;
+    }
+    return false;
+}
+
+static bool summa_scheme_char_is_lower(uint32_t cp) {
+    if (cp >= 'a' && cp <= 'z') {
+        return true;
+    }
+    if ((cp >= 0x00E0u && cp <= 0x00F6u) || (cp >= 0x00F8u && cp <= 0x00FEu) || cp == 0x00DFu || cp == 0x00FFu ||
+        cp == 0x00B5u) {
+        return true;
+    }
+    if (cp >= 0x0101u && cp <= 0x017Fu) {
+        if (cp <= 0x0137u && (cp & 1u) == 1u) {
+            return true;
+        }
+        if (cp == 0x0131u || cp == 0x0138u || cp == 0x017Fu) {
+            return true;
+        }
+        if (cp >= 0x013Au && cp <= 0x0148u && (cp & 1u) == 0u) {
+            return true;
+        }
+        if (cp >= 0x014Bu && cp <= 0x0177u && (cp & 1u) == 1u) {
+            return true;
+        }
+        if (cp == 0x017Au || cp == 0x017Cu || cp == 0x017Eu) {
+            return true;
+        }
+    }
+    if (cp >= 0x03B1u && cp <= 0x03CBu && cp != 0x03A2u) {
+        return true;
+    }
+    if (cp >= 0x0430u && cp <= 0x045Fu) {
+        return true;
+    }
+    return false;
+}
+
+static bool summa_scheme_char_is_alphabetic(uint32_t cp) {
+    if (summa_scheme_char_is_upper(cp) || summa_scheme_char_is_lower(cp)) {
+        return true;
+    }
+    return cp == 0x00AAu || cp == 0x00BAu || (cp >= 0x0180u && cp <= 0x02B8u) || (cp >= 0x0386u && cp <= 0x03CEu) ||
+           (cp >= 0x0400u && cp <= 0x04FFu) || (cp >= 0x05D0u && cp <= 0x05EAu) || (cp >= 0x0620u && cp <= 0x064Au) ||
+           (cp >= 0x3041u && cp <= 0x3096u) || (cp >= 0x30A1u && cp <= 0x30FAu) || (cp >= 0x4E00u && cp <= 0x9FFFu);
+}
+
+static uint32_t summa_scheme_char_upcase(uint32_t cp) {
+    if (cp >= 'a' && cp <= 'z') {
+        return cp - 32u;
+    }
+    if ((cp >= 0x00E0u && cp <= 0x00F6u) || (cp >= 0x00F8u && cp <= 0x00FEu)) {
+        return cp - 32u;
+    }
+    for (size_t i = 0; i < sizeof(SUMMA_SCHEME_UNICODE_UPPER_EXT) / sizeof(SUMMA_SCHEME_UNICODE_UPPER_EXT[0]); i++) {
+        if (SUMMA_SCHEME_UNICODE_UPPER_EXT[i].from == cp) {
+            return SUMMA_SCHEME_UNICODE_UPPER_EXT[i].to;
+        }
+    }
+    if ((cp >= 0x0101u && cp <= 0x0137u && (cp & 1u) == 1u) || (cp >= 0x014Bu && cp <= 0x0177u && (cp & 1u) == 1u)) {
+        return cp - 1u;
+    }
+    if ((cp >= 0x013Au && cp <= 0x0148u && (cp & 1u) == 0u) || cp == 0x017Au || cp == 0x017Cu || cp == 0x017Eu) {
+        return cp - 1u;
+    }
+    if ((cp >= 0x03B1u && cp <= 0x03C1u) || (cp >= 0x03C3u && cp <= 0x03CBu)) {
+        return cp - 32u;
+    }
+    if (cp >= 0x0430u && cp <= 0x044Fu) {
+        return cp - 32u;
+    }
+    if (cp >= 0x0450u && cp <= 0x045Fu) {
+        return cp - 80u;
+    }
+    return cp;
+}
+
+static uint32_t summa_scheme_char_downcase(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') {
+        return cp + 32u;
+    }
+    if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu)) {
+        return cp + 32u;
+    }
+    for (size_t i = 0; i < sizeof(SUMMA_SCHEME_UNICODE_LOWER_EXT) / sizeof(SUMMA_SCHEME_UNICODE_LOWER_EXT[0]); i++) {
+        if (SUMMA_SCHEME_UNICODE_LOWER_EXT[i].from == cp) {
+            return SUMMA_SCHEME_UNICODE_LOWER_EXT[i].to;
+        }
+    }
+    if ((cp >= 0x0100u && cp <= 0x0136u && (cp & 1u) == 0u) || (cp >= 0x014Au && cp <= 0x0176u && (cp & 1u) == 0u)) {
+        return cp + 1u;
+    }
+    if ((cp >= 0x0139u && cp <= 0x0147u && (cp & 1u) == 1u) || cp == 0x0179u || cp == 0x017Bu || cp == 0x017Du) {
+        return cp + 1u;
+    }
+    if ((cp >= 0x0391u && cp <= 0x03A1u) || (cp >= 0x03A3u && cp <= 0x03ABu)) {
+        return cp + 32u;
+    }
+    if (cp >= 0x0410u && cp <= 0x042Fu) {
+        return cp + 32u;
+    }
+    if (cp >= 0x0400u && cp <= 0x040Fu) {
+        return cp + 80u;
+    }
+    return cp;
+}
+
+static uint32_t summa_scheme_char_foldcase(uint32_t cp) {
+    if (cp == 0x03C2u) { /* ς -> σ */
+        return 0x03C3u;
+    }
+    if (cp == 0x00DFu || cp == 0x0130u) { /* Multi-char folds stay unchanged in single-char char-foldcase per R7RS */
+        return cp;
+    }
+    return summa_scheme_char_downcase(cp);
+}
+
+static size_t summa_scheme_char_to_upper_full(uint32_t cp, uint32_t out[3]) {
+    if (cp == 0x00DFu) {
+        out[0] = 'S';
+        out[1] = 'S';
+        return 2;
+    }
+    out[0] = summa_scheme_char_upcase(cp);
+    return 1;
+}
+
+static size_t summa_scheme_char_to_lower_full(uint32_t cp, bool is_final_sigma, uint32_t out[3]) {
+    if (cp == 0x0130u) {
+        out[0] = 'i';
+        out[1] = 0x0307u;
+        return 2;
+    }
+    if (cp == 0x03A3u && is_final_sigma) {
+        out[0] = 0x03C2u;
+        return 1;
+    }
+    out[0] = summa_scheme_char_downcase(cp);
+    return 1;
+}
+
+static size_t summa_scheme_char_to_fold_full(uint32_t cp, uint32_t out[3]) {
+    if (cp == 0x00DFu) {
+        out[0] = 's';
+        out[1] = 's';
+        return 2;
+    }
+    if (cp == 0x0130u) {
+        out[0] = 'i';
+        out[1] = 0x0307u;
+        return 2;
+    }
+    out[0] = summa_scheme_char_foldcase(cp);
+    return 1;
+}
+
+static const char* summa_scheme_char_name(uint32_t cp) {
+    switch (cp) {
+    case 0x00u:
+        return "null";
+    case 0x07u:
+        return "alarm";
+    case 0x08u:
+        return "backspace";
+    case 0x09u:
+        return "tab";
+    case 0x0Au:
+        return "newline";
+    case 0x0Du:
+        return "return";
+    case 0x1Bu:
+        return "escape";
+    case 0x20u:
+        return "space";
+    case 0x7Fu:
+        return "delete";
+    default:
+        return nullptr;
+    }
+}
+
+/* ── Portable C23 128-bit & exact numeric helpers ───────────────────────── */
+
+typedef struct {
+    uint64_t hi;
+    uint64_t lo;
+} SummaSchemeU128;
+
+typedef struct {
+    bool            neg;
+    SummaSchemeU128 mag;
+} SummaSchemeI128;
+
+static SummaSchemeU128 summa_u128_from_u64(uint64_t x) {
+    return (SummaSchemeU128){.hi = 0, .lo = x};
+}
+
+static int summa_u128_cmp(SummaSchemeU128 a, SummaSchemeU128 b) {
+    if (a.hi != b.hi) {
+        return a.hi < b.hi ? -1 : 1;
+    }
+    if (a.lo != b.lo) {
+        return a.lo < b.lo ? -1 : 1;
+    }
+    return 0;
+}
+
+static SummaSchemeU128 summa_u128_add(SummaSchemeU128 a, SummaSchemeU128 b) {
+    const uint64_t lo    = a.lo + b.lo;
+    const uint64_t carry = lo < a.lo ? 1ULL : 0ULL;
+    return (SummaSchemeU128){.hi = a.hi + b.hi + carry, .lo = lo};
+}
+
+static SummaSchemeU128 summa_u128_sub(SummaSchemeU128 a, SummaSchemeU128 b) {
+    const uint64_t borrow = a.lo < b.lo ? 1ULL : 0ULL;
+    return (SummaSchemeU128){.hi = a.hi - b.hi - borrow, .lo = a.lo - b.lo};
+}
+
+static SummaSchemeU128 summa_u128_mul_u64(uint64_t a, uint64_t b) {
+    const uint64_t a0 = a & 0xFFFFFFFFULL;
+    const uint64_t a1 = a >> 32;
+    const uint64_t b0 = b & 0xFFFFFFFFULL;
+    const uint64_t b1 = b >> 32;
+
+    const uint64_t p00 = a0 * b0;
+    const uint64_t p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0;
+    const uint64_t p11 = a1 * b1;
+
+    const uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    const uint64_t hi  = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    const uint64_t lo  = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    return (SummaSchemeU128){.hi = hi, .lo = lo};
+}
+
+static void
+summa_u128_divmod(SummaSchemeU128 num, SummaSchemeU128 den, SummaSchemeU128* out_q, SummaSchemeU128* out_r) {
+    SummaSchemeU128 q = {0, 0};
+    SummaSchemeU128 r = {0, 0};
+    for (int bit = 127; bit >= 0; bit--) {
+        r                      = (SummaSchemeU128){.hi = (r.hi << 1) | (r.lo >> 63), .lo = r.lo << 1};
+        const uint64_t bit_val = bit >= 64 ? ((num.hi >> (bit - 64)) & 1ULL) : ((num.lo >> bit) & 1ULL);
+        r.lo |= bit_val;
+        if (summa_u128_cmp(r, den) >= 0) {
+            r = summa_u128_sub(r, den);
+            if (bit >= 64) {
+                q.hi |= (1ULL << (bit - 64));
+            } else {
+                q.lo |= (1ULL << bit);
+            }
+        }
+    }
+    if (out_q) {
+        *out_q = q;
+    }
+    if (out_r) {
+        *out_r = r;
+    }
+}
+
+static SummaSchemeU128 summa_u128_gcd(SummaSchemeU128 a, SummaSchemeU128 b) {
+    while (b.hi != 0 || b.lo != 0) {
+        if (a.hi == 0 && b.hi == 0) {
+            uint64_t x = a.lo;
+            uint64_t y = b.lo;
+            while (y != 0) {
+                const uint64_t t = x % y;
+                x                = y;
+                y                = t;
+            }
+            return summa_u128_from_u64(x);
+        }
+        SummaSchemeU128 r = {0, 0};
+        summa_u128_divmod(a, b, nullptr, &r);
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+static uint64_t summa_i64_abs_u64(int64_t x) {
+    return x < 0 ? (0ULL - (uint64_t)x) : (uint64_t)x;
+}
+
+static SummaSchemeI128 summa_i128_from_u128(bool neg, SummaSchemeU128 mag) {
+    if (mag.hi == 0 && mag.lo == 0) {
+        return (SummaSchemeI128){.neg = false, .mag = {0, 0}};
+    }
+    return (SummaSchemeI128){.neg = neg, .mag = mag};
+}
+
+static SummaSchemeI128 summa_i128_add(SummaSchemeI128 a, SummaSchemeI128 b) {
+    if (a.neg == b.neg) {
+        return summa_i128_from_u128(a.neg, summa_u128_add(a.mag, b.mag));
+    }
+    const int c = summa_u128_cmp(a.mag, b.mag);
+    if (c == 0) {
+        return (SummaSchemeI128){.neg = false, .mag = {0, 0}};
+    }
+    if (c > 0) {
+        return summa_i128_from_u128(a.neg, summa_u128_sub(a.mag, b.mag));
+    }
+    return summa_i128_from_u128(b.neg, summa_u128_sub(b.mag, a.mag));
+}
+
+static SummaSchemeI128 summa_i128_sub(SummaSchemeI128 a, SummaSchemeI128 b) {
+    b.neg = !b.neg;
+    return summa_i128_add(a, b);
+}
+
+static SummaSchemeI128 summa_i128_mul_i64(int64_t a, int64_t b) {
+    if (a == 0 || b == 0) {
+        return (SummaSchemeI128){.neg = false, .mag = {0, 0}};
+    }
+    return (SummaSchemeI128){.neg = ((a < 0) != (b < 0)),
+                             .mag = summa_u128_mul_u64(summa_i64_abs_u64(a), summa_i64_abs_u64(b))};
+}
+
+static int summa_i128_cmp(SummaSchemeI128 a, SummaSchemeI128 b) {
+    const bool az = (a.mag.hi == 0 && a.mag.lo == 0);
+    const bool bz = (b.mag.hi == 0 && b.mag.lo == 0);
+    if (az && bz) {
+        return 0;
+    }
+    if (!az && a.neg && (bz || !b.neg)) {
+        return -1;
+    }
+    if ((az || !a.neg) && !bz && b.neg) {
+        return 1;
+    }
+    const int mc = summa_u128_cmp(a.mag, b.mag);
+    return a.neg ? -mc : mc;
+}
+
+static bool summa_i128_to_i64(SummaSchemeI128 a, int64_t* out) {
+    if (a.mag.hi != 0) {
+        return false;
+    }
+    if (!a.neg) {
+        if (a.mag.lo > (uint64_t)INT64_MAX) {
+            return false;
+        }
+        *out = (int64_t)a.mag.lo;
+        return true;
+    }
+    const uint64_t min_mag = (uint64_t)INT64_MAX + 1ULL;
+    if (a.mag.lo > min_mag) {
+        return false;
+    }
+    *out = (a.mag.lo == min_mag) ? INT64_MIN : -(int64_t)a.mag.lo;
+    return true;
+}
+
+static bool summa_scheme_rational_reduce_i128(const char*       name,
+                                              SummaSchemeI128   num,
+                                              SummaSchemeI128   den,
+                                              int64_t*          out_num,
+                                              int64_t*          out_den,
+                                              SummaSchemeError* err) {
+    if (den.mag.hi == 0 && den.mag.lo == 0) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - division by zero", name);
+        *err = summa_make_error(ERROR_MESSAGE);
+        return false;
+    }
+    if (num.mag.hi == 0 && num.mag.lo == 0) {
+        *out_num = 0;
+        *out_den = 1;
+        return true;
+    }
+    const bool            neg = (num.neg != den.neg);
+    const SummaSchemeU128 g   = summa_u128_gcd(num.mag, den.mag);
+    SummaSchemeU128       rn  = {0, 0};
+    SummaSchemeU128       rd  = {0, 0};
+    summa_u128_divmod(num.mag, g, &rn, nullptr);
+    summa_u128_divmod(den.mag, g, &rd, nullptr);
+    if (!summa_i128_to_i64(summa_i128_from_u128(neg, rn), out_num) ||
+        !summa_i128_to_i64(summa_i128_from_u128(false, rd), out_den)) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - exact rational overflow", name);
+        *err = summa_make_error(ERROR_MESSAGE);
+        return false;
+    }
+    return true;
+}
+
+static SummaSchemeValue summa_scheme_value_from_real(SummaSchemeReal r) {
+    if (!r.is_exact) {
+        return summa_make_scheme_floating(r.as.inexact);
+    }
+    if (r.as.exact.den == 1) {
+        return summa_make_scheme_integer(r.as.exact.num);
+    }
+    return summa_make_scheme_rational_raw(r.as.exact.num, r.as.exact.den);
+}
+
+static SummaSchemeValue summa_scheme_make_complex_parts(SummaSchemeReal re, SummaSchemeReal im) {
+    if (im.is_exact && im.as.exact.num == 0) {
+        return summa_scheme_value_from_real(re);
+    }
+    return summa_make_scheme_complex(re, im);
+}
+
+static SummaSchemeReal summa_scheme_real_from_i64(int64_t x) {
+    return (SummaSchemeReal){.is_exact = true, .as.exact = {.num = x, .den = 1}};
+}
+
+static SummaSchemeReal summa_scheme_real_from_double(double d) {
+    return (SummaSchemeReal){.is_exact = false, .as.inexact = d};
+}
+
+static double summa_scheme_real_to_double(SummaSchemeReal r) {
+    if (!r.is_exact) {
+        return r.as.inexact;
+    }
+    return (double)r.as.exact.num / (double)r.as.exact.den;
+}
+
+static bool summa_scheme_real_is_zero(SummaSchemeReal r) {
+    return r.is_exact ? (r.as.exact.num == 0) : (r.as.inexact == 0.0);
+}
+
+static bool summa_scheme_real_exact_from_double(double d, int64_t* out_num, int64_t* out_den) {
+    if (!isfinite(d)) {
+        return false;
+    }
+    if (d == 0.0) {
+        *out_num = 0;
+        *out_den = 1;
+        return true;
+    }
+    const bool   neg  = signbit(d);
+    int          exp  = 0;
+    const double m    = frexp(fabs(d), &exp);
+    uint64_t     mant = (uint64_t)ldexp(m, 53);
+    int          sh   = exp - 53;
+    while (sh < 0 && (mant & 1ULL) == 0) {
+        mant >>= 1;
+        sh++;
+    }
+    if (sh >= 0) {
+        if (sh >= 64) {
+            return false;
+        }
+        if (sh > 0 && (mant >> (64 - sh)) != 0) {
+            return false;
+        }
+        const uint64_t mag = mant << sh;
+        if (!neg && mag > (uint64_t)INT64_MAX) {
+            return false;
+        }
+        if (neg && mag > (uint64_t)INT64_MAX + 1ULL) {
+            return false;
+        }
+        *out_num = neg ? ((mag == (uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)mag) : (int64_t)mag;
+        *out_den = 1;
+        return true;
+    }
+    const int denom_bits = -sh;
+    if (denom_bits > 62 || mant > (uint64_t)INT64_MAX) {
+        return false;
+    }
+    *out_num = neg ? -(int64_t)mant : (int64_t)mant;
+    *out_den = (int64_t)(1ULL << denom_bits);
+    return true;
+}
+
+/* Exact comparison between exact rational (a/b, b >= 1) and arbitrary double d.
+ * Returns -2 on NaN, else -1 / 0 / +1. */
+static int summa_scheme_exact_cmp_double(int64_t a, int64_t b, double d) {
+    if (isnan(d)) {
+        return -2;
+    }
+    if (isinf(d)) {
+        return d > 0.0 ? -1 : 1;
+    }
+    if (a == 0) {
+        return d > 0.0 ? -1 : (d < 0.0 ? 1 : 0);
+    }
+    if (d == 0.0) {
+        return a < 0 ? -1 : 1;
+    }
+    const bool aneg = a < 0;
+    const bool dneg = signbit(d);
+    if (aneg != dneg) {
+        return aneg ? -1 : 1;
+    }
+
+    const uint64_t au = summa_i64_abs_u64(a);
+    const uint64_t bu = (uint64_t)b;
+    const double   ad = fabs(d);
+
+    const uint64_t q = au / bu;
+    uint64_t       r = au % bu;
+
+    /* Maximum magnitude of a/b is 2^63 when a == INT64_MIN, b == 1. */
+    if (ad >= 9223372036854775808.0) {
+        if (ad > 9223372036854775808.0) {
+            return aneg ? 1 : -1;
+        }
+        const int mc = (q == (uint64_t)INT64_MAX + 1ULL) ? 0 : -1;
+        return aneg ? -mc : mc;
+    }
+
+    double         d_int_f = 0.0;
+    const double   d_frac  = modf(ad, &d_int_f);
+    const uint64_t d_int   = (uint64_t)d_int_f;
+    if (q != d_int) {
+        const int mc = q < d_int ? -1 : 1;
+        return aneg ? -mc : mc;
+    }
+
+    if (r == 0) {
+        if (d_frac == 0.0) {
+            return 0;
+        }
+        return aneg ? 1 : -1;
+    }
+    if (d_frac == 0.0) {
+        return aneg ? -1 : 1;
+    }
+
+    /* Compare r/bu in (0, 1) with d_frac in (0, 1) bit-by-bit. Since 1/bu >= 2^-63,
+     * any d_frac < 2^-64 is strictly smaller than r/bu. */
+    int          fexp  = 0;
+    const double fmant = frexp(d_frac, &fexp);
+    if (fexp < -64) {
+        return aneg ? -1 : 1;
+    }
+    const uint64_t mant53 = (uint64_t)ldexp(fmant, 53);
+    const int      total  = 53 - fexp;
+    for (int i = 0; i < total; i++) {
+        r *= 2ULL;
+        const uint64_t rbit = r >= bu ? 1ULL : 0ULL;
+        if (rbit) {
+            r -= bu;
+        }
+        const int      shift_idx = i + fexp;
+        const uint64_t dbit      = (shift_idx >= 0 && shift_idx < 53) ? ((mant53 >> (52 - shift_idx)) & 1ULL) : 0ULL;
+        if (rbit != dbit) {
+            const int mc = rbit < dbit ? -1 : 1;
+            return aneg ? -mc : mc;
+        }
+    }
+    if (r != 0) {
+        return aneg ? -1 : 1;
+    }
+    return 0;
+}
+
+static int summa_scheme_real_cmp(SummaSchemeReal a, SummaSchemeReal b) {
+    if (a.is_exact && b.is_exact) {
+        if (a.as.exact.den == 1 && b.as.exact.den == 1) {
+            const int64_t x = a.as.exact.num;
+            const int64_t y = b.as.exact.num;
+            return x < y ? -1 : (x > y ? 1 : 0);
+        }
+        const SummaSchemeI128 lhs = summa_i128_mul_i64(a.as.exact.num, b.as.exact.den);
+        const SummaSchemeI128 rhs = summa_i128_mul_i64(b.as.exact.num, a.as.exact.den);
+        return summa_i128_cmp(lhs, rhs);
+    }
+    if (!a.is_exact && !b.is_exact) {
+        const double x = a.as.inexact;
+        const double y = b.as.inexact;
+        if (isnan(x) || isnan(y)) {
+            return -2;
+        }
+        return x < y ? -1 : (x > y ? 1 : 0);
+    }
+    if (a.is_exact) {
+        return summa_scheme_exact_cmp_double(a.as.exact.num, a.as.exact.den, b.as.inexact);
+    }
+    const int c = summa_scheme_exact_cmp_double(b.as.exact.num, b.as.exact.den, a.as.inexact);
+    return c == -2 ? -2 : -c;
+}
+
+static uint64_t summa_scheme_exact_isqrt(uint64_t n) {
+    uint64_t res = 0;
+    uint64_t bit = 1ULL << 62;
+    while (bit > n) {
+        bit >>= 2;
+    }
+    while (bit != 0) {
+        if (n >= res + bit) {
+            n -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return res;
+}
+
+static void summa_scheme_format_double(double d, char* buf, size_t cap) {
+    if (isnan(d)) {
+        snprintf(buf, cap, "+nan.0");
+        return;
+    }
+    if (isinf(d)) {
+        snprintf(buf, cap, d > 0.0 ? "+inf.0" : "-inf.0");
+        return;
+    }
+    if (d == 0.0) {
+        snprintf(buf, cap, signbit(d) ? "-0.0" : "0.0");
+        return;
+    }
+    for (int prec = 1; prec <= 17; prec++) {
+        snprintf(buf, cap, "%.*g", prec, d);
+        char*        end    = nullptr;
+        const double parsed = strtod(buf, &end);
+        if (parsed == d && signbit(parsed) == signbit(d)) {
+            break;
+        }
+    }
+    if (strchr(buf, '.') == nullptr && strchr(buf, 'e') == nullptr && strchr(buf, 'E') == nullptr) {
+        const size_t len = strlen(buf);
+        if (len + 3 <= cap) {
+            buf[len]     = '.';
+            buf[len + 1] = '0';
+            buf[len + 2] = '\0';
+        }
+    }
+}
+
+static void summa_scheme_format_u64_radix(uint64_t val, int radix, char* buf, size_t cap) {
+    char   tmp[72];
+    size_t n = 0;
+    if (val == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0 && n < sizeof(tmp)) {
+            const unsigned d = (unsigned)(val % (uint64_t)radix);
+            tmp[n++]         = (char)(d < 10u ? ('0' + d) : ('a' + (d - 10u)));
+            val /= (uint64_t)radix;
+        }
+    }
+    size_t pos = 0;
+    while (n > 0 && pos + 1 < cap) {
+        buf[pos++] = tmp[--n];
+    }
+    buf[pos] = '\0';
+}
+
+static void summa_scheme_format_i64_radix(int64_t val, int radix, char* buf, size_t cap) {
+    size_t pos = 0;
+    if (val < 0 && pos + 1 < cap) {
+        buf[pos++] = '-';
+    }
+    summa_scheme_format_u64_radix(summa_i64_abs_u64(val), radix, buf + pos, cap - pos);
+}
+
+static void summa_scheme_format_real_into(SummaSchemeReal r, int radix, char* buf, size_t cap) {
+    if (!r.is_exact) {
+        summa_scheme_format_double(r.as.inexact, buf, cap);
+        return;
+    }
+    if (r.as.exact.den == 1) {
+        summa_scheme_format_i64_radix(r.as.exact.num, radix, buf, cap);
+        return;
+    }
+    char num_buf[80];
+    char den_buf[80];
+    summa_scheme_format_i64_radix(r.as.exact.num, radix, num_buf, sizeof(num_buf));
+    summa_scheme_format_i64_radix(r.as.exact.den, radix, den_buf, sizeof(den_buf));
+    snprintf(buf, cap, "%.70s/%.70s", num_buf, den_buf);
+}
+
+static bool summa_scheme_format_number_value(const SummaSchemeValue* v, int radix, char* buf, size_t cap) {
+    switch (v->type) {
+    case SummaSchemeIntegerType: {
+        summa_scheme_format_i64_radix(v->value.integer.value, radix, buf, cap);
+        return true;
+    }
+    case SummaSchemeRationalType: {
+        const SummaSchemeReal r = {
+            .is_exact = true, .as.exact = {.num = v->value.rational.numerator, .den = v->value.rational.denominator}};
+        summa_scheme_format_real_into(r, radix, buf, cap);
+        return true;
+    }
+    case SummaSchemeFloatingType: {
+        if (radix != 10) {
+            return false;
+        }
+        summa_scheme_format_double(v->value.floating.value, buf, cap);
+        return true;
+    }
+    case SummaSchemeComplexType: {
+        if (radix != 10 && (!v->value.complex_value.real.is_exact || !v->value.complex_value.imag.is_exact)) {
+            return false;
+        }
+        char re_buf[160];
+        char im_buf[160];
+        summa_scheme_format_real_into(v->value.complex_value.real, radix, re_buf, sizeof(re_buf));
+        summa_scheme_format_real_into(v->value.complex_value.imag, radix, im_buf, sizeof(im_buf));
+        if (im_buf[0] == '+' || im_buf[0] == '-') {
+            snprintf(buf, cap, "%.140s%.140si", re_buf, im_buf);
+        } else {
+            snprintf(buf, cap, "%.140s+%.140si", re_buf, im_buf);
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool
+summa_scheme_parse_number(const char* str, size_t len, int default_radix, bool* out_bad_prefix, SummaSchemeValue* out);
+
 /* ── Proper-list view over cons cells ───────────────────────────────────── */
 
 #define SUMMA_SCHEME_FORM_INLINE_CAP 8
@@ -689,22 +1667,218 @@ typedef enum {
     SummaSchemeReadDatumEnd,   /* Input held nothing but atmosphere. */
 } SummaSchemeReadDatumKind;
 
-static bool summa_scheme_read_is_delimiter(char c) {
-    return c == '\0' || isspace((unsigned char)c) || c == '(' || c == ')' || c == '"' || c == ';' || c == '\'';
+typedef struct {
+    int64_t          id;
+    SummaSchemeValue val;
+} SummaSchemeReadLabel;
+
+typedef struct {
+    bool                  fold_case;
+    SummaSchemeReadLabel* labels;
+    size_t                label_len;
+    size_t                label_cap;
+    int64_t*              pending;
+    size_t                pending_len;
+    size_t                pending_cap;
+    bool                  any_container_label;
+} SummaSchemeReadState;
+
+static void summa_scheme_read_state_clear_labels(SummaSchemeReadState* st, bool collect_if_cycles) {
+    for (size_t i = 0; i < st->label_len; i++) {
+        summa_scheme_value_free(&st->labels[i].val);
+    }
+    st->label_len   = 0;
+    st->pending_len = 0;
+    if (collect_if_cycles && st->any_container_label) {
+        summa_scheme_collect_cycles();
+    }
+    st->any_container_label = false;
 }
 
-static size_t summa_scheme_read_skip_atmosphere(const char* input) {
-    size_t i = 0;
+static void summa_scheme_read_state_dispose(SummaSchemeReadState* st, bool collect_if_cycles) {
+    summa_scheme_read_state_clear_labels(st, collect_if_cycles);
+    free(st->labels);
+    free(st->pending);
+    st->labels      = nullptr;
+    st->pending     = nullptr;
+    st->label_cap   = 0;
+    st->pending_cap = 0;
+}
+
+static bool summa_scheme_read_state_has_label(const SummaSchemeReadState* st, int64_t id, SummaSchemeValue* out) {
+    for (size_t i = 0; i < st->label_len; i++) {
+        if (st->labels[i].id == id) {
+            if (out) {
+                summa_scheme_value_copy(out, &st->labels[i].val);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static SummaSchemeError summa_scheme_read_state_push_pending(SummaSchemeReadState* st, int64_t id) {
+    if (summa_scheme_read_state_has_label(st, id, nullptr)) {
+        return summa_make_error("summa_scheme_read - duplicate datum label");
+    }
+    for (size_t i = 0; i < st->pending_len; i++) {
+        if (st->pending[i] == id) {
+            return summa_make_error("summa_scheme_read - duplicate datum label");
+        }
+    }
+    if (st->pending_len == st->pending_cap) {
+        st->pending_cap = st->pending_cap ? st->pending_cap * 2 : 8;
+        st->pending     = realloc(st->pending, st->pending_cap * sizeof(*st->pending));
+        assert(st->pending);
+    }
+    st->pending[st->pending_len++] = id;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_read_state_bind_label(SummaSchemeReadState*   st,
+                                                           int64_t                 id,
+                                                           const SummaSchemeValue* val,
+                                                           bool                    is_container) {
+    if (summa_scheme_read_state_has_label(st, id, nullptr)) {
+        return summa_make_error("summa_scheme_read - duplicate datum label");
+    }
+    if (st->label_len == st->label_cap) {
+        st->label_cap = st->label_cap ? st->label_cap * 2 : 16;
+        st->labels    = realloc(st->labels, st->label_cap * sizeof(*st->labels));
+        assert(st->labels);
+    }
+    SummaSchemeValue copy = {};
+    summa_scheme_value_copy(&copy, val);
+    st->labels[st->label_len++] = (SummaSchemeReadLabel){.id = id, .val = copy};
+    if (is_container) {
+        st->any_container_label = true;
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_read_state_flush_pending(SummaSchemeReadState*   st,
+                                                              size_t                  mark,
+                                                              const SummaSchemeValue* val,
+                                                              bool                    is_container) {
+    for (size_t i = mark; i < st->pending_len; i++) {
+        const SummaSchemeError err = summa_scheme_read_state_bind_label(st, st->pending[i], val, is_container);
+        if (err.had) {
+            return err;
+        }
+    }
+    st->pending_len = mark;
+    return summa_success();
+}
+
+static bool summa_scheme_read_is_delimiter(char c) {
+    return c == '\0' || isspace((unsigned char)c) || c == '(' || c == ')' || c == '"' || c == ';' || c == '|';
+}
+
+static bool summa_scheme_read_is_delimiter_utf8(const char* p) {
+    if (summa_scheme_read_is_delimiter(p[0])) {
+        return true;
+    }
+    if ((unsigned char)p[0] >= 0x80u) {
+        uint32_t cp   = 0;
+        size_t   clen = 0;
+        if (summa_scheme_utf8_decode_strict(p, strlen(p), &cp, &clen)) {
+            return summa_scheme_char_is_whitespace(cp);
+        }
+    }
+    return false;
+}
+
+static bool summa_scheme_read_ieq(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static SummaSchemeError summa_scheme_read_datum_state(const char*               input,
+                                                      const char**              rest,
+                                                      SummaSchemeReadState*     state,
+                                                      SummaSchemeValue*         out,
+                                                      SummaSchemeReadDatumKind* kind,
+                                                      size_t                    depth);
+
+static SummaSchemeError
+summa_scheme_read_skip_atmosphere_ex(const char** io_cursor, SummaSchemeReadState* state, size_t depth) {
+    const char* p = *io_cursor;
     for (;;) {
-        while (isspace((unsigned char)input[i])) {
-            i++;
+        while (*p) {
+            if (isspace((unsigned char)*p)) {
+                p++;
+                continue;
+            }
+            if ((unsigned char)*p >= 0x80u) {
+                uint32_t cp   = 0;
+                size_t   clen = 0;
+                if (summa_scheme_utf8_decode_strict(p, strlen(p), &cp, &clen) && summa_scheme_char_is_whitespace(cp)) {
+                    p += clen;
+                    continue;
+                }
+            }
+            break;
         }
-        if (input[i] != ';') {
-            return i;
+        if (*p == ';') {
+            while (*p && *p != '\n') {
+                p++;
+            }
+            continue;
         }
-        while (input[i] && input[i] != '\n') {
-            i++;
+        if (p[0] == '#' && p[1] == '|') {
+            p += 2;
+            size_t nesting = 1;
+            while (*p && nesting > 0) {
+                if (p[0] == '#' && p[1] == '|') {
+                    nesting++;
+                    p += 2;
+                } else if (p[0] == '|' && p[1] == '#') {
+                    nesting--;
+                    p += 2;
+                } else {
+                    p++;
+                }
+            }
+            if (nesting > 0) {
+                return summa_make_error("summa_scheme_read - unterminated block comment '#|'");
+            }
+            continue;
         }
+        if (p[0] == '#' && p[1] == ';') {
+            p += 2;
+            if (depth + 1 > SUMMA_SCHEME_READ_MAX_DEPTH) {
+                return summa_make_error("summa_scheme_read - nesting is too deep");
+            }
+            SummaSchemeValue         skipped = {};
+            SummaSchemeReadDatumKind skind   = SummaSchemeReadDatumValue;
+            const SummaSchemeError   serr = summa_scheme_read_datum_state(p, &p, state, &skipped, &skind, depth + 1);
+            if (serr.had) {
+                return serr;
+            }
+            if (skind != SummaSchemeReadDatumValue) {
+                return summa_make_error("summa_scheme_read - expected datum after datum comment '#;'");
+            }
+            summa_scheme_value_free(&skipped);
+            continue;
+        }
+        if (p[0] == '#' && p[1] == '!') {
+            if (summa_scheme_read_ieq(p + 2, "fold-case", 9) && summa_scheme_read_is_delimiter_utf8(p + 11)) {
+                state->fold_case = true;
+                p += 11;
+                continue;
+            }
+            if (summa_scheme_read_ieq(p + 2, "no-fold-case", 12) && summa_scheme_read_is_delimiter_utf8(p + 14)) {
+                state->fold_case = false;
+                p += 14;
+                continue;
+            }
+        }
+        *io_cursor = p;
+        return summa_success();
     }
 }
 
@@ -771,241 +1945,864 @@ SummaSchemeError summa_scheme_read_escape(const char* input, const char** rest, 
     return summa_success();
 }
 
-static SummaSchemeError summa_scheme_read_atom(const char* input, const char** rest, SummaSchemeValue* out) {
-    SummaSchemeError    err   = summa_success();
-    char                c     = '\0';
-    size_t              i     = 0;
-    SummaSchemeReadMode mode  = SummaSchemeReadModeInitial;
-    SummaString         token = summa_string_make_empty();
-    for (c = input[0]; c; c = input[++i]) {
-        const bool after_character_prefix = token->length == 2 && token->value[0] == '#' && token->value[1] == '\\';
-        if (mode != SummaSchemeReadModeInitial && mode != SummaSchemeReadModeString && !after_character_prefix &&
-            summa_scheme_read_is_delimiter(c)) {
-            break;
+static int summa_scheme_digit_in_radix(char c, int radix) {
+    if (c >= '0' && c <= '9') {
+        const int d = c - '0';
+        return d < radix ? d : -1;
+    }
+    if (radix == 16) {
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
         }
-
-        switch (mode) {
-        case SummaSchemeReadModeInitial: {
-            switch (c) {
-            case '+': {
-                mode = SummaSchemeReadModePlus;
-            } break;
-            case '-': {
-                mode = SummaSchemeReadModeMinus;
-            } break;
-            case '.': {
-                mode = SummaSchemeReadModeFloating;
-            } break;
-            case '"': {
-                mode = SummaSchemeReadModeString;
-                goto skip_string_push;
-            } break;
-            default: {
-                if (isdigit((unsigned char)c)) {
-                    mode = SummaSchemeReadModeInteger;
-                } else if (!iscntrl((unsigned char)c)) {
-                    mode = SummaSchemeReadModeSymbol;
-                } else {
-                    err = summa_make_error("summa_scheme_read - SummaSchemeReadModeInitial character not yet handled");
-                    goto cleanup;
-                }
-            }
-            }
-        } break;
-        case SummaSchemeReadModePlus: {
-            switch (c) {
-            case '.': {
-                mode = SummaSchemeReadModeFloating;
-            } break;
-            default: {
-                if (isdigit((unsigned char)c)) {
-                    mode = SummaSchemeReadModeInteger;
-                    break;
-                } else {
-                    mode = SummaSchemeReadModeSymbol;
-                    break;
-                }
-            }
-            }
-        } break;
-        case SummaSchemeReadModeMinus: {
-            switch (c) {
-            case '.': {
-                mode = SummaSchemeReadModeFloating;
-            } break;
-            default: {
-                if (isdigit((unsigned char)c)) {
-                    mode = SummaSchemeReadModeInteger;
-                    break;
-                } else {
-                    mode = SummaSchemeReadModeSymbol;
-                    break;
-                }
-            }
-            }
-        } break;
-        case SummaSchemeReadModePeriod: {
-            if (isdigit((unsigned char)c)) {
-                mode = SummaSchemeReadModeFloating;
-                break;
-            }
-            err = summa_make_error("summa_scheme_read - SummaSchemeReadModePeriod character not yet handled");
-            goto cleanup;
-        } break;
-        case SummaSchemeReadModeInteger: {
-            switch (c) {
-            case '.': {
-                mode = SummaSchemeReadModeFloating;
-            } break;
-            default: {
-                if (isdigit((unsigned char)c)) {
-                    break;
-                }
-                err = summa_make_error("summa_scheme_read - SummaSchemeReadModeInteger character not yet handled");
-                goto cleanup;
-            }
-            }
-        } break;
-        case SummaSchemeReadModeFloating: {
-            switch (c) {
-            case '.': {
-                mode = SummaSchemeReadModeSymbol;
-            } break;
-            default: {
-                if (isdigit((unsigned char)c)) {
-                    break;
-                }
-                err = summa_make_error("summa_scheme_read - SummaSchemeReadModeFloating character not yet handled");
-                goto cleanup;
-            }
-            }
-        } break;
-        case SummaSchemeReadModeSymbol: {
-            break;
+        if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
         }
-        case SummaSchemeReadModeString: {
-            switch (c) {
-            case '\\': {
-                const char* escape_rest = nullptr;
-                err                     = summa_scheme_read_escape(input + i, &escape_rest, &c);
-                if (err.had) {
-                    goto cleanup;
-                }
-                i = (size_t)(escape_rest - input) - 1;
-            } break;
-            case '"': {
-                i++;
-                goto token_done;
-            } break;
-            default:
-                break;
-            }
-        } break;
-        default: {
-            err = summa_make_error("summa_scheme_read - unhandle read mode");
-            goto cleanup;
-        }
-        }
-        if (c) {
-            summa_string_push(token, c);
-        }
-    skip_string_push:
     }
-    switch (mode) {
-    case SummaSchemeReadModeMinus:
-    case SummaSchemeReadModePlus: {
-        mode = SummaSchemeReadModeSymbol;
-    } break;
-    case SummaSchemeReadModeString: {
-        err = summa_make_error("summa_scheme_read - string was not closed");
-        goto cleanup;
-    }
-    default:
-        break;
-    }
-token_done:
-    switch (mode) {
-    case SummaSchemeReadModeInteger: {
-        int64_t value = atoll(token->value);
-        *out          = summa_make_scheme_integer(value);
-        goto cleanup;
-    }
-    case SummaSchemeReadModeFloating: {
-        if (token->length == 1) {
-            err = summa_make_error("summa_scheme_read - floating point number cannot be a sole decimal");
-            goto cleanup;
-        }
-        double value = atof(token->value);
-        *out         = summa_make_scheme_floating(value);
-        goto cleanup;
-    }
-    case SummaSchemeReadModeString: {
-        *out = summa_make_scheme_string(token->value);
-        goto cleanup;
-    }
-    case SummaSchemeReadModeSymbol: {
-        if (token->value[0] == '#') {
-            if (token->length == 2) {
-                if (strncmp(token->value, SUMMA_SCHEME_TRUE, 2) == 0) {
-                    *out = summa_make_scheme_boolean(true);
-                    goto cleanup;
-                } else if (strncmp(token->value, SUMMA_SCHEME_FALSE, 2) == 0) {
-                    *out = summa_make_scheme_boolean(false);
-                    goto cleanup;
-                }
-            } else if (token->value[1] == '\\') {
-                if (token->length == 3) {
-                    *out = summa_make_scheme_character(token->value[2]);
-                    goto cleanup;
-                } else if (strcmp(token->value, "#\\space") == 0) {
-                    *out = summa_make_scheme_character(' ');
-                    goto cleanup;
-                } else if (strcmp(token->value, "#\\newline") == 0) {
-                    *out = summa_make_scheme_character('\n');
-                    goto cleanup;
-                } else if (strcmp(token->value, "#\\tab") == 0) {
-                    *out = summa_make_scheme_character('\t');
-                    goto cleanup;
-                } else {
-                    err = summa_make_error("summa_scheme_read - unknown character name");
-                    goto cleanup;
-                }
-            } else {
-                err = summa_make_error("summa_scheme_read - unknown # object");
-                goto cleanup;
-            }
-        }
-        *out = summa_make_scheme_symbol(token->value);
-        goto cleanup;
-    }
-    default: {
-        err = summa_make_error("summa_scheme_read - UNREACHABLE");
-        goto cleanup;
-    }
-    }
-
-cleanup:
-    if (!err.had && rest) {
-        *rest = input + i;
-    }
-    summa_string_free(token);
-    return err;
+    return -1;
 }
 
-static SummaSchemeError
-summa_scheme_read_vector_sequence(const char* input, const char** rest, SummaList* out, size_t depth);
-static SummaSchemeError
-summa_scheme_read_list(const char* input, const char** rest, SummaSchemeValue* out, size_t depth);
+static bool summa_scheme_is_exponent_marker(char c) {
+    return c == 'e' || c == 'E' || c == 's' || c == 'S' || c == 'f' || c == 'F' || c == 'd' || c == 'D' || c == 'l' ||
+           c == 'L';
+}
 
-static SummaSchemeError summa_scheme_read_datum(
-    const char* input, const char** rest, SummaSchemeValue* out, SummaSchemeReadDatumKind* kind, size_t depth) {
+static bool summa_scheme_u128_mul_add_digit(SummaSchemeU128* acc, unsigned base, unsigned digit) {
+    const uint64_t hi_max = UINT64_MAX / base;
+    if (acc->hi > hi_max) {
+        return false;
+    }
+    const SummaSchemeU128 lo_prod = summa_u128_mul_u64(acc->lo, base);
+    const uint64_t        hi_term = acc->hi * base;
+    if (hi_term > UINT64_MAX - lo_prod.hi) {
+        return false;
+    }
+    const SummaSchemeU128 scaled = {.hi = hi_term + lo_prod.hi, .lo = lo_prod.lo};
+    const SummaSchemeU128 sum    = summa_u128_add(scaled, summa_u128_from_u64(digit));
+    if (sum.hi < scaled.hi) {
+        return false;
+    }
+    *acc = sum;
+    return true;
+}
+
+static bool summa_scheme_parse_real_part(const char*      s,
+                                         size_t           len,
+                                         size_t*          io_pos,
+                                         int              radix,
+                                         int              exactness,
+                                         bool*            out_has_sign,
+                                         bool*            out_any_inexact,
+                                         SummaSchemeReal* out_real) {
+    size_t p = *io_pos;
+    if (p >= len) {
+        return false;
+    }
+
+    /* Check <infnan>: +inf.0 / -inf.0 / +nan.0 / -nan.0 */
+    if (p + 6 <= len && (s[p] == '+' || s[p] == '-')) {
+        const bool is_neg = (s[p] == '-');
+        const bool is_inf = summa_scheme_read_ieq(s + p + 1, "inf.0", 5);
+        const bool is_nan = summa_scheme_read_ieq(s + p + 1, "nan.0", 5);
+        if (is_inf || is_nan) {
+            const size_t after = p + 6;
+            if (after == len || s[after] == '+' || s[after] == '-' || s[after] == '@' || s[after] == 'i' ||
+                s[after] == 'I') {
+                if (exactness == 1) {
+                    return false;
+                }
+                *out_has_sign    = true;
+                *out_any_inexact = true;
+                *io_pos          = after;
+                *out_real        = summa_scheme_real_from_double(is_nan ? NAN : (is_neg ? -INFINITY : INFINITY));
+                return true;
+            }
+        }
+    }
+
+    bool has_sign = false;
+    bool neg      = false;
+    if (s[p] == '+' || s[p] == '-') {
+        has_sign = true;
+        neg      = (s[p] == '-');
+        p++;
+    }
+    if (p >= len) {
+        return false;
+    }
+
+    const size_t int_start = p;
+    while (p < len && summa_scheme_digit_in_radix(s[p], radix) >= 0) {
+        p++;
+    }
+    const size_t int_end = p;
+
+    if (p < len && s[p] == '/') {
+        if (int_end == int_start) {
+            return false;
+        }
+        p++;
+        const size_t den_start = p;
+        while (p < len && summa_scheme_digit_in_radix(s[p], radix) >= 0) {
+            p++;
+        }
+        if (p == den_start) {
+            return false;
+        }
+        if (p < len && s[p] != '+' && s[p] != '-' && s[p] != '@' && s[p] != 'i' && s[p] != 'I') {
+            return false;
+        }
+
+        SummaSchemeU128 num_mag = {0, 0};
+        SummaSchemeU128 den_mag = {0, 0};
+        double          dnum    = 0.0;
+        double          dden    = 0.0;
+        bool            fits_u  = true;
+        for (size_t k = int_start; k < int_end; k++) {
+            const int dg = summa_scheme_digit_in_radix(s[k], radix);
+            dnum         = dnum * (double)radix + (double)dg;
+            if (fits_u && !summa_scheme_u128_mul_add_digit(&num_mag, (unsigned)radix, (unsigned)dg)) {
+                fits_u = false;
+            }
+        }
+        for (size_t k = den_start; k < p; k++) {
+            const int dg = summa_scheme_digit_in_radix(s[k], radix);
+            dden         = dden * (double)radix + (double)dg;
+            if (fits_u && !summa_scheme_u128_mul_add_digit(&den_mag, (unsigned)radix, (unsigned)dg)) {
+                fits_u = false;
+            }
+        }
+        if (dden == 0.0) {
+            return false;
+        }
+        *out_has_sign = has_sign;
+        *io_pos       = p;
+        if (exactness == 2) {
+            *out_any_inexact = true;
+            const double val = (neg ? -dnum : dnum) / dden;
+            *out_real        = summa_scheme_real_from_double(val);
+            return true;
+        }
+        if (!fits_u) {
+            return false;
+        }
+        int64_t          rn   = 0;
+        int64_t          rd   = 1;
+        SummaSchemeError rerr = summa_success();
+        if (!summa_scheme_rational_reduce_i128(
+                "read", summa_i128_from_u128(neg, num_mag), summa_i128_from_u128(false, den_mag), &rn, &rd, &rerr)) {
+            return false;
+        }
+        *out_real = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = rn, .den = rd}};
+        return true;
+    }
+
+    const bool has_dot    = (radix == 10 && p < len && s[p] == '.');
+    size_t     frac_start = p;
+    size_t     frac_end   = p;
+    if (has_dot) {
+        p++;
+        frac_start = p;
+        while (p < len && isdigit((unsigned char)s[p])) {
+            p++;
+        }
+        frac_end = p;
+    }
+    if (int_end == int_start && frac_end == frac_start) {
+        return false;
+    }
+
+    const bool has_exp   = (radix == 10 && p < len && summa_scheme_is_exponent_marker(s[p]));
+    bool       exp_neg   = false;
+    size_t     exp_start = p;
+    size_t     exp_end   = p;
+    if (has_exp) {
+        p++;
+        if (p < len && (s[p] == '+' || s[p] == '-')) {
+            exp_neg = (s[p] == '-');
+            p++;
+        }
+        exp_start = p;
+        while (p < len && isdigit((unsigned char)s[p])) {
+            p++;
+        }
+        exp_end = p;
+        if (exp_end == exp_start) {
+            return false;
+        }
+    }
+
+    if (p < len && s[p] != '+' && s[p] != '-' && s[p] != '@' && s[p] != 'i' && s[p] != 'I') {
+        return false;
+    }
+
+    if (has_dot || has_exp) {
+        char   dbuf[256];
+        size_t di = 0;
+        if (neg) {
+            dbuf[di++] = '-';
+        }
+        for (size_t k = int_start; k < int_end && di + 2 < sizeof(dbuf); k++) {
+            dbuf[di++] = s[k];
+        }
+        if (has_dot && di + 2 < sizeof(dbuf)) {
+            dbuf[di++] = '.';
+            for (size_t k = frac_start; k < frac_end && di + 2 < sizeof(dbuf); k++) {
+                dbuf[di++] = s[k];
+            }
+        }
+        if (has_exp && di + 4 < sizeof(dbuf)) {
+            dbuf[di++] = 'e';
+            if (exp_neg) {
+                dbuf[di++] = '-';
+            }
+            for (size_t k = exp_start; k < exp_end && di + 2 < sizeof(dbuf); k++) {
+                dbuf[di++] = s[k];
+            }
+        }
+        dbuf[di]         = '\0';
+        char*        end = nullptr;
+        const double dv  = strtod(dbuf, &end);
+        if (!end || end == dbuf || *end != '\0') {
+            return false;
+        }
+
+        *out_has_sign = has_sign;
+        *io_pos       = p;
+
+        if (exactness == 1) {
+            int64_t exp_val = 0;
+            bool    exp_ok  = true;
+            for (size_t k = exp_start; k < exp_end; k++) {
+                if (exp_val > 1000) {
+                    exp_ok = false;
+                    break;
+                }
+                exp_val = exp_val * 10 + (s[k] - '0');
+            }
+            if (exp_neg) {
+                exp_val = -exp_val;
+            }
+            const int64_t   frac_len = (int64_t)(frac_end - frac_start);
+            const int64_t   scale10  = exp_val - frac_len;
+            SummaSchemeU128 mant     = {0, 0};
+            bool            mant_ok  = exp_ok;
+            for (size_t k = int_start; k < int_end && mant_ok; k++) {
+                if (!summa_scheme_u128_mul_add_digit(&mant, 10u, (unsigned)(s[k] - '0'))) {
+                    mant_ok = false;
+                }
+            }
+            for (size_t k = frac_start; k < frac_end && mant_ok; k++) {
+                if (!summa_scheme_u128_mul_add_digit(&mant, 10u, (unsigned)(s[k] - '0'))) {
+                    mant_ok = false;
+                }
+            }
+            if (mant_ok && scale10 >= -38 && scale10 <= 38) {
+                SummaSchemeU128 den_u = summa_u128_from_u64(1ULL);
+                if (scale10 > 0) {
+                    for (int64_t s10 = 0; s10 < scale10 && mant_ok; s10++) {
+                        mant_ok = summa_scheme_u128_mul_add_digit(&mant, 10u, 0u);
+                    }
+                } else if (scale10 < 0) {
+                    for (int64_t s10 = 0; s10 < -scale10 && mant_ok; s10++) {
+                        mant_ok = summa_scheme_u128_mul_add_digit(&den_u, 10u, 0u);
+                    }
+                }
+                if (mant_ok) {
+                    int64_t          rn   = 0;
+                    int64_t          rd   = 1;
+                    SummaSchemeError rerr = summa_success();
+                    if (summa_scheme_rational_reduce_i128("read",
+                                                          summa_i128_from_u128(neg, mant),
+                                                          summa_i128_from_u128(false, den_u),
+                                                          &rn,
+                                                          &rd,
+                                                          &rerr)) {
+                        *out_real = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = rn, .den = rd}};
+                        return true;
+                    }
+                }
+            }
+            int64_t rn = 0;
+            int64_t rd = 1;
+            if (!summa_scheme_real_exact_from_double(dv, &rn, &rd)) {
+                return false;
+            }
+            *out_real = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = rn, .den = rd}};
+            return true;
+        }
+
+        *out_any_inexact = true;
+        *out_real        = summa_scheme_real_from_double(dv);
+        return true;
+    }
+
+    /* Integer digits only. */
+    SummaSchemeU128 mag    = {0, 0};
+    double          dval   = 0.0;
+    bool            fits_u = true;
+    for (size_t k = int_start; k < int_end; k++) {
+        const int dg = summa_scheme_digit_in_radix(s[k], radix);
+        dval         = dval * (double)radix + (double)dg;
+        if (fits_u && !summa_scheme_u128_mul_add_digit(&mag, (unsigned)radix, (unsigned)dg)) {
+            fits_u = false;
+        }
+    }
+    *out_has_sign = has_sign;
+    *io_pos       = p;
+    if (exactness == 2) {
+        *out_any_inexact = true;
+        *out_real        = summa_scheme_real_from_double(neg ? -dval : dval);
+        return true;
+    }
+    int64_t iv = 0;
+    if (!fits_u || !summa_i128_to_i64(summa_i128_from_u128(neg, mag), &iv)) {
+        return false;
+    }
+    *out_real = summa_scheme_real_from_i64(iv);
+    return true;
+}
+
+static bool summa_scheme_parse_number(
+    const char* str, size_t len, int default_radix, bool* out_bad_prefix, SummaSchemeValue* out) {
+    if (out_bad_prefix) {
+        *out_bad_prefix = false;
+    }
+    if (!str || len == 0) {
+        return false;
+    }
+    size_t pos        = 0;
+    int    radix      = default_radix;
+    bool   radix_set  = false;
+    int    exactness  = 0; /* 0 = unspec, 1 = #e, 2 = #i */
+    bool   has_prefix = false;
+
+    while (pos < len && str[pos] == '#') {
+        has_prefix = true;
+        if (pos + 1 >= len) {
+            if (out_bad_prefix) {
+                *out_bad_prefix = true;
+            }
+            return false;
+        }
+        const char tag = (char)tolower((unsigned char)str[pos + 1]);
+        if (tag == 'b' || tag == 'o' || tag == 'd' || tag == 'x') {
+            if (radix_set) {
+                if (out_bad_prefix) {
+                    *out_bad_prefix = true;
+                }
+                return false;
+            }
+            radix     = (tag == 'b') ? 2 : ((tag == 'o') ? 8 : ((tag == 'd') ? 10 : 16));
+            radix_set = true;
+            pos += 2;
+        } else if (tag == 'e' || tag == 'i') {
+            if (exactness != 0) {
+                if (out_bad_prefix) {
+                    *out_bad_prefix = true;
+                }
+                return false;
+            }
+            exactness = (tag == 'e') ? 1 : 2;
+            pos += 2;
+        } else {
+            if (out_bad_prefix) {
+                *out_bad_prefix = true;
+            }
+            return false;
+        }
+    }
+    if (out_bad_prefix) {
+        *out_bad_prefix = has_prefix;
+    }
+    if (pos >= len) {
+        return false;
+    }
+
+    /* Standalone +i or -i */
+    if ((str[pos] == '+' || str[pos] == '-') && pos + 2 == len && (str[pos + 1] == 'i' || str[pos + 1] == 'I')) {
+        const SummaSchemeReal re =
+            (exactness == 2) ? summa_scheme_real_from_double(0.0) : summa_scheme_real_from_i64(0);
+        const int64_t         sgn = (str[pos] == '-') ? -1 : 1;
+        const SummaSchemeReal im =
+            (exactness == 2) ? summa_scheme_real_from_double((double)sgn) : summa_scheme_real_from_i64(sgn);
+        *out = summa_scheme_make_complex_parts(re, im);
+        return true;
+    }
+
+    SummaSchemeReal re          = {0};
+    bool            re_sign     = false;
+    bool            any_inexact = false;
+    size_t          cur         = pos;
+    if (!summa_scheme_parse_real_part(str, len, &cur, radix, exactness, &re_sign, &any_inexact, &re)) {
+        return false;
+    }
+    if (cur == len) {
+        *out = summa_scheme_value_from_real(re);
+        return true;
+    }
+
+    if ((str[cur] == 'i' || str[cur] == 'I') && cur + 1 == len) {
+        if (!re_sign) {
+            return false;
+        }
+        const SummaSchemeReal zero_re =
+            (exactness == 2) ? summa_scheme_real_from_double(0.0) : summa_scheme_real_from_i64(0);
+        *out = summa_scheme_make_complex_parts(zero_re, re);
+        return true;
+    }
+
+    if (str[cur] == '@') {
+        cur++;
+        SummaSchemeReal angle    = {0};
+        bool            ang_sign = false;
+        if (!summa_scheme_parse_real_part(str, len, &cur, radix, exactness, &ang_sign, &any_inexact, &angle) ||
+            cur != len) {
+            return false;
+        }
+        if (exactness != 2 && angle.is_exact && summa_scheme_real_is_zero(angle)) {
+            *out = summa_scheme_value_from_real(re);
+            return true;
+        }
+        if (exactness != 2 && re.is_exact && summa_scheme_real_is_zero(re) &&
+            isfinite(summa_scheme_real_to_double(angle))) {
+            *out = summa_make_scheme_integer(0);
+            return true;
+        }
+        const double r = summa_scheme_real_to_double(re);
+        const double t = summa_scheme_real_to_double(angle);
+        const double x = r * cos(t);
+        const double y = r * sin(t);
+        if (exactness == 1) {
+            int64_t xn = 0, xd = 1, yn = 0, yd = 1;
+            if (!summa_scheme_real_exact_from_double(x, &xn, &xd) ||
+                !summa_scheme_real_exact_from_double(y, &yn, &yd)) {
+                return false;
+            }
+            *out = summa_scheme_make_complex_parts(
+                (SummaSchemeReal){.is_exact = true, .as.exact = {.num = xn, .den = xd}},
+                (SummaSchemeReal){.is_exact = true, .as.exact = {.num = yn, .den = yd}});
+            return true;
+        }
+        *out = summa_scheme_make_complex_parts(summa_scheme_real_from_double(x), summa_scheme_real_from_double(y));
+        return true;
+    }
+
+    if (str[cur] == '+' || str[cur] == '-') {
+        SummaSchemeReal im = {0};
+        if (cur + 2 == len && (str[cur + 1] == 'i' || str[cur + 1] == 'I')) {
+            const int64_t sgn = (str[cur] == '-') ? -1 : 1;
+            im = (exactness == 2) ? summa_scheme_real_from_double((double)sgn) : summa_scheme_real_from_i64(sgn);
+            cur += 2;
+        } else {
+            bool im_sign = false;
+            if (!summa_scheme_parse_real_part(str, len, &cur, radix, exactness, &im_sign, &any_inexact, &im)) {
+                return false;
+            }
+            if (cur + 1 != len || (str[cur] != 'i' && str[cur] != 'I')) {
+                return false;
+            }
+        }
+        if (exactness == 2) {
+            re = summa_scheme_real_from_double(summa_scheme_real_to_double(re));
+            im = summa_scheme_real_from_double(summa_scheme_real_to_double(im));
+        }
+        *out = summa_scheme_make_complex_parts(re, im);
+        return true;
+    }
+
+    return false;
+}
+
+static SummaSchemeError summa_scheme_read_hex_escape(const char* input, size_t* io_pos, uint32_t* out_cp) {
+    size_t   i      = *io_pos;
+    uint32_t code   = 0;
+    size_t   digits = 0;
+    while (isxdigit((unsigned char)input[i])) {
+        const char d   = input[i++];
+        const int  val = isdigit((unsigned char)d) ? (d - '0') : (tolower((unsigned char)d) - 'a' + 10);
+        if (code > 0x10FFFFu) {
+            return summa_make_error("summa_scheme_read - \\x escape is out of Unicode range");
+        }
+        code = code * 16u + (uint32_t)val;
+        digits++;
+    }
+    if (digits == 0 || input[i] != ';') {
+        return summa_make_error("summa_scheme_read - \\x escape wants hex digits then ';'");
+    }
+    if (!summa_scheme_scalar_valid(code)) {
+        return summa_make_error("summa_scheme_read - \\x escape is not a valid Unicode scalar value");
+    }
+    *io_pos = i + 1;
+    *out_cp = code;
+    return summa_success();
+}
+
+static void summa_scheme_buf_push(char** buf, size_t* len, size_t* cap, char c) {
+    if (*len + 1u >= *cap) {
+        *cap = *cap ? (*cap * 2u) : 32u;
+        *buf = realloc(*buf, *cap);
+        assert(*buf);
+    }
+    (*buf)[(*len)++] = c;
+}
+
+static void summa_scheme_buf_push_cp(char** buf, size_t* len, size_t* cap, uint32_t cp) {
+    char   utf8[4];
+    size_t n = summa_scheme_utf8_encode(cp, utf8);
+    for (size_t i = 0; i < n; i++) {
+        summa_scheme_buf_push(buf, len, cap, utf8[i]);
+    }
+}
+
+static SummaSchemeError summa_scheme_read_string_literal(const char* input, const char** rest, SummaSchemeValue* out) {
+    char*  buf = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    size_t i   = 1; /* skip opening '"' */
+
+    while (input[i]) {
+        const char c = input[i];
+        if (c == '"') {
+            i++;
+            *out = (SummaSchemeValue){
+                .type         = SummaSchemeStringType,
+                .value.string = {.value = summa_scheme_string_make_n(buf ? buf : "", len)},
+            };
+            free(buf);
+            if (rest) {
+                *rest = input + i;
+            }
+            return summa_success();
+        }
+        if (c == '\\') {
+            i++;
+            const char esc = input[i];
+            if (!esc) {
+                free(buf);
+                return summa_make_error("summa_scheme_read - string was not closed");
+            }
+            if (esc == 'a') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\a');
+                i++;
+            } else if (esc == 'b') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\b');
+                i++;
+            } else if (esc == 't') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\t');
+                i++;
+            } else if (esc == 'n') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\n');
+                i++;
+            } else if (esc == 'r') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\r');
+                i++;
+            } else if (esc == '"' || esc == '\\' || esc == '|') {
+                summa_scheme_buf_push(&buf, &len, &cap, esc);
+                i++;
+            } else if (esc == 'x') {
+                i++;
+                uint32_t               cp   = 0;
+                const SummaSchemeError herr = summa_scheme_read_hex_escape(input, &i, &cp);
+                if (herr.had) {
+                    free(buf);
+                    return herr;
+                }
+                summa_scheme_buf_push_cp(&buf, &len, &cap, cp);
+            } else {
+                /* Check R7RS intraline line continuation \<ws>*<line-ending><ws>* */
+                size_t j = i;
+                while (input[j] == ' ' || input[j] == '\t') {
+                    j++;
+                }
+                if (input[j] == '\n' || input[j] == '\r') {
+                    if (input[j] == '\r' && input[j + 1] == '\n') {
+                        j += 2;
+                    } else {
+                        j++;
+                    }
+                    while (input[j] == ' ' || input[j] == '\t') {
+                        j++;
+                    }
+                    i = j;
+                } else {
+                    free(buf);
+                    return summa_make_error("summa_scheme_read - unknown string escape");
+                }
+            }
+            continue;
+        }
+        summa_scheme_buf_push(&buf, &len, &cap, c);
+        i++;
+    }
+    free(buf);
+    return summa_make_error("summa_scheme_read - string was not closed");
+}
+
+static SummaSchemeError summa_scheme_read_pipe_symbol(const char* input, const char** rest, SummaSchemeValue* out) {
+    char*  buf = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    size_t i   = 1; /* skip opening '|' */
+
+    while (input[i]) {
+        const char c = input[i];
+        if (c == '|') {
+            i++;
+            summa_scheme_buf_push(&buf, &len, &cap, '\0');
+            *out = summa_make_scheme_symbol(buf);
+            free(buf);
+            if (rest) {
+                *rest = input + i;
+            }
+            return summa_success();
+        }
+        if (c == '\\') {
+            i++;
+            const char esc = input[i];
+            if (!esc) {
+                free(buf);
+                return summa_make_error("summa_scheme_read - unterminated pipe symbol");
+            }
+            if (esc == 'a') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\a');
+                i++;
+            } else if (esc == 'b') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\b');
+                i++;
+            } else if (esc == 't') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\t');
+                i++;
+            } else if (esc == 'n') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\n');
+                i++;
+            } else if (esc == 'r') {
+                summa_scheme_buf_push(&buf, &len, &cap, '\r');
+                i++;
+            } else if (esc == '|' || esc == '\\' || esc == '"') {
+                summa_scheme_buf_push(&buf, &len, &cap, esc);
+                i++;
+            } else if (esc == 'x') {
+                i++;
+                uint32_t               cp   = 0;
+                const SummaSchemeError herr = summa_scheme_read_hex_escape(input, &i, &cp);
+                if (herr.had) {
+                    free(buf);
+                    return herr;
+                }
+                if (cp == 0) {
+                    free(buf);
+                    return summa_make_error("summa_scheme_read - symbol cannot contain null byte");
+                }
+                summa_scheme_buf_push_cp(&buf, &len, &cap, cp);
+            } else {
+                free(buf);
+                return summa_make_error("summa_scheme_read - unknown escape in symbol identifier");
+            }
+            continue;
+        }
+        summa_scheme_buf_push(&buf, &len, &cap, c);
+        i++;
+    }
+    free(buf);
+    return summa_make_error("summa_scheme_read - unterminated pipe symbol");
+}
+
+static SummaSchemeError summa_scheme_read_char_literal(const char* input, const char** rest, SummaSchemeValue* out) {
+    /* `input` starts with `#\` */
+    const char* p = input + 2;
+    if (!*p) {
+        return summa_make_error("summa_scheme_read - unexpected end of character literal");
+    }
+
+    uint32_t cp   = 0;
+    size_t   clen = 0;
+    if (!summa_scheme_utf8_decode_strict(p, strlen(p), &cp, &clen)) {
+        return summa_make_error("summa_scheme_read - invalid UTF-8 in character literal");
+    }
+
+    if (summa_scheme_read_is_delimiter_utf8(p + clen)) {
+        *out = summa_make_scheme_character(cp);
+        if (rest) {
+            *rest = p + clen;
+        }
+        return summa_success();
+    }
+
+    /* Multi-character name or #\x<hex> */
+    size_t n = 0;
+    while (p[n] && !summa_scheme_read_is_delimiter_utf8(p + n)) {
+        n++;
+    }
+    if ((p[0] == 'x' || p[0] == 'X') && n > 1) {
+        uint32_t hex_cp = 0;
+        for (size_t k = 1; k < n; k++) {
+            if (!isxdigit((unsigned char)p[k])) {
+                return summa_make_error("summa_scheme_read - unknown character name");
+            }
+            const char d = p[k];
+            const int  v = isdigit((unsigned char)d) ? (d - '0') : (tolower((unsigned char)d) - 'a' + 10);
+            if (hex_cp > 0x10FFFFu) {
+                return summa_make_error("summa_scheme_read - character code point out of Unicode range");
+            }
+            hex_cp = hex_cp * 16u + (uint32_t)v;
+        }
+        if (!summa_scheme_scalar_valid(hex_cp)) {
+            return summa_make_error("summa_scheme_read - character code point is not a valid Unicode scalar value");
+        }
+        *out = summa_make_scheme_character(hex_cp);
+        if (rest) {
+            *rest = p + n;
+        }
+        return summa_success();
+    }
+
+    static const struct {
+        const char* name;
+        uint32_t    cp;
+    } CHAR_NAMES[] = {
+        {"alarm", 0x07u},
+        {"backspace", 0x08u},
+        {"delete", 0x7Fu},
+        {"escape", 0x1Bu},
+        {"newline", 0x0Au},
+        {"null", 0x00u},
+        {"return", 0x0Du},
+        {"space", 0x20u},
+        {"tab", 0x09u},
+    };
+    for (size_t i = 0; i < sizeof(CHAR_NAMES) / sizeof(CHAR_NAMES[0]); i++) {
+        if (strlen(CHAR_NAMES[i].name) == n && summa_scheme_read_ieq(p, CHAR_NAMES[i].name, n)) {
+            /* Match strictly lowercase unless exact lowercase matches cleanly; wait: R7RS §2.1 & §7.1.1
+             * case-folds character names reliably. */
+            *out = summa_make_scheme_character(CHAR_NAMES[i].cp);
+            if (rest) {
+                *rest = p + n;
+            }
+            return summa_success();
+        }
+    }
+    return summa_make_error("summa_scheme_read - unknown character name");
+}
+
+static SummaSchemeError summa_scheme_read_atom_state(const char*           input,
+                                                     const char**          rest,
+                                                     SummaSchemeReadState* state,
+                                                     SummaSchemeValue*     out) {
+    if (input[0] == '"') {
+        return summa_scheme_read_string_literal(input, rest, out);
+    }
+    if (input[0] == '|') {
+        return summa_scheme_read_pipe_symbol(input, rest, out);
+    }
+    if (input[0] == '#' && input[1] == '\\') {
+        return summa_scheme_read_char_literal(input, rest, out);
+    }
+
+    size_t len = 0;
+    while (input[len] && !summa_scheme_read_is_delimiter_utf8(input + len)) {
+        if (iscntrl((unsigned char)input[len])) {
+            return summa_make_error("summa_scheme_read - control character in atom");
+        }
+        len++;
+    }
+    if (len == 0) {
+        return summa_make_error("summa_scheme_read - empty atom");
+    }
+
+    /* Check bare '.' */
+    if (len == 1 && input[0] == '.') {
+        return summa_make_error("summa_scheme_read - floating point number cannot be a sole decimal");
+    }
+
+    /* Try parsing as R7RS number first */
+    bool             bad_prefix = false;
+    SummaSchemeValue num_val    = {};
+    if (summa_scheme_parse_number(input, len, 10, &bad_prefix, &num_val)) {
+        *out = num_val;
+        if (rest) {
+            *rest = input + len;
+        }
+        return summa_success();
+    }
+
+    if (input[0] == '#') {
+        if ((len == 2 && (summa_scheme_read_ieq(input, "#t", 2) || summa_scheme_read_ieq(input, "#f", 2))) ||
+            (len == 5 && summa_scheme_read_ieq(input, "#true", 5)) ||
+            (len == 6 && summa_scheme_read_ieq(input, "#false", 6))) {
+            *out = summa_make_scheme_boolean(tolower((unsigned char)input[1]) == 't');
+            if (rest) {
+                *rest = input + len;
+            }
+            return summa_success();
+        }
+        if (bad_prefix) {
+            return summa_make_error("summa_scheme_read - invalid numeric literal");
+        }
+        return summa_make_error("summa_scheme_read - unknown # object");
+    }
+
+    /* Intern symbol (case-folding under #!fold-case) */
+    char*  sym_buf = nullptr;
+    size_t sym_len = 0;
+    size_t sym_cap = 0;
+    if (state->fold_case) {
+        size_t pos = 0;
+        while (pos < len) {
+            uint32_t cp = 0;
+            pos += summa_scheme_utf8_decode_one(input + pos, len - pos, &cp);
+            uint32_t folded[3];
+            size_t   fn = summa_scheme_char_to_fold_full(cp, folded);
+            for (size_t k = 0; k < fn; k++) {
+                summa_scheme_buf_push_cp(&sym_buf, &sym_len, &sym_cap, folded[k]);
+            }
+        }
+        summa_scheme_buf_push(&sym_buf, &sym_len, &sym_cap, '\0');
+    } else {
+        sym_buf = malloc(len + 1u);
+        assert(sym_buf);
+        memcpy(sym_buf, input, len);
+        sym_buf[len] = '\0';
+    }
+    *out = summa_make_scheme_symbol(sym_buf);
+    free(sym_buf);
+    if (rest) {
+        *rest = input + len;
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_read_vector_into(
+    const char* input, const char** rest, SummaSchemeReadState* state, SummaList items, size_t depth);
+static SummaSchemeError summa_scheme_read_list_state(const char*           input,
+                                                     const char**          rest,
+                                                     SummaSchemeReadState* state,
+                                                     size_t                pending_mark,
+                                                     SummaSchemeValue*     out,
+                                                     size_t                depth);
+static SummaSchemeError summa_scheme_read_bytevector(
+    const char* input, const char** rest, SummaSchemeReadState* state, SummaSchemeValue* out, size_t depth);
+
+static SummaSchemeError summa_scheme_read_datum_state(const char*               input,
+                                                      const char**              rest,
+                                                      SummaSchemeReadState*     state,
+                                                      SummaSchemeValue*         out,
+                                                      SummaSchemeReadDatumKind* kind,
+                                                      size_t                    depth) {
     if (depth > SUMMA_SCHEME_READ_MAX_DEPTH) {
         return summa_make_error("summa_scheme_read - nesting is too deep");
     }
 
-    const char* cursor = input + summa_scheme_read_skip_atmosphere(input);
+    const size_t           pending_mark = state->pending_len;
+    const char*            cursor       = input;
+    const SummaSchemeError aerr         = summa_scheme_read_skip_atmosphere_ex(&cursor, state, depth);
+    if (aerr.had) {
+        return aerr;
+    }
 
     if (!*cursor) {
+        if (state->pending_len > pending_mark) {
+            return summa_make_error("summa_scheme_read - expected datum after datum label");
+        }
         *kind = SummaSchemeReadDatumEnd;
         if (rest) {
             *rest = cursor;
@@ -1013,6 +2810,9 @@ static SummaSchemeError summa_scheme_read_datum(
         return summa_success();
     }
     if (*cursor == ')') {
+        if (state->pending_len > pending_mark) {
+            return summa_make_error("summa_scheme_read - expected datum after datum label");
+        }
         *kind = SummaSchemeReadDatumClose;
         if (rest) {
             *rest = cursor + 1;
@@ -1020,94 +2820,269 @@ static SummaSchemeError summa_scheme_read_datum(
         return summa_success();
     }
 
-    *kind = SummaSchemeReadDatumValue;
-    switch (*cursor) {
-    case '(': {
-        SummaSchemeError err = summa_scheme_read_list(cursor + 1, &cursor, out, depth + 1);
+    /* Parse #n= and #n# datum labels */
+    while (cursor[0] == '#' && isdigit((unsigned char)cursor[1])) {
+        const char* p   = cursor + 1;
+        uint64_t    id  = 0;
+        bool        ovf = false;
+        while (isdigit((unsigned char)*p)) {
+            if (id > ((uint64_t)INT64_MAX - (uint64_t)(*p - '0')) / 10ULL) {
+                ovf = true;
+            } else {
+                id = id * 10ULL + (uint64_t)(*p - '0');
+            }
+            p++;
+        }
+        if (*p == '#') {
+            if (ovf) {
+                return summa_make_error("summa_scheme_read - datum label out of range");
+            }
+            SummaSchemeValue ref_val = {};
+            if (!summa_scheme_read_state_has_label(state, (int64_t)id, &ref_val)) {
+                return summa_make_error("summa_scheme_read - undefined datum label");
+            }
+            cursor = p + 1;
+            if (!summa_scheme_read_is_delimiter_utf8(cursor)) {
+                summa_scheme_value_free(&ref_val);
+                return summa_make_error("summa_scheme_read - expected delimiter after datum label reference");
+            }
+            const SummaSchemeError ferr = summa_scheme_read_state_flush_pending(state, pending_mark, &ref_val, false);
+            if (ferr.had) {
+                summa_scheme_value_free(&ref_val);
+                return ferr;
+            }
+            *kind                       = SummaSchemeReadDatumValue;
+            *out                        = ref_val;
+            const SummaSchemeError terr = summa_scheme_read_skip_atmosphere_ex(&cursor, state, depth);
+            if (terr.had) {
+                return terr;
+            }
+            if (rest) {
+                *rest = cursor;
+            }
+            return summa_success();
+        }
+        if (*p == '=') {
+            if (ovf) {
+                return summa_make_error("summa_scheme_read - datum label out of range");
+            }
+            const SummaSchemeError perr = summa_scheme_read_state_push_pending(state, (int64_t)id);
+            if (perr.had) {
+                return perr;
+            }
+            cursor                       = p + 1;
+            const SummaSchemeError aerr2 = summa_scheme_read_skip_atmosphere_ex(&cursor, state, depth);
+            if (aerr2.had) {
+                return aerr2;
+            }
+            continue;
+        }
+        return summa_make_error("summa_scheme_read - invalid datum label syntax");
+    }
+
+    if (!*cursor || *cursor == ')') {
+        return summa_make_error("summa_scheme_read - expected datum after datum label");
+    }
+
+    *kind               = SummaSchemeReadDatumValue;
+    bool labels_flushed = false;
+
+    if (*cursor == '(') {
+        SummaSchemeError err = summa_scheme_read_list_state(cursor + 1, &cursor, state, pending_mark, out, depth + 1);
         if (err.had) {
             return err;
         }
-    } break;
-    case '\'': {
+        labels_flushed = true;
+    } else if (*cursor == '\'' || *cursor == '`' || *cursor == ',') {
+        const char* sym_name = "quote";
+        if (*cursor == '`') {
+            sym_name = "quasiquote";
+            cursor++;
+        } else if (*cursor == ',') {
+            if (cursor[1] == '@') {
+                sym_name = "unquote-splicing";
+                cursor += 2;
+            } else {
+                sym_name = "unquote";
+                cursor++;
+            }
+        } else {
+            cursor++;
+        }
+        SummaSchemePair arg_pair = summa_scheme_pair_make_raw(summa_make_scheme_null(), summa_make_scheme_null());
+        SummaSchemePair head_pair =
+            summa_scheme_pair_make_raw(summa_make_scheme_symbol(sym_name), summa_make_scheme_pair(arg_pair));
+        SummaSchemeValue wrapper = summa_make_scheme_pair(head_pair);
+        if (state->pending_len > pending_mark) {
+            const SummaSchemeError ferr = summa_scheme_read_state_flush_pending(state, pending_mark, &wrapper, true);
+            if (ferr.had) {
+                summa_scheme_value_free(&wrapper);
+                return ferr;
+            }
+        }
+        labels_flushed = true;
+
         SummaSchemeValue         quoted      = {};
         SummaSchemeReadDatumKind quoted_kind = SummaSchemeReadDatumValue;
-        SummaSchemeError         err = summa_scheme_read_datum(cursor + 1, &cursor, &quoted, &quoted_kind, depth + 1);
+        const SummaSchemeError   err =
+            summa_scheme_read_datum_state(cursor, &cursor, state, &quoted, &quoted_kind, depth + 1);
         if (err.had) {
+            summa_scheme_value_free(&wrapper);
             return err;
         }
         if (quoted_kind != SummaSchemeReadDatumValue) {
+            summa_scheme_value_free(&wrapper);
             return summa_make_error("summa_scheme_read - quote has nothing to quote");
         }
-        SummaSchemeValue pair_vals[2] = {summa_make_scheme_symbol("quote"), quoted};
-        *out                          = summa_scheme_list_from_array(pair_vals, 2);
-    } break;
-    default: {
-        if (cursor[0] == '#' && cursor[1] == '(') {
-            SummaList        items = nullptr;
-            SummaSchemeError err   = summa_scheme_read_vector_sequence(cursor + 2, &cursor, &items, depth + 1);
-            if (err.had) {
-                return err;
+        arg_pair->car = quoted;
+        *out          = wrapper;
+    } else if (cursor[0] == '#' && cursor[1] == '(') {
+        const SummaList  items   = summa_scheme_list_make_empty();
+        SummaSchemeValue vec_val = summa_make_scheme_vector(items);
+        if (state->pending_len > pending_mark) {
+            const SummaSchemeError ferr = summa_scheme_read_state_flush_pending(state, pending_mark, &vec_val, true);
+            if (ferr.had) {
+                summa_scheme_value_free(&vec_val);
+                return ferr;
             }
-            *out = summa_make_scheme_vector(items);
-            break;
         }
-        SummaSchemeError err = summa_scheme_read_atom(cursor, &cursor, out);
+        labels_flushed             = true;
+        const SummaSchemeError err = summa_scheme_read_vector_into(cursor + 2, &cursor, state, items, depth + 1);
+        if (err.had) {
+            summa_scheme_value_free(&vec_val);
+            return err;
+        }
+        *out = vec_val;
+    } else if (cursor[0] == '#' && (cursor[1] == 'u' || cursor[1] == 'U') && cursor[2] == '8' && cursor[3] == '(') {
+        const SummaSchemeError err = summa_scheme_read_bytevector(cursor + 4, &cursor, state, out, depth + 1);
         if (err.had) {
             return err;
         }
-    } break;
+    } else {
+        const SummaSchemeError err = summa_scheme_read_atom_state(cursor, &cursor, state, out);
+        if (err.had) {
+            return err;
+        }
     }
 
+    if (!labels_flushed && state->pending_len > pending_mark) {
+        const SummaSchemeError ferr = summa_scheme_read_state_flush_pending(state, pending_mark, out, false);
+        if (ferr.had) {
+            summa_scheme_value_free(out);
+            return ferr;
+        }
+    }
+
+    const SummaSchemeError terr = summa_scheme_read_skip_atmosphere_ex(&cursor, state, depth);
+    if (terr.had) {
+        summa_scheme_value_free(out);
+        return terr;
+    }
     if (rest) {
-        *rest = cursor + summa_scheme_read_skip_atmosphere(cursor);
+        *rest = cursor;
     }
     return summa_success();
 }
 
-static SummaSchemeError
-summa_scheme_read_vector_sequence(const char* input, const char** rest, SummaList* out, size_t depth) {
+static SummaSchemeError summa_scheme_read_vector_into(
+    const char* input, const char** rest, SummaSchemeReadState* state, SummaList items, size_t depth) {
     SummaSchemeError err    = summa_success();
-    SummaList        items  = summa_scheme_list_make_empty();
     const char*      cursor = input;
     for (;;) {
         SummaSchemeValue         item = {};
         SummaSchemeReadDatumKind kind = SummaSchemeReadDatumValue;
 
-        err = summa_scheme_read_datum(cursor, &cursor, &item, &kind, depth);
+        err = summa_scheme_read_datum_state(cursor, &cursor, state, &item, &kind, depth);
         if (err.had) {
-            goto cleanup;
+            return err;
         }
         if (kind == SummaSchemeReadDatumClose) {
             break;
         }
         if (kind == SummaSchemeReadDatumEnd) {
-            err = summa_make_error("summa_scheme_read - input ended inside a list");
-            goto cleanup;
+            return summa_make_error("summa_scheme_read - input ended inside a list");
         }
         summa_list_push(items, &item);
     }
 
-    *out  = items;
-    items = nullptr;
     if (rest) {
         *rest = cursor;
     }
-cleanup:
-    summa_scheme_list_release(items);
-    return err;
+    return summa_success();
 }
 
-static SummaSchemeError
-summa_scheme_read_list(const char* input, const char** rest, SummaSchemeValue* out, size_t depth) {
-    SummaSchemeError err = summa_success();
-    SummaList_t      items;
+static SummaSchemeError summa_scheme_read_bytevector(
+    const char* input, const char** rest, SummaSchemeReadState* state, SummaSchemeValue* out, size_t depth) {
+    uint8_t*    bytes  = nullptr;
+    size_t      len    = 0;
+    size_t      cap    = 0;
+    const char* cursor = input;
+
+    for (;;) {
+        SummaSchemeValue         item = {};
+        SummaSchemeReadDatumKind kind = SummaSchemeReadDatumValue;
+        const SummaSchemeError   err  = summa_scheme_read_datum_state(cursor, &cursor, state, &item, &kind, depth);
+        if (err.had) {
+            free(bytes);
+            return err;
+        }
+        if (kind == SummaSchemeReadDatumClose) {
+            break;
+        }
+        if (kind == SummaSchemeReadDatumEnd) {
+            free(bytes);
+            return summa_make_error("summa_scheme_read - unterminated bytevector");
+        }
+        if (item.type != SummaSchemeIntegerType || item.value.integer.value < 0 || item.value.integer.value > 255) {
+            summa_scheme_value_free(&item);
+            free(bytes);
+            return summa_make_error("summa_scheme_read - bytevector elements must be exact integers 0..255");
+        }
+        if (len == cap) {
+            cap   = cap ? cap * 2u : 16u;
+            bytes = realloc(bytes, cap);
+            assert(bytes);
+        }
+        bytes[len++] = (uint8_t)item.value.integer.value;
+    }
+
+    *out = summa_make_scheme_bytevector(summa_scheme_bytevector_make_from_bytes(bytes, len));
+    free(bytes);
+    if (rest) {
+        *rest = cursor;
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_read_list_state(const char*           input,
+                                                     const char**          rest,
+                                                     SummaSchemeReadState* state,
+                                                     size_t                pending_mark,
+                                                     SummaSchemeValue*     out,
+                                                     size_t                depth) {
+    SummaSchemeError err       = summa_success();
+    SummaSchemePair  head_pair = nullptr;
+    if (state->pending_len > pending_mark) {
+        head_pair                   = summa_scheme_pair_make_raw(summa_make_scheme_null(), summa_make_scheme_null());
+        SummaSchemeValue       hv   = summa_make_scheme_pair(head_pair);
+        const SummaSchemeError ferr = summa_scheme_read_state_flush_pending(state, pending_mark, &hv, true);
+        if (ferr.had) {
+            summa_scheme_value_free(&hv);
+            return ferr;
+        }
+    }
+
+    SummaList_t items;
     summa_list_init_with_capacity(&items, 0);
     SummaSchemeValue tail     = summa_make_scheme_null();
     bool             has_tail = false;
     const char*      cursor   = input;
 
     for (;;) {
-        cursor += summa_scheme_read_skip_atmosphere(cursor);
+        err = summa_scheme_read_skip_atmosphere_ex(&cursor, state, depth);
+        if (err.had) {
+            goto cleanup;
+        }
         if (!*cursor) {
             err = summa_make_error("summa_scheme_read - input ended inside a list");
             goto cleanup;
@@ -1116,14 +3091,14 @@ summa_scheme_read_list(const char* input, const char** rest, SummaSchemeValue* o
             cursor++;
             break;
         }
-        if (*cursor == '.' && summa_scheme_read_is_delimiter(cursor[1])) {
+        if (*cursor == '.' && summa_scheme_read_is_delimiter_utf8(cursor + 1)) {
             if (items.length == 0) {
                 err = summa_make_error("summa_scheme_read - unexpected '.' at start of list");
                 goto cleanup;
             }
             cursor++;
             SummaSchemeReadDatumKind tkind = SummaSchemeReadDatumValue;
-            err                            = summa_scheme_read_datum(cursor, &cursor, &tail, &tkind, depth);
+            err = summa_scheme_read_datum_state(cursor, &cursor, state, &tail, &tkind, depth);
             if (err.had) {
                 goto cleanup;
             }
@@ -1132,7 +3107,10 @@ summa_scheme_read_list(const char* input, const char** rest, SummaSchemeValue* o
                 goto cleanup;
             }
             has_tail = true;
-            cursor += summa_scheme_read_skip_atmosphere(cursor);
+            err      = summa_scheme_read_skip_atmosphere_ex(&cursor, state, depth);
+            if (err.had) {
+                goto cleanup;
+            }
             if (*cursor != ')') {
                 err = summa_make_error("summa_scheme_read - expected ')' after dotted pair tail");
                 goto cleanup;
@@ -1143,7 +3121,7 @@ summa_scheme_read_list(const char* input, const char** rest, SummaSchemeValue* o
 
         SummaSchemeValue         item = {};
         SummaSchemeReadDatumKind kind = SummaSchemeReadDatumValue;
-        err                           = summa_scheme_read_datum(cursor, &cursor, &item, &kind, depth);
+        err                           = summa_scheme_read_datum_state(cursor, &cursor, state, &item, &kind, depth);
         if (err.had) {
             goto cleanup;
         }
@@ -1157,18 +3135,41 @@ summa_scheme_read_list(const char* input, const char** rest, SummaSchemeValue* o
         summa_list_push(&items, &item);
     }
 
-    SummaSchemeValue acc = has_tail ? tail : summa_make_scheme_null();
-    tail                 = summa_make_scheme_null();
-    for (size_t k = items.length; k > 0; k--) {
-        acc = summa_scheme_pair_make(items.value[k - 1], acc);
+    if (head_pair) {
+        if (items.length == 0 && !has_tail) {
+            summa_scheme_pair_release(head_pair);
+            head_pair = nullptr;
+            *out      = summa_make_scheme_null();
+        } else {
+            SummaSchemeValue acc = has_tail ? tail : summa_make_scheme_null();
+            tail                 = summa_make_scheme_null();
+            for (size_t k = items.length; k > 1; k--) {
+                acc = summa_scheme_pair_make(items.value[k - 1], acc);
+            }
+            head_pair->car = items.value[0];
+            head_pair->cdr = acc;
+            items.length   = 0;
+            *out           = summa_make_scheme_pair(head_pair);
+            head_pair      = nullptr;
+        }
+    } else {
+        SummaSchemeValue acc = has_tail ? tail : summa_make_scheme_null();
+        tail                 = summa_make_scheme_null();
+        for (size_t k = items.length; k > 0; k--) {
+            acc = summa_scheme_pair_make(items.value[k - 1], acc);
+        }
+        items.length = 0; /* Moved into pairs. */
+        *out         = acc;
     }
-    items.length = 0; /* Moved into pairs. */
-    *out         = acc;
+
     if (rest) {
         *rest = cursor;
     }
 
 cleanup:
+    if (head_pair) {
+        summa_scheme_pair_release(head_pair);
+    }
     summa_scheme_value_free(&tail);
     for (size_t k = 0; k < items.length; k++) {
         summa_scheme_value_free(&items.value[k]);
@@ -1177,15 +3178,15 @@ cleanup:
     return err;
 }
 
-SummaSchemeError summa_scheme_read([[maybe_unused]] const SummaSchemeEnvironment env,
-                                   const char*                                   input,
-                                   const char**                                  rest,
-                                   SummaSchemeValue*                             out) {
+static SummaSchemeError summa_scheme_read_with_state(const char*           input,
+                                                     const char**          rest,
+                                                     SummaSchemeReadState* state,
+                                                     SummaSchemeValue*     out) {
     const char*              cursor = nullptr;
     SummaSchemeValue         value  = {};
     SummaSchemeReadDatumKind kind   = SummaSchemeReadDatumValue;
 
-    const SummaSchemeError err = summa_scheme_read_datum(input, &cursor, &value, &kind, 0);
+    const SummaSchemeError err = summa_scheme_read_datum_state(input, &cursor, state, &value, &kind, 0);
     if (err.had) {
         return err;
     }
@@ -1208,6 +3209,16 @@ SummaSchemeError summa_scheme_read([[maybe_unused]] const SummaSchemeEnvironment
     return summa_success();
 }
 
+SummaSchemeError summa_scheme_read([[maybe_unused]] const SummaSchemeEnvironment env,
+                                   const char*                                   input,
+                                   const char**                                  rest,
+                                   SummaSchemeValue*                             out) {
+    SummaSchemeReadState   state = {};
+    const SummaSchemeError err   = summa_scheme_read_with_state(input, rest, &state, out);
+    summa_scheme_read_state_dispose(&state, err.had);
+    return err;
+}
+
 bool summa_scheme_truthy(const SummaSchemeValue* value) {
     return !(value->type == SummaSchemeBooleanType && !value->value.boolean.value);
 }
@@ -1217,14 +3228,22 @@ static void summa_scheme_describe(const SummaSchemeValue* value, char* buffer, s
     case SummaSchemeBooleanType: {
         snprintf(buffer, size, "%s", value->value.boolean.value ? SUMMA_SCHEME_TRUE : SUMMA_SCHEME_FALSE);
     } break;
+    case SummaSchemeBytevectorType: {
+        snprintf(buffer, size, "a bytevector");
+    } break;
     case SummaSchemeCharacterType: {
-        snprintf(buffer, size, "#\\%c", value->value.character.value);
+        const uint32_t cp = value->value.character.value;
+        if (cp >= 0x20u && cp < 0x7Fu) {
+            snprintf(buffer, size, "#\\%c", (char)cp);
+        } else {
+            snprintf(buffer, size, "#\\x%" PRIx32, cp);
+        }
     } break;
-    case SummaSchemeFloatingType: {
-        snprintf(buffer, size, "%f", value->value.floating.value);
-    } break;
-    case SummaSchemeIntegerType: {
-        snprintf(buffer, size, "%" PRId64, value->value.integer.value);
+    case SummaSchemeComplexType:
+    case SummaSchemeFloatingType:
+    case SummaSchemeIntegerType:
+    case SummaSchemeRationalType: {
+        summa_scheme_format_number_value(value, 10, buffer, size);
     } break;
     case SummaSchemeNullType: {
         snprintf(buffer, size, "()");
@@ -1295,11 +3314,14 @@ static SummaSchemeError summa_scheme_evaluate_step(const SummaSchemeEnvironment 
                                                    SummaSchemeStep*             step) {
     switch (in->type) {
     case SummaSchemeBooleanType:
+    case SummaSchemeBytevectorType:
     case SummaSchemeCharacterType:
+    case SummaSchemeComplexType:
     case SummaSchemeFloatingType:
     case SummaSchemeIntegerType:
     case SummaSchemeNullType:
     case SummaSchemeProcedureType:
+    case SummaSchemeRationalType:
     case SummaSchemeStringType:
     case SummaSchemeSyntaxType:
     case SummaSchemeUnspecifiedType:
@@ -1544,6 +3566,40 @@ static bool summa_scheme_print_needs_label(const SummaSchemePrintGraph* g,
     return e->is_cyclic || (mode == SUMMA_PRINT_WRITE_SHARED && e->visits > 1);
 }
 
+static bool summa_scheme_symbol_needs_pipe(const char* s, size_t len) {
+    if (!s || len == 0) {
+        return true;
+    }
+    if (s[0] == '#' || s[0] == '\'' || s[0] == '`' || s[0] == ',') {
+        return true;
+    }
+    if (len == 1 && s[0] == '.') {
+        return true;
+    }
+    bool             bp  = false;
+    SummaSchemeValue tmp = {};
+    if (summa_scheme_parse_number(s, len, 10, &bp, &tmp)) {
+        return true;
+    }
+    for (size_t i = 0; i < len; i++) {
+        const unsigned char ch = (unsigned char)s[i];
+        if (ch < 0x20u || ch == 0x7Fu || summa_scheme_read_is_delimiter((char)ch) || ch == '\\') {
+            return true;
+        }
+        if (ch >= 0x80u) {
+            uint32_t cp   = 0;
+            size_t   clen = 0;
+            if (summa_scheme_utf8_decode_strict(s + i, len - i, &cp, &clen)) {
+                if (summa_scheme_char_is_whitespace(cp)) {
+                    return true;
+                }
+                i += clen - 1u;
+            }
+        }
+    }
+    return false;
+}
+
 static SummaSchemeError summa_scheme_print_node(
     const SummaSchemeValue value, FILE* out, SummaSchemePrintMode mode, SummaSchemePrintGraph* g, size_t depth) {
     if (!out) {
@@ -1559,37 +3615,46 @@ static SummaSchemeError summa_scheme_print_node(
     case SummaSchemeBooleanType: {
         fprintf(out, "%s", value.value.boolean.value ? SUMMA_SCHEME_TRUE : SUMMA_SCHEME_FALSE);
     } break;
+    case SummaSchemeBytevectorType: {
+        const SummaSchemeBytevectorData bv = value.value.bytevector.value;
+        fprintf(out, "#u8(");
+        for (size_t i = 0; bv && i < bv->length; i++) {
+            if (i > 0) {
+                fputc(' ', out);
+            }
+            fprintf(out, "%u", (unsigned)bv->data[i]);
+        }
+        fputc(')', out);
+    } break;
     case SummaSchemeCharacterType: {
-        const SummaSchemeCharacter val = value.value.character;
+        const uint32_t cp = value.value.character.value;
+        char           utf8[4];
+        const size_t   ulen = summa_scheme_utf8_encode(cp, utf8);
         if (!readable) {
-            fprintf(out, "%c", val.value);
+            if (ulen > 0) {
+                fwrite(utf8, 1, ulen, out);
+            }
             break;
         }
-        const char* name = nullptr;
-        switch (val.value) {
-        case ' ': {
-            name = "space";
-        } break;
-        case '\n': {
-            name = "newline";
-        } break;
-        case '\t': {
-            name = "tab";
-        } break;
-        default:
-            break;
-        }
+        const char* name = summa_scheme_char_name(cp);
         if (name) {
             fprintf(out, "#\\%s", name);
+        } else if (cp < 0x20u || cp == 0x7Fu) {
+            fprintf(out, "#\\x%" PRIx32, cp);
+        } else if (ulen > 0) {
+            fprintf(out, "#\\");
+            fwrite(utf8, 1, ulen, out);
         } else {
-            fprintf(out, "#\\%c", val.value);
+            fprintf(out, "#\\x%" PRIx32, cp);
         }
     } break;
-    case SummaSchemeFloatingType: {
-        fprintf(out, "%f", value.value.floating.value);
-    } break;
-    case SummaSchemeIntegerType: {
-        fprintf(out, "%" PRId64, value.value.integer.value);
+    case SummaSchemeComplexType:
+    case SummaSchemeFloatingType:
+    case SummaSchemeIntegerType:
+    case SummaSchemeRationalType: {
+        char nbuf[360];
+        summa_scheme_format_number_value(&value, 10, nbuf, sizeof(nbuf));
+        fputs(nbuf, out);
     } break;
     case SummaSchemeNullType: {
         fprintf(out, "()");
@@ -1662,11 +3727,81 @@ static SummaSchemeError summa_scheme_print_node(
         fprintf(out, ")>");
     } break;
     case SummaSchemeStringType: {
-        SummaString str = value.value.string.value;
-        fprintf(out, readable ? "\"%s\"" : "%s", str->value);
+        const SummaString str = value.value.string.value;
+        if (!readable) {
+            if (str && str->length > 0) {
+                fwrite(str->value, 1, str->length, out);
+            }
+            break;
+        }
+        fputc('"', out);
+        for (size_t i = 0; str && i < str->length; i++) {
+            const unsigned char ch = (unsigned char)str->value[i];
+            switch (ch) {
+            case '\a':
+                fputs("\\a", out);
+                break;
+            case '\b':
+                fputs("\\b", out);
+                break;
+            case '\t':
+                fputs("\\t", out);
+                break;
+            case '\n':
+                fputs("\\n", out);
+                break;
+            case '\r':
+                fputs("\\r", out);
+                break;
+            case '"':
+                fputs("\\\"", out);
+                break;
+            case '\\':
+                fputs("\\\\", out);
+                break;
+            default:
+                if (ch < 0x20u || ch == 0x7Fu) {
+                    fprintf(out, "\\x%x;", (unsigned)ch);
+                } else {
+                    fputc((int)ch, out);
+                }
+                break;
+            }
+        }
+        fputc('"', out);
     } break;
     case SummaSchemeSymbolType: {
-        fprintf(out, "%s", value.value.symbol.value->value);
+        const SummaSchemeSymbolName sym = value.value.symbol.value;
+        if (!readable || !summa_scheme_symbol_needs_pipe(sym->value, sym->length)) {
+            if (sym->length > 0) {
+                fwrite(sym->value, 1, sym->length, out);
+            }
+            break;
+        }
+        fputc('|', out);
+        for (size_t i = 0; i < sym->length; i++) {
+            const unsigned char ch = (unsigned char)sym->value[i];
+            if (ch == '|') {
+                fputs("\\|", out);
+            } else if (ch == '\\') {
+                fputs("\\\\", out);
+            } else if (ch == '\a') {
+                fputs("\\a", out);
+            } else if (ch == '\b') {
+                fputs("\\b", out);
+            } else if (ch == '\t') {
+                fputs("\\t", out);
+            } else if (ch == '\n') {
+                fputs("\\n", out);
+            } else if (ch == '\r') {
+                fputs("\\r", out);
+            } else if (ch < 0x20u || ch == 0x7Fu) {
+                fprintf(out, "\\x%x;", (unsigned)ch);
+            } else {
+                fputc((int)ch, out);
+            }
+        }
+        fputc('|', out);
     } break;
     case SummaSchemeSyntaxType: {
         fprintf(out, "#<syntax %s>", value.value.syntax.name->value);
@@ -1797,6 +3932,64 @@ static RefCount summa_scheme_list_ref(const SummaList list) {
 
 static RefCount summa_scheme_string_ref(const SummaString string) {
     return (RefCount)(void*)string - 1;
+}
+
+static RefCount summa_scheme_bytevector_ref(const SummaSchemeBytevectorData bv) {
+    return (RefCount)(void*)bv - 1;
+}
+
+static void summa_scheme_bytevector_destroy(void* payload) {
+    SummaSchemeBytevectorData bv = (SummaSchemeBytevectorData)payload;
+    free(bv->data);
+    bv->data   = nullptr;
+    bv->length = 0;
+}
+
+SummaSchemeBytevectorData summa_scheme_bytevector_make(size_t length, uint8_t fill) {
+    const RefCount ref = ref_count_make_with_destructor(SummaSchemeBytevectorData_t, summa_scheme_bytevector_destroy);
+    assert(ref);
+    const SummaSchemeBytevectorData bv = ref_count_as(ref, SummaSchemeBytevectorData);
+    bv->data                           = length > 0 ? malloc(length) : nullptr;
+    if (length > 0) {
+        assert(bv->data);
+        memset(bv->data, fill, length);
+    }
+    bv->length = length;
+    return bv;
+}
+
+SummaSchemeBytevectorData summa_scheme_bytevector_make_from_bytes(const uint8_t* bytes, size_t length) {
+    const RefCount ref = ref_count_make_with_destructor(SummaSchemeBytevectorData_t, summa_scheme_bytevector_destroy);
+    assert(ref);
+    const SummaSchemeBytevectorData bv = ref_count_as(ref, SummaSchemeBytevectorData);
+    bv->data                           = length > 0 ? malloc(length) : nullptr;
+    if (length > 0) {
+        assert(bv->data);
+        if (bytes) {
+            memcpy(bv->data, bytes, length);
+        } else {
+            memset(bv->data, 0, length);
+        }
+    }
+    bv->length = length;
+    return bv;
+}
+
+SummaSchemeBytevectorData summa_scheme_bytevector_retain(const SummaSchemeBytevectorData bv) {
+    if (bv) {
+        ref_count_acquire(summa_scheme_bytevector_ref(bv));
+    }
+    return bv;
+}
+
+void summa_scheme_bytevector_release(const SummaSchemeBytevectorData bv) {
+    if (bv) {
+        ref_count_release(summa_scheme_bytevector_ref(bv));
+    }
+}
+
+size_t summa_scheme_bytevector_ref_count(const SummaSchemeBytevectorData bv) {
+    return bv ? summa_scheme_bytevector_ref(bv)->count : 0;
 }
 
 static RefCount summa_scheme_pair_ref(const SummaSchemePair pair) {
@@ -2096,11 +4289,16 @@ SummaSchemeError summa_scheme_value_copy(SummaSchemeValue* dest, const SummaSche
     switch (type) {
     case SummaSchemeBooleanType:
     case SummaSchemeCharacterType:
+    case SummaSchemeComplexType:
     case SummaSchemeFloatingType:
     case SummaSchemeIntegerType:
     case SummaSchemeNullType:
+    case SummaSchemeRationalType:
     case SummaSchemeUnspecifiedType: {
         dest->value = src->value;
+    } break;
+    case SummaSchemeBytevectorType: {
+        dest->value.bytevector.value = summa_scheme_bytevector_retain(src->value.bytevector.value);
     } break;
     case SummaSchemePairType: {
         dest->value.pair = summa_scheme_pair_retain(src->value.pair);
@@ -2175,11 +4373,16 @@ void summa_scheme_value_free(SummaSchemeValue* value) {
     switch (value->type) {
     case SummaSchemeBooleanType:
     case SummaSchemeCharacterType:
+    case SummaSchemeComplexType:
     case SummaSchemeFloatingType:
     case SummaSchemeIntegerType:
     case SummaSchemeNullType:
+    case SummaSchemeRationalType:
     case SummaSchemeSymbolType:
     case SummaSchemeUnspecifiedType: {
+    } break;
+    case SummaSchemeBytevectorType: {
+        SUMMA_SCHEME_FREE_HANDLE(value->value.bytevector.value, summa_scheme_bytevector_release);
     } break;
     case SummaSchemePairType: {
         SUMMA_SCHEME_FREE_HANDLE(value->value.pair, summa_scheme_pair_release);
@@ -2242,6 +4445,23 @@ static void summa_scheme_eq_seen_push(SummaSchemeEqSeen* seen, const void* a, co
     seen->items[seen->len++] = (SummaSchemeEqPair){.a = a, .b = b};
 }
 
+static bool summa_scheme_double_eqv(double a, double b) {
+    if (isnan(a) || isnan(b)) {
+        return isnan(a) && isnan(b);
+    }
+    return a == b && signbit(a) == signbit(b);
+}
+
+static bool summa_scheme_real_eqv(SummaSchemeReal a, SummaSchemeReal b) {
+    if (a.is_exact != b.is_exact) {
+        return false;
+    }
+    if (a.is_exact) {
+        return a.as.exact.num == b.as.exact.num && a.as.exact.den == b.as.exact.den;
+    }
+    return summa_scheme_double_eqv(a.as.inexact, b.as.inexact);
+}
+
 static bool
 summa_scheme_value_equals_rec(const SummaSchemeValue* left, const SummaSchemeValue* right, SummaSchemeEqSeen* seen) {
     if (left == right) {
@@ -2257,14 +4477,33 @@ summa_scheme_value_equals_rec(const SummaSchemeValue* left, const SummaSchemeVal
     case SummaSchemeBooleanType: {
         return left->value.boolean.value == right->value.boolean.value;
     }
+    case SummaSchemeBytevectorType: {
+        const SummaSchemeBytevectorData lb = left->value.bytevector.value;
+        const SummaSchemeBytevectorData rb = right->value.bytevector.value;
+        if (lb == rb) {
+            return true;
+        }
+        if (!lb || !rb || lb->length != rb->length) {
+            return false;
+        }
+        return lb->length == 0 || memcmp(lb->data, rb->data, lb->length) == 0;
+    }
     case SummaSchemeCharacterType: {
         return left->value.character.value == right->value.character.value;
     }
+    case SummaSchemeComplexType: {
+        return summa_scheme_real_eqv(left->value.complex_value.real, right->value.complex_value.real) &&
+               summa_scheme_real_eqv(left->value.complex_value.imag, right->value.complex_value.imag);
+    }
     case SummaSchemeFloatingType: {
-        return left->value.floating.value == right->value.floating.value;
+        return summa_scheme_double_eqv(left->value.floating.value, right->value.floating.value);
     }
     case SummaSchemeIntegerType: {
         return left->value.integer.value == right->value.integer.value;
+    }
+    case SummaSchemeRationalType: {
+        return left->value.rational.numerator == right->value.rational.numerator &&
+               left->value.rational.denominator == right->value.rational.denominator;
     }
     case SummaSchemeNullType:
     case SummaSchemeUnspecifiedType: {
@@ -2450,10 +4689,13 @@ static void summa_scheme_gc_visit_value(SummaSchemeValue* val, SummaSchemeGCOp o
         }
     } break;
     case SummaSchemeBooleanType:
+    case SummaSchemeBytevectorType:
     case SummaSchemeCharacterType:
+    case SummaSchemeComplexType:
     case SummaSchemeFloatingType:
     case SummaSchemeIntegerType:
     case SummaSchemeNullType:
+    case SummaSchemeRationalType:
     case SummaSchemeStringType:
     case SummaSchemeSymbolType:
     case SummaSchemeUnspecifiedType: {
@@ -2834,8 +5076,12 @@ static const char* summa_scheme_type_name(SummaSchemeValueType type) {
     switch (type) {
     case SummaSchemeBooleanType:
         return "boolean";
+    case SummaSchemeBytevectorType:
+        return "bytevector";
     case SummaSchemeCharacterType:
         return "character";
+    case SummaSchemeComplexType:
+        return "complex";
     case SummaSchemeFloatingType:
         return "floating";
     case SummaSchemeIntegerType:
@@ -2846,6 +5092,8 @@ static const char* summa_scheme_type_name(SummaSchemeValueType type) {
         return "pair";
     case SummaSchemeProcedureType:
         return "procedure";
+    case SummaSchemeRationalType:
+        return "rational";
     case SummaSchemeStringType:
         return "string";
     case SummaSchemeSymbolType:
@@ -2893,11 +5141,67 @@ static SummaSchemeError summa_scheme_require_arity_of_type(const char*          
 }
 
 static bool summa_scheme_is_number(const SummaSchemeValue* value) {
-    return value->type == SummaSchemeIntegerType || value->type == SummaSchemeFloatingType;
+    return value->type == SummaSchemeIntegerType || value->type == SummaSchemeRationalType ||
+           value->type == SummaSchemeFloatingType || value->type == SummaSchemeComplexType;
 }
 
-static double summa_scheme_number_to_double(const SummaSchemeValue* value) {
-    return value->type == SummaSchemeFloatingType ? value->value.floating.value : (double)value->value.integer.value;
+static bool summa_scheme_is_real_number(const SummaSchemeValue* value) {
+    return value->type == SummaSchemeIntegerType || value->type == SummaSchemeRationalType ||
+           value->type == SummaSchemeFloatingType;
+}
+
+static bool summa_scheme_is_rational_number(const SummaSchemeValue* value) {
+    if (value->type == SummaSchemeIntegerType || value->type == SummaSchemeRationalType) {
+        return true;
+    }
+    if (value->type == SummaSchemeFloatingType) {
+        return isfinite(value->value.floating.value) != 0;
+    }
+    return false;
+}
+
+static bool summa_scheme_is_integer_number(const SummaSchemeValue* value) {
+    if (value->type == SummaSchemeIntegerType) {
+        return true;
+    }
+    if (value->type == SummaSchemeFloatingType) {
+        const double d = value->value.floating.value;
+        return isfinite(d) && trunc(d) == d;
+    }
+    return false;
+}
+
+static bool summa_scheme_is_exact_number(const SummaSchemeValue* value) {
+    if (value->type == SummaSchemeIntegerType || value->type == SummaSchemeRationalType) {
+        return true;
+    }
+    if (value->type == SummaSchemeComplexType) {
+        return value->value.complex_value.real.is_exact && value->value.complex_value.imag.is_exact;
+    }
+    return false;
+}
+
+static SummaSchemeReal summa_scheme_real_from_value(const SummaSchemeValue* value) {
+    if (value->type == SummaSchemeIntegerType) {
+        return summa_scheme_real_from_i64(value->value.integer.value);
+    }
+    if (value->type == SummaSchemeRationalType) {
+        return (SummaSchemeReal){
+            .is_exact = true,
+            .as.exact = {.num = value->value.rational.numerator, .den = value->value.rational.denominator}};
+    }
+    return summa_scheme_real_from_double(value->value.floating.value);
+}
+
+static void
+summa_scheme_value_to_complex(const SummaSchemeValue* value, SummaSchemeReal* out_re, SummaSchemeReal* out_im) {
+    if (value->type == SummaSchemeComplexType) {
+        *out_re = value->value.complex_value.real;
+        *out_im = value->value.complex_value.imag;
+        return;
+    }
+    *out_re = summa_scheme_real_from_value(value);
+    *out_im = summa_scheme_real_from_i64(0);
 }
 
 static SummaSchemeError summa_scheme_require_numbers(const char* name, const SummaList args) {
@@ -2910,9 +5214,254 @@ static SummaSchemeError summa_scheme_require_numbers(const char* name, const Sum
     return summa_success();
 }
 
-static bool summa_scheme_has_floating(const SummaList args) {
+static SummaSchemeError summa_scheme_require_reals(const char* name, const SummaList args) {
     for (size_t i = 0; i < args->length; i++) {
-        if (args->value[i].type == SummaSchemeFloatingType) {
+        if (!summa_scheme_is_real_number(&args->value[i])) {
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - expects real arguments", name);
+            return summa_make_error(ERROR_MESSAGE);
+        }
+    }
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_real_add(const char* name, SummaSchemeReal a, SummaSchemeReal b, SummaSchemeReal* out) {
+    if (a.is_exact && b.is_exact) {
+        const SummaSchemeI128 lhs = summa_i128_mul_i64(a.as.exact.num, b.as.exact.den);
+        const SummaSchemeI128 rhs = summa_i128_mul_i64(b.as.exact.num, a.as.exact.den);
+        const SummaSchemeI128 num = summa_i128_add(lhs, rhs);
+        const SummaSchemeI128 den = summa_i128_mul_i64(a.as.exact.den, b.as.exact.den);
+        int64_t               rn  = 0;
+        int64_t               rd  = 1;
+        SummaSchemeError      err = summa_success();
+        if (!summa_scheme_rational_reduce_i128(name, num, den, &rn, &rd, &err)) {
+            return err;
+        }
+        *out = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = rn, .den = rd}};
+        return summa_success();
+    }
+    *out = summa_scheme_real_from_double(summa_scheme_real_to_double(a) + summa_scheme_real_to_double(b));
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_real_sub(const char* name, SummaSchemeReal a, SummaSchemeReal b, SummaSchemeReal* out) {
+    if (a.is_exact && b.is_exact) {
+        const SummaSchemeI128 lhs = summa_i128_mul_i64(a.as.exact.num, b.as.exact.den);
+        const SummaSchemeI128 rhs = summa_i128_mul_i64(b.as.exact.num, a.as.exact.den);
+        const SummaSchemeI128 num = summa_i128_sub(lhs, rhs);
+        const SummaSchemeI128 den = summa_i128_mul_i64(a.as.exact.den, b.as.exact.den);
+        int64_t               rn  = 0;
+        int64_t               rd  = 1;
+        SummaSchemeError      err = summa_success();
+        if (!summa_scheme_rational_reduce_i128(name, num, den, &rn, &rd, &err)) {
+            return err;
+        }
+        *out = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = rn, .den = rd}};
+        return summa_success();
+    }
+    *out = summa_scheme_real_from_double(summa_scheme_real_to_double(a) - summa_scheme_real_to_double(b));
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_real_mul(const char* name, SummaSchemeReal a, SummaSchemeReal b, SummaSchemeReal* out) {
+    if (a.is_exact && b.is_exact) {
+        const SummaSchemeI128 num = summa_i128_mul_i64(a.as.exact.num, b.as.exact.num);
+        const SummaSchemeI128 den = summa_i128_mul_i64(a.as.exact.den, b.as.exact.den);
+        int64_t               rn  = 0;
+        int64_t               rd  = 1;
+        SummaSchemeError      err = summa_success();
+        if (!summa_scheme_rational_reduce_i128(name, num, den, &rn, &rd, &err)) {
+            return err;
+        }
+        *out = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = rn, .den = rd}};
+        return summa_success();
+    }
+    *out = summa_scheme_real_from_double(summa_scheme_real_to_double(a) * summa_scheme_real_to_double(b));
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_real_div(const char* name, SummaSchemeReal a, SummaSchemeReal b, SummaSchemeReal* out) {
+    if (a.is_exact && b.is_exact) {
+        if (b.as.exact.num == 0) {
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - division by zero", name);
+            return summa_make_error(ERROR_MESSAGE);
+        }
+        const SummaSchemeI128 num = summa_i128_mul_i64(a.as.exact.num, b.as.exact.den);
+        const SummaSchemeI128 den = summa_i128_mul_i64(a.as.exact.den, b.as.exact.num);
+        int64_t               rn  = 0;
+        int64_t               rd  = 1;
+        SummaSchemeError      err = summa_success();
+        if (!summa_scheme_rational_reduce_i128(name, num, den, &rn, &rd, &err)) {
+            return err;
+        }
+        *out = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = rn, .den = rd}};
+        return summa_success();
+    }
+    const double db = summa_scheme_real_to_double(b);
+    if (b.is_exact && b.as.exact.num == 0) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - division by zero", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (!b.is_exact && db == 0.0) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - division by zero", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    *out = summa_scheme_real_from_double(summa_scheme_real_to_double(a) / db);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_real_neg(const char* name, SummaSchemeReal a, SummaSchemeReal* out) {
+    if (!a.is_exact) {
+        *out = summa_scheme_real_from_double(-a.as.inexact);
+        return summa_success();
+    }
+    if (a.as.exact.num == INT64_MIN) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - result is not representable", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    *out = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = -a.as.exact.num, .den = a.as.exact.den}};
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_complex_add(const char*      name,
+                                                 SummaSchemeReal  ar,
+                                                 SummaSchemeReal  ai,
+                                                 SummaSchemeReal  br,
+                                                 SummaSchemeReal  bi,
+                                                 SummaSchemeReal* or_out,
+                                                 SummaSchemeReal* oi_out) {
+    SummaSchemeError err = summa_scheme_real_add(name, ar, br, or_out);
+    if (err.had) {
+        return err;
+    }
+    return summa_scheme_real_add(name, ai, bi, oi_out);
+}
+
+static SummaSchemeError summa_scheme_complex_sub(const char*      name,
+                                                 SummaSchemeReal  ar,
+                                                 SummaSchemeReal  ai,
+                                                 SummaSchemeReal  br,
+                                                 SummaSchemeReal  bi,
+                                                 SummaSchemeReal* or_out,
+                                                 SummaSchemeReal* oi_out) {
+    SummaSchemeError err = summa_scheme_real_sub(name, ar, br, or_out);
+    if (err.had) {
+        return err;
+    }
+    return summa_scheme_real_sub(name, ai, bi, oi_out);
+}
+
+static SummaSchemeError summa_scheme_complex_mul(const char*      name,
+                                                 SummaSchemeReal  ar,
+                                                 SummaSchemeReal  ai,
+                                                 SummaSchemeReal  br,
+                                                 SummaSchemeReal  bi,
+                                                 SummaSchemeReal* or_out,
+                                                 SummaSchemeReal* oi_out) {
+    if (ar.is_exact && ai.is_exact && br.is_exact && bi.is_exact) {
+        SummaSchemeReal  t1 = {0}, t2 = {0}, t3 = {0}, t4 = {0};
+        SummaSchemeError err = summa_scheme_real_mul(name, ar, br, &t1);
+        if (!err.had) {
+            err = summa_scheme_real_mul(name, ai, bi, &t2);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_sub(name, t1, t2, or_out);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_mul(name, ar, bi, &t3);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_mul(name, ai, br, &t4);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_add(name, t3, t4, oi_out);
+        }
+        return err;
+    }
+    const double x1 = summa_scheme_real_to_double(ar);
+    const double y1 = summa_scheme_real_to_double(ai);
+    const double x2 = summa_scheme_real_to_double(br);
+    const double y2 = summa_scheme_real_to_double(bi);
+    *or_out         = summa_scheme_real_from_double(x1 * x2 - y1 * y2);
+    *oi_out         = summa_scheme_real_from_double(x1 * y2 + y1 * x2);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_complex_div(const char*      name,
+                                                 SummaSchemeReal  ar,
+                                                 SummaSchemeReal  ai,
+                                                 SummaSchemeReal  br,
+                                                 SummaSchemeReal  bi,
+                                                 SummaSchemeReal* or_out,
+                                                 SummaSchemeReal* oi_out) {
+    if (br.is_exact && bi.is_exact && br.as.exact.num == 0 && bi.as.exact.num == 0) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - division by zero", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (summa_scheme_real_is_zero(br) && summa_scheme_real_is_zero(bi)) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - division by zero", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (ar.is_exact && ai.is_exact && br.is_exact && bi.is_exact) {
+        SummaSchemeReal  b2 = {0}, i2 = {0}, norm = {0};
+        SummaSchemeError err = summa_scheme_real_mul(name, br, br, &b2);
+        if (!err.had) {
+            err = summa_scheme_real_mul(name, bi, bi, &i2);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_add(name, b2, i2, &norm);
+        }
+        SummaSchemeReal t1 = {0}, t2 = {0}, num_r = {0}, t3 = {0}, t4 = {0}, num_i = {0};
+        if (!err.had) {
+            err = summa_scheme_real_mul(name, ar, br, &t1);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_mul(name, ai, bi, &t2);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_add(name, t1, t2, &num_r);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_mul(name, ai, br, &t3);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_mul(name, ar, bi, &t4);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_sub(name, t3, t4, &num_i);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_div(name, num_r, norm, or_out);
+        }
+        if (!err.had) {
+            err = summa_scheme_real_div(name, num_i, norm, oi_out);
+        }
+        return err;
+    }
+    const double a = summa_scheme_real_to_double(ar);
+    const double b = summa_scheme_real_to_double(ai);
+    const double c = summa_scheme_real_to_double(br);
+    const double d = summa_scheme_real_to_double(bi);
+    if (fabs(d) <= fabs(c)) {
+        const double r     = d / c;
+        const double denom = c + d * r;
+        *or_out            = summa_scheme_real_from_double((a + b * r) / denom);
+        *oi_out            = summa_scheme_real_from_double((b - a * r) / denom);
+    } else {
+        const double r     = c / d;
+        const double denom = d + c * r;
+        *or_out            = summa_scheme_real_from_double((a * r + b) / denom);
+        *oi_out            = summa_scheme_real_from_double((b * r - a) / denom);
+    }
+    return summa_success();
+}
+
+static bool summa_scheme_args_have_complex(const SummaList args) {
+    for (size_t i = 0; i < args->length; i++) {
+        if (args->value[i].type == SummaSchemeComplexType) {
             return true;
         }
     }
@@ -2926,20 +5475,29 @@ static SummaSchemeError summa_scheme_builtin_add([[maybe_unused]] const SummaSch
     if (err.had) {
         return err;
     }
-
-    if (summa_scheme_has_floating(args)) {
-        double result = 0.0;
+    if (!summa_scheme_args_have_complex(args)) {
+        SummaSchemeReal acc = summa_scheme_real_from_i64(0);
         for (size_t i = 0; i < args->length; i++) {
-            result += summa_scheme_number_to_double(&args->value[i]);
+            const SummaSchemeError aerr =
+                summa_scheme_real_add("+", acc, summa_scheme_real_from_value(&args->value[i]), &acc);
+            if (aerr.had) {
+                return aerr;
+            }
         }
-        *out = summa_make_scheme_floating(result);
-    } else {
-        int64_t result = 0;
-        for (size_t i = 0; i < args->length; i++) {
-            result += args->value[i].value.integer.value;
-        }
-        *out = summa_make_scheme_integer(result);
+        *out = summa_scheme_value_from_real(acc);
+        return summa_success();
     }
+    SummaSchemeReal re = summa_scheme_real_from_i64(0);
+    SummaSchemeReal im = summa_scheme_real_from_i64(0);
+    for (size_t i = 0; i < args->length; i++) {
+        SummaSchemeReal br = {0}, bi = {0};
+        summa_scheme_value_to_complex(&args->value[i], &br, &bi);
+        const SummaSchemeError aerr = summa_scheme_complex_add("+", re, im, br, bi, &re, &im);
+        if (aerr.had) {
+            return aerr;
+        }
+    }
+    *out = summa_scheme_make_complex_parts(re, im);
     return summa_success();
 }
 
@@ -2954,26 +5512,47 @@ static SummaSchemeError summa_scheme_builtin_subtract([[maybe_unused]] const Sum
     if (err.had) {
         return err;
     }
-
-    if (summa_scheme_has_floating(args)) {
-        double result = summa_scheme_number_to_double(&args->value[0]);
+    if (!summa_scheme_args_have_complex(args)) {
+        SummaSchemeReal acc = summa_scheme_real_from_value(&args->value[0]);
         if (args->length == 1) {
-            result = -result;
+            err = summa_scheme_real_neg("-", acc, &acc);
+            if (err.had) {
+                return err;
+            }
+            *out = summa_scheme_value_from_real(acc);
+            return summa_success();
         }
         for (size_t i = 1; i < args->length; i++) {
-            result -= summa_scheme_number_to_double(&args->value[i]);
+            err = summa_scheme_real_sub("-", acc, summa_scheme_real_from_value(&args->value[i]), &acc);
+            if (err.had) {
+                return err;
+            }
         }
-        *out = summa_make_scheme_floating(result);
-    } else {
-        int64_t result = args->value[0].value.integer.value;
-        if (args->length == 1) {
-            result = -result;
-        }
-        for (size_t i = 1; i < args->length; i++) {
-            result -= args->value[i].value.integer.value;
-        }
-        *out = summa_make_scheme_integer(result);
+        *out = summa_scheme_value_from_real(acc);
+        return summa_success();
     }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    if (args->length == 1) {
+        err = summa_scheme_real_neg("-", re, &re);
+        if (!err.had) {
+            err = summa_scheme_real_neg("-", im, &im);
+        }
+        if (err.had) {
+            return err;
+        }
+        *out = summa_scheme_make_complex_parts(re, im);
+        return summa_success();
+    }
+    for (size_t i = 1; i < args->length; i++) {
+        SummaSchemeReal br = {0}, bi = {0};
+        summa_scheme_value_to_complex(&args->value[i], &br, &bi);
+        err = summa_scheme_complex_sub("-", re, im, br, bi, &re, &im);
+        if (err.had) {
+            return err;
+        }
+    }
+    *out = summa_scheme_make_complex_parts(re, im);
     return summa_success();
 }
 
@@ -2984,69 +5563,92 @@ static SummaSchemeError summa_scheme_builtin_multiply([[maybe_unused]] const Sum
     if (err.had) {
         return err;
     }
-
-    if (summa_scheme_has_floating(args)) {
-        double result = 1.0;
+    if (!summa_scheme_args_have_complex(args)) {
+        SummaSchemeReal acc = summa_scheme_real_from_i64(1);
         for (size_t i = 0; i < args->length; i++) {
-            result *= summa_scheme_number_to_double(&args->value[i]);
+            const SummaSchemeError merr =
+                summa_scheme_real_mul("*", acc, summa_scheme_real_from_value(&args->value[i]), &acc);
+            if (merr.had) {
+                return merr;
+            }
         }
-        *out = summa_make_scheme_floating(result);
-    } else {
-        int64_t result = 1;
-        for (size_t i = 0; i < args->length; i++) {
-            result *= args->value[i].value.integer.value;
-        }
-        *out = summa_make_scheme_integer(result);
+        *out = summa_scheme_value_from_real(acc);
+        return summa_success();
     }
+    SummaSchemeReal re = summa_scheme_real_from_i64(1);
+    SummaSchemeReal im = summa_scheme_real_from_i64(0);
+    for (size_t i = 0; i < args->length; i++) {
+        SummaSchemeReal br = {0}, bi = {0};
+        summa_scheme_value_to_complex(&args->value[i], &br, &bi);
+        const SummaSchemeError merr = summa_scheme_complex_mul("*", re, im, br, bi, &re, &im);
+        if (merr.had) {
+            return merr;
+        }
+    }
+    *out = summa_scheme_make_complex_parts(re, im);
     return summa_success();
 }
 
-static int summa_scheme_number_compare(const SummaSchemeValue* left, const SummaSchemeValue* right) {
-    if (left->type == SummaSchemeIntegerType && right->type == SummaSchemeIntegerType) {
-        const int64_t a = left->value.integer.value;
-        const int64_t b = right->value.integer.value;
-        return a < b ? -1 : (a > b ? 1 : 0);
-    }
-    const double a = summa_scheme_number_to_double(left);
-    const double b = summa_scheme_number_to_double(right);
-    return a < b ? -1 : (a > b ? 1 : 0);
-}
-
-typedef bool (*SummaSchemeOrderFn)(int ordering);
-
-static bool summa_scheme_order_equal(int ordering) {
-    return ordering == 0;
-}
-
-static bool summa_scheme_order_less(int ordering) {
-    return ordering < 0;
-}
-
-static bool summa_scheme_order_greater(int ordering) {
-    return ordering > 0;
-}
-
-static bool summa_scheme_order_less_equal(int ordering) {
-    return ordering <= 0;
-}
-
-static bool summa_scheme_order_greater_equal(int ordering) {
-    return ordering >= 0;
-}
+typedef enum {
+    SUMMA_SCHEME_ORDER_EQ,
+    SUMMA_SCHEME_ORDER_LT,
+    SUMMA_SCHEME_ORDER_GT,
+    SUMMA_SCHEME_ORDER_LE,
+    SUMMA_SCHEME_ORDER_GE,
+} SummaSchemeOrderOp;
 
 static SummaSchemeError
-summa_scheme_compare_chain(const char* name, const SummaList args, SummaSchemeOrderFn accept, SummaSchemeValue* out) {
+summa_scheme_compare_chain(const char* name, const SummaList args, SummaSchemeOrderOp op, SummaSchemeValue* out) {
     SummaSchemeError err = summa_scheme_require_min_arity(name, args, 2);
     if (err.had) {
         return err;
     }
-    err = summa_scheme_require_numbers(name, args);
+    err = (op == SUMMA_SCHEME_ORDER_EQ) ? summa_scheme_require_numbers(name, args)
+                                        : summa_scheme_require_reals(name, args);
     if (err.had) {
         return err;
     }
 
+    if (op == SUMMA_SCHEME_ORDER_EQ) {
+        for (size_t i = 1; i < args->length; i++) {
+            SummaSchemeReal ar = {0}, ai = {0}, br = {0}, bi = {0};
+            summa_scheme_value_to_complex(&args->value[i - 1], &ar, &ai);
+            summa_scheme_value_to_complex(&args->value[i], &br, &bi);
+            if (summa_scheme_real_cmp(ar, br) != 0 || summa_scheme_real_cmp(ai, bi) != 0) {
+                *out = summa_make_scheme_boolean(false);
+                return summa_success();
+            }
+        }
+        *out = summa_make_scheme_boolean(true);
+        return summa_success();
+    }
+
     for (size_t i = 1; i < args->length; i++) {
-        if (!accept(summa_scheme_number_compare(&args->value[i - 1], &args->value[i]))) {
+        const SummaSchemeReal a = summa_scheme_real_from_value(&args->value[i - 1]);
+        const SummaSchemeReal b = summa_scheme_real_from_value(&args->value[i]);
+        const int             c = summa_scheme_real_cmp(a, b);
+        if (c == -2) {
+            *out = summa_make_scheme_boolean(false);
+            return summa_success();
+        }
+        bool ok = false;
+        switch (op) {
+        case SUMMA_SCHEME_ORDER_LT:
+            ok = (c < 0);
+            break;
+        case SUMMA_SCHEME_ORDER_GT:
+            ok = (c > 0);
+            break;
+        case SUMMA_SCHEME_ORDER_LE:
+            ok = (c <= 0);
+            break;
+        case SUMMA_SCHEME_ORDER_GE:
+            ok = (c >= 0);
+            break;
+        default:
+            break;
+        }
+        if (!ok) {
             *out = summa_make_scheme_boolean(false);
             return summa_success();
         }
@@ -3058,97 +5660,168 @@ summa_scheme_compare_chain(const char* name, const SummaList args, SummaSchemeOr
 static SummaSchemeError summa_scheme_builtin_numeric_equal([[maybe_unused]] const SummaSchemeEnvironment env,
                                                            const SummaList                               args,
                                                            SummaSchemeValue*                             out) {
-    return summa_scheme_compare_chain("=", args, summa_scheme_order_equal, out);
+    return summa_scheme_compare_chain("=", args, SUMMA_SCHEME_ORDER_EQ, out);
 }
 
 static SummaSchemeError summa_scheme_builtin_less([[maybe_unused]] const SummaSchemeEnvironment env,
                                                   const SummaList                               args,
                                                   SummaSchemeValue*                             out) {
-    return summa_scheme_compare_chain("<", args, summa_scheme_order_less, out);
+    return summa_scheme_compare_chain("<", args, SUMMA_SCHEME_ORDER_LT, out);
 }
 
 static SummaSchemeError summa_scheme_builtin_greater([[maybe_unused]] const SummaSchemeEnvironment env,
                                                      const SummaList                               args,
                                                      SummaSchemeValue*                             out) {
-    return summa_scheme_compare_chain(">", args, summa_scheme_order_greater, out);
+    return summa_scheme_compare_chain(">", args, SUMMA_SCHEME_ORDER_GT, out);
 }
 
 static SummaSchemeError summa_scheme_builtin_less_equal([[maybe_unused]] const SummaSchemeEnvironment env,
                                                         const SummaList                               args,
                                                         SummaSchemeValue*                             out) {
-    return summa_scheme_compare_chain("<=", args, summa_scheme_order_less_equal, out);
+    return summa_scheme_compare_chain("<=", args, SUMMA_SCHEME_ORDER_LE, out);
 }
 
 static SummaSchemeError summa_scheme_builtin_greater_equal([[maybe_unused]] const SummaSchemeEnvironment env,
                                                            const SummaList                               args,
                                                            SummaSchemeValue*                             out) {
-    return summa_scheme_compare_chain(">=", args, summa_scheme_order_greater_equal, out);
+    return summa_scheme_compare_chain(">=", args, SUMMA_SCHEME_ORDER_GE, out);
 }
 
+static SummaSchemeError summa_scheme_extract_int_operand(
+    const char* name, const SummaSchemeValue* val, size_t arg_idx, bool* out_exact, int64_t* out_i, double* out_d) {
+    if (val->type == SummaSchemeIntegerType) {
+        *out_exact = true;
+        *out_i     = val->value.integer.value;
+        *out_d     = (double)val->value.integer.value;
+        return summa_success();
+    }
+    if (val->type == SummaSchemeFloatingType && isfinite(val->value.floating.value) &&
+        trunc(val->value.floating.value) == val->value.floating.value) {
+        *out_exact = false;
+        *out_i     = 0;
+        *out_d     = val->value.floating.value;
+        return summa_success();
+    }
+    snprintf(ERROR_MESSAGE,
+             ERROR_MESSAGE_LENGTH,
+             "%s - argument %zu must be integer, got %s",
+             name,
+             arg_idx + 1,
+             summa_scheme_type_name(val->type));
+    return summa_make_error(ERROR_MESSAGE);
+}
+
+typedef enum {
+    SUMMA_DIV_TRUNC_Q,
+    SUMMA_DIV_TRUNC_R,
+    SUMMA_DIV_FLOOR_Q,
+    SUMMA_DIV_FLOOR_R,
+} SummaSchemeIntDivOp;
+
 static SummaSchemeError
-summa_scheme_integer_operands(const char* name, const SummaList args, int64_t* left, int64_t* right) {
-    const SummaSchemeError err = summa_scheme_require_arity_of_type(name, args, 2, SummaSchemeIntegerType);
+summa_scheme_int_div_impl(const char* name, SummaSchemeIntDivOp op, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity(name, args, 2);
     if (err.had) {
         return err;
     }
-
-    const int64_t dividend = args->value[0].value.integer.value;
-    const int64_t divisor  = args->value[1].value.integer.value;
-    if (divisor == 0) {
+    bool             ex0 = false, ex1 = false;
+    int64_t          i0 = 0, i1 = 0;
+    double           d0 = 0.0, d1 = 0.0;
+    SummaSchemeError e = summa_scheme_extract_int_operand(name, &args->value[0], 0, &ex0, &i0, &d0);
+    if (e.had) {
+        return e;
+    }
+    e = summa_scheme_extract_int_operand(name, &args->value[1], 1, &ex1, &i1, &d1);
+    if (e.had) {
+        return e;
+    }
+    if ((ex1 && i1 == 0) || (!ex1 && d1 == 0.0)) {
         snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - division by zero", name);
         return summa_make_error(ERROR_MESSAGE);
     }
-    if (dividend == INT64_MIN && divisor == -1) {
-        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - result is not representable", name);
-        return summa_make_error(ERROR_MESSAGE);
+
+    if (ex0 && ex1) {
+        if (i0 == INT64_MIN && i1 == -1) {
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - result is not representable", name);
+            return summa_make_error(ERROR_MESSAGE);
+        }
+        const int64_t tq = i0 / i1;
+        const int64_t tr = i0 % i1;
+        if (op == SUMMA_DIV_TRUNC_Q) {
+            *out = summa_make_scheme_integer(tq);
+            return summa_success();
+        }
+        if (op == SUMMA_DIV_TRUNC_R) {
+            *out = summa_make_scheme_integer(tr);
+            return summa_success();
+        }
+        int64_t fq = tq;
+        int64_t fr = tr;
+        if (fr != 0 && ((fr < 0) != (i1 < 0))) {
+            fq -= 1;
+            fr += i1;
+        }
+        *out = summa_make_scheme_integer(op == SUMMA_DIV_FLOOR_Q ? fq : fr);
+        return summa_success();
     }
 
-    *left  = dividend;
-    *right = divisor;
+    double res = 0.0;
+    if (op == SUMMA_DIV_TRUNC_Q) {
+        res = trunc(d0 / d1);
+    } else if (op == SUMMA_DIV_TRUNC_R) {
+        res = d0 - trunc(d0 / d1) * d1;
+    } else if (op == SUMMA_DIV_FLOOR_Q) {
+        res = floor(d0 / d1);
+    } else {
+        res = d0 - floor(d0 / d1) * d1;
+    }
+    if (res == 0.0) {
+        res = 0.0;
+    }
+    *out = summa_make_scheme_floating(res);
     return summa_success();
 }
 
 static SummaSchemeError summa_scheme_builtin_quotient([[maybe_unused]] const SummaSchemeEnvironment env,
                                                       const SummaList                               args,
                                                       SummaSchemeValue*                             out) {
-    int64_t                left  = 0;
-    int64_t                right = 0;
-    const SummaSchemeError err   = summa_scheme_integer_operands("quotient", args, &left, &right);
-    if (err.had) {
-        return err;
-    }
-    *out = summa_make_scheme_integer(left / right);
-    return summa_success();
+    return summa_scheme_int_div_impl("quotient", SUMMA_DIV_TRUNC_Q, args, out);
 }
 
 static SummaSchemeError summa_scheme_builtin_remainder([[maybe_unused]] const SummaSchemeEnvironment env,
                                                        const SummaList                               args,
                                                        SummaSchemeValue*                             out) {
-    int64_t                left  = 0;
-    int64_t                right = 0;
-    const SummaSchemeError err   = summa_scheme_integer_operands("remainder", args, &left, &right);
-    if (err.had) {
-        return err;
-    }
-    *out = summa_make_scheme_integer(left % right);
-    return summa_success();
+    return summa_scheme_int_div_impl("remainder", SUMMA_DIV_TRUNC_R, args, out);
 }
 
 static SummaSchemeError summa_scheme_builtin_modulo([[maybe_unused]] const SummaSchemeEnvironment env,
                                                     const SummaList                               args,
                                                     SummaSchemeValue*                             out) {
-    int64_t                left  = 0;
-    int64_t                right = 0;
-    const SummaSchemeError err   = summa_scheme_integer_operands("modulo", args, &left, &right);
-    if (err.had) {
-        return err;
-    }
-    int64_t result = left % right;
-    if (result != 0 && ((result < 0) != (right < 0))) {
-        result += right;
-    }
-    *out = summa_make_scheme_integer(result);
-    return summa_success();
+    return summa_scheme_int_div_impl("modulo", SUMMA_DIV_FLOOR_R, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_floor_quotient([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    return summa_scheme_int_div_impl("floor-quotient", SUMMA_DIV_FLOOR_Q, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_floor_remainder([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                             const SummaList                               args,
+                                                             SummaSchemeValue*                             out) {
+    return summa_scheme_int_div_impl("floor-remainder", SUMMA_DIV_FLOOR_R, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_truncate_quotient([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                               const SummaList                               args,
+                                                               SummaSchemeValue*                             out) {
+    return summa_scheme_int_div_impl("truncate-quotient", SUMMA_DIV_TRUNC_Q, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_truncate_remainder([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                const SummaList                               args,
+                                                                SummaSchemeValue*                             out) {
+    return summa_scheme_int_div_impl("truncate-remainder", SUMMA_DIV_TRUNC_R, args, out);
 }
 
 static SummaSchemeError summa_scheme_builtin_is_zero([[maybe_unused]] const SummaSchemeEnvironment env,
@@ -3162,11 +5835,9 @@ static SummaSchemeError summa_scheme_builtin_is_zero([[maybe_unused]] const Summ
     if (err.had) {
         return err;
     }
-
-    const SummaSchemeValue* value = &args->value[0];
-    const bool              zero =
-        value->type == SummaSchemeIntegerType ? value->value.integer.value == 0 : value->value.floating.value == 0.0;
-    *out = summa_make_scheme_boolean(zero);
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    *out = summa_make_scheme_boolean(summa_scheme_real_is_zero(re) && summa_scheme_real_is_zero(im));
     return summa_success();
 }
 
@@ -3181,6 +5852,39 @@ static SummaSchemeError summa_scheme_builtin_not([[maybe_unused]] const SummaSch
     return summa_success();
 }
 
+static SummaSchemeError summa_scheme_slice_range(
+    const char* name, const SummaList args, size_t start_idx, size_t len, size_t* out_start, size_t* out_end) {
+    int64_t start = 0;
+    int64_t end   = (int64_t)len;
+    if (args->length > start_idx) {
+        const SummaSchemeError err = summa_scheme_require_type(name, args, start_idx, SummaSchemeIntegerType);
+        if (err.had) {
+            return err;
+        }
+        start = args->value[start_idx].value.integer.value;
+    }
+    if (args->length > start_idx + 1u) {
+        const SummaSchemeError err = summa_scheme_require_type(name, args, start_idx + 1u, SummaSchemeIntegerType);
+        if (err.had) {
+            return err;
+        }
+        end = args->value[start_idx + 1u].value.integer.value;
+    }
+    if (start < 0 || end < start || (size_t)end > len) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "%s - invalid range [%" PRId64 ", %" PRId64 ") for length %zu",
+                 name,
+                 start,
+                 end,
+                 len);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    *out_start = (size_t)start;
+    *out_end   = (size_t)end;
+    return summa_success();
+}
+
 static SummaSchemeError summa_scheme_builtin_string_length([[maybe_unused]] const SummaSchemeEnvironment env,
                                                            const SummaList                               args,
                                                            SummaSchemeValue*                             out) {
@@ -3188,7 +5892,8 @@ static SummaSchemeError summa_scheme_builtin_string_length([[maybe_unused]] cons
     if (err.had) {
         return err;
     }
-    *out = summa_make_scheme_integer((int64_t)args->value[0].value.string.value->length);
+    const SummaString s = args->value[0].value.string.value;
+    *out                = summa_make_scheme_integer((int64_t)summa_scheme_utf8_len(s->value, s->length));
     return summa_success();
 }
 
@@ -3196,29 +5901,31 @@ static SummaSchemeError summa_scheme_builtin_string_ref([[maybe_unused]] const S
                                                         const SummaList                               args,
                                                         SummaSchemeValue*                             out) {
     SummaSchemeError err = summa_scheme_require_arity("string-ref", args, 2);
-    if (err.had) {
-        return err;
+    if (!err.had) {
+        err = summa_scheme_require_type("string-ref", args, 0, SummaSchemeStringType);
     }
-    err = summa_scheme_require_type("string-ref", args, 0, SummaSchemeStringType);
-    if (err.had) {
-        return err;
+    if (!err.had) {
+        err = summa_scheme_require_type("string-ref", args, 1, SummaSchemeIntegerType);
     }
-    err = summa_scheme_require_type("string-ref", args, 1, SummaSchemeIntegerType);
     if (err.had) {
         return err;
     }
 
-    const SummaString str   = args->value[0].value.string.value;
-    const int64_t     index = args->value[1].value.integer.value;
-    if (index < 0 || (size_t)index >= str->length) {
+    const SummaString str    = args->value[0].value.string.value;
+    const size_t      cp_len = summa_scheme_utf8_len(str->value, str->length);
+    const int64_t     index  = args->value[1].value.integer.value;
+    if (index < 0 || (size_t)index >= cp_len) {
         snprintf(ERROR_MESSAGE,
                  ERROR_MESSAGE_LENGTH,
                  "string-ref - index %" PRId64 " is out of range for a string of length %zu",
                  index,
-                 str->length);
+                 cp_len);
         return summa_make_error(ERROR_MESSAGE);
     }
-    *out = summa_make_scheme_character(str->value[index]);
+    const size_t off = summa_scheme_utf8_offset(str->value, str->length, (size_t)index);
+    uint32_t     cp  = 0;
+    summa_scheme_utf8_decode_one(str->value + off, str->length - off, &cp);
+    *out = summa_make_scheme_character(cp);
     return summa_success();
 }
 
@@ -3230,7 +5937,7 @@ static SummaSchemeError summa_scheme_builtin_char_to_integer([[maybe_unused]] co
     if (err.had) {
         return err;
     }
-    *out = summa_make_scheme_integer((unsigned char)args->value[0].value.character.value);
+    *out = summa_make_scheme_integer((int64_t)args->value[0].value.character.value);
     return summa_success();
 }
 
@@ -3480,7 +6187,68 @@ static SummaSchemeError summa_scheme_builtin_is_char([[maybe_unused]] const Summ
 static SummaSchemeError summa_scheme_builtin_is_integer([[maybe_unused]] const SummaSchemeEnvironment env,
                                                         const SummaList                               args,
                                                         SummaSchemeValue*                             out) {
-    return summa_scheme_builtin_is_type("integer?", args, SummaSchemeIntegerType, out);
+    const SummaSchemeError err = summa_scheme_require_arity("integer?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(summa_scheme_is_integer_number(&args->value[0]));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_rational([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("rational?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(summa_scheme_is_rational_number(&args->value[0]));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_exact([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                      const SummaList                               args,
+                                                      SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("exact?", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("exact?", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(summa_scheme_is_exact_number(&args->value[0]));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_inexact([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("inexact?", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("inexact?", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(!summa_scheme_is_exact_number(&args->value[0]));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_exact_integer([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("exact-integer?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(args->value[0].type == SummaSchemeIntegerType);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_bytevector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                           const SummaList                               args,
+                                                           SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_is_type("bytevector?", args, SummaSchemeBytevectorType, out);
 }
 
 static SummaSchemeError summa_scheme_builtin_is_string([[maybe_unused]] const SummaSchemeEnvironment env,
@@ -3520,7 +6288,18 @@ static SummaSchemeError summa_scheme_builtin_is_number([[maybe_unused]] const Su
 static SummaSchemeError summa_scheme_builtin_is_real([[maybe_unused]] const SummaSchemeEnvironment env,
                                                      const SummaList                               args,
                                                      SummaSchemeValue*                             out) {
-    return summa_scheme_builtin_is_number_impl("real?", args, out);
+    const SummaSchemeError err = summa_scheme_require_arity("real?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(summa_scheme_is_real_number(&args->value[0]));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_complex([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_is_number_impl("complex?", args, out);
 }
 
 static bool summa_scheme_value_eq(const SummaSchemeValue* left, const SummaSchemeValue* right) {
@@ -3533,12 +6312,20 @@ static bool summa_scheme_value_eq(const SummaSchemeValue* left, const SummaSchem
     switch (left->type) {
     case SummaSchemeBooleanType:
         return left->value.boolean.value == right->value.boolean.value;
+    case SummaSchemeBytevectorType:
+        return left->value.bytevector.value == right->value.bytevector.value;
     case SummaSchemeCharacterType:
         return left->value.character.value == right->value.character.value;
+    case SummaSchemeComplexType:
+        return summa_scheme_real_eqv(left->value.complex_value.real, right->value.complex_value.real) &&
+               summa_scheme_real_eqv(left->value.complex_value.imag, right->value.complex_value.imag);
     case SummaSchemeIntegerType:
         return left->value.integer.value == right->value.integer.value;
+    case SummaSchemeRationalType:
+        return left->value.rational.numerator == right->value.rational.numerator &&
+               left->value.rational.denominator == right->value.rational.denominator;
     case SummaSchemeFloatingType:
-        return left->value.floating.value == right->value.floating.value;
+        return summa_scheme_double_eqv(left->value.floating.value, right->value.floating.value);
     case SummaSchemeNullType:
     case SummaSchemeUnspecifiedType:
         return true;
@@ -3611,59 +6398,1300 @@ static SummaSchemeError summa_scheme_builtin_divide([[maybe_unused]] const Summa
         return err;
     }
 
-    if (args->length == 1) {
-        const SummaSchemeValue* v = &args->value[0];
-        if (v->type == SummaSchemeIntegerType) {
-            const int64_t iv = v->value.integer.value;
-            if (iv == 0) {
-                return summa_make_error("/ - division by zero");
+    if (!summa_scheme_args_have_complex(args)) {
+        if (args->length == 1) {
+            SummaSchemeReal acc = {0};
+            err                 = summa_scheme_real_div(
+                "/", summa_scheme_real_from_i64(1), summa_scheme_real_from_value(&args->value[0]), &acc);
+            if (err.had) {
+                return err;
             }
-            if (iv == 1 || iv == -1) {
-                *out = summa_make_scheme_integer(iv);
-            } else {
-                *out = summa_make_scheme_floating(1.0 / (double)iv);
-            }
+            *out = summa_scheme_value_from_real(acc);
             return summa_success();
         }
-        const double dv = v->value.floating.value;
-        if (dv == 0.0) {
-            return summa_make_error("/ - division by zero");
+        SummaSchemeReal acc = summa_scheme_real_from_value(&args->value[0]);
+        for (size_t i = 1; i < args->length; i++) {
+            err = summa_scheme_real_div("/", acc, summa_scheme_real_from_value(&args->value[i]), &acc);
+            if (err.had) {
+                return err;
+            }
         }
-        *out = summa_make_scheme_floating(1.0 / dv);
+        *out = summa_scheme_value_from_real(acc);
         return summa_success();
     }
 
-    for (size_t i = 1; i < args->length; i++) {
-        const SummaSchemeValue* d = &args->value[i];
-        const bool              is_zero =
-            d->type == SummaSchemeIntegerType ? d->value.integer.value == 0 : d->value.floating.value == 0.0;
-        if (is_zero) {
-            return summa_make_error("/ - division by zero");
+    if (args->length == 1) {
+        SummaSchemeReal br = {0}, bi = {0}, re = {0}, im = {0};
+        summa_scheme_value_to_complex(&args->value[0], &br, &bi);
+        err = summa_scheme_complex_div(
+            "/", summa_scheme_real_from_i64(1), summa_scheme_real_from_i64(0), br, bi, &re, &im);
+        if (err.had) {
+            return err;
         }
+        *out = summa_scheme_make_complex_parts(re, im);
+        return summa_success();
     }
 
-    if (!summa_scheme_has_floating(args)) {
-        int64_t acc   = args->value[0].value.integer.value;
-        bool    exact = true;
-        for (size_t i = 1; i < args->length; i++) {
-            const int64_t d = args->value[i].value.integer.value;
-            if ((acc == INT64_MIN && d == -1) || (acc % d != 0)) {
-                exact = false;
-                break;
-            }
-            acc /= d;
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    for (size_t i = 1; i < args->length; i++) {
+        SummaSchemeReal br = {0}, bi = {0};
+        summa_scheme_value_to_complex(&args->value[i], &br, &bi);
+        err = summa_scheme_complex_div("/", re, im, br, bi, &re, &im);
+        if (err.had) {
+            return err;
         }
-        if (exact) {
-            *out = summa_make_scheme_integer(acc);
+    }
+    *out = summa_scheme_make_complex_parts(re, im);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_finite([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("finite?", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("finite?", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    const bool rfin = re.is_exact || isfinite(re.as.inexact) != 0;
+    const bool ifin = im.is_exact || isfinite(im.as.inexact) != 0;
+    *out            = summa_make_scheme_boolean(rfin && ifin);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_infinite([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("infinite?", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("infinite?", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    const bool rinf = !re.is_exact && isinf(re.as.inexact) != 0;
+    const bool iinf = !im.is_exact && isinf(im.as.inexact) != 0;
+    *out            = summa_make_scheme_boolean(rinf || iinf);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_nan([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("nan?", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("nan?", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    const bool rnan = !re.is_exact && isnan(re.as.inexact) != 0;
+    const bool inan = !im.is_exact && isnan(im.as.inexact) != 0;
+    *out            = summa_make_scheme_boolean(rnan || inan);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_positive([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("positive?", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_reals("positive?", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeReal r = summa_scheme_real_from_value(&args->value[0]);
+    *out                    = summa_make_scheme_boolean(summa_scheme_real_cmp(r, summa_scheme_real_from_i64(0)) > 0);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_negative([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("negative?", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_reals("negative?", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeReal r = summa_scheme_real_from_value(&args->value[0]);
+    *out                    = summa_make_scheme_boolean(summa_scheme_real_cmp(r, summa_scheme_real_from_i64(0)) == -1);
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_is_odd_even(const char* name, bool want_odd, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity(name, args, 1);
+    if (err.had) {
+        return err;
+    }
+    bool    exact = false;
+    int64_t iv    = 0;
+    double  dv    = 0.0;
+    err           = summa_scheme_extract_int_operand(name, &args->value[0], 0, &exact, &iv, &dv);
+    if (err.had) {
+        return err;
+    }
+    bool is_odd = false;
+    if (exact) {
+        is_odd = ((iv & 1) != 0);
+    } else {
+        const double r = fmod(fabs(dv), 2.0);
+        is_odd         = (r == 1.0);
+    }
+    *out = summa_make_scheme_boolean(want_odd ? is_odd : !is_odd);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_odd([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_is_odd_even("odd?", true, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_is_even([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_is_odd_even("even?", false, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_abs([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("abs", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_reals("abs", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeReal r = summa_scheme_real_from_value(&args->value[0]);
+    if (!r.is_exact) {
+        *out = summa_make_scheme_floating(fabs(r.as.inexact));
+        return summa_success();
+    }
+    if (r.as.exact.num >= 0) {
+        *out = summa_scheme_value_from_real(r);
+        return summa_success();
+    }
+    if (r.as.exact.num == INT64_MIN) {
+        return summa_make_error("abs - result is not representable");
+    }
+    *out = summa_scheme_value_from_real(
+        (SummaSchemeReal){.is_exact = true, .as.exact = {.num = -r.as.exact.num, .den = r.as.exact.den}});
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_minmax_impl(const char* name, bool take_max, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_min_arity(name, args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_reals(name, args);
+    }
+    if (err.had) {
+        return err;
+    }
+    bool            any_inexact = (args->value[0].type == SummaSchemeFloatingType);
+    SummaSchemeReal best        = summa_scheme_real_from_value(&args->value[0]);
+    if (!best.is_exact && isnan(best.as.inexact)) {
+        *out = summa_make_scheme_floating(NAN);
+        return summa_success();
+    }
+    for (size_t i = 1; i < args->length; i++) {
+        const SummaSchemeReal cand = summa_scheme_real_from_value(&args->value[i]);
+        if (!cand.is_exact) {
+            any_inexact = true;
+            if (isnan(cand.as.inexact)) {
+                *out = summa_make_scheme_floating(NAN);
+                return summa_success();
+            }
+        }
+        const int c = summa_scheme_real_cmp(cand, best);
+        if ((take_max && c > 0) || (!take_max && c < 0)) {
+            best = cand;
+        }
+    }
+    if (any_inexact) {
+        *out = summa_make_scheme_floating(summa_scheme_real_to_double(best));
+    } else {
+        *out = summa_scheme_value_from_real(best);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_max([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    return summa_scheme_minmax_impl("max", true, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_min([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    return summa_scheme_minmax_impl("min", false, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_gcd([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    bool            all_exact = true;
+    SummaSchemeU128 acc       = {0, 0};
+    double          dacc      = 0.0;
+    for (size_t i = 0; i < args->length; i++) {
+        bool                   ex  = false;
+        int64_t                iv  = 0;
+        double                 dv  = 0.0;
+        const SummaSchemeError err = summa_scheme_extract_int_operand("gcd", &args->value[i], i, &ex, &iv, &dv);
+        if (err.had) {
+            return err;
+        }
+        if (ex) {
+            const SummaSchemeU128 mag = summa_u128_from_u64(summa_i64_abs_u64(iv));
+            if (all_exact) {
+                acc = (i == 0) ? mag : summa_u128_gcd(acc, mag);
+            } else {
+                dacc = (double)iv;
+                /* Compute exact gcd against previous inexact? If mixed, treat all via u128 when within u64 else fmod
+                 */
+                acc = summa_u128_gcd(acc, mag);
+            }
+        } else {
+            all_exact       = false;
+            const double ad = fabs(dv);
+            if (ad <= 9223372036854775808.0) {
+                const SummaSchemeU128 mag = summa_u128_from_u64((uint64_t)ad);
+                acc                       = (i == 0) ? mag : summa_u128_gcd(acc, mag);
+            } else {
+                dacc     = fabs(dv);
+                double x = (double)acc.lo;
+                while (dacc != 0.0) {
+                    const double t = fmod(x, dacc);
+                    x              = dacc;
+                    dacc           = t;
+                }
+                acc = summa_u128_from_u64((uint64_t)x);
+            }
+        }
+    }
+    if (all_exact) {
+        int64_t res = 0;
+        if (!summa_i128_to_i64(summa_i128_from_u128(false, acc), &res)) {
+            return summa_make_error("gcd - result is not representable");
+        }
+        *out = summa_make_scheme_integer(res);
+    } else {
+        *out = summa_make_scheme_floating((double)acc.lo + (double)acc.hi * 18446744073709551616.0);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_lcm([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    bool            all_exact = true;
+    SummaSchemeU128 acc       = summa_u128_from_u64(1ULL);
+    for (size_t i = 0; i < args->length; i++) {
+        bool                   ex  = false;
+        int64_t                iv  = 0;
+        double                 dv  = 0.0;
+        const SummaSchemeError err = summa_scheme_extract_int_operand("lcm", &args->value[i], i, &ex, &iv, &dv);
+        if (err.had) {
+            return err;
+        }
+        SummaSchemeU128 mag = {0, 0};
+        if (ex) {
+            mag = summa_u128_from_u64(summa_i64_abs_u64(iv));
+        } else {
+            all_exact       = false;
+            const double ad = fabs(dv);
+            if (ad > 9223372036854775808.0) {
+                return summa_make_error("lcm - result is not representable");
+            }
+            mag = summa_u128_from_u64((uint64_t)ad);
+        }
+        if ((acc.hi == 0 && acc.lo == 0) || (mag.hi == 0 && mag.lo == 0)) {
+            acc = (SummaSchemeU128){0, 0};
+        } else {
+            const SummaSchemeU128 g = summa_u128_gcd(acc, mag);
+            SummaSchemeU128       q = {0, 0};
+            summa_u128_divmod(acc, g, &q, nullptr);
+            if (q.hi != 0 || mag.hi != 0) {
+                return summa_make_error("lcm - exact integer overflow");
+            }
+            acc = summa_u128_mul_u64(q.lo, mag.lo);
+        }
+    }
+    if (all_exact) {
+        int64_t res = 0;
+        if (!summa_i128_to_i64(summa_i128_from_u128(false, acc), &res)) {
+            return summa_make_error("lcm - exact integer overflow");
+        }
+        *out = summa_make_scheme_integer(res);
+    } else {
+        *out = summa_make_scheme_floating((double)acc.lo + (double)acc.hi * 18446744073709551616.0);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_numerator_denominator_impl(const char* name, bool want_den, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity(name, args, 1);
+    if (err.had) {
+        return err;
+    }
+    if (!summa_scheme_is_rational_number(&args->value[0])) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - expects rational number", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeValue* v = &args->value[0];
+    if (v->type == SummaSchemeIntegerType) {
+        *out = summa_make_scheme_integer(want_den ? 1 : v->value.integer.value);
+        return summa_success();
+    }
+    if (v->type == SummaSchemeRationalType) {
+        *out = summa_make_scheme_integer(want_den ? v->value.rational.denominator : v->value.rational.numerator);
+        return summa_success();
+    }
+    int64_t n = 0, d = 1;
+    if (!summa_scheme_real_exact_from_double(v->value.floating.value, &n, &d)) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - floating number is outside representable range", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    *out = summa_make_scheme_floating(want_den ? (double)d : (double)n);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_numerator([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    return summa_scheme_numerator_denominator_impl("numerator", false, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_denominator([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    return summa_scheme_numerator_denominator_impl("denominator", true, args, out);
+}
+
+typedef enum {
+    SUMMA_ROUND_FLOOR,
+    SUMMA_ROUND_CEILING,
+    SUMMA_ROUND_TRUNCATE,
+    SUMMA_ROUND_EVEN,
+} SummaSchemeRoundMode;
+
+static SummaSchemeError
+summa_scheme_round_impl(const char* name, SummaSchemeRoundMode mode, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity(name, args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_reals(name, args);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeValue* v = &args->value[0];
+    if (v->type == SummaSchemeIntegerType) {
+        *out = *v;
+        return summa_success();
+    }
+    if (v->type == SummaSchemeRationalType) {
+        const int64_t n = v->value.rational.numerator;
+        const int64_t d = v->value.rational.denominator;
+        int64_t       q = n / d;
+        const int64_t r = n % d;
+        if (r != 0) {
+            if (mode == SUMMA_ROUND_FLOOR && n < 0) {
+                q -= 1;
+            } else if (mode == SUMMA_ROUND_CEILING && n > 0) {
+                q += 1;
+            } else if (mode == SUMMA_ROUND_EVEN) {
+                const uint64_t twice_r = summa_i64_abs_u64(r) * 2ULL;
+                const uint64_t ud      = (uint64_t)d;
+                if (twice_r > ud || (twice_r == ud && (summa_i64_abs_u64(q) & 1ULL) != 0)) {
+                    q += (n >= 0) ? 1 : -1;
+                }
+            }
+        }
+        *out = summa_make_scheme_integer(q);
+        return summa_success();
+    }
+    const double x = v->value.floating.value;
+    if (!isfinite(x)) {
+        *out = summa_make_scheme_floating(x);
+        return summa_success();
+    }
+    double res = x;
+    if (mode == SUMMA_ROUND_FLOOR) {
+        res = floor(x);
+    } else if (mode == SUMMA_ROUND_CEILING) {
+        res = ceil(x);
+    } else if (mode == SUMMA_ROUND_TRUNCATE) {
+        res = trunc(x);
+    } else {
+        const double fl   = floor(x);
+        const double diff = x - fl;
+        if (diff > 0.5) {
+            res = fl + 1.0;
+        } else if (diff < 0.5) {
+            res = fl;
+        } else {
+            res = (fmod(fabs(fl), 2.0) == 0.0) ? fl : (fl + 1.0);
+        }
+        if (x < 0.0 && res == 0.0) {
+            res = -0.0;
+        }
+    }
+    *out = summa_make_scheme_floating(res);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_floor([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                   const SummaList                               args,
+                                                   SummaSchemeValue*                             out) {
+    return summa_scheme_round_impl("floor", SUMMA_ROUND_FLOOR, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_ceiling([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_round_impl("ceiling", SUMMA_ROUND_CEILING, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_truncate([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                      const SummaList                               args,
+                                                      SummaSchemeValue*                             out) {
+    return summa_scheme_round_impl("truncate", SUMMA_ROUND_TRUNCATE, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_round([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                   const SummaList                               args,
+                                                   SummaSchemeValue*                             out) {
+    return summa_scheme_round_impl("round", SUMMA_ROUND_EVEN, args, out);
+}
+
+static bool
+summa_scheme_simplest_between(int64_t ln, int64_t ld, int64_t rn, int64_t rd, int64_t* out_n, int64_t* out_d) {
+    /* Stern-Brocot continued fraction step finds simplest p/q in [ln/ld, rn/rd]. */
+    SummaSchemeU128 p0 = {0, 0}, q0 = {0, 1};
+    SummaSchemeU128 p1 = {0, 1}, q1 = {0, 0};
+
+    SummaSchemeU128 an = summa_u128_from_u64(summa_i64_abs_u64(ln));
+    SummaSchemeU128 ad = summa_u128_from_u64((uint64_t)ld);
+    SummaSchemeU128 bn = summa_u128_from_u64(summa_i64_abs_u64(rn));
+    SummaSchemeU128 bd = summa_u128_from_u64((uint64_t)rd);
+
+    for (;;) {
+        SummaSchemeU128 qa = {0, 0}, ra = {0, 0};
+        SummaSchemeU128 qb = {0, 0}, rb = {0, 0};
+        summa_u128_divmod(an, ad, &qa, &ra);
+        summa_u128_divmod(bn, bd, &qb, &rb);
+
+        if (summa_u128_cmp(qa, qb) != 0) {
+            SummaSchemeU128 k = summa_u128_cmp(qa, qb) < 0 ? qa : qb;
+            if ((summa_u128_cmp(qa, k) == 0 && (ra.hi == 0 && ra.lo == 0)) ||
+                (summa_u128_cmp(qb, k) == 0 && (rb.hi == 0 && rb.lo == 0))) {
+                /* Endpoint itself */
+            } else {
+                k = summa_u128_add(k, summa_u128_from_u64(1ULL));
+            }
+            if (k.hi != 0 || p1.hi != 0 || q1.hi != 0) {
+                return false;
+            }
+            const SummaSchemeU128 np = summa_u128_add(summa_u128_mul_u64(k.lo, p1.lo), p0);
+            const SummaSchemeU128 nq = summa_u128_add(summa_u128_mul_u64(k.lo, q1.lo), q0);
+            return summa_i128_to_i64(summa_i128_from_u128(false, np), out_n) &&
+                   summa_i128_to_i64(summa_i128_from_u128(false, nq), out_d);
+        }
+        if (qa.hi != 0 || p1.hi != 0 || q1.hi != 0) {
+            return false;
+        }
+        const SummaSchemeU128 np = summa_u128_add(summa_u128_mul_u64(qa.lo, p1.lo), p0);
+        const SummaSchemeU128 nq = summa_u128_add(summa_u128_mul_u64(qa.lo, q1.lo), q0);
+        p0                       = p1;
+        q0                       = q1;
+        p1                       = np;
+        q1                       = nq;
+        if ((ra.hi == 0 && ra.lo == 0) || (rb.hi == 0 && rb.lo == 0)) {
+            return summa_i128_to_i64(summa_i128_from_u128(false, p1), out_n) &&
+                   summa_i128_to_i64(summa_i128_from_u128(false, q1), out_d);
+        }
+        an = ad;
+        ad = ra;
+        bn = bd;
+        bd = rb;
+    }
+}
+
+static SummaSchemeError summa_scheme_builtin_rationalize([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("rationalize", args, 2);
+    if (!err.had) {
+        err = summa_scheme_require_reals("rationalize", args);
+    }
+    if (err.had) {
+        return err;
+    }
+
+    const SummaSchemeReal rx        = summa_scheme_real_from_value(&args->value[0]);
+    const SummaSchemeReal re        = summa_scheme_real_from_value(&args->value[1]);
+    const bool            all_exact = rx.is_exact && re.is_exact;
+    const double          dx        = summa_scheme_real_to_double(rx);
+    const double          de        = fabs(summa_scheme_real_to_double(re));
+
+    if (isnan(dx) || isnan(de)) {
+        *out = summa_make_scheme_floating(NAN);
+        return summa_success();
+    }
+    if (isinf(de)) {
+        *out = isinf(dx) ? summa_make_scheme_floating(NAN) : summa_make_scheme_floating(0.0);
+        return summa_success();
+    }
+    if (isinf(dx)) {
+        *out = summa_make_scheme_floating(dx);
+        return summa_success();
+    }
+
+    int64_t xn = 0, xd = 1, en = 0, ed = 1;
+    if (rx.is_exact) {
+        xn = rx.as.exact.num;
+        xd = rx.as.exact.den;
+    } else if (!summa_scheme_real_exact_from_double(dx, &xn, &xd)) {
+        *out = summa_make_scheme_floating(dx);
+        return summa_success();
+    }
+    if (re.is_exact) {
+        en = summa_i64_abs_u64(re.as.exact.num) <= (uint64_t)INT64_MAX ? llabs(re.as.exact.num) : INT64_MAX;
+        ed = re.as.exact.den;
+    } else if (!summa_scheme_real_exact_from_double(de, &en, &ed)) {
+        *out = summa_make_scheme_floating(dx);
+        return summa_success();
+    }
+
+    const SummaSchemeReal x_ex = {.is_exact = true, .as.exact = {.num = xn, .den = xd}};
+    const SummaSchemeReal e_ex = {.is_exact = true, .as.exact = {.num = en, .den = ed}};
+    SummaSchemeReal       lo = {0}, hi = {0};
+    if (summa_scheme_real_sub("rationalize", x_ex, e_ex, &lo).had ||
+        summa_scheme_real_add("rationalize", x_ex, e_ex, &hi).had) {
+        *out = summa_make_scheme_floating(dx);
+        return summa_success();
+    }
+    if (lo.as.exact.num <= 0 && hi.as.exact.num >= 0) {
+        *out = all_exact ? summa_make_scheme_integer(0) : summa_make_scheme_floating(0.0);
+        return summa_success();
+    }
+    const bool neg = hi.as.exact.num < 0;
+    int64_t    rn = 0, rd = 1;
+    bool       ok = false;
+    if (neg) {
+        ok = summa_scheme_simplest_between(
+            -hi.as.exact.num, hi.as.exact.den, -lo.as.exact.num, lo.as.exact.den, &rn, &rd);
+        rn = -rn;
+    } else {
+        ok = summa_scheme_simplest_between(
+            lo.as.exact.num, lo.as.exact.den, hi.as.exact.num, hi.as.exact.den, &rn, &rd);
+    }
+    if (!ok) {
+        *out = all_exact ? summa_scheme_value_from_real(x_ex) : summa_make_scheme_floating(dx);
+        return summa_success();
+    }
+    if (all_exact) {
+        *out = summa_scheme_value_from_real((SummaSchemeReal){.is_exact = true, .as.exact = {.num = rn, .den = rd}});
+    } else {
+        *out = summa_make_scheme_floating((double)rn / (double)rd);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_square([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("square", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("square", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0}, ore = {0}, oim = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    err = summa_scheme_complex_mul("square", re, im, re, im, &ore, &oim);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_scheme_make_complex_parts(ore, oim);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_expt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                  const SummaList                               args,
+                                                  SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("expt", args, 2);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("expt", args);
+    }
+    if (err.had) {
+        return err;
+    }
+
+    const SummaSchemeValue* base = &args->value[0];
+    const SummaSchemeValue* expv = &args->value[1];
+
+    if (summa_scheme_is_exact_number(base) && expv->type == SummaSchemeIntegerType) {
+        int64_t         e  = expv->value.integer.value;
+        SummaSchemeReal br = {0}, bi = {0};
+        summa_scheme_value_to_complex(base, &br, &bi);
+        if (e == 0) {
+            *out = summa_make_scheme_integer(1);
+            return summa_success();
+        }
+        bool inv = false;
+        if (e < 0) {
+            if (summa_scheme_real_is_zero(br) && summa_scheme_real_is_zero(bi)) {
+                return summa_make_error("expt - division by zero");
+            }
+            inv = true;
+            if (e == INT64_MIN) {
+                return summa_make_error("expt - exact integer overflow");
+            }
+            e = -e;
+        }
+        SummaSchemeReal res_r = summa_scheme_real_from_i64(1);
+        SummaSchemeReal res_i = summa_scheme_real_from_i64(0);
+        SummaSchemeReal cur_r = br;
+        SummaSchemeReal cur_i = bi;
+        uint64_t        ue    = (uint64_t)e;
+        while (ue > 0) {
+            if (ue & 1ULL) {
+                err = summa_scheme_complex_mul("expt", res_r, res_i, cur_r, cur_i, &res_r, &res_i);
+                if (err.had) {
+                    return err;
+                }
+            }
+            ue >>= 1;
+            if (ue > 0) {
+                err = summa_scheme_complex_mul("expt", cur_r, cur_i, cur_r, cur_i, &cur_r, &cur_i);
+                if (err.had) {
+                    return err;
+                }
+            }
+        }
+        if (inv) {
+            err = summa_scheme_complex_div(
+                "expt", summa_scheme_real_from_i64(1), summa_scheme_real_from_i64(0), res_r, res_i, &res_r, &res_i);
+            if (err.had) {
+                return err;
+            }
+        }
+        *out = summa_scheme_make_complex_parts(res_r, res_i);
+        return summa_success();
+    }
+
+    SummaSchemeReal r1 = {0}, i1 = {0}, r2 = {0}, i2 = {0};
+    summa_scheme_value_to_complex(base, &r1, &i1);
+    summa_scheme_value_to_complex(expv, &r2, &i2);
+    const double a1 = summa_scheme_real_to_double(r1);
+    const double b1 = summa_scheme_real_to_double(i1);
+    const double a2 = summa_scheme_real_to_double(r2);
+    const double b2 = summa_scheme_real_to_double(i2);
+
+    if (a2 == 0.0 && b2 == 0.0) {
+        *out = summa_make_scheme_floating(1.0);
+        return summa_success();
+    }
+    if (a1 == 0.0 && b1 == 0.0) {
+        if (a2 <= 0.0) {
+            return summa_make_error("expt - division by zero");
+        }
+        *out = summa_make_scheme_floating(0.0);
+        return summa_success();
+    }
+    if (b1 == 0.0 && b2 == 0.0 && a1 > 0.0) {
+        *out = summa_make_scheme_floating(pow(a1, a2));
+        return summa_success();
+    }
+    const double mag     = hypot(a1, b1);
+    const double arg     = atan2(b1, a1);
+    const double lr      = log(mag);
+    const double out_arg = a2 * arg + b2 * lr;
+    const double out_mag = exp(a2 * lr - b2 * arg);
+    *out                 = summa_scheme_make_complex_parts(summa_scheme_real_from_double(out_mag * cos(out_arg)),
+                                                           summa_scheme_real_from_double(out_mag * sin(out_arg)));
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_exact_impl(const char* name, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity(name, args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers(name, args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    if (!re.is_exact) {
+        int64_t rn = 0, rd = 1;
+        if (!summa_scheme_real_exact_from_double(re.as.inexact, &rn, &rd)) {
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - number has no exact representation", name);
+            return summa_make_error(ERROR_MESSAGE);
+        }
+        re = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = rn, .den = rd}};
+    }
+    if (!im.is_exact) {
+        int64_t in = 0, id = 1;
+        if (!summa_scheme_real_exact_from_double(im.as.inexact, &in, &id)) {
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - number has no exact representation", name);
+            return summa_make_error(ERROR_MESSAGE);
+        }
+        im = (SummaSchemeReal){.is_exact = true, .as.exact = {.num = in, .den = id}};
+    }
+    *out = summa_scheme_make_complex_parts(re, im);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_exact([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                   const SummaList                               args,
+                                                   SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_exact_impl("exact", args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_inexact_to_exact([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_exact_impl("inexact->exact", args, out);
+}
+
+static SummaSchemeError
+summa_scheme_builtin_inexact_impl(const char* name, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity(name, args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers(name, args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    if (args->value[0].type == SummaSchemeComplexType) {
+        *out = summa_make_scheme_complex(summa_scheme_real_from_double(summa_scheme_real_to_double(re)),
+                                         summa_scheme_real_from_double(summa_scheme_real_to_double(im)));
+    } else {
+        *out = summa_make_scheme_floating(summa_scheme_real_to_double(re));
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_inexact([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_inexact_impl("inexact", args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_exact_to_inexact([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_inexact_impl("exact->inexact", args, out);
+}
+
+/* ── (scheme complex) ──────────────────────────────────────────────────── */
+
+static SummaSchemeError summa_scheme_builtin_make_rectangular([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("make-rectangular", args, 2);
+    if (!err.had) {
+        err = summa_scheme_require_reals("make-rectangular", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeReal re = summa_scheme_real_from_value(&args->value[0]);
+    const SummaSchemeReal im = summa_scheme_real_from_value(&args->value[1]);
+    *out                     = summa_scheme_make_complex_parts(re, im);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_make_polar([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("make-polar", args, 2);
+    if (!err.had) {
+        err = summa_scheme_require_reals("make-polar", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeReal rr = summa_scheme_real_from_value(&args->value[0]);
+    const SummaSchemeReal rt = summa_scheme_real_from_value(&args->value[1]);
+    if (rt.is_exact && summa_scheme_real_is_zero(rt)) {
+        *out = summa_scheme_value_from_real(rr);
+        return summa_success();
+    }
+    const double r = summa_scheme_real_to_double(rr);
+    const double t = summa_scheme_real_to_double(rt);
+    *out           = summa_scheme_make_complex_parts(summa_scheme_real_from_double(r * cos(t)),
+                                                     summa_scheme_real_from_double(r * sin(t)));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_real_part([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("real-part", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("real-part", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    *out = summa_scheme_value_from_real(re);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_imag_part([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("imag-part", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("imag-part", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    *out = summa_scheme_value_from_real(im);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_magnitude([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("magnitude", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("magnitude", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    if (summa_scheme_is_real_number(&args->value[0])) {
+        return summa_scheme_builtin_abs(env, args, out);
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    if (re.is_exact && im.is_exact) {
+        SummaSchemeReal r2 = {0}, i2 = {0}, s2 = {0};
+        if (!summa_scheme_real_mul("magnitude", re, re, &r2).had &&
+            !summa_scheme_real_mul("magnitude", im, im, &i2).had &&
+            !summa_scheme_real_add("magnitude", r2, i2, &s2).had) {
+            const uint64_t sn = summa_i64_abs_u64(s2.as.exact.num);
+            const uint64_t sd = (uint64_t)s2.as.exact.den;
+            const uint64_t rn = summa_scheme_exact_isqrt(sn);
+            const uint64_t rd = summa_scheme_exact_isqrt(sd);
+            if (rn * rn == sn && rd * rd == sd && rn <= (uint64_t)INT64_MAX && rd <= (uint64_t)INT64_MAX) {
+                *out = summa_scheme_value_from_real(
+                    (SummaSchemeReal){.is_exact = true, .as.exact = {.num = (int64_t)rn, .den = (int64_t)rd}});
+                return summa_success();
+            }
+        }
+    }
+    *out = summa_make_scheme_floating(hypot(summa_scheme_real_to_double(re), summa_scheme_real_to_double(im)));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_angle([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                   const SummaList                               args,
+                                                   SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("angle", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("angle", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    if (re.is_exact && im.is_exact && re.as.exact.num == 0 && im.as.exact.num == 0) {
+        return summa_make_error("angle - argument must be non-zero");
+    }
+    *out = summa_make_scheme_floating(atan2(summa_scheme_real_to_double(im), summa_scheme_real_to_double(re)));
+    return summa_success();
+}
+
+/* ── (scheme inexact) ──────────────────────────────────────────────────── */
+
+static void summa_scheme_c_sqrt(double a, double b, double* out_r, double* out_i) {
+    if (b == 0.0) {
+        if (a >= 0.0) {
+            *out_r = sqrt(a);
+            *out_i = b;
+        } else {
+            *out_r = 0.0;
+            *out_i = sqrt(-a);
+        }
+        return;
+    }
+    const double r = hypot(a, b);
+    if (a >= 0.0) {
+        const double u = sqrt(0.5 * (r + a));
+        *out_r         = u;
+        *out_i         = b / (2.0 * u);
+    } else {
+        const double v = copysign(sqrt(0.5 * (r - a)), b);
+        *out_r         = b / (2.0 * v);
+        *out_i         = v;
+    }
+}
+
+static void summa_scheme_c_log(double a, double b, double* out_r, double* out_i) {
+    *out_r = log(hypot(a, b));
+    *out_i = atan2(b, a);
+}
+
+static void summa_scheme_c_exp(double a, double b, double* out_r, double* out_i) {
+    const double ea = exp(a);
+    *out_r          = ea * cos(b);
+    *out_i          = ea * sin(b);
+}
+
+static SummaSchemeError summa_scheme_builtin_sqrt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                  const SummaList                               args,
+                                                  SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("sqrt", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("sqrt", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeValue* v = &args->value[0];
+    if (v->type == SummaSchemeIntegerType || v->type == SummaSchemeRationalType) {
+        const int64_t  n  = (v->type == SummaSchemeIntegerType) ? v->value.integer.value : v->value.rational.numerator;
+        const int64_t  d  = (v->type == SummaSchemeIntegerType) ? 1 : v->value.rational.denominator;
+        const uint64_t an = summa_i64_abs_u64(n);
+        const uint64_t ad = (uint64_t)d;
+        const uint64_t rn = summa_scheme_exact_isqrt(an);
+        const uint64_t rd = summa_scheme_exact_isqrt(ad);
+        if (rn * rn == an && rd * rd == ad && rn <= (uint64_t)INT64_MAX && rd <= (uint64_t)INT64_MAX) {
+            const SummaSchemeReal mag = {.is_exact = true, .as.exact = {.num = (int64_t)rn, .den = (int64_t)rd}};
+            if (n >= 0) {
+                *out = summa_scheme_value_from_real(mag);
+            } else {
+                *out = summa_scheme_make_complex_parts(summa_scheme_real_from_i64(0), mag);
+            }
             return summa_success();
         }
     }
-
-    double acc = summa_scheme_number_to_double(&args->value[0]);
-    for (size_t i = 1; i < args->length; i++) {
-        acc /= summa_scheme_number_to_double(&args->value[i]);
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(v, &re, &im);
+    if (v->type == SummaSchemeFloatingType) {
+        const double x = v->value.floating.value;
+        if (x >= 0.0 || isnan(x)) {
+            *out = summa_make_scheme_floating(sqrt(x));
+        } else {
+            *out =
+                summa_make_scheme_complex(summa_scheme_real_from_double(0.0), summa_scheme_real_from_double(sqrt(-x)));
+        }
+        return summa_success();
     }
-    *out = summa_make_scheme_floating(acc);
+    double sr = 0.0, si = 0.0;
+    summa_scheme_c_sqrt(summa_scheme_real_to_double(re), summa_scheme_real_to_double(im), &sr, &si);
+    if (si == 0.0 && v->type != SummaSchemeComplexType) {
+        *out = summa_make_scheme_floating(sr);
+    } else {
+        *out = summa_make_scheme_complex(summa_scheme_real_from_double(sr), summa_scheme_real_from_double(si));
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_exp([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("exp", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("exp", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    if (summa_scheme_is_real_number(&args->value[0])) {
+        *out = summa_make_scheme_floating(
+            exp(summa_scheme_real_to_double(summa_scheme_real_from_value(&args->value[0]))));
+        return summa_success();
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    double or_v = 0.0, oi_v = 0.0;
+    summa_scheme_c_exp(summa_scheme_real_to_double(re), summa_scheme_real_to_double(im), &or_v, &oi_v);
+    *out = summa_make_scheme_complex(summa_scheme_real_from_double(or_v), summa_scheme_real_from_double(oi_v));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_log1(const SummaSchemeValue* z, double* out_r, double* out_i, bool* out_real) {
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(z, &re, &im);
+    const double a = summa_scheme_real_to_double(re);
+    const double b = summa_scheme_real_to_double(im);
+    if (summa_scheme_is_real_number(z) && a > 0.0) {
+        *out_r    = log(a);
+        *out_i    = 0.0;
+        *out_real = true;
+        return summa_success();
+    }
+    if (a == 0.0 && b == 0.0) {
+        *out_r    = -INFINITY;
+        *out_i    = 0.0;
+        *out_real = summa_scheme_is_real_number(z);
+        return summa_success();
+    }
+    summa_scheme_c_log(a, b, out_r, out_i);
+    *out_real = false;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_log([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 2) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "log - expects 1 or 2 argument(s), got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_numbers("log", args);
+    if (err.had) {
+        return err;
+    }
+    double r1 = 0.0, i1 = 0.0;
+    bool   is_r1 = false;
+    summa_scheme_log1(&args->value[0], &r1, &i1, &is_r1);
+    if (args->length == 1) {
+        *out = is_r1 ? summa_make_scheme_floating(r1)
+                     : summa_make_scheme_complex(summa_scheme_real_from_double(r1), summa_scheme_real_from_double(i1));
+        return summa_success();
+    }
+    double r2 = 0.0, i2 = 0.0;
+    bool   is_r2 = false;
+    summa_scheme_log1(&args->value[1], &r2, &i2, &is_r2);
+    if (is_r1 && is_r2) {
+        *out = summa_make_scheme_floating(r1 / r2);
+        return summa_success();
+    }
+    SummaSchemeReal        ore = {0}, oim = {0};
+    const SummaSchemeError derr = summa_scheme_complex_div("log",
+                                                           summa_scheme_real_from_double(r1),
+                                                           summa_scheme_real_from_double(i1),
+                                                           summa_scheme_real_from_double(r2),
+                                                           summa_scheme_real_from_double(i2),
+                                                           &ore,
+                                                           &oim);
+    if (derr.had) {
+        return derr;
+    }
+    *out = summa_make_scheme_complex(ore, oim);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_sin([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("sin", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("sin", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    const double x = summa_scheme_real_to_double(re);
+    if (summa_scheme_is_real_number(&args->value[0])) {
+        *out = summa_make_scheme_floating(sin(x));
+        return summa_success();
+    }
+    const double y = summa_scheme_real_to_double(im);
+    *out           = summa_make_scheme_complex(summa_scheme_real_from_double(sin(x) * cosh(y)),
+                                               summa_scheme_real_from_double(cos(x) * sinh(y)));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_cos([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("cos", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("cos", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    const double x = summa_scheme_real_to_double(re);
+    if (summa_scheme_is_real_number(&args->value[0])) {
+        *out = summa_make_scheme_floating(cos(x));
+        return summa_success();
+    }
+    const double y = summa_scheme_real_to_double(im);
+    *out           = summa_make_scheme_complex(summa_scheme_real_from_double(cos(x) * cosh(y)),
+                                               summa_scheme_real_from_double(-sin(x) * sinh(y)));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_tan([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("tan", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("tan", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    const double x = summa_scheme_real_to_double(re);
+    if (summa_scheme_is_real_number(&args->value[0])) {
+        *out = summa_make_scheme_floating(tan(x));
+        return summa_success();
+    }
+    const double    y   = summa_scheme_real_to_double(im);
+    const double    s   = sin(x) * cosh(y);
+    const double    c   = cos(x) * cosh(y);
+    const double    si  = cos(x) * sinh(y);
+    const double    ci  = -sin(x) * sinh(y);
+    SummaSchemeReal ore = {0}, oim = {0};
+    err = summa_scheme_complex_div("tan",
+                                   summa_scheme_real_from_double(s),
+                                   summa_scheme_real_from_double(si),
+                                   summa_scheme_real_from_double(c),
+                                   summa_scheme_real_from_double(ci),
+                                   &ore,
+                                   &oim);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_complex(ore, oim);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_asin([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                  const SummaList                               args,
+                                                  SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("asin", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("asin", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    const double x = summa_scheme_real_to_double(re);
+    const double y = summa_scheme_real_to_double(im);
+    if (summa_scheme_is_real_number(&args->value[0]) && x >= -1.0 && x <= 1.0) {
+        *out = summa_make_scheme_floating(asin(x));
+        return summa_success();
+    }
+    /* asin(z) = -i * log(i*z + sqrt(1 - z^2)) */
+    const double z2r = x * x - y * y;
+    const double z2i = 2.0 * x * y;
+    double       sr = 0.0, si = 0.0;
+    summa_scheme_c_sqrt(1.0 - z2r, -z2i, &sr, &si);
+    double lr = 0.0, li = 0.0;
+    summa_scheme_c_log(sr - y, si + x, &lr, &li);
+    *out = summa_make_scheme_complex(summa_scheme_real_from_double(li), summa_scheme_real_from_double(-lr));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_acos([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                  const SummaList                               args,
+                                                  SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("acos", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_numbers("acos", args);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    const double x = summa_scheme_real_to_double(re);
+    const double y = summa_scheme_real_to_double(im);
+    if (summa_scheme_is_real_number(&args->value[0]) && x >= -1.0 && x <= 1.0) {
+        *out = summa_make_scheme_floating(acos(x));
+        return summa_success();
+    }
+    /* acos(z) = -i * log(z + i * sqrt(1 - z^2)) */
+    const double z2r = x * x - y * y;
+    const double z2i = 2.0 * x * y;
+    double       sr = 0.0, si = 0.0;
+    summa_scheme_c_sqrt(1.0 - z2r, -z2i, &sr, &si);
+    double lr = 0.0, li = 0.0;
+    summa_scheme_c_log(x - si, y + sr, &lr, &li);
+    *out = summa_make_scheme_complex(summa_scheme_real_from_double(li), summa_scheme_real_from_double(-lr));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_atan([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                  const SummaList                               args,
+                                                  SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 2) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "atan - expects 1 or 2 argument(s), got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (args->length == 2) {
+        const SummaSchemeError err = summa_scheme_require_reals("atan", args);
+        if (err.had) {
+            return err;
+        }
+        const double y = summa_scheme_real_to_double(summa_scheme_real_from_value(&args->value[0]));
+        const double x = summa_scheme_real_to_double(summa_scheme_real_from_value(&args->value[1]));
+        *out           = summa_make_scheme_floating(atan2(y, x));
+        return summa_success();
+    }
+    const SummaSchemeError err = summa_scheme_require_numbers("atan", args);
+    if (err.had) {
+        return err;
+    }
+    if (summa_scheme_is_real_number(&args->value[0])) {
+        *out = summa_make_scheme_floating(
+            atan(summa_scheme_real_to_double(summa_scheme_real_from_value(&args->value[0]))));
+        return summa_success();
+    }
+    SummaSchemeReal re = {0}, im = {0};
+    summa_scheme_value_to_complex(&args->value[0], &re, &im);
+    const double x = summa_scheme_real_to_double(re);
+    const double y = summa_scheme_real_to_double(im);
+    /* atan(z) = (i/2) * log((1 - i*z) / (1 + i*z)) */
+    SummaSchemeReal        qre = {0}, qim = {0};
+    const SummaSchemeError derr = summa_scheme_complex_div("atan",
+                                                           summa_scheme_real_from_double(1.0 + y),
+                                                           summa_scheme_real_from_double(-x),
+                                                           summa_scheme_real_from_double(1.0 - y),
+                                                           summa_scheme_real_from_double(x),
+                                                           &qre,
+                                                           &qim);
+    if (derr.had) {
+        return derr;
+    }
+    double lr = 0.0, li = 0.0;
+    summa_scheme_c_log(summa_scheme_real_to_double(qre), summa_scheme_real_to_double(qim), &lr, &li);
+    *out =
+        summa_make_scheme_complex(summa_scheme_real_from_double(-0.5 * li), summa_scheme_real_from_double(0.5 * lr));
     return summa_success();
 }
 
@@ -3753,54 +7781,818 @@ static SummaSchemeError summa_scheme_builtin_substring([[maybe_unused]] const Su
                                                        const SummaList                               args,
                                                        SummaSchemeValue*                             out) {
     SummaSchemeError err = summa_scheme_require_arity("substring", args, 3);
+    if (!err.had) {
+        err = summa_scheme_require_type("substring", args, 0, SummaSchemeStringType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("substring", args, 1, SummaSchemeIntegerType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("substring", args, 2, SummaSchemeIntegerType);
+    }
     if (err.had) {
         return err;
     }
-    if ((err = summa_scheme_require_type("substring", args, 0, SummaSchemeStringType)).had ||
-        (err = summa_scheme_require_type("substring", args, 1, SummaSchemeIntegerType)).had ||
-        (err = summa_scheme_require_type("substring", args, 2, SummaSchemeIntegerType)).had) {
-        return err;
-    }
-    const SummaString str   = args->value[0].value.string.value;
-    const int64_t     start = args->value[1].value.integer.value;
-    const int64_t     end   = args->value[2].value.integer.value;
-    if (start < 0 || end < start || (size_t)end > str->length) {
+    const SummaString str    = args->value[0].value.string.value;
+    const size_t      cp_len = summa_scheme_utf8_len(str->value, str->length);
+    const int64_t     start  = args->value[1].value.integer.value;
+    const int64_t     end    = args->value[2].value.integer.value;
+    if (start < 0 || end < start || (size_t)end > cp_len) {
         snprintf(ERROR_MESSAGE,
                  ERROR_MESSAGE_LENGTH,
                  "substring - invalid range [%" PRId64 ", %" PRId64 ") for a string of length %zu",
                  start,
                  end,
-                 str->length);
+                 cp_len);
         return summa_make_error(ERROR_MESSAGE);
     }
-    const size_t span = (size_t)(end - start);
+    const size_t b_start = summa_scheme_utf8_offset(str->value, str->length, (size_t)start);
+    const size_t b_end =
+        b_start + summa_scheme_utf8_offset(str->value + b_start, str->length - b_start, (size_t)(end - start));
+    *out = (SummaSchemeValue){
+        .type         = SummaSchemeStringType,
+        .value.string = {.value = summa_scheme_string_make_n(str->value + b_start, b_end - b_start)}};
+    return summa_success();
+}
+
+static void summa_scheme_string_splice_bytes(
+    SummaString dest, size_t byte_start, size_t byte_end, const char* src_bytes, size_t src_len) {
+    const size_t old_span = byte_end - byte_start;
+    const size_t new_len  = dest->length - old_span + src_len;
+    char*        saved    = nullptr;
+    if (src_len > 0 && src_bytes >= dest->value && src_bytes < dest->value + dest->length) {
+        saved = malloc(src_len);
+        assert(saved);
+        memcpy(saved, src_bytes, src_len);
+        src_bytes = saved;
+    }
+    summa_array_reserve((SummaArray)dest, new_len + 1u);
+    const size_t tail_len = dest->length - byte_end;
+    if (tail_len > 0 && new_len != dest->length) {
+        memmove(dest->value + byte_start + src_len, dest->value + byte_end, tail_len);
+    }
+    if (src_len > 0 && src_bytes) {
+        memcpy(dest->value + byte_start, src_bytes, src_len);
+    }
+    dest->length         = new_len;
+    dest->value[new_len] = '\0';
+    free(saved);
+}
+
+static SummaSchemeError summa_scheme_builtin_make_string([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 2) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "make-string - expects 1 or 2 argument(s), got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError kerr = summa_scheme_require_type("make-string", args, 0, SummaSchemeIntegerType);
+    if (kerr.had) {
+        return kerr;
+    }
+    const int64_t k = args->value[0].value.integer.value;
+    if (k < 0) {
+        return summa_make_error("make-string - length must be non-negative");
+    }
+    uint32_t fill = ' ';
+    if (args->length == 2) {
+        const SummaSchemeError cerr = summa_scheme_require_type("make-string", args, 1, SummaSchemeCharacterType);
+        if (cerr.had) {
+            return cerr;
+        }
+        fill = args->value[1].value.character.value;
+    }
+    char         utf8[4];
+    const size_t clen  = summa_scheme_utf8_encode(fill, utf8);
+    const size_t total = (size_t)k * clen;
+    char*        buf   = total > 0 ? malloc(total) : nullptr;
+    if (total > 0) {
+        assert(buf);
+        for (int64_t i = 0; i < k; i++) {
+            memcpy(buf + (size_t)i * clen, utf8, clen);
+        }
+    }
     *out = (SummaSchemeValue){.type         = SummaSchemeStringType,
-                              .value.string = {.value = summa_scheme_string_make_n(str->value + start, span)}};
+                              .value.string = {.value = summa_scheme_string_make_n(buf ? buf : "", total)}};
+    free(buf);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    SummaSchemeValue*                             out) {
+    char*  buf = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaSchemeError err = summa_scheme_require_type("string", args, i, SummaSchemeCharacterType);
+        if (err.had) {
+            free(buf);
+            return err;
+        }
+        summa_scheme_buf_push_cp(&buf, &len, &cap, args->value[i].value.character.value);
+    }
+    *out = (SummaSchemeValue){.type         = SummaSchemeStringType,
+                              .value.string = {.value = summa_scheme_string_make_n(buf ? buf : "", len)}};
+    free(buf);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_set([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("string-set!", args, 3);
+    if (!err.had) {
+        err = summa_scheme_require_type("string-set!", args, 0, SummaSchemeStringType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("string-set!", args, 1, SummaSchemeIntegerType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("string-set!", args, 2, SummaSchemeCharacterType);
+    }
+    if (err.had) {
+        return err;
+    }
+
+    const SummaString str    = args->value[0].value.string.value;
+    const size_t      cp_len = summa_scheme_utf8_len(str->value, str->length);
+    const int64_t     idx    = args->value[1].value.integer.value;
+    if (idx < 0 || (size_t)idx >= cp_len) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "string-set! - index %" PRId64 " out of range", idx);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const size_t b_off    = summa_scheme_utf8_offset(str->value, str->length, (size_t)idx);
+    uint32_t     old_cp   = 0;
+    const size_t old_clen = summa_scheme_utf8_decode_one(str->value + b_off, str->length - b_off, &old_cp);
+    char         utf8[4];
+    const size_t new_clen = summa_scheme_utf8_encode(args->value[2].value.character.value, utf8);
+    summa_scheme_string_splice_bytes(str, b_off, b_off + old_clen, utf8, new_clen);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+typedef struct {
+    const char* s;
+    size_t      len;
+    size_t      byte_pos;
+    uint32_t    buf[3];
+    size_t      buf_len;
+    size_t      buf_idx;
+} SummaSchemeFoldCursor;
+
+static bool summa_scheme_fold_cursor_next(SummaSchemeFoldCursor* c, bool fold, uint32_t* out_cp) {
+    if (c->buf_idx < c->buf_len) {
+        *out_cp = c->buf[c->buf_idx++];
+        return true;
+    }
+    if (c->byte_pos >= c->len) {
+        return false;
+    }
+    uint32_t cp = 0;
+    c->byte_pos += summa_scheme_utf8_decode_one(c->s + c->byte_pos, c->len - c->byte_pos, &cp);
+    if (!fold) {
+        *out_cp = cp;
+        return true;
+    }
+    c->buf_len = summa_scheme_char_to_fold_full(cp, c->buf);
+    c->buf_idx = 1;
+    *out_cp    = c->buf[0];
+    return true;
+}
+
+static int summa_scheme_string_cmp_pair(const SummaString a, const SummaString b, bool ci) {
+    SummaSchemeFoldCursor ca = {.s = a->value, .len = a->length};
+    SummaSchemeFoldCursor cb = {.s = b->value, .len = b->length};
+    for (;;) {
+        uint32_t   x = 0, y = 0;
+        const bool hx = summa_scheme_fold_cursor_next(&ca, ci, &x);
+        const bool hy = summa_scheme_fold_cursor_next(&cb, ci, &y);
+        if (!hx && !hy) {
+            return 0;
+        }
+        if (!hx) {
+            return -1;
+        }
+        if (!hy) {
+            return 1;
+        }
+        if (x != y) {
+            return x < y ? -1 : 1;
+        }
+    }
+}
+
+static SummaSchemeError summa_scheme_string_cmp_impl(
+    const char* name, SummaSchemeOrderOp op, bool ci, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_min_arity(name, args, 2);
+    if (err.had) {
+        return err;
+    }
+    for (size_t i = 0; i < args->length; i++) {
+        err = summa_scheme_require_type(name, args, i, SummaSchemeStringType);
+        if (err.had) {
+            return err;
+        }
+    }
+    for (size_t i = 1; i < args->length; i++) {
+        const int c =
+            summa_scheme_string_cmp_pair(args->value[i - 1].value.string.value, args->value[i].value.string.value, ci);
+        bool ok = false;
+        switch (op) {
+        case SUMMA_SCHEME_ORDER_EQ:
+            ok = (c == 0);
+            break;
+        case SUMMA_SCHEME_ORDER_LT:
+            ok = (c < 0);
+            break;
+        case SUMMA_SCHEME_ORDER_GT:
+            ok = (c > 0);
+            break;
+        case SUMMA_SCHEME_ORDER_LE:
+            ok = (c <= 0);
+            break;
+        case SUMMA_SCHEME_ORDER_GE:
+            ok = (c >= 0);
+            break;
+        }
+        if (!ok) {
+            *out = summa_make_scheme_boolean(false);
+            return summa_success();
+        }
+    }
+    *out = summa_make_scheme_boolean(true);
     return summa_success();
 }
 
 static SummaSchemeError summa_scheme_builtin_string_equal([[maybe_unused]] const SummaSchemeEnvironment env,
                                                           const SummaList                               args,
                                                           SummaSchemeValue*                             out) {
-    const SummaSchemeError err = summa_scheme_require_min_arity("string=?", args, 2);
+    return summa_scheme_string_cmp_impl("string=?", SUMMA_SCHEME_ORDER_EQ, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_lt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    return summa_scheme_string_cmp_impl("string<?", SUMMA_SCHEME_ORDER_LT, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_gt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    return summa_scheme_string_cmp_impl("string>?", SUMMA_SCHEME_ORDER_GT, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_le([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    return summa_scheme_string_cmp_impl("string<=?", SUMMA_SCHEME_ORDER_LE, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_ge([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    return summa_scheme_string_cmp_impl("string>=?", SUMMA_SCHEME_ORDER_GE, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_ci_eq([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                          const SummaList                               args,
+                                                          SummaSchemeValue*                             out) {
+    return summa_scheme_string_cmp_impl("string-ci=?", SUMMA_SCHEME_ORDER_EQ, true, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_ci_lt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                          const SummaList                               args,
+                                                          SummaSchemeValue*                             out) {
+    return summa_scheme_string_cmp_impl("string-ci<?", SUMMA_SCHEME_ORDER_LT, true, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_ci_gt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                          const SummaList                               args,
+                                                          SummaSchemeValue*                             out) {
+    return summa_scheme_string_cmp_impl("string-ci>?", SUMMA_SCHEME_ORDER_GT, true, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_ci_le([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                          const SummaList                               args,
+                                                          SummaSchemeValue*                             out) {
+    return summa_scheme_string_cmp_impl("string-ci<=?", SUMMA_SCHEME_ORDER_LE, true, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_ci_ge([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                          const SummaList                               args,
+                                                          SummaSchemeValue*                             out) {
+    return summa_scheme_string_cmp_impl("string-ci>=?", SUMMA_SCHEME_ORDER_GE, true, args, out);
+}
+
+static bool summa_scheme_is_word_cased_next(const char* s, size_t len, size_t next_byte) {
+    if (next_byte >= len) {
+        return false;
+    }
+    uint32_t ncp = 0;
+    summa_scheme_utf8_decode_one(s + next_byte, len - next_byte, &ncp);
+    return summa_scheme_char_is_alphabetic(ncp);
+}
+
+static SummaSchemeError
+summa_scheme_string_casemap_impl(const char* name, int mode, const SummaList args, SummaSchemeValue* out) {
+    /* mode: 0 = upcase, 1 = downcase, 2 = foldcase */
+    const SummaSchemeError err = summa_scheme_require_arity_of_type(name, args, 1, SummaSchemeStringType);
+    if (err.had) {
+        return err;
+    }
+    const SummaString s          = args->value[0].value.string.value;
+    char*             buf        = nullptr;
+    size_t            len        = 0;
+    size_t            cap        = 0;
+    bool              prev_alpha = false;
+    size_t            i          = 0;
+    while (i < s->length) {
+        uint32_t     cp   = 0;
+        const size_t clen = summa_scheme_utf8_decode_one(s->value + i, s->length - i, &cp);
+        i += clen;
+        uint32_t mapped[3];
+        size_t   mn = 0;
+        if (mode == 0) {
+            mn = summa_scheme_char_to_upper_full(cp, mapped);
+        } else if (mode == 1) {
+            const bool final_sigma = prev_alpha && !summa_scheme_is_word_cased_next(s->value, s->length, i);
+            mn                     = summa_scheme_char_to_lower_full(cp, final_sigma, mapped);
+        } else {
+            mn = summa_scheme_char_to_fold_full(cp, mapped);
+        }
+        for (size_t k = 0; k < mn; k++) {
+            summa_scheme_buf_push_cp(&buf, &len, &cap, mapped[k]);
+        }
+        prev_alpha = summa_scheme_char_is_alphabetic(cp);
+    }
+    *out = (SummaSchemeValue){.type         = SummaSchemeStringType,
+                              .value.string = {.value = summa_scheme_string_make_n(buf ? buf : "", len)}};
+    free(buf);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_upcase([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                           const SummaList                               args,
+                                                           SummaSchemeValue*                             out) {
+    return summa_scheme_string_casemap_impl("string-upcase", 0, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_downcase([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                             const SummaList                               args,
+                                                             SummaSchemeValue*                             out) {
+    return summa_scheme_string_casemap_impl("string-downcase", 1, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_string_foldcase([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                             const SummaList                               args,
+                                                             SummaSchemeValue*                             out) {
+    return summa_scheme_string_casemap_impl("string-foldcase", 2, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_string_copy([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 3) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "string-copy - expects 1 to 3 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("string-copy", args, 0, SummaSchemeStringType);
+    if (err.had) {
+        return err;
+    }
+    const SummaString      str    = args->value[0].value.string.value;
+    const size_t           cp_len = summa_scheme_utf8_len(str->value, str->length);
+    size_t                 start = 0, end = cp_len;
+    const SummaSchemeError rerr = summa_scheme_slice_range("string-copy", args, 1u, cp_len, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    const size_t bs = summa_scheme_utf8_offset(str->value, str->length, start);
+    const size_t be = bs + summa_scheme_utf8_offset(str->value + bs, str->length - bs, end - start);
+    *out = (SummaSchemeValue){.type         = SummaSchemeStringType,
+                              .value.string = {.value = summa_scheme_string_make_n(str->value + bs, be - bs)}};
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_copy_bang([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    if (args->length < 3 || args->length > 5) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "string-copy! - expects 3 to 5 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    SummaSchemeError err = summa_scheme_require_type("string-copy!", args, 0, SummaSchemeStringType);
+    if (!err.had) {
+        err = summa_scheme_require_type("string-copy!", args, 1, SummaSchemeIntegerType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("string-copy!", args, 2, SummaSchemeStringType);
+    }
+    if (err.had) {
+        return err;
+    }
+
+    const SummaString to      = args->value[0].value.string.value;
+    const int64_t     at_i    = args->value[1].value.integer.value;
+    const SummaString from    = args->value[2].value.string.value;
+    const size_t      to_cp   = summa_scheme_utf8_len(to->value, to->length);
+    const size_t      from_cp = summa_scheme_utf8_len(from->value, from->length);
+    size_t            start = 0, end = from_cp;
+    err = summa_scheme_slice_range("string-copy!", args, 3u, from_cp, &start, &end);
+    if (err.had) {
+        return err;
+    }
+    const size_t count = end - start;
+    if (at_i < 0 || (size_t)at_i + count > to_cp) {
+        return summa_make_error("string-copy! - destination range out of bounds");
+    }
+    const size_t at     = (size_t)at_i;
+    const size_t from_b = summa_scheme_utf8_offset(from->value, from->length, start);
+    const size_t from_e = from_b + summa_scheme_utf8_offset(from->value + from_b, from->length - from_b, count);
+    const size_t to_b   = summa_scheme_utf8_offset(to->value, to->length, at);
+    const size_t to_e   = to_b + summa_scheme_utf8_offset(to->value + to_b, to->length - to_b, count);
+    summa_scheme_string_splice_bytes(to, to_b, to_e, from->value + from_b, from_e - from_b);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_fill([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    if (args->length < 2 || args->length > 4) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "string-fill! - expects 2 to 4 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    SummaSchemeError err = summa_scheme_require_type("string-fill!", args, 0, SummaSchemeStringType);
+    if (!err.had) {
+        err = summa_scheme_require_type("string-fill!", args, 1, SummaSchemeCharacterType);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaString s      = args->value[0].value.string.value;
+    const size_t      cp_len = summa_scheme_utf8_len(s->value, s->length);
+    size_t            start = 0, end = cp_len;
+    err = summa_scheme_slice_range("string-fill!", args, 2u, cp_len, &start, &end);
+    if (err.had) {
+        return err;
+    }
+    char         utf8[4];
+    const size_t clen  = summa_scheme_utf8_encode(args->value[1].value.character.value, utf8);
+    const size_t count = end - start;
+    char*        fill  = (count * clen) > 0 ? malloc(count * clen) : nullptr;
+    for (size_t i = 0; i < count; i++) {
+        memcpy(fill + i * clen, utf8, clen);
+    }
+    const size_t bs = summa_scheme_utf8_offset(s->value, s->length, start);
+    const size_t be = bs + summa_scheme_utf8_offset(s->value + bs, s->length - bs, count);
+    summa_scheme_string_splice_bytes(s, bs, be, fill, count * clen);
+    free(fill);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_to_list([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 3) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "string->list - expects 1 to 3 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("string->list", args, 0, SummaSchemeStringType);
+    if (err.had) {
+        return err;
+    }
+    const SummaString      s      = args->value[0].value.string.value;
+    const size_t           cp_len = summa_scheme_utf8_len(s->value, s->length);
+    size_t                 start = 0, end = cp_len;
+    const SummaSchemeError rerr = summa_scheme_slice_range("string->list", args, 1u, cp_len, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    const size_t      count = end - start;
+    SummaSchemeValue* items = count > 0 ? malloc(count * sizeof(SummaSchemeValue)) : nullptr;
+    size_t            pos   = summa_scheme_utf8_offset(s->value, s->length, start);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t cp = 0;
+        pos += summa_scheme_utf8_decode_one(s->value + pos, s->length - pos, &cp);
+        items[i] = summa_make_scheme_character(cp);
+    }
+    *out = summa_scheme_list_from_array(items, count);
+    free(items);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_list_to_string([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("list->string", args, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeFormView    view = {};
+    const SummaSchemeError verr = summa_scheme_flatten_list_view(&args->value[0],
+                                                                 &view,
+                                                                 nullptr,
+                                                                 "list->string - circular list",
+                                                                 "list->string - argument must be a proper list");
+    if (verr.had) {
+        return verr;
+    }
+    char*  buf = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    for (size_t i = 0; i < view.length; i++) {
+        if (view.ptrs[i]->type != SummaSchemeCharacterType) {
+            summa_scheme_form_view_dispose(&view);
+            free(buf);
+            return summa_make_error("list->string - list elements must be characters");
+        }
+        summa_scheme_buf_push_cp(&buf, &len, &cap, view.ptrs[i]->value.character.value);
+    }
+    summa_scheme_form_view_dispose(&view);
+    *out = (SummaSchemeValue){.type         = SummaSchemeStringType,
+                              .value.string = {.value = summa_scheme_string_make_n(buf ? buf : "", len)}};
+    free(buf);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_to_utf8([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 3) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "string->utf8 - expects 1 to 3 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("string->utf8", args, 0, SummaSchemeStringType);
+    if (err.had) {
+        return err;
+    }
+    const SummaString      s      = args->value[0].value.string.value;
+    const size_t           cp_len = summa_scheme_utf8_len(s->value, s->length);
+    size_t                 start = 0, end = cp_len;
+    const SummaSchemeError rerr = summa_scheme_slice_range("string->utf8", args, 1u, cp_len, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    const size_t bs = summa_scheme_utf8_offset(s->value, s->length, start);
+    const size_t be = bs + summa_scheme_utf8_offset(s->value + bs, s->length - bs, end - start);
+    *out            = summa_make_scheme_bytevector(
+        summa_scheme_bytevector_make_from_bytes((const uint8_t*)(s->value + bs), be - bs));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_utf8_to_string([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 3) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "utf8->string - expects 1 to 3 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("utf8->string", args, 0, SummaSchemeBytevectorType);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeBytevectorData bv    = args->value[0].value.bytevector.value;
+    size_t                          start = 0, end = bv->length;
+    const SummaSchemeError rerr = summa_scheme_slice_range("utf8->string", args, 1u, bv->length, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    const char*  bytes = (const char*)(bv->data + start);
+    const size_t len   = end - start;
+    size_t       pos   = 0;
+    while (pos < len) {
+        uint32_t cp   = 0;
+        size_t   clen = 0;
+        if (!summa_scheme_utf8_decode_strict(bytes + pos, len - pos, &cp, &clen)) {
+            return summa_make_error("utf8->string - invalid UTF-8 byte sequence");
+        }
+        pos += clen;
+    }
+    *out = (SummaSchemeValue){.type         = SummaSchemeStringType,
+                              .value.string = {.value = summa_scheme_string_make_n(bytes, len)}};
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_boolean_eq([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_min_arity("boolean=?", args, 2);
     if (err.had) {
         return err;
     }
     for (size_t i = 0; i < args->length; i++) {
-        const SummaSchemeError type_err = summa_scheme_require_type("string=?", args, i, SummaSchemeStringType);
-        if (type_err.had) {
-            return type_err;
+        const SummaSchemeError terr = summa_scheme_require_type("boolean=?", args, i, SummaSchemeBooleanType);
+        if (terr.had) {
+            return terr;
         }
     }
+    const bool first = args->value[0].value.boolean.value;
     for (size_t i = 1; i < args->length; i++) {
-        const SummaString a = args->value[i - 1].value.string.value;
-        const SummaString b = args->value[i].value.string.value;
-        if (a->length != b->length || (a->length > 0 && memcmp(a->value, b->value, a->length) != 0)) {
+        if (args->value[i].value.boolean.value != first) {
             *out = summa_make_scheme_boolean(false);
             return summa_success();
         }
     }
     *out = summa_make_scheme_boolean(true);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_symbol_eq([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_min_arity("symbol=?", args, 2);
+    if (err.had) {
+        return err;
+    }
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaSchemeError terr = summa_scheme_require_type("symbol=?", args, i, SummaSchemeSymbolType);
+        if (terr.had) {
+            return terr;
+        }
+    }
+    const SummaSchemeSymbolName first = args->value[0].value.symbol.value;
+    for (size_t i = 1; i < args->length; i++) {
+        if (args->value[i].value.symbol.value != first) {
+            *out = summa_make_scheme_boolean(false);
+            return summa_success();
+        }
+    }
+    *out = summa_make_scheme_boolean(true);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_char_cmp_impl(
+    const char* name, SummaSchemeOrderOp op, bool ci, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_min_arity(name, args, 2);
+    if (err.had) {
+        return err;
+    }
+    for (size_t i = 0; i < args->length; i++) {
+        err = summa_scheme_require_type(name, args, i, SummaSchemeCharacterType);
+        if (err.had) {
+            return err;
+        }
+    }
+    for (size_t i = 1; i < args->length; i++) {
+        uint32_t a = args->value[i - 1].value.character.value;
+        uint32_t b = args->value[i].value.character.value;
+        if (ci) {
+            a = summa_scheme_char_foldcase(a);
+            b = summa_scheme_char_foldcase(b);
+        }
+        bool ok = false;
+        switch (op) {
+        case SUMMA_SCHEME_ORDER_EQ:
+            ok = (a == b);
+            break;
+        case SUMMA_SCHEME_ORDER_LT:
+            ok = (a < b);
+            break;
+        case SUMMA_SCHEME_ORDER_GT:
+            ok = (a > b);
+            break;
+        case SUMMA_SCHEME_ORDER_LE:
+            ok = (a <= b);
+            break;
+        case SUMMA_SCHEME_ORDER_GE:
+            ok = (a >= b);
+            break;
+        }
+        if (!ok) {
+            *out = summa_make_scheme_boolean(false);
+            return summa_success();
+        }
+    }
+    *out = summa_make_scheme_boolean(true);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_char_eq([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char=?", SUMMA_SCHEME_ORDER_EQ, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_lt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char<?", SUMMA_SCHEME_ORDER_LT, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_gt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char>?", SUMMA_SCHEME_ORDER_GT, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_le([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char<=?", SUMMA_SCHEME_ORDER_LE, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_ge([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char>=?", SUMMA_SCHEME_ORDER_GE, false, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_ci_eq([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char-ci=?", SUMMA_SCHEME_ORDER_EQ, true, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_ci_lt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char-ci<?", SUMMA_SCHEME_ORDER_LT, true, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_ci_gt([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char-ci>?", SUMMA_SCHEME_ORDER_GT, true, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_ci_le([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char-ci<=?", SUMMA_SCHEME_ORDER_LE, true, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_ci_ge([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    return summa_scheme_char_cmp_impl("char-ci>=?", SUMMA_SCHEME_ORDER_GE, true, args, out);
+}
+
+static SummaSchemeError
+summa_scheme_builtin_char_pred(const char* name, bool (*pred)(uint32_t), const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type(name, args, 1, SummaSchemeCharacterType);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(pred(args->value[0].value.character.value));
+    return summa_success();
+}
+
+static bool summa_scheme_char_is_numeric_pred(uint32_t cp) {
+    return summa_scheme_char_digit_value(cp) >= 0;
+}
+
+static SummaSchemeError summa_scheme_builtin_char_alphabetic([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                             const SummaList                               args,
+                                                             SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_char_pred("char-alphabetic?", summa_scheme_char_is_alphabetic, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_numeric([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                          const SummaList                               args,
+                                                          SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_char_pred("char-numeric?", summa_scheme_char_is_numeric_pred, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_whitespace([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                             const SummaList                               args,
+                                                             SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_char_pred("char-whitespace?", summa_scheme_char_is_whitespace, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_upper([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_char_pred("char-upper-case?", summa_scheme_char_is_upper, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_lower([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_char_pred("char-lower-case?", summa_scheme_char_is_lower, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_char_map(const char* name,
+                                                      uint32_t (*fn)(uint32_t),
+                                                      const SummaList   args,
+                                                      SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type(name, args, 1, SummaSchemeCharacterType);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_character(fn(args->value[0].value.character.value));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_char_upcase([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_char_map("char-upcase", summa_scheme_char_upcase, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_downcase([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                           const SummaList                               args,
+                                                           SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_char_map("char-downcase", summa_scheme_char_downcase, args, out);
+}
+static SummaSchemeError summa_scheme_builtin_char_foldcase([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                           const SummaList                               args,
+                                                           SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_char_map("char-foldcase", summa_scheme_char_foldcase, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_digit_value([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("digit-value", args, 1, SummaSchemeCharacterType);
+    if (err.had) {
+        return err;
+    }
+    const int d = summa_scheme_char_digit_value(args->value[0].value.character.value);
+    *out        = d >= 0 ? summa_make_scheme_integer(d) : summa_make_scheme_boolean(false);
     return summa_success();
 }
 
@@ -3812,31 +8604,43 @@ static SummaSchemeError summa_scheme_builtin_integer_to_char([[maybe_unused]] co
         return err;
     }
     const int64_t code = args->value[0].value.integer.value;
-    if (code < 0 || code > 127) {
-        snprintf(
-            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "integer->char - code point %" PRId64 " is out of ASCII range", code);
+    if (code < 0 || !summa_scheme_scalar_valid((uint32_t)code)) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "integer->char - code point %" PRId64 " is not a valid Unicode scalar value",
+                 code);
         return summa_make_error(ERROR_MESSAGE);
     }
-    *out = summa_make_scheme_character((char)code);
+    *out = summa_make_scheme_character((uint32_t)code);
     return summa_success();
 }
 
 static SummaSchemeError summa_scheme_builtin_number_to_string([[maybe_unused]] const SummaSchemeEnvironment env,
                                                               const SummaList                               args,
                                                               SummaSchemeValue*                             out) {
-    SummaSchemeError err = summa_scheme_require_arity("number->string", args, 1);
-    if (err.had) {
-        return err;
+    if (args->length < 1 || args->length > 2) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "number->string - expects 1 or 2 argument(s), got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
     }
-    err = summa_scheme_require_numbers("number->string", args);
-    if (err.had) {
-        return err;
+    if (!summa_scheme_is_number(&args->value[0])) {
+        return summa_make_error("number->string - expects numeric argument");
     }
-    char buf[64];
-    if (args->value[0].type == SummaSchemeIntegerType) {
-        snprintf(buf, sizeof(buf), "%" PRId64, args->value[0].value.integer.value);
-    } else {
-        snprintf(buf, sizeof(buf), "%.15g", args->value[0].value.floating.value);
+    int radix = 10;
+    if (args->length == 2) {
+        const SummaSchemeError rerr = summa_scheme_require_type("number->string", args, 1, SummaSchemeIntegerType);
+        if (rerr.had) {
+            return rerr;
+        }
+        const int64_t rv = args->value[1].value.integer.value;
+        if (rv != 2 && rv != 8 && rv != 10 && rv != 16) {
+            return summa_make_error("number->string - radix must be 2, 8, 10, or 16");
+        }
+        radix = (int)rv;
+    }
+    char buf[360];
+    if (!summa_scheme_format_number_value(&args->value[0], radix, buf, sizeof(buf))) {
+        return summa_make_error("number->string - non-decimal radix requires exact number");
     }
     *out = summa_make_scheme_string(buf);
     return summa_success();
@@ -3845,43 +8649,36 @@ static SummaSchemeError summa_scheme_builtin_number_to_string([[maybe_unused]] c
 static SummaSchemeError summa_scheme_builtin_string_to_number([[maybe_unused]] const SummaSchemeEnvironment env,
                                                               const SummaList                               args,
                                                               SummaSchemeValue*                             out) {
-    const SummaSchemeError err = summa_scheme_require_arity_of_type("string->number", args, 1, SummaSchemeStringType);
+    if (args->length < 1 || args->length > 2) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "string->number - expects 1 or 2 argument(s), got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("string->number", args, 0, SummaSchemeStringType);
     if (err.had) {
         return err;
     }
-    const char* s = args->value[0].value.string.value->value;
-    if (!s || !s[0] || isspace((unsigned char)s[0])) {
-        *out = summa_make_scheme_boolean(false);
-        return summa_success();
-    }
-    const char first = (s[0] == '+' || s[0] == '-') ? s[1] : s[0];
-    if (!isdigit((unsigned char)first) && first != '.') {
-        *out = summa_make_scheme_boolean(false);
-        return summa_success();
-    }
-    if (first == '0' && ((s[0] == '+' || s[0] == '-') ? (s[2] == 'x' || s[2] == 'X') : (s[1] == 'x' || s[1] == 'X'))) {
-        *out = summa_make_scheme_boolean(false);
-        return summa_success();
-    }
-
-    const bool has_float_char = strchr(s, '.') != nullptr || strchr(s, 'e') != nullptr || strchr(s, 'E') != nullptr;
-    if (has_float_char) {
-        char* end  = nullptr;
-        errno      = 0;
-        double val = strtod(s, &end);
-        if (errno == 0 && end != s && *end == '\0') {
-            *out = summa_make_scheme_floating(val);
-            return summa_success();
+    int radix = 10;
+    if (args->length == 2) {
+        const SummaSchemeError rerr = summa_scheme_require_type("string->number", args, 1, SummaSchemeIntegerType);
+        if (rerr.had) {
+            return rerr;
         }
+        const int64_t rv = args->value[1].value.integer.value;
+        if (rv != 2 && rv != 8 && rv != 10 && rv != 16) {
+            return summa_make_error("string->number - radix must be 2, 8, 10, or 16");
+        }
+        radix = (int)rv;
+    }
+    const SummaString s = args->value[0].value.string.value;
+    if (!s || memchr(s->value, '\0', s->length) != nullptr) {
         *out = summa_make_scheme_boolean(false);
         return summa_success();
     }
-
-    char* end        = nullptr;
-    errno            = 0;
-    const int64_t iv = strtoll(s, &end, 10);
-    if (errno == 0 && end != s && *end == '\0') {
-        *out = summa_make_scheme_integer(iv);
+    bool             bp  = false;
+    SummaSchemeValue val = {};
+    if (summa_scheme_parse_number(s->value, s->length, radix, &bp, &val)) {
+        *out = val;
     } else {
         *out = summa_make_scheme_boolean(false);
     }
@@ -4369,6 +9166,591 @@ summa_scheme_builtin_assoc(const SummaSchemeEnvironment env, const SummaList arg
     return summa_scheme_assoc_impl("assoc", SUMMA_MATCH_EQUAL, true, env, args, out);
 }
 
+/* ── Vectors and bytevectors ────────────────────────────────────────────── */
+
+static SummaSchemeError summa_scheme_builtin_make_vector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 2) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "make-vector - expects 1 or 2 argument(s), got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("make-vector", args, 0, SummaSchemeIntegerType);
+    if (err.had) {
+        return err;
+    }
+    const int64_t k = args->value[0].value.integer.value;
+    if (k < 0) {
+        return summa_make_error("make-vector - length must be non-negative");
+    }
+    const SummaSchemeValue fill = (args->length == 2) ? args->value[1] : summa_scheme_unspecified();
+    const SummaList        vec  = summa_scheme_list_make_with_capacity((size_t)k);
+    for (int64_t i = 0; i < k; i++) {
+        SummaSchemeValue elem = {};
+        summa_scheme_value_copy(&elem, &fill);
+        summa_list_push(vec, &elem);
+    }
+    *out = summa_make_scheme_vector(vec);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_vector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    SummaSchemeValue*                             out) {
+    const SummaList vec = summa_scheme_list_make_with_capacity(args->length);
+    for (size_t i = 0; i < args->length; i++) {
+        SummaSchemeValue elem = {};
+        summa_scheme_value_copy(&elem, &args->value[i]);
+        summa_list_push(vec, &elem);
+    }
+    *out = summa_make_scheme_vector(vec);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_vector_length([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                           const SummaList                               args,
+                                                           SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("vector-length", args, 1, SummaSchemeVectorType);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_integer(
+        (int64_t)(args->value[0].value.vector.value ? args->value[0].value.vector.value->length : 0u));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_vector_ref([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("vector-ref", args, 2);
+    if (!err.had) {
+        err = summa_scheme_require_type("vector-ref", args, 0, SummaSchemeVectorType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("vector-ref", args, 1, SummaSchemeIntegerType);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaList vec = args->value[0].value.vector.value;
+    const size_t    len = vec ? vec->length : 0u;
+    const int64_t   k   = args->value[1].value.integer.value;
+    if (k < 0 || (size_t)k >= len) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "vector-ref - index %" PRId64 " out of range for length %zu", k, len);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    return summa_scheme_value_copy(out, &vec->value[k]);
+}
+
+static SummaSchemeError summa_scheme_builtin_vector_set([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("vector-set!", args, 3);
+    if (!err.had) {
+        err = summa_scheme_require_type("vector-set!", args, 0, SummaSchemeVectorType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("vector-set!", args, 1, SummaSchemeIntegerType);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaList vec = args->value[0].value.vector.value;
+    const size_t    len = vec ? vec->length : 0u;
+    const int64_t   k   = args->value[1].value.integer.value;
+    if (k < 0 || (size_t)k >= len) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "vector-set! - index %" PRId64 " out of range for length %zu",
+                 k,
+                 len);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    SummaSchemeValue copy = {};
+    summa_scheme_value_copy(&copy, &args->value[2]);
+    summa_scheme_value_free(&vec->value[k]);
+    vec->value[k] = copy;
+    *out          = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_vector_to_list([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 3) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "vector->list - expects 1 to 3 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("vector->list", args, 0, SummaSchemeVectorType);
+    if (err.had) {
+        return err;
+    }
+    const SummaList        vec   = args->value[0].value.vector.value;
+    const size_t           len   = vec ? vec->length : 0u;
+    size_t                 start = 0, end = len;
+    const SummaSchemeError rerr = summa_scheme_slice_range("vector->list", args, 1u, len, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    SummaSchemeValue acc = summa_make_scheme_null();
+    for (size_t i = end; i > start; i--) {
+        SummaSchemeValue elem = {};
+        summa_scheme_value_copy(&elem, &vec->value[i - 1]);
+        acc = summa_scheme_pair_make(elem, acc);
+    }
+    *out = acc;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_list_to_vector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("list->vector", args, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeFormView    view = {};
+    const SummaSchemeError verr = summa_scheme_flatten_list_view(&args->value[0],
+                                                                 &view,
+                                                                 nullptr,
+                                                                 "list->vector - circular list",
+                                                                 "list->vector - argument must be a proper list");
+    if (verr.had) {
+        return verr;
+    }
+    const SummaList vec = summa_scheme_list_make_with_capacity(view.length);
+    for (size_t i = 0; i < view.length; i++) {
+        SummaSchemeValue elem = {};
+        summa_scheme_value_copy(&elem, view.ptrs[i]);
+        summa_list_push(vec, &elem);
+    }
+    summa_scheme_form_view_dispose(&view);
+    *out = summa_make_scheme_vector(vec);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_vector_to_string([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 3) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "vector->string - expects 1 to 3 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("vector->string", args, 0, SummaSchemeVectorType);
+    if (err.had) {
+        return err;
+    }
+    const SummaList        vec   = args->value[0].value.vector.value;
+    const size_t           len   = vec ? vec->length : 0u;
+    size_t                 start = 0, end = len;
+    const SummaSchemeError rerr = summa_scheme_slice_range("vector->string", args, 1u, len, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    char*  buf  = nullptr;
+    size_t slen = 0;
+    size_t scap = 0;
+    for (size_t i = start; i < end; i++) {
+        if (vec->value[i].type != SummaSchemeCharacterType) {
+            free(buf);
+            return summa_make_error("vector->string - vector elements must be characters");
+        }
+        summa_scheme_buf_push_cp(&buf, &slen, &scap, vec->value[i].value.character.value);
+    }
+    *out = (SummaSchemeValue){.type         = SummaSchemeStringType,
+                              .value.string = {.value = summa_scheme_string_make_n(buf ? buf : "", slen)}};
+    free(buf);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_to_vector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 3) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "string->vector - expects 1 to 3 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("string->vector", args, 0, SummaSchemeStringType);
+    if (err.had) {
+        return err;
+    }
+    const SummaString      str    = args->value[0].value.string.value;
+    const size_t           cp_len = summa_scheme_utf8_len(str->value, str->length);
+    size_t                 start = 0, end = cp_len;
+    const SummaSchemeError rerr = summa_scheme_slice_range("string->vector", args, 1u, cp_len, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    const size_t    count = end - start;
+    const SummaList vec   = summa_scheme_list_make_with_capacity(count);
+    size_t          pos   = summa_scheme_utf8_offset(str->value, str->length, start);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t cp = 0;
+        pos += summa_scheme_utf8_decode_one(str->value + pos, str->length - pos, &cp);
+        SummaSchemeValue ch = summa_make_scheme_character(cp);
+        summa_list_push(vec, &ch);
+    }
+    *out = summa_make_scheme_vector(vec);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_vector_copy([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 3) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "vector-copy - expects 1 to 3 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("vector-copy", args, 0, SummaSchemeVectorType);
+    if (err.had) {
+        return err;
+    }
+    const SummaList        vec   = args->value[0].value.vector.value;
+    const size_t           len   = vec ? vec->length : 0u;
+    size_t                 start = 0, end = len;
+    const SummaSchemeError rerr = summa_scheme_slice_range("vector-copy", args, 1u, len, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    const SummaList dest = summa_scheme_list_make_with_capacity(end - start);
+    for (size_t i = start; i < end; i++) {
+        SummaSchemeValue elem = {};
+        summa_scheme_value_copy(&elem, &vec->value[i]);
+        summa_list_push(dest, &elem);
+    }
+    *out = summa_make_scheme_vector(dest);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_vector_copy_bang([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    if (args->length < 3 || args->length > 5) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "vector-copy! - expects 3 to 5 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    SummaSchemeError err = summa_scheme_require_type("vector-copy!", args, 0, SummaSchemeVectorType);
+    if (!err.had) {
+        err = summa_scheme_require_type("vector-copy!", args, 1, SummaSchemeIntegerType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("vector-copy!", args, 2, SummaSchemeVectorType);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaList to       = args->value[0].value.vector.value;
+    const int64_t   at_i     = args->value[1].value.integer.value;
+    const SummaList from     = args->value[2].value.vector.value;
+    const size_t    to_len   = to ? to->length : 0u;
+    const size_t    from_len = from ? from->length : 0u;
+    size_t          start = 0, end = from_len;
+    err = summa_scheme_slice_range("vector-copy!", args, 3u, from_len, &start, &end);
+    if (err.had) {
+        return err;
+    }
+    const size_t count = end - start;
+    if (at_i < 0 || (size_t)at_i + count > to_len) {
+        return summa_make_error("vector-copy! - destination range out of bounds");
+    }
+    const size_t at = (size_t)at_i;
+    if (to == from && at > start) {
+        for (size_t i = count; i > 0; i--) {
+            SummaSchemeValue copy = {};
+            summa_scheme_value_copy(&copy, &from->value[start + i - 1]);
+            summa_scheme_value_free(&to->value[at + i - 1]);
+            to->value[at + i - 1] = copy;
+        }
+    } else {
+        for (size_t i = 0; i < count; i++) {
+            SummaSchemeValue copy = {};
+            summa_scheme_value_copy(&copy, &from->value[start + i]);
+            summa_scheme_value_free(&to->value[at + i]);
+            to->value[at + i] = copy;
+        }
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_vector_append([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                           const SummaList                               args,
+                                                           SummaSchemeValue*                             out) {
+    size_t total = 0;
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaSchemeError err = summa_scheme_require_type("vector-append", args, i, SummaSchemeVectorType);
+        if (err.had) {
+            return err;
+        }
+        total += args->value[i].value.vector.value ? args->value[i].value.vector.value->length : 0u;
+    }
+    const SummaList dest = summa_scheme_list_make_with_capacity(total);
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaList src = args->value[i].value.vector.value;
+        for (size_t k = 0; src && k < src->length; k++) {
+            SummaSchemeValue copy = {};
+            summa_scheme_value_copy(&copy, &src->value[k]);
+            summa_list_push(dest, &copy);
+        }
+    }
+    *out = summa_make_scheme_vector(dest);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_vector_fill([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    if (args->length < 2 || args->length > 4) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "vector-fill! - expects 2 to 4 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("vector-fill!", args, 0, SummaSchemeVectorType);
+    if (err.had) {
+        return err;
+    }
+    const SummaList        vec   = args->value[0].value.vector.value;
+    const size_t           len   = vec ? vec->length : 0u;
+    size_t                 start = 0, end = len;
+    const SummaSchemeError rerr = summa_scheme_slice_range("vector-fill!", args, 2u, len, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    SummaSchemeValue fill_kept = {};
+    summa_scheme_value_copy(&fill_kept, &args->value[1]);
+    for (size_t i = start; i < end; i++) {
+        SummaSchemeValue copy = {};
+        summa_scheme_value_copy(&copy, &fill_kept);
+        summa_scheme_value_free(&vec->value[i]);
+        vec->value[i] = copy;
+    }
+    summa_scheme_value_free(&fill_kept);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_require_byte(const char* name, const SummaList args, size_t idx, uint8_t* out_byte) {
+    const SummaSchemeError err = summa_scheme_require_type(name, args, idx, SummaSchemeIntegerType);
+    if (err.had) {
+        return err;
+    }
+    const int64_t v = args->value[idx].value.integer.value;
+    if (v < 0 || v > 255) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - byte value %" PRId64 " out of range [0, 255]", name, v);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    *out_byte = (uint8_t)v;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_make_bytevector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                             const SummaList                               args,
+                                                             SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 2) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "make-bytevector - expects 1 or 2 argument(s), got %zu",
+                 args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("make-bytevector", args, 0, SummaSchemeIntegerType);
+    if (err.had) {
+        return err;
+    }
+    const int64_t k = args->value[0].value.integer.value;
+    if (k < 0) {
+        return summa_make_error("make-bytevector - length must be non-negative");
+    }
+    uint8_t fill = 0;
+    if (args->length == 2) {
+        const SummaSchemeError berr = summa_scheme_require_byte("make-bytevector", args, 1, &fill);
+        if (berr.had) {
+            return berr;
+        }
+    }
+    *out = summa_make_scheme_bytevector(summa_scheme_bytevector_make((size_t)k, fill));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_bytevector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    const SummaSchemeBytevectorData bv = summa_scheme_bytevector_make(args->length, 0);
+    for (size_t i = 0; i < args->length; i++) {
+        uint8_t                b   = 0;
+        const SummaSchemeError err = summa_scheme_require_byte("bytevector", args, i, &b);
+        if (err.had) {
+            summa_scheme_bytevector_release(bv);
+            return err;
+        }
+        bv->data[i] = b;
+    }
+    *out = summa_make_scheme_bytevector(bv);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_bytevector_length([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                               const SummaList                               args,
+                                                               SummaSchemeValue*                             out) {
+    const SummaSchemeError err =
+        summa_scheme_require_arity_of_type("bytevector-length", args, 1, SummaSchemeBytevectorType);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_integer((int64_t)args->value[0].value.bytevector.value->length);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_bytevector_u8_ref([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                               const SummaList                               args,
+                                                               SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("bytevector-u8-ref", args, 2);
+    if (!err.had) {
+        err = summa_scheme_require_type("bytevector-u8-ref", args, 0, SummaSchemeBytevectorType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("bytevector-u8-ref", args, 1, SummaSchemeIntegerType);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeBytevectorData bv = args->value[0].value.bytevector.value;
+    const int64_t                   k  = args->value[1].value.integer.value;
+    if (k < 0 || (size_t)k >= bv->length) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "bytevector-u8-ref - index %" PRId64 " out of range for length %zu",
+                 k,
+                 bv->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    *out = summa_make_scheme_integer((int64_t)bv->data[k]);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_bytevector_u8_set([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                               const SummaList                               args,
+                                                               SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("bytevector-u8-set!", args, 3);
+    if (!err.had) {
+        err = summa_scheme_require_type("bytevector-u8-set!", args, 0, SummaSchemeBytevectorType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("bytevector-u8-set!", args, 1, SummaSchemeIntegerType);
+    }
+    uint8_t b = 0;
+    if (!err.had) {
+        err = summa_scheme_require_byte("bytevector-u8-set!", args, 2, &b);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeBytevectorData bv = args->value[0].value.bytevector.value;
+    const int64_t                   k  = args->value[1].value.integer.value;
+    if (k < 0 || (size_t)k >= bv->length) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "bytevector-u8-set! - index %" PRId64 " out of range for length %zu",
+                 k,
+                 bv->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    bv->data[k] = b;
+    *out        = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_bytevector_copy([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                             const SummaList                               args,
+                                                             SummaSchemeValue*                             out) {
+    if (args->length < 1 || args->length > 3) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "bytevector-copy - expects 1 to 3 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeError err = summa_scheme_require_type("bytevector-copy", args, 0, SummaSchemeBytevectorType);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeBytevectorData bv    = args->value[0].value.bytevector.value;
+    size_t                          start = 0, end = bv->length;
+    const SummaSchemeError rerr = summa_scheme_slice_range("bytevector-copy", args, 1u, bv->length, &start, &end);
+    if (rerr.had) {
+        return rerr;
+    }
+    *out = summa_make_scheme_bytevector(summa_scheme_bytevector_make_from_bytes(bv->data + start, end - start));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_bytevector_copy_bang([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                  const SummaList                               args,
+                                                                  SummaSchemeValue*                             out) {
+    if (args->length < 3 || args->length > 5) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "bytevector-copy! - expects 3 to 5 arguments, got %zu", args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    SummaSchemeError err = summa_scheme_require_type("bytevector-copy!", args, 0, SummaSchemeBytevectorType);
+    if (!err.had) {
+        err = summa_scheme_require_type("bytevector-copy!", args, 1, SummaSchemeIntegerType);
+    }
+    if (!err.had) {
+        err = summa_scheme_require_type("bytevector-copy!", args, 2, SummaSchemeBytevectorType);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeBytevectorData to    = args->value[0].value.bytevector.value;
+    const int64_t                   at_i  = args->value[1].value.integer.value;
+    const SummaSchemeBytevectorData from  = args->value[2].value.bytevector.value;
+    size_t                          start = 0, end = from->length;
+    err = summa_scheme_slice_range("bytevector-copy!", args, 3u, from->length, &start, &end);
+    if (err.had) {
+        return err;
+    }
+    const size_t count = end - start;
+    if (at_i < 0 || (size_t)at_i + count > to->length) {
+        return summa_make_error("bytevector-copy! - destination range out of bounds");
+    }
+    if (count > 0) {
+        memmove(to->data + (size_t)at_i, from->data + start, count);
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_bytevector_append([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                               const SummaList                               args,
+                                                               SummaSchemeValue*                             out) {
+    size_t total = 0;
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaSchemeError err =
+            summa_scheme_require_type("bytevector-append", args, i, SummaSchemeBytevectorType);
+        if (err.had) {
+            return err;
+        }
+        total += args->value[i].value.bytevector.value->length;
+    }
+    const SummaSchemeBytevectorData dest = summa_scheme_bytevector_make(total, 0);
+    size_t                          off  = 0;
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaSchemeBytevectorData src = args->value[i].value.bytevector.value;
+        if (src->length > 0) {
+            memcpy(dest->data + off, src->data, src->length);
+            off += src->length;
+        }
+    }
+    *out = summa_make_scheme_bytevector(dest);
+    return summa_success();
+}
+
 static SummaSchemeError summa_scheme_builtin_is_procedure([[maybe_unused]] const SummaSchemeEnvironment env,
                                                           const SummaList                               args,
                                                           SummaSchemeValue*                             out) {
@@ -4385,18 +9767,89 @@ static const SummaSchemeBuiltin SUMMA_SCHEME_BUILTINS[] = {
     {">", summa_scheme_builtin_greater},
     {"<=", summa_scheme_builtin_less_equal},
     {">=", summa_scheme_builtin_greater_equal},
+    {"max", summa_scheme_builtin_max},
+    {"min", summa_scheme_builtin_min},
+    {"abs", summa_scheme_builtin_abs},
     {"quotient", summa_scheme_builtin_quotient},
     {"remainder", summa_scheme_builtin_remainder},
     {"modulo", summa_scheme_builtin_modulo},
+    {"floor-quotient", summa_scheme_builtin_floor_quotient},
+    {"floor-remainder", summa_scheme_builtin_floor_remainder},
+    {"truncate-quotient", summa_scheme_builtin_truncate_quotient},
+    {"truncate-remainder", summa_scheme_builtin_truncate_remainder},
+    {"gcd", summa_scheme_builtin_gcd},
+    {"lcm", summa_scheme_builtin_lcm},
+    {"numerator", summa_scheme_builtin_numerator},
+    {"denominator", summa_scheme_builtin_denominator},
+    {"floor", summa_scheme_builtin_floor},
+    {"ceiling", summa_scheme_builtin_ceiling},
+    {"truncate", summa_scheme_builtin_truncate},
+    {"round", summa_scheme_builtin_round},
+    {"rationalize", summa_scheme_builtin_rationalize},
+    {"square", summa_scheme_builtin_square},
+    {"expt", summa_scheme_builtin_expt},
+    {"exact", summa_scheme_builtin_exact},
+    {"inexact", summa_scheme_builtin_inexact},
+    {"exact->inexact", summa_scheme_builtin_exact_to_inexact},
+    {"inexact->exact", summa_scheme_builtin_inexact_to_exact},
     {"zero?", summa_scheme_builtin_is_zero},
+    {"positive?", summa_scheme_builtin_is_positive},
+    {"negative?", summa_scheme_builtin_is_negative},
+    {"odd?", summa_scheme_builtin_is_odd},
+    {"even?", summa_scheme_builtin_is_even},
+    {"finite?", summa_scheme_builtin_is_finite},
+    {"infinite?", summa_scheme_builtin_is_infinite},
+    {"nan?", summa_scheme_builtin_is_nan},
     {"not", summa_scheme_builtin_not},
     {"boolean?", summa_scheme_builtin_is_boolean},
+    {"boolean=?", summa_scheme_builtin_boolean_eq},
+    {"bytevector?", summa_scheme_builtin_is_bytevector},
     {"char?", summa_scheme_builtin_is_char},
+    {"char=?", summa_scheme_builtin_char_eq},
+    {"char<?", summa_scheme_builtin_char_lt},
+    {"char>?", summa_scheme_builtin_char_gt},
+    {"char<=?", summa_scheme_builtin_char_le},
+    {"char>=?", summa_scheme_builtin_char_ge},
+    {"char-ci=?", summa_scheme_builtin_char_ci_eq},
+    {"char-ci<?", summa_scheme_builtin_char_ci_lt},
+    {"char-ci>?", summa_scheme_builtin_char_ci_gt},
+    {"char-ci<=?", summa_scheme_builtin_char_ci_le},
+    {"char-ci>=?", summa_scheme_builtin_char_ci_ge},
+    {"char-alphabetic?", summa_scheme_builtin_char_alphabetic},
+    {"char-numeric?", summa_scheme_builtin_char_numeric},
+    {"char-whitespace?", summa_scheme_builtin_char_whitespace},
+    {"char-upper-case?", summa_scheme_builtin_char_upper},
+    {"char-lower-case?", summa_scheme_builtin_char_lower},
+    {"char-upcase", summa_scheme_builtin_char_upcase},
+    {"char-downcase", summa_scheme_builtin_char_downcase},
+    {"char-foldcase", summa_scheme_builtin_char_foldcase},
+    {"digit-value", summa_scheme_builtin_digit_value},
     {"number?", summa_scheme_builtin_is_number},
-    {"integer?", summa_scheme_builtin_is_integer},
+    {"complex?", summa_scheme_builtin_is_complex},
     {"real?", summa_scheme_builtin_is_real},
+    {"rational?", summa_scheme_builtin_is_rational},
+    {"integer?", summa_scheme_builtin_is_integer},
+    {"exact?", summa_scheme_builtin_is_exact},
+    {"inexact?", summa_scheme_builtin_is_inexact},
+    {"exact-integer?", summa_scheme_builtin_is_exact_integer},
+    {"make-rectangular", summa_scheme_builtin_make_rectangular},
+    {"make-polar", summa_scheme_builtin_make_polar},
+    {"real-part", summa_scheme_builtin_real_part},
+    {"imag-part", summa_scheme_builtin_imag_part},
+    {"magnitude", summa_scheme_builtin_magnitude},
+    {"angle", summa_scheme_builtin_angle},
+    {"exp", summa_scheme_builtin_exp},
+    {"log", summa_scheme_builtin_log},
+    {"sin", summa_scheme_builtin_sin},
+    {"cos", summa_scheme_builtin_cos},
+    {"tan", summa_scheme_builtin_tan},
+    {"asin", summa_scheme_builtin_asin},
+    {"acos", summa_scheme_builtin_acos},
+    {"atan", summa_scheme_builtin_atan},
+    {"sqrt", summa_scheme_builtin_sqrt},
     {"string?", summa_scheme_builtin_is_string},
     {"symbol?", summa_scheme_builtin_is_symbol},
+    {"symbol=?", summa_scheme_builtin_symbol_eq},
     {"vector?", summa_scheme_builtin_is_vector},
     {"list?", summa_scheme_builtin_is_list},
     {"eq?", summa_scheme_builtin_eq},
@@ -4407,17 +9860,60 @@ static const SummaSchemeBuiltin SUMMA_SCHEME_BUILTINS[] = {
     {"write-shared", summa_scheme_builtin_write_shared},
     {"write-simple", summa_scheme_builtin_write_simple},
     {"newline", summa_scheme_builtin_newline},
+    {"make-string", summa_scheme_builtin_make_string},
+    {"string", summa_scheme_builtin_string},
     {"string-length", summa_scheme_builtin_string_length},
     {"string-ref", summa_scheme_builtin_string_ref},
+    {"string-set!", summa_scheme_builtin_string_set},
     {"string-append", summa_scheme_builtin_string_append},
     {"substring", summa_scheme_builtin_substring},
     {"string=?", summa_scheme_builtin_string_equal},
+    {"string<?", summa_scheme_builtin_string_lt},
+    {"string>?", summa_scheme_builtin_string_gt},
+    {"string<=?", summa_scheme_builtin_string_le},
+    {"string>=?", summa_scheme_builtin_string_ge},
+    {"string-ci=?", summa_scheme_builtin_string_ci_eq},
+    {"string-ci<?", summa_scheme_builtin_string_ci_lt},
+    {"string-ci>?", summa_scheme_builtin_string_ci_gt},
+    {"string-ci<=?", summa_scheme_builtin_string_ci_le},
+    {"string-ci>=?", summa_scheme_builtin_string_ci_ge},
+    {"string-upcase", summa_scheme_builtin_string_upcase},
+    {"string-downcase", summa_scheme_builtin_string_downcase},
+    {"string-foldcase", summa_scheme_builtin_string_foldcase},
+    {"string-copy", summa_scheme_builtin_string_copy},
+    {"string-copy!", summa_scheme_builtin_string_copy_bang},
+    {"string-fill!", summa_scheme_builtin_string_fill},
+    {"string->list", summa_scheme_builtin_string_to_list},
+    {"list->string", summa_scheme_builtin_list_to_string},
+    {"string->utf8", summa_scheme_builtin_string_to_utf8},
+    {"utf8->string", summa_scheme_builtin_utf8_to_string},
     {"char->integer", summa_scheme_builtin_char_to_integer},
     {"integer->char", summa_scheme_builtin_integer_to_char},
     {"number->string", summa_scheme_builtin_number_to_string},
     {"string->number", summa_scheme_builtin_string_to_number},
     {"symbol->string", summa_scheme_builtin_symbol_to_string},
     {"string->symbol", summa_scheme_builtin_string_to_symbol},
+    {"make-vector", summa_scheme_builtin_make_vector},
+    {"vector", summa_scheme_builtin_vector},
+    {"vector-length", summa_scheme_builtin_vector_length},
+    {"vector-ref", summa_scheme_builtin_vector_ref},
+    {"vector-set!", summa_scheme_builtin_vector_set},
+    {"vector->list", summa_scheme_builtin_vector_to_list},
+    {"list->vector", summa_scheme_builtin_list_to_vector},
+    {"vector->string", summa_scheme_builtin_vector_to_string},
+    {"string->vector", summa_scheme_builtin_string_to_vector},
+    {"vector-copy", summa_scheme_builtin_vector_copy},
+    {"vector-copy!", summa_scheme_builtin_vector_copy_bang},
+    {"vector-append", summa_scheme_builtin_vector_append},
+    {"vector-fill!", summa_scheme_builtin_vector_fill},
+    {"make-bytevector", summa_scheme_builtin_make_bytevector},
+    {"bytevector", summa_scheme_builtin_bytevector},
+    {"bytevector-length", summa_scheme_builtin_bytevector_length},
+    {"bytevector-u8-ref", summa_scheme_builtin_bytevector_u8_ref},
+    {"bytevector-u8-set!", summa_scheme_builtin_bytevector_u8_set},
+    {"bytevector-copy", summa_scheme_builtin_bytevector_copy},
+    {"bytevector-copy!", summa_scheme_builtin_bytevector_copy_bang},
+    {"bytevector-append", summa_scheme_builtin_bytevector_append},
     {"cons", summa_scheme_builtin_cons},
     {"car", summa_scheme_builtin_car},
     {"cdr", summa_scheme_builtin_cdr},
@@ -6282,25 +11778,24 @@ SummaSchemeError summa_scheme_eval_cstr(SummaSchemeEnvironment env, const char* 
     if (!env || !input || !out) {
         return summa_make_error("summa_scheme_eval_cstr - invalid argument");
     }
-    SummaSchemeValue last   = summa_scheme_unspecified();
-    const char*      cursor = input;
+    SummaSchemeValue     last   = summa_scheme_unspecified();
+    SummaSchemeReadState rstate = {};
+    const char*          cursor = input;
     while (*cursor) {
-        /* Skip leading whitespace/comments so empty trailing text does not error. */
-        while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' || *cursor == '\r' || *cursor == ';') {
-            if (*cursor == ';') {
-                while (*cursor && *cursor != '\n') {
-                    cursor++;
-                }
-            } else {
-                cursor++;
-            }
+        const SummaSchemeError aerr = summa_scheme_read_skip_atmosphere_ex(&cursor, &rstate, 0);
+        if (aerr.had) {
+            summa_scheme_read_state_dispose(&rstate, true);
+            summa_scheme_value_free(&last);
+            return aerr;
         }
         if (!*cursor) {
             break;
         }
         SummaSchemeValue datum = {};
-        SummaSchemeError err   = summa_scheme_read(env, cursor, &cursor, &datum);
+        SummaSchemeError err   = summa_scheme_read_with_state(cursor, &cursor, &rstate, &datum);
+        summa_scheme_read_state_clear_labels(&rstate, err.had);
         if (err.had) {
+            summa_scheme_read_state_dispose(&rstate, true);
             summa_scheme_value_free(&last);
             return err;
         }
@@ -6308,12 +11803,14 @@ SummaSchemeError summa_scheme_eval_cstr(SummaSchemeEnvironment env, const char* 
         err                     = summa_scheme_evaluate(env, datum, &result);
         summa_scheme_value_free(&datum);
         if (err.had) {
+            summa_scheme_read_state_dispose(&rstate, false);
             summa_scheme_value_free(&last);
             return err;
         }
         summa_scheme_value_free(&last);
         last = result;
     }
+    summa_scheme_read_state_dispose(&rstate, false);
     *out = last;
     return summa_success();
 }
