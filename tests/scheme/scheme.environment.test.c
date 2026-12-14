@@ -218,7 +218,7 @@ void test_environment_grows_past_the_capacity_it_was_given() {
                             env,
                             summa_scheme_environment_make_with_capacity(nullptr, 1),
                             summa_scheme_environment_free) {
-        char name[8] = {};
+        char name[16] = {};
         for (int i = 0; i < 12; i++) {
             snprintf(name, sizeof(name), "v%d", i);
             bind_integer(env, name, i);
