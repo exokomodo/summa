@@ -55,6 +55,9 @@ typedef struct BredBuffer {
     size_t        goal_col;
     bool          dirty;
     bool          read_only;
+    bool          is_repl;
+    size_t        repl_prompt_line;
+    size_t        repl_prompt_col;
 
     BredEditOp*  undo_ops;
     size_t       undo_len;
@@ -122,5 +125,6 @@ bool bred_buffer_newline_and_indent(BredBuffer* buf, bool record_undo);
 bool bred_buffer_open_line(BredBuffer* buf, bool record_undo);
 
 char* bred_buffer_extract_sexpr_before_point(const BredBuffer* buf);
+bool  bred_sexpr_is_complete(const char* text, size_t len);
 
 #endif /* BRED_BRED_BUFFER_H */

@@ -40,8 +40,28 @@ typedef enum {
     BRED_MINI_QREPL_TO,
     BRED_MINI_QREPL_ACT,
     BRED_MINI_GOTO_LINE,
+    BRED_MINI_LOAD_FILE,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
+
+typedef enum {
+    BRED_HOOK_AFTER_SAVE = 0,
+    BRED_HOOK_FIND_FILE,
+    BRED_HOOK_MODE,
+    BRED_HOOK_COUNT,
+} BredHookKind;
+
+typedef struct {
+    char** items;
+    size_t count;
+    size_t cap;
+} BredHookList;
+
+typedef struct {
+    const char* init_file;
+    bool        no_init;
+    const char* lisp_dir;
+} BredInitOptions;
 
 typedef struct {
     char*  items[BRED_MINI_HISTORY_CAP];
@@ -139,11 +159,27 @@ typedef struct BredEditor {
     size_t          bind_count;
     size_t          bind_cap;
 
+    char**          load_paths;
+    size_t          load_path_count;
+    size_t          load_path_cap;
+    char            lisp_dir[BRED_PATH_CAP];
+    char            user_init_path[BRED_PATH_CAP];
+    bool            no_user_init;
+    BredTheme       custom_dark;
+    BredTheme       custom_light;
+    bool            has_custom_theme;
+    BredHookList    hooks[BRED_HOOK_COUNT];
+    int             hook_depth;
+    BredMiniHistory repl_history;
+    int             repl_hist_pos;
+    char            repl_hist_draft[BRED_PATH_CAP];
+
     KmEngine*    engine;
     KmCartridge* scheme;
 } BredEditor;
 
 bool bred_editor_init(BredEditor* ed, KmEngine* engine);
+bool bred_editor_init_with_options(BredEditor* ed, KmEngine* engine, const BredInitOptions* opts);
 void bred_editor_free(BredEditor* ed);
 
 size_t      bred_editor_open_file(BredEditor* ed, const char* path);
@@ -157,7 +193,16 @@ BredPane*   bred_editor_active_pane(BredEditor* ed);
 void        bred_editor_ensure_layout(BredEditor* ed);
 void        bred_editor_sync_for_render(BredEditor* ed);
 void        bred_editor_sync_buf_from_pane(BredEditor* ed);
+void        bred_editor_sync_pane_from_buf(BredEditor* ed);
 void        bred_editor_load_pane_cursor(BredEditor* ed);
+void        bred_editor_adjust_other_panes(BredEditor* ed,
+                                           size_t      buf_idx,
+                                           size_t      before_lines,
+                                           size_t      before_line,
+                                           size_t      before_col,
+                                           size_t      before_line_len);
+bool        bred_editor_set_active_mode(BredEditor* ed, BredMajorMode mode);
+bool        bred_editor_save_active_buffer(BredEditor* ed, const char* path_override);
 void        bred_editor_finish_edit_step(BredEditor* ed,
                                          size_t      before_pane_id,
                                          size_t      before_buf_idx,

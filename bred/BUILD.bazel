@@ -10,6 +10,7 @@ cc_library(
         "src/bred_keymap.c",
         "src/bred_minibuffer.c",
         "src/bred_render.c",
+        "src/bred_scheme.c",
         "src/bred_split.c",
         "src/bred_syntax.c",
     ],
@@ -17,6 +18,7 @@ cc_library(
         "include/bred/bred_buffer.h",
         "include/bred/bred_editor.h",
         "include/bred/bred_keymap.h",
+        "include/bred/bred_scheme.h",
         "include/bred/bred_split.h",
         "include/bred/bred_syntax.h",
     ],
@@ -33,7 +35,7 @@ cc_binary(
     name = "bred",
     srcs = ["main.c"],
     copts = SUMMA_COPTS,
-    data = ["lisp/init.scm"],
+    data = glob(["lisp/*.scm"]),
     visibility = ["//visibility:public"],
     deps = [
         ":core",
@@ -46,7 +48,7 @@ cc_test(
     name = "bred_test",
     srcs = ["tests/bred.test.c"],
     copts = SUMMA_COPTS,
-    data = ["lisp/init.scm"],
+    data = glob(["lisp/*.scm"]),
     deps = [
         ":core",
         "//:summa",

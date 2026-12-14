@@ -7,9 +7,13 @@
 #include <string.h>
 
 static void print_usage(void) {
-    printf("Usage: bred [options]\n");
+    printf("Usage: bred [options] [file ...]\n");
+    printf("  -h, --help       Show this help message and exit\n");
+    printf("  -q, --no-init    Skip loading user init (~/.config/bred/init.scm or ~/.bred.scm)\n");
+    printf("  --init PATH      Load PATH as user init Scheme file\n");
+    printf("  --lisp-dir DIR   Override runtime bred/lisp/ directory\n");
     printf("  --headless       Run without opening an SDL3 window\n");
-    printf("  --file PATH      Open file into initial buffer\n");
+    printf("  --file PATH      Open file into initial buffer (or pass positional file args)\n");
     printf("  --eval EXPR      Evaluate Scheme expression at startup\n");
     printf("  --split-right    Start split side-by-side (C-x 3; alias: --split-v)\n");
     printf("  --split-below    Start split stacked top/bottom (C-x 2; alias: --split-h)\n");
@@ -20,59 +24,87 @@ static void print_usage(void) {
 }
 
 int main(int argc, char** argv) {
-    bool        headless     = false;
-    bool        split_side   = false;
-    bool        split_stack  = false;
-    uint32_t    width        = 900;
-    uint32_t    height       = 600;
-    int64_t     frames       = -1;
-    const char* file_path    = nullptr;
-    const char* eval_expr    = nullptr;
-    const char* capture_path = nullptr;
+    bool            headless     = false;
+    bool            split_side   = false;
+    bool            split_stack  = false;
+    uint32_t        width        = 900;
+    uint32_t        height       = 600;
+    int64_t         frames       = -1;
+    const char*     eval_expr    = nullptr;
+    const char*     capture_path = nullptr;
+    BredInitOptions init_opts    = {0};
+
+    const char** files      = argc > 1 ? calloc((size_t)argc, sizeof(const char*)) : nullptr;
+    size_t       file_count = 0;
+    bool         end_opts   = false;
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--headless") == 0) {
-            headless = true;
-        } else if (strcmp(argv[i], "--split-right") == 0 || strcmp(argv[i], "--split-v") == 0) {
-            split_side = true;
-        } else if (strcmp(argv[i], "--split-below") == 0 || strcmp(argv[i], "--split-h") == 0) {
-            split_stack = true;
-        } else if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
-            file_path = argv[++i];
-        } else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) {
-            eval_expr = argv[++i];
-        } else if (strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
-            capture_path = argv[++i];
-        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
-            width = (uint32_t)strtoul(argv[++i], nullptr, 10);
-        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
-            height = (uint32_t)strtoul(argv[++i], nullptr, 10);
-        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            frames = strtoll(argv[++i], nullptr, 10);
-        } else if (strcmp(argv[i], "--help") == 0) {
+        if (!end_opts && strcmp(argv[i], "--") == 0) {
+            end_opts = true;
+        } else if (!end_opts && (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)) {
+            free(files);
             print_usage();
             return 0;
-        } else {
+        } else if (!end_opts && (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--no-init") == 0)) {
+            init_opts.no_init = true;
+        } else if (!end_opts && strcmp(argv[i], "--init") == 0 && i + 1 < argc) {
+            init_opts.init_file = argv[++i];
+        } else if (!end_opts && strcmp(argv[i], "--lisp-dir") == 0 && i + 1 < argc) {
+            init_opts.lisp_dir = argv[++i];
+        } else if (!end_opts && strcmp(argv[i], "--headless") == 0) {
+            headless = true;
+        } else if (!end_opts && (strcmp(argv[i], "--split-right") == 0 || strcmp(argv[i], "--split-v") == 0)) {
+            split_side = true;
+        } else if (!end_opts && (strcmp(argv[i], "--split-below") == 0 || strcmp(argv[i], "--split-h") == 0)) {
+            split_stack = true;
+        } else if (!end_opts && strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
+            if (files)
+                files[file_count++] = argv[++i];
+        } else if (!end_opts && strcmp(argv[i], "--eval") == 0 && i + 1 < argc) {
+            eval_expr = argv[++i];
+        } else if (!end_opts && strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
+            capture_path = argv[++i];
+        } else if (!end_opts && strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            width = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        } else if (!end_opts && strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            height = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        } else if (!end_opts && strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            frames = strtoll(argv[++i], nullptr, 10);
+        } else if (!end_opts && argv[i][0] == '-') {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            free(files);
             return 1;
+        } else {
+            if (files)
+                files[file_count++] = argv[i];
         }
     }
 
     KmEngine engine = {0};
     if (!km_engine_init(&engine, width, height, 1)) {
+        free(files);
         fprintf(stderr, "Failed to initialize Komodo engine\n");
         return 1;
     }
 
     BredEditor ed = {0};
-    if (!bred_editor_init(&ed, &engine)) {
+    if (!bred_editor_init_with_options(&ed, &engine, &init_opts)) {
+        free(files);
         km_engine_free(&engine);
         fprintf(stderr, "Failed to initialize Bred editor\n");
         return 1;
     }
 
-    if (file_path)
-        bred_editor_open_file(&ed, file_path);
+    size_t first_idx = BRED_INVALID_IDX;
+    for (size_t i = 0; i < file_count; ++i) {
+        size_t opened = bred_editor_open_file(&ed, files[i]);
+        if (first_idx == BRED_INVALID_IDX)
+            first_idx = opened;
+    }
+    if (file_count > 1u && first_idx != BRED_INVALID_IDX) {
+        bred_editor_switch_to_buffer_idx(&ed, first_idx);
+    }
+    free(files);
     if (split_side)
         bred_editor_exec_command(&ed, "split-window-right");
     if (split_stack)

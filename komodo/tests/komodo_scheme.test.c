@@ -160,10 +160,87 @@ static void test_mcp_jsonrpc_roundtrip(void) {
     km_engine_free(&eng);
 }
 
+static bool test_native_add_mul(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 2 || argv[0].kind != KM_HOST_INT || argv[1].kind != KM_HOST_INT) {
+        snprintf(err_buf, err_cap, "expected two ints");
+        return false;
+    }
+    *out = km_host_int(argv[0].as.integer + argv[1].as.integer * 10);
+    return true;
+}
+
+static bool test_native_make_list(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    (void)userdata;
+    *out = km_host_list_new(3);
+    km_host_list_push(out, km_host_string_dup("alpha"));
+    km_host_list_push(out, km_host_bool(true));
+    km_host_list_push(out, km_host_int(42));
+    return true;
+}
+
+static bool test_alloc_host_call(
+    const char* cmd, const char* arg, char** out_owned, char* err_buf, size_t err_cap, void* userdata) {
+    (void)arg;
+    (void)err_buf;
+    (void)err_cap;
+    (void)userdata;
+    if (strcmp(cmd, "big") == 0) {
+        size_t n = 9000u;
+        char*  s = malloc(n + 1u);
+        if (!s)
+            return false;
+        memset(s, 'z', n);
+        s[n]       = '\0';
+        *out_owned = s;
+        return true;
+    }
+    return false;
+}
+
+static void test_typed_host_natives_and_large_host_call(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 160, 120, 1));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    SUMMA_TEST_ASSERT(km_cartridge_define_native(cart, "test/add-mul", test_native_add_mul, nullptr));
+    SUMMA_TEST_ASSERT(km_cartridge_define_native(cart, "test/make-list", test_native_make_list, nullptr));
+    km_cartridge_set_host_dispatch_alloc(cart, test_alloc_host_call, nullptr);
+
+    char out[256] = {0};
+    char err[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(test/add-mul 2 4)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(strcmp(out, "42") == 0);
+
+    SUMMA_TEST_ASSERT(km_cartridge_eval(
+        cart,
+        "(list (length (test/make-list)) (list-ref (test/make-list) 2) (list-ref (test/make-list) 1))",
+        out,
+        sizeof(out),
+        err,
+        sizeof(err)));
+    SUMMA_TEST_ASSERT(strcmp(out, "(3 42 #t)") == 0);
+
+    SUMMA_TEST_ASSERT(
+        km_cartridge_eval(cart, "(string-length (km/host-call \"big\"))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(strcmp(out, "9000") == 0);
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_scheme", argc, argv);
     SUMMA_TEST_RUN(test_deterministic_seeded_replay);
     SUMMA_TEST_RUN(test_paint_cartridge_and_shader_ffi);
     SUMMA_TEST_RUN(test_mcp_jsonrpc_roundtrip);
+    SUMMA_TEST_RUN(test_typed_host_natives_and_large_host_call);
     return summa_test_end();
 }

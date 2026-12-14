@@ -26,6 +26,8 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Buffer modified; kill anyway? (y/n) ";
     case BRED_MINI_GOTO_LINE:
         return "Goto line: ";
+    case BRED_MINI_LOAD_FILE:
+        return "Load Scheme file: ";
     case BRED_MINI_QREPL_FROM:
         return "Query replace: ";
     default:
@@ -414,7 +416,8 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         return;
     bred_editor_sync_for_render(ed);
     bred_editor_ensure_layout(ed);
-    BredTheme   th     = bred_theme_default(ed->dark_theme);
+    BredTheme   th     = ed->has_custom_theme ? (ed->dark_theme ? ed->custom_dark : ed->custom_light)
+                                              : bred_theme_default(ed->dark_theme);
     float       w      = (float)engine->width;
     float       h      = (float)engine->height;
     const float echo_h = 24.0f;

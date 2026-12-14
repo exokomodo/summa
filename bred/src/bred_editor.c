@@ -1,4 +1,5 @@
 #include <bred/bred_editor.h>
+#include <bred/bred_scheme.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,53 +13,6 @@ static char* bred_cstr_dup_n(const char* s, size_t n) {
     copy[n] = '\0';
     return copy;
 }
-
-static const char* BRED_SCRATCH_WELCOME = "; *scratch* - Bred graphical Emacs x summa/scheme\n"
-                                          "; Press C-x C-e after an expression to evaluate live!\n"
-                                          "\n"
-                                          "(define (fact n)\n"
-                                          "  (if (<= n 1) 1 (* n (fact (- n 1)))))\n"
-                                          "\n"
-                                          "(fact 6)\n"
-                                          "(+ 20 22)";
-
-static const char* BRED_INIT_SCM =
-    "(define (bred/insert! s) (km/host-call \"insert\" s))\n"
-    "(define (bred/message! s) (km/host-call \"message\" s))\n"
-    "(define (bred/buffer-text) (km/host-call \"buffer-text\"))\n"
-    "(define (bred/current-line) (km/host-call \"current-line\"))\n"
-    "(define (bred/buffer-name) (km/host-call \"buffer-name\"))\n"
-    "(define (bred/point-line) (km/host-call \"point-line\"))\n"
-    "(define (bred/point-col) (km/host-call \"point-col\"))\n"
-    "(define (bred/line-count) (km/host-call \"line-count\"))\n"
-    "(define (bred/goto-line! n) (km/host-call \"goto-line\" (number->string n)))\n"
-    "(define (bred/split! mode) (km/host-call \"split\" mode))\n"
-    "(define (bred/theme-toggle!) (km/host-call \"theme-toggle\"))\n"
-    "(define (bred/define-command! name expr) (km/host-call \"register-command\" (string-append name \":\" expr)))\n"
-    "(define (bred/bind-cx! key cmd) (km/host-call \"bind-cx\" (string-append key \":\" cmd)))\n"
-    "(define (bred/word-count!)\n"
-    "  (let* ((txt (bred/buffer-text)) (len (string-length txt)))\n"
-    "    (define (loop i w l in-w)\n"
-    "      (if (>= i len)\n"
-    "          (bred/message! (string-append \"Words: \" (number->string w) \" Lines: \" (number->string l) \" Chars: "
-    "\" "
-    "(number->string len)))\n"
-    "          (let* ((c (char->integer (string-ref txt i)))\n"
-    "                 (ws (or (= c 32) (= c 9) (= c 10) (= c 13)))\n"
-    "                 (nl (= c 10)))\n"
-    "            (loop (+ i 1) (if (and (not ws) (not in-w)) (+ w 1) w) (if nl (+ l 1) l) (not ws)))))\n"
-    "    (loop 0 0 1 #f)))\n"
-    "(define (bred/duplicate-line!)\n"
-    "  (let ((line (bred/current-line)))\n"
-    "    (bred/insert! (string-append \"\\n\" line))\n"
-    "    (bred/message! \"Duplicated line\")))\n"
-    "(define (bred/insert-banner!)\n"
-    "  (bred/insert! \"; === Bred x summa/scheme ===\\n\")\n"
-    "  (bred/message! \"Inserted banner\"))\n"
-    "(bred/define-command! \"word-count\" \"(bred/word-count!)\")\n"
-    "(bred/define-command! \"duplicate-line\" \"(bred/duplicate-line!)\")\n"
-    "(bred/define-command! \"insert-banner\" \"(bred/insert-banner!)\")\n"
-    "(bred/bind-cx! \"w\" \"word-count\")\n";
 
 void bred_pane_clamp_cursor(const BredBuffer* buf, BredPane* p) {
     if (!buf || !p || buf->line_count == 0)
@@ -182,6 +136,39 @@ static void bred_adjust_other_panes(BredEditor* ed,
         }
         bred_pane_clamp_cursor(buf, p);
     }
+}
+
+void bred_editor_sync_pane_from_buf(BredEditor* ed) {
+    bred_sync_active_pane_from_buf(ed);
+}
+
+void bred_editor_adjust_other_panes(BredEditor* ed,
+                                    size_t      buf_idx,
+                                    size_t      before_lines,
+                                    size_t      before_line,
+                                    size_t      before_col,
+                                    size_t      before_line_len) {
+    bred_adjust_other_panes(ed, buf_idx, before_lines, before_line, before_col, before_line_len);
+}
+
+bool bred_editor_set_active_mode(BredEditor* ed, BredMajorMode mode) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!buf)
+        return false;
+    buf->mode = mode;
+    snprintf(ed->echo, sizeof(ed->echo), "Major mode: %s", bred_mode_name(mode));
+    bred_scheme_run_hooks(ed, BRED_HOOK_MODE);
+    return true;
+}
+
+bool bred_editor_save_active_buffer(BredEditor* ed, const char* path_override) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && bred_buffer_save_file(buf, path_override)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
+        bred_scheme_run_hooks(ed, BRED_HOOK_AFTER_SAVE);
+        return true;
+    }
+    return false;
 }
 
 size_t bred_editor_pane_index_by_id(const BredEditor* ed, size_t pane_id) {
@@ -1044,6 +1031,16 @@ static bool bred_cmd_eval_buffer(BredEditor* ed) {
 static bool bred_cmd_eval_last_sexp(BredEditor* ed) {
     return bred_editor_eval_before_point(ed);
 }
+static bool bred_cmd_load_file(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_LOAD_FILE, "");
+    return true;
+}
+static bool bred_cmd_reload_init(BredEditor* ed) {
+    return bred_scheme_reload_init(ed);
+}
+static bool bred_cmd_repl(BredEditor* ed) {
+    return bred_repl_open(ed);
+}
 static bool bred_cmd_split_below(BredEditor* ed) {
     if (bred_editor_split_window(ed, BRED_SPLIT_BELOW)) {
         snprintf(ed->echo, sizeof(ed->echo), "Split window below");
@@ -1112,12 +1109,7 @@ static bool bred_cmd_show_paren_mode(BredEditor* ed) {
     return true;
 }
 static bool bred_set_active_mode(BredEditor* ed, BredMajorMode mode) {
-    BredBuffer* buf = bred_editor_active_buffer(ed);
-    if (!buf)
-        return false;
-    buf->mode = mode;
-    snprintf(ed->echo, sizeof(ed->echo), "Major mode: %s", bred_mode_name(mode));
-    return true;
+    return bred_editor_set_active_mode(ed, mode);
 }
 static bool bred_cmd_mode_scheme(BredEditor* ed) {
     return bred_set_active_mode(ed, BRED_MODE_SCHEME);
@@ -1141,11 +1133,8 @@ static bool bred_cmd_mode_fundamental(BredEditor* ed) {
     return bred_set_active_mode(ed, BRED_MODE_FUNDAMENTAL);
 }
 static bool bred_cmd_save_buffer(BredEditor* ed) {
-    BredBuffer* buf = bred_editor_active_buffer(ed);
-    if (buf && bred_buffer_save_file(buf, nullptr)) {
-        snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
+    if (bred_editor_save_active_buffer(ed, nullptr))
         return true;
-    }
     snprintf(ed->echo, sizeof(ed->echo), "No file path on buffer");
     return false;
 }
@@ -1434,6 +1423,9 @@ static void bred_register_builtins(BredEditor* ed) {
         {"eval-last-sexp", "Scheme", "Evaluate s-expression before point", bred_cmd_eval_last_sexp},
         {"eval-buffer", "Scheme", "Evaluate entire active buffer as Scheme", bred_cmd_eval_buffer},
         {"execute-extended-command", "Scheme", "Run a named command via minibuffer", bred_cmd_mx},
+        {"load-file", "Scheme", "Load and evaluate a Scheme file from disk", bred_cmd_load_file},
+        {"reload-init", "Scheme", "Reload Bred Scheme runtime and user init", bred_cmd_reload_init},
+        {"repl", "Scheme", "Open interactive *repl* Scheme buffer", bred_cmd_repl},
         {"isearch-forward", "Search", "Incremental search forward from point", bred_cmd_isearch_forward},
         {"isearch-backward", "Search", "Incremental search backward from point", bred_cmd_isearch_backward},
         {"query-replace", "Search", "Interactively search and replace text", bred_cmd_query_replace},
@@ -1567,149 +1559,24 @@ static void bred_register_default_bindings(BredEditor* ed) {
     }
 }
 
-static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size_t out_cap, void* userdata) {
-    BredEditor* ed = userdata;
-    if (!ed || !cmd)
-        return false;
-    bred_sync_buf_from_active_pane(ed);
-    BredBuffer* buf     = bred_editor_active_buffer(ed);
-    BredPane*   ap      = bred_editor_active_pane(ed);
-    size_t      buf_idx = ap ? ap->buffer_idx : 0;
-
-    if (strcmp(cmd, "insert") == 0) {
-        if (!buf)
-            return false;
-        if (buf->read_only) {
-            snprintf(out, out_cap, "buffer is read-only");
-            return false;
-        }
-        size_t blines = buf->line_count;
-        size_t bline  = buf->cursor_line;
-        size_t bcol   = buf->cursor_col;
-        size_t bllen  = buf->lines[bline].len;
-        bred_buffer_insert_text(buf, arg, strlen(arg), true);
-        bred_sync_active_pane_from_buf(ed);
-        bred_adjust_other_panes(ed, buf_idx, blines, bline, bcol, bllen);
-        snprintf(out, out_cap, "ok");
-        return true;
-    }
-    if (strcmp(cmd, "message") == 0) {
-        snprintf(ed->echo, sizeof(ed->echo), "%.240s", arg);
-        bred_editor_log(ed, ed->echo);
-        snprintf(out, out_cap, "%.240s", ed->echo);
-        return true;
-    }
-    if (strcmp(cmd, "buffer-text") == 0) {
-        if (!buf)
-            return false;
-        size_t len = 0;
-        char*  txt = bred_buffer_to_string(buf, &len);
-        snprintf(out, out_cap, "%s", txt ? txt : "");
-        free(txt);
-        return true;
-    }
-    if (strcmp(cmd, "current-line") == 0) {
-        if (!buf || buf->line_count == 0)
-            return false;
-        snprintf(out, out_cap, "%s", buf->lines[buf->cursor_line].text);
-        return true;
-    }
-    if (strcmp(cmd, "buffer-name") == 0) {
-        snprintf(out, out_cap, "%s", buf ? buf->name : "");
-        return true;
-    }
-    if (strcmp(cmd, "point-line") == 0) {
-        snprintf(out, out_cap, "%zu", buf ? (buf->cursor_line + 1u) : 1u);
-        return true;
-    }
-    if (strcmp(cmd, "point-col") == 0) {
-        snprintf(out, out_cap, "%zu", buf ? buf->cursor_col : 0u);
-        return true;
-    }
-    if (strcmp(cmd, "line-count") == 0) {
-        snprintf(out, out_cap, "%zu", buf ? buf->line_count : 0u);
-        return true;
-    }
-    if (strcmp(cmd, "goto-line") == 0) {
-        if (!buf || buf->line_count == 0)
-            return false;
-        size_t target = (size_t)strtoul(arg, nullptr, 10);
-        if (target > 0)
-            target--;
-        if (target >= buf->line_count)
-            target = buf->line_count - 1u;
-        buf->cursor_line = target;
-        buf->cursor_col  = 0;
-        buf->goal_col    = 0;
-        bred_sync_active_pane_from_buf(ed);
-        snprintf(out, out_cap, "%zu", target + 1u);
-        return true;
-    }
-    if (strcmp(cmd, "split") == 0) {
-        if (strcmp(arg, "horizontal") == 0 || strcmp(arg, "right") == 0)
-            bred_editor_split_window(ed, BRED_SPLIT_RIGHT);
-        else if (strcmp(arg, "vertical") == 0 || strcmp(arg, "below") == 0)
-            bred_editor_split_window(ed, BRED_SPLIT_BELOW);
-        else
-            bred_editor_delete_other_windows(ed);
-        snprintf(out, out_cap, "ok");
-        return true;
-    }
-    if (strcmp(cmd, "theme-toggle") == 0) {
-        ed->dark_theme = !ed->dark_theme;
-        snprintf(out, out_cap, "%s", ed->dark_theme ? "dark" : "light");
-        return true;
-    }
-    if (strcmp(cmd, "register-command") == 0) {
-        const char* sep = strchr(arg, ':');
-        if (!sep || sep == arg) {
-            snprintf(out, out_cap, "register-command expects name:expr");
-            return false;
-        }
-        size_t nlen = (size_t)(sep - arg);
-        char   cname[64];
-        if (nlen >= sizeof(cname))
-            nlen = sizeof(cname) - 1u;
-        memcpy(cname, arg, nlen);
-        cname[nlen]      = '\0';
-        const char* rest = sep + 1;
-        const char* doc  = strchr(rest, '\x1f');
-        if (doc) {
-            char* expr_part = bred_cstr_dup_n(rest, (size_t)(doc - rest));
-            bred_cmd_register_scheme(
-                &ed->cmds, &ed->cmd_count, &ed->cmd_cap, cname, expr_part ? expr_part : "", doc + 1);
-            free(expr_part);
-        } else {
-            bred_cmd_register_scheme(&ed->cmds, &ed->cmd_count, &ed->cmd_cap, cname, rest, nullptr);
-        }
-        snprintf(out, out_cap, "ok");
-        return true;
-    }
-    if (strcmp(cmd, "bind-cx") == 0) {
-        const char* sep = strchr(arg, ':');
-        if (!sep || sep == arg) {
-            snprintf(out, out_cap, "bind-cx expects key:command");
-            return false;
-        }
-        char spec[16];
-        snprintf(spec, sizeof(spec), "C-x %c", (unsigned char)arg[0]);
-        bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, spec, sep + 1);
-        snprintf(out, out_cap, "ok");
-        return true;
-    }
-    snprintf(out, out_cap, "unknown host command: %.64s", cmd);
-    return false;
-}
-
-bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
+bool bred_editor_init_with_options(BredEditor* ed, KmEngine* engine, const BredInitOptions* opts) {
     if (!ed || !engine)
         return false;
     memset(ed, 0, sizeof(*ed));
-    ed->engine          = engine;
-    ed->dark_theme      = true;
-    ed->show_paren_mode = true;
-    ed->font_scale      = 2.0f;
-    ed->next_pane_id    = 1;
+    ed->engine           = engine;
+    ed->dark_theme       = true;
+    ed->show_paren_mode  = true;
+    ed->font_scale       = 2.0f;
+    ed->next_pane_id     = 1;
+    ed->repl_hist_pos    = -1;
+    ed->custom_dark      = bred_theme_default(true);
+    ed->custom_light     = bred_theme_default(false);
+    ed->has_custom_theme = true;
+    if (opts) {
+        ed->no_user_init = opts->no_init;
+        if (opts->init_file && opts->init_file[0])
+            snprintf(ed->user_init_path, sizeof(ed->user_init_path), "%.511s", opts->init_file);
+    }
 
     if (!bred_buffers_ensure_cap(ed, 8u))
         return false;
@@ -1718,10 +1585,8 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
         bred_editor_free(ed);
         return false;
     }
-    ed->buffer_count = 1;
-    bred_buffer_set_text(&ed->buffers[0], BRED_SCRATCH_WELCOME);
-    ed->buffers[0].cursor_line = 6;
-    bred_buffer_move_eol(&ed->buffers[0]);
+    ed->buffers[0].mode = BRED_MODE_SCHEME;
+    ed->buffer_count    = 1;
 
     if (!bred_buffer_init(&ed->buffers[1], "*messages*")) {
         bred_editor_free(ed);
@@ -1764,18 +1629,16 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
         bred_editor_free(ed);
         return false;
     }
-    km_cartridge_set_host_dispatch(ed->scheme, bred_host_dispatch, ed);
-
-    char err[256] = {0};
-    char out[256] = {0};
-    if (!km_cartridge_load_file(ed->scheme, "bred/lisp/init.scm", err, sizeof(err))) {
-        km_cartridge_load_cstr(ed->scheme, BRED_INIT_SCM, err, sizeof(err));
-    }
-    km_cartridge_eval(
-        ed->scheme, "(define (fact n) (if (<= n 1) 1 (* n (fact (- n 1)))))", out, sizeof(out), err, sizeof(err));
-
+    bred_scheme_attach(ed);
     snprintf(ed->echo, sizeof(ed->echo), "Bred ready | C-h ? help | C-x C-e eval | C-x 2/3 split | M-x cmd");
+
+    bred_scheme_load_runtime(ed, opts ? opts->lisp_dir : nullptr);
+    bred_sync_active_pane_from_buf(ed);
     return true;
+}
+
+bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
+    return bred_editor_init_with_options(ed, engine, nullptr);
 }
 
 void bred_editor_free(BredEditor* ed) {
@@ -1794,6 +1657,7 @@ void bred_editor_free(BredEditor* ed) {
     bred_cmds_free(ed->cmds, ed->cmd_count);
     free(ed->binds);
     bred_minibuffer_free(ed);
+    bred_scheme_free(ed);
     if (ed->scheme)
         km_cartridge_destroy(ed->scheme);
     memset(ed, 0, sizeof(*ed));
@@ -1849,6 +1713,8 @@ size_t bred_editor_open_file(BredEditor* ed, const char* path) {
         snprintf(ed->echo, sizeof(ed->echo), "Opened %.200s", path);
     }
     bred_editor_switch_to_buffer_idx(ed, idx);
+    bred_scheme_run_hooks(ed, BRED_HOOK_FIND_FILE);
+    bred_scheme_run_hooks(ed, BRED_HOOK_MODE);
     return idx;
 }
 

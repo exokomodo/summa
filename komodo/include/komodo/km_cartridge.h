@@ -9,14 +9,56 @@
 #include <komodo/km_engine.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct KmCartridge KmCartridge;
 
 typedef bool (*KmHostDispatchFn)(const char* cmd, const char* arg, char* out, size_t out_cap, void* userdata);
+typedef bool (*KmHostDispatchAllocFn)(
+    const char* cmd, const char* arg, char** out_owned, char* err_buf, size_t err_cap, void* userdata);
+
+typedef enum {
+    KM_HOST_NIL = 0,
+    KM_HOST_BOOL,
+    KM_HOST_INT,
+    KM_HOST_FLOAT,
+    KM_HOST_STRING,
+    KM_HOST_LIST,
+} KmHostValueKind;
+
+typedef struct KmHostValue {
+    KmHostValueKind kind;
+    union {
+        bool    boolean;
+        int64_t integer;
+        double  floating;
+        char*   string;
+        struct {
+            struct KmHostValue* items;
+            size_t              count;
+            size_t              cap;
+        } list;
+    } as;
+} KmHostValue;
+
+typedef bool (*KmHostNativeFn)(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata);
+
+KmHostValue km_host_nil(void);
+KmHostValue km_host_bool(bool b);
+KmHostValue km_host_int(int64_t i);
+KmHostValue km_host_float(double d);
+KmHostValue km_host_string_dup(const char* s);
+KmHostValue km_host_string_take(char* owned);
+KmHostValue km_host_list_new(size_t initial_cap);
+bool        km_host_list_push(KmHostValue* list, KmHostValue item);
+void        km_host_value_free(KmHostValue* val);
 
 KmCartridge* km_cartridge_create(KmEngine* engine);
 void         km_cartridge_destroy(KmCartridge* cart);
 void         km_cartridge_set_host_dispatch(KmCartridge* cart, KmHostDispatchFn fn, void* userdata);
+void         km_cartridge_set_host_dispatch_alloc(KmCartridge* cart, KmHostDispatchAllocFn fn, void* userdata);
+bool         km_cartridge_define_native(KmCartridge* cart, const char* name, KmHostNativeFn fn, void* userdata);
 
 KmEngine* km_cartridge_engine(KmCartridge* cart);
 bool      km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf, size_t err_cap);

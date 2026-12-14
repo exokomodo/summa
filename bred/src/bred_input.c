@@ -1,4 +1,5 @@
 #include <bred/bred_editor.h>
+#include <bred/bred_scheme.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -368,6 +369,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (ed->engine) {
         bred_buffer_set_time_ms(buf, (uint64_t)(ed->engine->elapsed * 1000.0));
     }
+    if (bred_repl_handle_key(ed, input))
+        return;
 
     size_t blines = buf->line_count;
     size_t bline  = buf->cursor_line;

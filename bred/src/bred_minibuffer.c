@@ -1,6 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <bred/bred_editor.h>
+#include <bred/bred_scheme.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -366,7 +369,8 @@ bool bred_minibuffer_complete(BredEditor* ed) {
                 bred_mb_push_candidate(ed, ed->buffers[i].name);
             }
         }
-    } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE) {
+    } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE ||
+               ed->mini_mode == BRED_MINI_LOAD_FILE) {
         bred_mb_complete_paths(ed, pfx);
     }
 
@@ -429,11 +433,13 @@ static void bred_mb_submit(BredEditor* ed) {
         }
     } else if (mode == BRED_MINI_FIND_FILE && arg[0]) {
         bred_editor_open_file(ed, arg);
+    } else if (mode == BRED_MINI_LOAD_FILE && arg[0]) {
+        char err[256] = {0};
+        if (bred_scheme_load_file(ed, arg, err, sizeof(err))) {
+            snprintf(ed->echo, sizeof(ed->echo), "Loaded %.200s", arg);
+        }
     } else if (mode == BRED_MINI_WRITE_FILE && arg[0]) {
-        BredBuffer* buf = bred_editor_active_buffer(ed);
-        if (buf && bred_buffer_save_file(buf, arg)) {
-            snprintf(ed->echo, sizeof(ed->echo), "Wrote %.200s", buf->path);
-        } else {
+        if (!bred_editor_save_active_buffer(ed, arg)) {
             snprintf(ed->echo, sizeof(ed->echo), "Failed to write %.200s", arg);
         }
     } else if (mode == BRED_MINI_KILL_BUFFER) {

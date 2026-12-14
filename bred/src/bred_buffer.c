@@ -1469,6 +1469,195 @@ bool bred_buffer_open_line(BredBuffer* buf, bool record_undo) {
     return true;
 }
 
+typedef struct {
+    size_t start;
+    char   open;
+} BredSexprFrame;
+
+static bool bred_is_scm_delim(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f' || ch == '(' || ch == ')' ||
+           ch == '[' || ch == ']' || ch == '"' || ch == ';';
+}
+
+static bool
+bred_sexpr_scan(const char* text, size_t end, size_t* out_last_start, size_t* out_last_end, bool* out_complete) {
+    BredSexprFrame* stack        = nullptr;
+    size_t          stack_len    = 0;
+    size_t          stack_cap    = 0;
+    bool            has_prefix   = false;
+    size_t          prefix_start = 0;
+    bool            has_last     = false;
+    size_t          last_start   = 0;
+    size_t          last_end     = 0;
+    bool            unterminated = false;
+
+    size_t i = 0;
+    while (i < end) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+            i++;
+            continue;
+        }
+        if (c == ';') {
+            while (i < end && text[i] != '\n')
+                i++;
+            continue;
+        }
+        if (c == '#' && i + 1u < end && text[i + 1u] == '|') {
+            int depth = 1;
+            i += 2u;
+            while (i < end && depth > 0) {
+                if (i + 1u < end && text[i] == '|' && text[i + 1u] == '#') {
+                    depth--;
+                    i += 2u;
+                } else if (i + 1u < end && text[i] == '#' && text[i + 1u] == '|') {
+                    depth++;
+                    i += 2u;
+                } else {
+                    i++;
+                }
+            }
+            if (depth > 0) {
+                unterminated = true;
+                has_last     = false;
+                has_prefix   = false;
+                break;
+            }
+            continue;
+        }
+        if (c == '"') {
+            size_t start = has_prefix ? prefix_start : i;
+            has_prefix   = false;
+            i++;
+            bool closed = false;
+            while (i < end) {
+                if (text[i] == '\\') {
+                    i += (i + 1u < end) ? 2u : 1u;
+                } else if (text[i] == '"') {
+                    i++;
+                    closed = true;
+                    break;
+                } else {
+                    i++;
+                }
+            }
+            if (!closed) {
+                unterminated = true;
+                has_last     = false;
+                break;
+            }
+            last_start = start;
+            last_end   = i;
+            has_last   = true;
+            continue;
+        }
+        if (c == '#' && i + 1u < end && text[i + 1u] == '\\') {
+            size_t start = has_prefix ? prefix_start : i;
+            has_prefix   = false;
+            i += 2u;
+            if (i >= end) {
+                unterminated = true;
+                has_last     = false;
+                break;
+            }
+            unsigned char first = (unsigned char)text[i++];
+            if (isalpha(first)) {
+                while (i < end && isalpha((unsigned char)text[i]))
+                    i++;
+            }
+            last_start = start;
+            last_end   = i;
+            has_last   = true;
+            continue;
+        }
+        if (c == '\'' || c == '`' || c == ',') {
+            if (!has_prefix) {
+                prefix_start = i;
+                has_prefix   = true;
+            }
+            i++;
+            if (c == ',' && i < end && text[i] == '@')
+                i++;
+            continue;
+        }
+
+        size_t vec_hdr = 0;
+        if (c == '#' && i + 1u < end && text[i + 1u] == '(') {
+            vec_hdr = 1u;
+        } else if (c == '#' && i + 3u < end && text[i + 1u] == 'u' && text[i + 2u] == '8' && text[i + 3u] == '(') {
+            vec_hdr = 3u;
+        }
+
+        if (vec_hdr > 0 || c == '(' || c == '[') {
+            if (stack_len == stack_cap) {
+                size_t          next  = stack_cap ? stack_cap * 2u : 16u;
+                BredSexprFrame* grown = realloc(stack, next * sizeof(BredSexprFrame));
+                if (!grown) {
+                    free(stack);
+                    if (out_complete)
+                        *out_complete = false;
+                    return false;
+                }
+                stack     = grown;
+                stack_cap = next;
+            }
+            size_t start = has_prefix ? prefix_start : i;
+            has_prefix   = false;
+            i += vec_hdr;
+            stack[stack_len++] = (BredSexprFrame){.start = start, .open = text[i]};
+            has_last           = false;
+            i++;
+            continue;
+        }
+
+        if (c == ')' || c == ']') {
+            has_prefix = false;
+            if (stack_len > 0) {
+                BredSexprFrame top      = stack[--stack_len];
+                bool           matching = (top.open == '(' && c == ')') || (top.open == '[' && c == ']');
+                if (matching) {
+                    last_start = top.start;
+                    last_end   = i + 1u;
+                    has_last   = true;
+                } else {
+                    has_last = false;
+                }
+            } else {
+                has_last = false;
+            }
+            i++;
+            continue;
+        }
+
+        size_t start = has_prefix ? prefix_start : i;
+        has_prefix   = false;
+        while (i < end && !bred_is_scm_delim(text[i]))
+            i++;
+        last_start = start;
+        last_end   = i;
+        has_last   = true;
+    }
+
+    if (out_complete)
+        *out_complete = (!unterminated && stack_len == 0 && !has_prefix);
+    free(stack);
+    if (!has_last)
+        return false;
+    if (out_last_start)
+        *out_last_start = last_start;
+    if (out_last_end)
+        *out_last_end = last_end;
+    return true;
+}
+
+bool bred_sexpr_is_complete(const char* text, size_t len) {
+    if (!text)
+        return true;
+    bool complete = false;
+    bred_sexpr_scan(text, len, nullptr, nullptr, &complete);
+    return complete;
+}
+
 char* bred_buffer_extract_sexpr_before_point(const BredBuffer* buf) {
     if (!buf || buf->line_count == 0)
         return nullptr;
@@ -1481,68 +1670,14 @@ char* bred_buffer_extract_sexpr_before_point(const BredBuffer* buf) {
     if (end > total_len)
         end = total_len;
 
-    while (end > 0 && (text[end - 1u] == ' ' || text[end - 1u] == '\t' || text[end - 1u] == '\n')) {
-        end--;
-    }
-    if (end == 0) {
+    size_t start    = 0;
+    size_t form_end = 0;
+    if (!bred_sexpr_scan(text, end, &start, &form_end, nullptr) || form_end <= start) {
         free(text);
         return nullptr;
     }
 
-    size_t start = end;
-    char   last  = text[end - 1u];
-    if (last == ')') {
-        int    depth  = 0;
-        bool   in_str = false;
-        size_t i      = end;
-        while (i > 0) {
-            i--;
-            char ch = text[i];
-            if (ch == '"' && (i == 0 || text[i - 1u] != '\\')) {
-                in_str = !in_str;
-                continue;
-            }
-            if (in_str)
-                continue;
-            if (ch == ')')
-                depth++;
-            if (ch == '(') {
-                depth--;
-                if (depth == 0) {
-                    start = i;
-                    break;
-                }
-            }
-        }
-        if (depth != 0) {
-            free(text);
-            return nullptr;
-        }
-    } else if (last == '"') {
-        size_t i     = end - 1u;
-        bool   found = false;
-        while (i > 0) {
-            i--;
-            if (text[i] == '"' && (i == 0 || text[i - 1u] != '\\')) {
-                start = i;
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            free(text);
-            return nullptr;
-        }
-    } else {
-        while (start > 0) {
-            char ch = text[start - 1u];
-            if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '(' || ch == ')' || ch == ';')
-                break;
-            start--;
-        }
-    }
-
-    size_t slen = end - start;
+    size_t slen = form_end - start;
     char*  res  = malloc(slen + 1u);
     if (res) {
         memcpy(res, text + start, slen);

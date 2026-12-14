@@ -8,6 +8,13 @@
 #include <summa/scheme/scheme.h>
 #include <summa/spirv/spirv.h>
 
+typedef struct KmHostNativeNode {
+    KmCartridge*             cart;
+    KmHostNativeFn           fn;
+    void*                    userdata;
+    struct KmHostNativeNode* next;
+} KmHostNativeNode;
+
 struct KmCartridge {
     KmEngine*              engine;
     SummaSchemeEnvironment env;
@@ -19,6 +26,10 @@ struct KmCartridge {
     bool                   has_custom_shader;
     KmHostDispatchFn       host_fn;
     void*                  host_userdata;
+    KmHostDispatchAllocFn  host_alloc_fn;
+    void*                  host_alloc_userdata;
+    KmHostNativeNode*      host_natives;
+    char                   last_host_err[256];
 };
 
 static char* km_cstr_dup(const char* s) {
@@ -859,6 +870,178 @@ km_ffi_set_state(const SummaSchemeEnvironment env, const SummaList args, void* u
     return summa_success();
 }
 
+KmHostValue km_host_nil(void) {
+    return (KmHostValue){.kind = KM_HOST_NIL};
+}
+
+KmHostValue km_host_bool(bool b) {
+    KmHostValue v = {.kind = KM_HOST_BOOL};
+    v.as.boolean  = b;
+    return v;
+}
+
+KmHostValue km_host_int(int64_t i) {
+    KmHostValue v = {.kind = KM_HOST_INT};
+    v.as.integer  = i;
+    return v;
+}
+
+KmHostValue km_host_float(double d) {
+    KmHostValue v = {.kind = KM_HOST_FLOAT};
+    v.as.floating = d;
+    return v;
+}
+
+KmHostValue km_host_string_dup(const char* s) {
+    KmHostValue v = {.kind = KM_HOST_STRING};
+    v.as.string   = km_cstr_dup(s ? s : "");
+    return v;
+}
+
+KmHostValue km_host_string_take(char* owned) {
+    KmHostValue v = {.kind = KM_HOST_STRING};
+    v.as.string   = owned;
+    return v;
+}
+
+KmHostValue km_host_list_new(size_t initial_cap) {
+    KmHostValue v = {.kind = KM_HOST_LIST};
+    if (initial_cap > 0) {
+        v.as.list.items = calloc(initial_cap, sizeof(KmHostValue));
+        if (v.as.list.items)
+            v.as.list.cap = initial_cap;
+    }
+    return v;
+}
+
+bool km_host_list_push(KmHostValue* list, KmHostValue item) {
+    if (!list || list->kind != KM_HOST_LIST) {
+        km_host_value_free(&item);
+        return false;
+    }
+    if (list->as.list.count == list->as.list.cap) {
+        size_t       next  = list->as.list.cap ? list->as.list.cap * 2u : 8u;
+        KmHostValue* grown = realloc(list->as.list.items, next * sizeof(KmHostValue));
+        if (!grown) {
+            km_host_value_free(&item);
+            return false;
+        }
+        list->as.list.items = grown;
+        list->as.list.cap   = next;
+    }
+    list->as.list.items[list->as.list.count++] = item;
+    return true;
+}
+
+void km_host_value_free(KmHostValue* val) {
+    if (!val)
+        return;
+    if (val->kind == KM_HOST_STRING) {
+        free(val->as.string);
+    } else if (val->kind == KM_HOST_LIST) {
+        for (size_t i = 0; i < val->as.list.count; ++i) {
+            km_host_value_free(&val->as.list.items[i]);
+        }
+        free(val->as.list.items);
+    }
+    memset(val, 0, sizeof(*val));
+}
+
+static KmHostValue km_scm_to_host_val(SummaSchemeValue v) {
+    switch (v.type) {
+    case SummaSchemeBooleanType:
+        return km_host_bool(v.value.boolean.value);
+    case SummaSchemeIntegerType:
+        return km_host_int(v.value.integer.value);
+    case SummaSchemeFloatingType:
+        return km_host_float(v.value.floating.value);
+    case SummaSchemeStringType:
+        return km_host_string_dup(v.value.string.value ? v.value.string.value->value : "");
+    case SummaSchemeSymbolType:
+        return km_host_string_dup(v.value.symbol.value ? v.value.symbol.value->value : "");
+    case SummaSchemeCharacterType: {
+        char ch[2] = {v.value.character.value, '\0'};
+        return km_host_string_dup(ch);
+    }
+    case SummaSchemeListType:
+    case SummaSchemeVectorType: {
+        SummaList   sl  = (v.type == SummaSchemeListType) ? v.value.list.value : v.value.vector.value;
+        size_t      len = sl ? sl->length : 0;
+        KmHostValue lv  = km_host_list_new(len);
+        for (size_t i = 0; i < len; ++i) {
+            km_host_list_push(&lv, km_scm_to_host_val(sl->value[i]));
+        }
+        return lv;
+    }
+    default:
+        return km_host_nil();
+    }
+}
+
+static SummaSchemeValue km_host_to_scm_val(const KmHostValue* hv) {
+    if (!hv)
+        return summa_scheme_unspecified();
+    switch (hv->kind) {
+    case KM_HOST_BOOL:
+        return summa_make_scheme_boolean(hv->as.boolean);
+    case KM_HOST_INT:
+        return summa_make_scheme_integer(hv->as.integer);
+    case KM_HOST_FLOAT:
+        return summa_make_scheme_floating(hv->as.floating);
+    case KM_HOST_STRING:
+        return summa_make_scheme_string(hv->as.string ? hv->as.string : "");
+    case KM_HOST_LIST: {
+        size_t n = hv->as.list.count;
+        if (n == 0)
+            return summa_make_scheme_list(summa_scheme_list_make_empty());
+        SummaList list = summa_scheme_list_make_with_capacity(n);
+        for (size_t i = 0; i < n; ++i) {
+            SummaSchemeValue elem = km_host_to_scm_val(&hv->as.list.items[i]);
+            summa_list_push(list, &elem);
+        }
+        return summa_make_scheme_list(list);
+    }
+    case KM_HOST_NIL:
+    default:
+        return summa_scheme_unspecified();
+    }
+}
+
+static SummaSchemeError km_ffi_host_native_trampoline(const SummaSchemeEnvironment env,
+                                                      const SummaList              args,
+                                                      void*                        ud,
+                                                      SummaSchemeValue*            out) {
+    (void)env;
+    KmHostNativeNode* node = ud;
+    if (!node || !node->fn || !node->cart)
+        return summa_make_error("host native: invalid registration");
+    size_t       argc = args ? args->length : 0;
+    KmHostValue* argv = argc > 0 ? calloc(argc, sizeof(KmHostValue)) : nullptr;
+    if (argc > 0 && !argv)
+        return summa_make_error("host native: out of memory");
+    for (size_t i = 0; i < argc; ++i) {
+        argv[i] = km_scm_to_host_val(args->value[i]);
+    }
+    KmHostValue host_out     = km_host_nil();
+    char        err_buf[256] = {0};
+    bool        ok           = node->fn(argc, argv, &host_out, err_buf, sizeof(err_buf), node->userdata);
+    for (size_t i = 0; i < argc; ++i) {
+        km_host_value_free(&argv[i]);
+    }
+    free(argv);
+    if (!ok) {
+        km_host_value_free(&host_out);
+        snprintf(node->cart->last_host_err,
+                 sizeof(node->cart->last_host_err),
+                 "%.255s",
+                 err_buf[0] ? err_buf : "host native failed");
+        return summa_make_error(node->cart->last_host_err);
+    }
+    *out = km_host_to_scm_val(&host_out);
+    km_host_value_free(&host_out);
+    return summa_success();
+}
+
 static SummaSchemeError
 km_ffi_host_call(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
     (void)env;
@@ -867,12 +1050,32 @@ km_ffi_host_call(const SummaSchemeEnvironment env, const SummaList args, void* u
     const char*  arg = args->length >= 2 ? km_scm_cstr(args->value[1]) : "";
     if (!cmd || args->length < 1 || args->length > 2)
         return summa_make_error("km/host-call expects (cmd [arg])");
+    if (c->host_alloc_fn) {
+        char* owned        = nullptr;
+        char  err_buf[256] = {0};
+        if (!c->host_alloc_fn(cmd, arg ? arg : "", &owned, err_buf, sizeof(err_buf), c->host_alloc_userdata)) {
+            free(owned);
+            snprintf(
+                c->last_host_err, sizeof(c->last_host_err), "%.255s", err_buf[0] ? err_buf : "km/host-call failed");
+            return summa_make_error(c->last_host_err);
+        }
+        *out = summa_make_scheme_string(owned ? owned : "");
+        free(owned);
+        return summa_success();
+    }
     if (!c->host_fn)
         return summa_make_error("km/host-call: no host dispatcher attached");
-    char resp[4096] = {0};
-    if (!c->host_fn(cmd, arg ? arg : "", resp, sizeof(resp), c->host_userdata))
-        return summa_make_error(resp[0] ? resp : "km/host-call failed");
+    const size_t fallback_cap = 65536u;
+    char*        resp         = calloc(1, fallback_cap);
+    if (!resp)
+        return summa_make_error("km/host-call: out of memory");
+    if (!c->host_fn(cmd, arg ? arg : "", resp, fallback_cap, c->host_userdata)) {
+        snprintf(c->last_host_err, sizeof(c->last_host_err), "%.255s", resp[0] ? resp : "km/host-call failed");
+        free(resp);
+        return summa_make_error(c->last_host_err);
+    }
     *out = summa_make_scheme_string(resp);
+    free(resp);
     return summa_success();
 }
 
@@ -957,6 +1160,12 @@ void km_cartridge_destroy(KmCartridge* cart) {
         summa_scheme_environment_free(cart->env);
         summa_scheme_collect_cycles();
     }
+    KmHostNativeNode* node = cart->host_natives;
+    while (node) {
+        KmHostNativeNode* next = node->next;
+        free(node);
+        node = next;
+    }
     free(cart);
 }
 
@@ -969,6 +1178,29 @@ void km_cartridge_set_host_dispatch(KmCartridge* cart, KmHostDispatchFn fn, void
         return;
     cart->host_fn       = fn;
     cart->host_userdata = userdata;
+}
+
+void km_cartridge_set_host_dispatch_alloc(KmCartridge* cart, KmHostDispatchAllocFn fn, void* userdata) {
+    if (!cart)
+        return;
+    cart->host_alloc_fn       = fn;
+    cart->host_alloc_userdata = userdata;
+}
+
+bool km_cartridge_define_native(KmCartridge* cart, const char* name, KmHostNativeFn fn, void* userdata) {
+    if (!cart || !cart->env || !name || !*name || !fn)
+        return false;
+    KmHostNativeNode* node = calloc(1, sizeof(*node));
+    if (!node)
+        return false;
+    node->cart         = cart;
+    node->fn           = fn;
+    node->userdata     = userdata;
+    node->next         = cart->host_natives;
+    cart->host_natives = node;
+    SummaSchemeError err =
+        summa_scheme_environment_define_native(cart->env, name, km_ffi_host_native_trampoline, node);
+    return !err.had;
 }
 
 static bool km_call_optional_proc(
