@@ -17,5 +17,6 @@ void      km_window_close(KmWindow* win);
 bool km_window_set_shaders(KmWindow* win, const char* vert_scm, const char* frag_scm, char* err_buf, size_t err_cap);
 void km_window_poll(KmWindow* win, KmEngine* eng);
 bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t err_cap);
+void km_sdl3_attach_clipboard(KmEngine* eng);
 
 #endif /* KOMODO_KM_SDL3_H */

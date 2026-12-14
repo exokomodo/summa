@@ -2,84 +2,225 @@
 #define BRED_BRED_EDITOR_H
 
 /*
- * bred/bred_editor.h — multi-buffer, split-pane graphical mini-Emacs powered by Komodo + summa/scheme.
+ * bred/bred_editor.h — multi-buffer, split-tree graphical mini-Emacs powered by Komodo + summa/scheme.
  */
 
 #include <bred/bred_buffer.h>
+#include <bred/bred_keymap.h>
+#include <bred/bred_split.h>
+#include <bred/bred_syntax.h>
 #include <komodo/km_cartridge.h>
 #include <komodo/km_engine.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+
+#define BRED_INVALID_IDX ((size_t)-1)
 
 enum {
-    BRED_MAX_BUFFERS     = 16,
-    BRED_MAX_PANES       = 4,
-    BRED_ECHO_CAP        = 256,
-    BRED_MAX_SCHEME_CMDS = 32,
+    BRED_ECHO_CAP         = 256,
+    BRED_MINI_HISTORY_CAP = 32,
+    BRED_KILL_RING_CAP    = 32,
 };
-
-typedef struct {
-    char name[64];
-    char expr[256];
-} BredSchemeCmd;
-
-typedef struct {
-    int  key;
-    char cmd_name[64];
-} BredSchemeBind;
-
-typedef enum {
-    BRED_SPLIT_SINGLE = 0,
-    BRED_SPLIT_HORIZONTAL, /* side-by-side (C-x 3) */
-    BRED_SPLIT_VERTICAL,   /* stacked top/bottom (C-x 2) */
-} BredSplitLayout;
 
 typedef enum {
     BRED_MINI_NONE = 0,
     BRED_MINI_MX,
     BRED_MINI_SWITCH_BUFFER,
     BRED_MINI_FIND_FILE,
+    BRED_MINI_WRITE_FILE,
+    BRED_MINI_KILL_BUFFER,
+    BRED_MINI_DESCRIBE_CMD,
+    BRED_MINI_APROPOS,
+    BRED_MINI_CONFIRM_QUIT,
+    BRED_MINI_CONFIRM_KILL,
+    BRED_MINI_ISEARCH_FWD,
+    BRED_MINI_ISEARCH_BWD,
+    BRED_MINI_QREPL_FROM,
+    BRED_MINI_QREPL_TO,
+    BRED_MINI_QREPL_ACT,
+    BRED_MINI_GOTO_LINE,
+    BRED_MINI_LOAD_FILE,
+    BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
-typedef struct {
-    size_t buffer_idx;
-    size_t scroll_line;
-} BredPane;
+typedef enum {
+    BRED_HOOK_AFTER_SAVE = 0,
+    BRED_HOOK_FIND_FILE,
+    BRED_HOOK_MODE,
+    BRED_HOOK_COUNT,
+} BredHookKind;
 
 typedef struct {
-    BredBuffer      buffers[BRED_MAX_BUFFERS];
-    size_t          buffer_count;
-    BredPane        panes[BRED_MAX_PANES];
-    size_t          pane_count;
-    size_t          active_pane;
-    BredSplitLayout split_layout;
+    char** items;
+    size_t count;
+    size_t cap;
+} BredHookList;
 
-    bool prefix_cx;
-    bool quit_requested;
-    bool dark_theme;
+typedef struct {
+    const char* init_file;
+    bool        no_init;
+    const char* lisp_dir;
+} BredInitOptions;
+
+typedef struct {
+    char*  items[BRED_MINI_HISTORY_CAP];
+    size_t count;
+} BredMiniHistory;
+
+typedef struct BredEditor {
+    BredBuffer*    buffers;
+    size_t         buffer_count;
+    size_t         buffer_cap;
+    BredPane*      panes;
+    size_t         pane_count;
+    size_t         pane_cap;
+    size_t         next_pane_id;
+    size_t         active_pane;
+    BredSplitNode* split_root;
+
+    size_t synced_buf_idx;
+    size_t synced_cursor_line;
+    size_t synced_cursor_col;
+    size_t help_prev_buffer_idx;
+
+    bool          prefix_cx;
+    bool          has_prefix;
+    BredKeyStroke pending_prefix;
+    bool          describe_key_mode;
+    bool          describe_key_has_prefix;
+    BredKeyStroke describe_key_prefix;
+    bool          quit_requested;
+    bool          dark_theme;
+    bool          show_paren_mode;
+    bool          soft_wrap;
+    float         font_scale;
+    uint8_t       recenter_cycle;
 
     BredMinibufferMode mini_mode;
-    char               mini_input[128];
-    char               echo[BRED_ECHO_CAP];
-    char*              kill_ring;
+    char               mini_input[BRED_PATH_CAP];
+    size_t             mini_cursor;
+    BredMiniHistory    mini_history[BRED_MINI_MODE_COUNT];
+    int                mini_hist_pos;
+    char               mini_hist_draft[BRED_PATH_CAP];
+    char**             mini_candidates;
+    size_t             mini_cand_count;
+    size_t             mini_cand_cap;
+    size_t             mini_cand_index;
+    bool               mini_cand_cycled;
+    size_t             confirm_buf_idx;
 
-    BredSchemeCmd  scheme_cmds[BRED_MAX_SCHEME_CMDS];
-    size_t         scheme_cmd_count;
-    BredSchemeBind scheme_cx_binds[BRED_MAX_SCHEME_CMDS];
-    size_t         scheme_cx_count;
+    char   last_search[BRED_PATH_CAP];
+    size_t isearch_orig_line;
+    size_t isearch_orig_col;
+    size_t isearch_orig_scroll_line;
+    size_t isearch_orig_scroll_col;
+    bool   isearch_found;
+    bool   isearch_wrapped;
+    size_t isearch_match_line;
+    size_t isearch_match_col;
+    size_t isearch_match_len;
+    size_t isearch_match_idx;
+    size_t isearch_match_total;
+    char   qrepl_from[BRED_PATH_CAP];
+    char   qrepl_to[BRED_PATH_CAP];
+    size_t qrepl_replaced_count;
 
+    char   echo[BRED_ECHO_CAP];
+    char*  kill_ring[BRED_KILL_RING_CAP];
+    size_t kill_ring_len;
+    size_t kill_ring_head;
+    bool   last_cmd_was_kill;
+    bool   prev_cmd_was_kill;
+    bool   last_cmd_was_yank;
+    bool   prev_cmd_was_yank;
+    size_t yank_start_line;
+    size_t yank_start_col;
+    size_t yank_end_line;
+    size_t yank_end_col;
+    size_t yank_ring_offset;
+    char*  last_clipboard_pushed;
+
+    bool           mouse_dragging_text;
+    size_t         mouse_drag_pane_id;
+    size_t         mouse_drag_anchor_line;
+    size_t         mouse_drag_anchor_col;
+    BredSplitNode* mouse_drag_divider;
+    uint64_t       update_tick;
+    uint64_t       last_click_tick;
+    float          last_click_x;
+    float          last_click_y;
+    uint8_t        click_streak;
+
+    BredCommand*    cmds;
+    size_t          cmd_count;
+    size_t          cmd_cap;
+    BredKeyBinding* binds;
+    size_t          bind_count;
+    size_t          bind_cap;
+
+    char**          load_paths;
+    size_t          load_path_count;
+    size_t          load_path_cap;
+    char            lisp_dir[BRED_PATH_CAP];
+    char            user_init_path[BRED_PATH_CAP];
+    bool            no_user_init;
+    BredTheme       custom_dark;
+    BredTheme       custom_light;
+    bool            has_custom_theme;
+    BredHookList    hooks[BRED_HOOK_COUNT];
+    int             hook_depth;
+    BredMiniHistory repl_history;
+    int             repl_hist_pos;
+    char            repl_hist_draft[BRED_PATH_CAP];
+
+    KmEngine*    engine;
     KmCartridge* scheme;
     KmFontId     font_id;
     float        font_size;
 } BredEditor;
 
 bool bred_editor_init(BredEditor* ed, KmEngine* engine);
+bool bred_editor_init_with_options(BredEditor* ed, KmEngine* engine, const BredInitOptions* opts);
 void bred_editor_free(BredEditor* ed);
 bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_path, float pixel_height);
 
 size_t      bred_editor_open_file(BredEditor* ed, const char* path);
 size_t      bred_editor_find_or_create_buffer(BredEditor* ed, const char* name);
+size_t      bred_editor_find_buffer(const BredEditor* ed, const char* name);
+bool        bred_editor_kill_buffer(BredEditor* ed, size_t idx);
+bool        bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx);
 BredBuffer* bred_editor_active_buffer(BredEditor* ed);
+BredPane*   bred_editor_active_pane(BredEditor* ed);
+
+void        bred_editor_ensure_layout(BredEditor* ed);
+void        bred_editor_sync_for_render(BredEditor* ed);
+void        bred_editor_sync_buf_from_pane(BredEditor* ed);
+void        bred_editor_sync_pane_from_buf(BredEditor* ed);
+void        bred_editor_load_pane_cursor(BredEditor* ed);
+void        bred_editor_adjust_other_panes(BredEditor* ed,
+                                           size_t      buf_idx,
+                                           size_t      before_lines,
+                                           size_t      before_line,
+                                           size_t      before_col,
+                                           size_t      before_line_len);
+bool        bred_editor_set_active_mode(BredEditor* ed, BredMajorMode mode);
+bool        bred_editor_save_active_buffer(BredEditor* ed, const char* path_override);
+void        bred_editor_finish_edit_step(BredEditor* ed,
+                                         size_t      before_pane_id,
+                                         size_t      before_buf_idx,
+                                         size_t      before_lines,
+                                         size_t      before_line,
+                                         size_t      before_col,
+                                         size_t      before_line_len);
+void        bred_pane_clamp_cursor(const BredBuffer* buf, BredPane* p);
+bool        bred_pane_ordered_region(const BredPane* p, size_t* l0, size_t* c0, size_t* l1, size_t* c1);
+size_t      bred_editor_pane_index_by_id(const BredEditor* ed, size_t pane_id);
+const char* bred_editor_kill_newest(const BredEditor* ed);
+bool        bred_editor_split_window(BredEditor* ed, BredSplitDir dir);
+bool        bred_editor_delete_window(BredEditor* ed);
+bool        bred_editor_delete_other_windows(BredEditor* ed);
+bool        bred_editor_other_window(BredEditor* ed);
 
 void bred_editor_log(BredEditor* ed, const char* msg);
 bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap);
@@ -87,6 +228,14 @@ bool bred_editor_eval_before_point(BredEditor* ed);
 bool bred_editor_eval_buffer(BredEditor* ed);
 bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name);
 
+void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* initial);
+bool bred_minibuffer_complete(BredEditor* ed);
+void bred_minibuffer_clear_candidates(BredEditor* ed);
+void bred_minibuffer_free(BredEditor* ed);
+void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input);
+bool bred_search_find_on_line(const char* text, size_t len, const char* query, size_t start_col, size_t* out_col);
+
+bool bred_show_help_text(BredEditor* ed, char* owned_text);
 void bred_editor_update(BredEditor* ed, const KmInputState* input);
 void bred_editor_render(BredEditor* ed, KmEngine* engine);
 

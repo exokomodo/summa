@@ -68,6 +68,18 @@ enum {
     KM_KEY_END   = 133,
     KM_KEY_PGUP  = 134,
     KM_KEY_PGDN  = 135,
+    KM_KEY_F1    = 136,
+    KM_KEY_F2    = 137,
+    KM_KEY_F3    = 138,
+    KM_KEY_F4    = 139,
+    KM_KEY_F5    = 140,
+    KM_KEY_F6    = 141,
+    KM_KEY_F7    = 142,
+    KM_KEY_F8    = 143,
+    KM_KEY_F9    = 144,
+    KM_KEY_F10   = 145,
+    KM_KEY_F11   = 146,
+    KM_KEY_F12   = 147,
     KM_KEY_COUNT = 256,
 
     KM_INPUT_TEXT_CAP = 64,
@@ -86,6 +98,7 @@ typedef struct {
     bool     mouse_down[KM_MOUSE_BUTTON_COUNT];
     bool     mouse_pressed[KM_MOUSE_BUTTON_COUNT];
     bool     mouse_released[KM_MOUSE_BUTTON_COUNT];
+    uint8_t  mouse_clicks[KM_MOUSE_BUTTON_COUNT];
     uint32_t mods;
     bool     keys_down[KM_KEY_COUNT];
     bool     keys_pressed[KM_KEY_COUNT];
@@ -170,6 +183,7 @@ inline static void km_input_begin_frame(KmInputState* in) {
     in->scroll_y = 0.0f;
     memset(in->mouse_pressed, 0, sizeof(in->mouse_pressed));
     memset(in->mouse_released, 0, sizeof(in->mouse_released));
+    memset(in->mouse_clicks, 0, sizeof(in->mouse_clicks));
     memset(in->keys_pressed, 0, sizeof(in->keys_pressed));
     memset(in->keys_released, 0, sizeof(in->keys_released));
     in->text_len      = 0;

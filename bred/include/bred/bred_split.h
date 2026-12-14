@@ -1,0 +1,59 @@
+#ifndef BRED_BRED_SPLIT_H
+#define BRED_BRED_SPLIT_H
+
+/*
+ * bred/bred_split.h — binary split tree and per-pane cursor/viewport state.
+ */
+
+#include <komodo/km_types.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef enum {
+    BRED_SPLIT_LEAF = 0,
+    BRED_SPLIT_BELOW, /* stacked top/bottom (C-x 2) */
+    BRED_SPLIT_RIGHT, /* side-by-side (C-x 3) */
+} BredSplitDir;
+
+typedef struct {
+    size_t id;
+    size_t buffer_idx;
+    size_t cursor_line;
+    size_t cursor_col;
+    size_t goal_col;
+    size_t scroll_line;
+    size_t scroll_col;
+    bool   mark_active;
+    bool   mark_from_shift;
+    size_t mark_line;
+    size_t mark_col;
+    bool   ensure_cursor_visible;
+    KmRect rect;
+    float  gutter_w;
+    size_t visible_lines;
+    size_t visible_cols;
+} BredPane;
+
+typedef struct BredSplitNode {
+    BredSplitDir          dir;
+    float                 ratio;
+    size_t                pane_id;
+    struct BredSplitNode* first;
+    struct BredSplitNode* second;
+    KmRect                rect;
+} BredSplitNode;
+
+BredSplitNode* bred_split_make_leaf(size_t pane_id);
+void           bred_split_free(BredSplitNode* node);
+
+bool bred_split_leaf(BredSplitNode* root, size_t target_pane_id, BredSplitDir dir, size_t new_pane_id);
+bool bred_split_delete_leaf(BredSplitNode** root_ptr, size_t target_pane_id, size_t* out_fallback_pane_id);
+bool bred_split_keep_only(BredSplitNode** root_ptr, size_t keep_pane_id);
+
+void           bred_split_layout(BredSplitNode* node, KmRect area, BredPane* panes, size_t pane_count);
+size_t         bred_split_collect_order(const BredSplitNode* node, size_t* out_ids, size_t cap);
+bool           bred_split_resize(BredSplitNode* root, size_t active_pane_id, BredSplitDir axis, float delta);
+void           bred_split_balance(BredSplitNode* node);
+BredSplitNode* bred_split_hit_divider(BredSplitNode* node, float x, float y, float tol);
+
+#endif /* BRED_BRED_SPLIT_H */

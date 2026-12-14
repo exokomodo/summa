@@ -683,6 +683,30 @@ static int km_translate_sdl_key(SDL_Keycode sym) {
         return KM_KEY_PGUP;
     case SDLK_PAGEDOWN:
         return KM_KEY_PGDN;
+    case SDLK_F1:
+        return KM_KEY_F1;
+    case SDLK_F2:
+        return KM_KEY_F2;
+    case SDLK_F3:
+        return KM_KEY_F3;
+    case SDLK_F4:
+        return KM_KEY_F4;
+    case SDLK_F5:
+        return KM_KEY_F5;
+    case SDLK_F6:
+        return KM_KEY_F6;
+    case SDLK_F7:
+        return KM_KEY_F7;
+    case SDLK_F8:
+        return KM_KEY_F8;
+    case SDLK_F9:
+        return KM_KEY_F9;
+    case SDLK_F10:
+        return KM_KEY_F10;
+    case SDLK_F11:
+        return KM_KEY_F11;
+    case SDLK_F12:
+        return KM_KEY_F12;
     default:
         return -1;
     }
@@ -726,8 +750,10 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
             int btn = (int)ev.button.button - 1;
             if (btn >= 0 && btn < KM_MOUSE_BUTTON_COUNT) {
                 bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
-                if (down && !eng->input.mouse_down[btn])
+                if (down && !eng->input.mouse_down[btn]) {
                     eng->input.mouse_pressed[btn] = true;
+                    eng->input.mouse_clicks[btn]  = ev.button.clicks;
+                }
                 if (!down && eng->input.mouse_down[btn])
                     eng->input.mouse_released[btn] = true;
                 eng->input.mouse_down[btn] = down;
@@ -1068,4 +1094,27 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
         return false;
     }
     return true;
+}
+
+static char* km_sdl3_clip_get(void* userdata) {
+    (void)userdata;
+    char* sdl_txt = SDL_GetClipboardText();
+    if (!sdl_txt)
+        return nullptr;
+    size_t len  = strlen(sdl_txt);
+    char*  copy = malloc(len + 1u);
+    if (copy)
+        memcpy(copy, sdl_txt, len + 1u);
+    SDL_free(sdl_txt);
+    return copy;
+}
+
+static bool km_sdl3_clip_set(const char* text, void* userdata) {
+    (void)userdata;
+    return text ? SDL_SetClipboardText(text) : false;
+}
+
+void km_sdl3_attach_clipboard(KmEngine* eng) {
+    if (eng)
+        km_engine_set_clipboard_hooks(eng, km_sdl3_clip_get, km_sdl3_clip_set, nullptr);
 }

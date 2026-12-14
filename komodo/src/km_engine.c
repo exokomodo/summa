@@ -128,6 +128,26 @@ void km_engine_inject_text(KmEngine* eng, const char* text) {
     km_input_push_text(&eng->input, text);
 }
 
+void km_engine_set_clipboard_hooks(KmEngine* eng, KmClipboardGetFn get_fn, KmClipboardSetFn set_fn, void* userdata) {
+    if (!eng)
+        return;
+    eng->clipboard_get      = get_fn;
+    eng->clipboard_set      = set_fn;
+    eng->clipboard_userdata = userdata;
+}
+
+char* km_engine_clipboard_get(const KmEngine* eng) {
+    if (!eng || !eng->clipboard_get)
+        return nullptr;
+    return eng->clipboard_get(eng->clipboard_userdata);
+}
+
+bool km_engine_clipboard_set(const KmEngine* eng, const char* text) {
+    if (!eng || !eng->clipboard_set || !text)
+        return false;
+    return eng->clipboard_set(text, eng->clipboard_userdata);
+}
+
 bool km_engine_set_state(KmEngine* eng, const char* key, SummaDron val) {
     if (!eng || !key) {
         summa_dron_free(&val);

@@ -1,0 +1,79 @@
+#ifndef BRED_BRED_KEYMAP_H
+#define BRED_BRED_KEYMAP_H
+
+/*
+ * bred/bred_keymap.h — command registry, key chord parser/dispatcher, and help generator.
+ */
+
+#include <komodo/km_types.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct BredEditor;
+
+typedef bool (*BredCommandFn)(struct BredEditor* ed);
+
+typedef struct {
+    char          name[64];
+    char          doc[256];
+    char          category[32];
+    BredCommandFn fn;
+    char*         scheme_expr;
+    bool          is_scheme;
+} BredCommand;
+
+typedef struct {
+    int      key;
+    uint32_t mods;
+} BredKeyStroke;
+
+typedef struct {
+    BredKeyStroke strokes[2];
+    uint8_t       len;
+} BredKeyChord;
+
+typedef struct {
+    BredKeyChord chord;
+    char         cmd_name[64];
+} BredKeyBinding;
+
+bool bred_key_parse_stroke(const char* spec, BredKeyStroke* out);
+bool bred_key_parse_chord(const char* spec, BredKeyChord* out);
+void bred_key_format_stroke(BredKeyStroke st, char* out, size_t cap);
+void bred_key_format_chord(BredKeyChord chord, char* out, size_t cap);
+bool bred_key_stroke_matches(BredKeyStroke bound, int key, uint32_t mods);
+
+bool bred_cmd_register(BredCommand** cmds,
+                       size_t*       count,
+                       size_t*       cap,
+                       const char*   name,
+                       const char*   category,
+                       const char*   doc,
+                       BredCommandFn fn);
+bool bred_cmd_register_scheme(
+    BredCommand** cmds, size_t* count, size_t* cap, const char* name, const char* expr, const char* doc);
+const BredCommand* bred_cmd_find(const BredCommand* cmds, size_t count, const char* name);
+void               bred_cmds_free(BredCommand* cmds, size_t count);
+
+bool bred_keymap_bind(BredKeyBinding** binds, size_t* count, size_t* cap, BredKeyChord chord, const char* cmd_name);
+bool bred_keymap_bind_str(BredKeyBinding** binds, size_t* count, size_t* cap, const char* spec, const char* cmd_name);
+const char* bred_keymap_lookup_single(const BredKeyBinding* binds, size_t count, int key, uint32_t mods);
+const char*
+bred_keymap_lookup_prefix(const BredKeyBinding* binds, size_t count, BredKeyStroke prefix, int key, uint32_t mods);
+bool bred_keymap_is_prefix(const BredKeyBinding* binds, size_t count, BredKeyStroke stroke);
+void bred_keymap_format_bindings_for_cmd(
+    const BredKeyBinding* binds, size_t count, const char* cmd_name, char* out, size_t cap);
+
+char* bred_help_build_menu(const BredCommand* cmds, size_t cmd_count, const BredKeyBinding* binds, size_t bind_count);
+char* bred_help_build_bindings(const BredCommand*    cmds,
+                               size_t                cmd_count,
+                               const BredKeyBinding* binds,
+                               size_t                bind_count);
+char* bred_help_build_command(const BredCommand* cmd, const BredKeyBinding* binds, size_t bind_count);
+char* bred_help_build_key(
+    BredKeyChord chord, const char* cmd_name, const BredCommand* cmd, const BredKeyBinding* binds, size_t bind_count);
+char* bred_help_build_apropos(
+    const char* query, const BredCommand* cmds, size_t cmd_count, const BredKeyBinding* binds, size_t bind_count);
+
+#endif /* BRED_BRED_KEYMAP_H */
