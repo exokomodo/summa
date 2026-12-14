@@ -1,0 +1,22 @@
+fun classify (x: int) int do
+  match
+    (equals x 10) => do
+      (puts "x was 10")
+      1
+    end
+    (equals x 20) => (puts "x was 20")
+    (default) => do
+      (puts "x was something else")
+      2
+    end
+  end
+end
+
+fun main () int do
+  let a <- (classify 10)
+  let b <- (classify 99)
+  match
+    (and (eq a 1) (eq b 2)) => 0
+    (default) => 1
+  end
+end

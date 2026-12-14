@@ -1,0 +1,16 @@
+let workload: int <- (mul 5 2)
+
+fun do_work (x: int) int do
+  let y: int <- (add x workload)
+  (printf "x = %d, y = %d\n" x y)
+  y
+end
+
+fun main () int do
+  let x <- 10
+  let res <- (do_work x)
+  match
+    (eq res 20) => 0
+    (default) => 1
+  end
+end

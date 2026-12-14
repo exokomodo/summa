@@ -1,0 +1,34 @@
+importc "inttypes.h"
+importc "math.h"
+
+fun check_solution (solution: int64_t correct_answer: int64_t) bool do
+  let padding: int <- 20
+  (printf
+    (interpolate_cstring
+      "Found Solution: %*"
+      (interpolate_cstring
+        PRId64
+        (interpolate_cstring
+          "\nCorrect Answer: %*"
+          (interpolate_cstring
+            PRId64
+            "\n\n"))))
+    padding
+    solution
+    padding
+    correct_answer)
+  (eq solution correct_answer)
+end
+
+fun partial_sum (n: int scale: int) int do
+  let limit: int <- (div (sub n 1) scale)
+  (div
+    (mul scale
+      (mul limit (add limit 1)))
+    2)
+end
+
+fun welcome (problem_number: int) int do
+  (printf "Solving Euler problem #%03d\n" problem_number)
+  problem_number
+end

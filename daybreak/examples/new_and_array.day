@@ -1,0 +1,24 @@
+type Box struct is
+  a: int
+  b: ccstring
+end
+
+fun main () int do
+  mut primes <- [
+    2
+    3
+    5
+    7
+    11]
+  let n: size_t <- (div (sizeof primes) (sizeof int))
+  let p: ptr<Box> <- new {Box
+    a <- 42
+    b <- "daybreak"
+  }
+  let ok: bool <- (and (eq n (cast size_t 5)) (eq (index primes 4) 11) (eq (deref p).a 42))
+  (db_free p)
+  match
+    ok => 0
+    (default) => 1
+  end
+end

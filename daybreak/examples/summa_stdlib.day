@@ -1,0 +1,23 @@
+? Exercises Summa-backed array, string, and DRON helpers from Daybreak
+
+fun main () int do
+  let xs <- (db_list_new)
+  (db_list_push xs 10)
+  (db_list_push xs 20)
+  (db_list_push xs 12)
+  let total: int64_t <- (add (db_list_get xs 0) (db_list_get xs 1) (db_list_get xs 2))
+  let list_ok: bool <- (and (eq (db_list_len xs) (cast size_t 3)) (eq total 42))
+  (db_list_free xs)
+
+  let joined <- (db_str_concat "summa-" "daybreak")
+  let str_ok: bool <- (and (db_str_eq joined "summa-daybreak") (eq (db_str_len joined) (cast size_t 14)))
+  (db_free joined)
+
+  let dron_ok: bool <- (and (db_dron_valid "{:lang :daybreak :year 2026}")
+                            (eq (db_dron_eval_sum "(10 20 12)") 42))
+
+  match
+    (and list_ok str_ok dron_ok) => 0
+    (default) => 1
+  end
+end
