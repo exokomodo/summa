@@ -311,6 +311,9 @@ static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int 
         km_acc_append(acc, v->value.syntax.name ? v->value.syntax.name->value : "syntax-rules");
         km_acc_append(acc, ">");
         break;
+    case SummaSchemeSynIdType:
+        km_acc_append(acc, (v->value.syn_id && v->value.syn_id->sym) ? v->value.syn_id->sym->value : "");
+        break;
     case SummaSchemeContinuationType:
         km_acc_append(acc, "#<continuation>");
         break;
@@ -991,6 +994,8 @@ static KmHostValue km_scm_to_host_val(SummaSchemeValue v) {
         return km_host_string_dup(v.value.string.value ? v.value.string.value->value : "");
     case SummaSchemeSymbolType:
         return km_host_string_dup(v.value.symbol.value ? v.value.symbol.value->value : "");
+    case SummaSchemeSynIdType:
+        return km_host_string_dup((v.value.syn_id && v.value.syn_id->sym) ? v.value.syn_id->sym->value : "");
     case SummaSchemeCharacterType: {
         char ch[5];
         km_utf8_encode(v.value.character.value, ch);

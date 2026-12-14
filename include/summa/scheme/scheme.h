@@ -74,6 +74,7 @@ typedef enum {
     SUMMA_GC_ERROR_OBJ,
     SUMMA_GC_RECORD_DESC,
     SUMMA_GC_RECORD,
+    SUMMA_GC_SYN_ID,
 } SummaSchemeGCNodeKind;
 
 typedef struct SummaSchemeGCNode {
@@ -152,6 +153,7 @@ typedef enum {
     SummaSchemeRecordType,
     SummaSchemeStringType,
     SummaSchemeSymbolType,
+    SummaSchemeSynIdType,
     SummaSchemeSyntaxType,
     SummaSchemeUnspecifiedType,
     SummaSchemeValuesType,
@@ -257,15 +259,19 @@ typedef const SummaSchemeSymbolName_t* SummaSchemeSymbolName;
 SummaSchemeSymbolName summa_scheme_symbol_intern(const char* name);
 size_t                summa_scheme_symbol_interned_count(void);
 
+typedef struct SummaSchemeSynId_t* SummaSchemeSynId;
+
 typedef struct {
     SummaSchemeSymbolName value;
+    uint64_t              mark;
 } SummaSchemeSymbol;
 
-#define summa_make_scheme_symbol(val) \
-    ((SummaSchemeValue){.type = SummaSchemeSymbolType, .value.symbol = {.value = summa_scheme_symbol_intern(val)}})
+#define summa_make_scheme_symbol(val)                          \
+    ((SummaSchemeValue){.type         = SummaSchemeSymbolType, \
+                        .value.symbol = {.value = summa_scheme_symbol_intern(val), .mark = 0}})
 
 #define summa_make_scheme_symbol_name(name_) \
-    ((SummaSchemeValue){.type = SummaSchemeSymbolType, .value.symbol = {.value = (name_)}})
+    ((SummaSchemeValue){.type = SummaSchemeSymbolType, .value.symbol = {.value = (name_), .mark = 0}})
 
 SUMMA_ARRAY_GENERATE_TYPE(SummaSchemeSymbolList, symbol_list, SummaSchemeSymbol)
 
@@ -288,6 +294,7 @@ typedef struct {
     SummaSchemeSymbolName    name;
     SummaSchemeSymbolList    bindings;
     SummaSchemeSymbolName    rest_param;
+    uint64_t                 rest_mark;
     SummaList                body;
     bool                     body_counted;
     SummaSchemeProcedureRole role;
@@ -303,6 +310,7 @@ typedef struct {
                             .name            = (name_),                  \
                             .bindings        = (bindings_),              \
                             .rest_param      = nullptr,                  \
+                            .rest_mark       = 0,                        \
                             .body            = (body_),                  \
                             .body_counted    = false,                    \
                             .role            = SUMMA_SCHEME_PROC_NORMAL, \
@@ -318,6 +326,7 @@ typedef struct {
                             .name            = (name_),                  \
                             .bindings        = (bindings_),              \
                             .rest_param      = nullptr,                  \
+                            .rest_mark       = 0,                        \
                             .body            = (body_),                  \
                             .body_counted    = false,                    \
                             .role            = SUMMA_SCHEME_PROC_NORMAL, \
@@ -333,6 +342,7 @@ typedef struct {
                             .name            = (name_),                  \
                             .bindings        = nullptr,                  \
                             .rest_param      = nullptr,                  \
+                            .rest_mark       = 0,                        \
                             .body            = nullptr,                  \
                             .body_counted    = false,                    \
                             .role            = SUMMA_SCHEME_PROC_NORMAL, \
@@ -388,6 +398,10 @@ typedef enum {
     SUMMA_SYNTAX_GUARD,
     SUMMA_SYNTAX_DEFINE_RECORD_TYPE,
     SUMMA_SYNTAX_DEFINE_SYNTAX,
+    SUMMA_SYNTAX_LET_SYNTAX,
+    SUMMA_SYNTAX_LETREC_SYNTAX,
+    SUMMA_SYNTAX_SYNTAX_ERROR,
+    SUMMA_SYNTAX_SYNTAX_RULES,
     SUMMA_SYNTAX_ELSE,
     SUMMA_SYNTAX_ARROW,
     SUMMA_SYNTAX_UNDERSCORE,
@@ -396,28 +410,31 @@ typedef enum {
 
 typedef struct {
     SummaSchemeSymbolName    name;
-    SummaSchemeSymbolList    literals;
+    SummaSchemeEnvironment   def_env;
+    SummaList                literals;
     SummaList                patterns;
     SummaList                templates;
     bool                     payloads_counted;
     SummaSchemeBuiltinFormId form_id;
 } SummaSchemeSyntax;
 
-#define summa_make_scheme_syntax(name_, literals_, patterns_, templates_) \
-    ((SummaSchemeValue){.type         = SummaSchemeSyntaxType,            \
-                        .value.syntax = {                                 \
-                            .name             = (name_),                  \
-                            .literals         = (literals_),              \
-                            .patterns         = (patterns_),              \
-                            .templates        = (templates_),             \
-                            .payloads_counted = false,                    \
-                            .form_id          = SUMMA_SYNTAX_MACRO,       \
+#define summa_make_scheme_syntax(name_, def_env_, literals_, patterns_, templates_) \
+    ((SummaSchemeValue){.type         = SummaSchemeSyntaxType,                      \
+                        .value.syntax = {                                           \
+                            .name             = (name_),                            \
+                            .def_env          = (def_env_),                         \
+                            .literals         = (literals_),                        \
+                            .patterns         = (patterns_),                        \
+                            .templates        = (templates_),                       \
+                            .payloads_counted = false,                              \
+                            .form_id          = SUMMA_SYNTAX_MACRO,                 \
                         }})
 
 #define summa_make_scheme_builtin_syntax(name_, id_)           \
     ((SummaSchemeValue){.type         = SummaSchemeSyntaxType, \
                         .value.syntax = {                      \
                             .name             = (name_),       \
+                            .def_env          = nullptr,       \
                             .literals         = nullptr,       \
                             .patterns         = nullptr,       \
                             .templates        = nullptr,       \
@@ -443,6 +460,7 @@ typedef union {
     SummaSchemeRecord       record;
     SummaSchemeString       string;
     SummaSchemeSymbol       symbol;
+    SummaSchemeSynId        syn_id;
     SummaSchemeSyntax       syntax;
     SummaList               values_list;
     SummaSchemeVector       vector;
@@ -468,12 +486,18 @@ SUMMA_ARRAY_GENERATE_TYPE_IMPL(SummaList, list, SummaSchemeValue)
 
 typedef struct {
     SummaSchemeSymbolName name;
+    uint64_t              mark;
     SummaSchemeValue      value;
 } SummaSchemeBinding;
 
-#define summa_scheme_binding_make(name_, value_) \
-    (SummaSchemeBinding) {                       \
-        .name = name_, .value = value_           \
+#define summa_scheme_binding_make(name_, value_)      \
+    (SummaSchemeBinding) {                            \
+        .name = (name_), .mark = 0, .value = (value_) \
+    }
+
+#define summa_scheme_binding_make_marked(name_, mark_, value_) \
+    (SummaSchemeBinding) {                                     \
+        .name = (name_), .mark = (mark_), .value = (value_)    \
     }
 
 SUMMA_ARRAY_GENERATE_TYPE(SummaSchemeBindingList, binding_list, SummaSchemeBinding)
@@ -578,21 +602,13 @@ size_t summa_scheme_symbol_interned_count(void) {
 
 static void summa_scheme_symbols_ensure(void);
 
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LAMBDA       = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELSE         = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_SYNTAX_RULES = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELLIPSIS     = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_UNDERSCORE   = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_QUOTE        = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LET          = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LET_STAR     = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LETREC       = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LAMBDA_KW    = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_DEFINE_KW    = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LAMBDA     = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELLIPSIS   = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_UNDERSCORE = nullptr;
 
-static FILE*    SUMMA_SCHEME_OUTPUT          = nullptr;
-static uint64_t SUMMA_SCHEME_GENSYM_COUNTER  = 0;
-static uint64_t SUMMA_SCHEME_PROC_ID_COUNTER = 0;
+static FILE*    SUMMA_SCHEME_OUTPUT           = nullptr;
+static uint64_t SUMMA_SCHEME_HYG_MARK_COUNTER = 0;
+static uint64_t SUMMA_SCHEME_PROC_ID_COUNTER  = 0;
 
 void summa_scheme_set_output(FILE* out) {
     SUMMA_SCHEME_OUTPUT = out;
@@ -1675,10 +1691,11 @@ static SummaSchemeError summa_scheme_form_view_init(const SummaSchemeValue* form
         form, out, nullptr, "Circular list in expression position", "Improper list in expression position");
 }
 
-static SummaSchemeError summa_scheme_macro_expand(SummaSchemeSyntax          syntax,
-                                                  const SummaSchemeFormView* form,
-                                                  const SummaSchemeValue*    raw_form,
-                                                  SummaSchemeValue*          out);
+static SummaSchemeError summa_scheme_macro_expand(const SummaSchemeEnvironment use_env,
+                                                  SummaSchemeSyntax            syntax,
+                                                  const SummaSchemeFormView*   form,
+                                                  const SummaSchemeValue*      raw_form,
+                                                  SummaSchemeValue*            out);
 
 static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment env,
                                               const SummaSchemeValue*      entry_expr,
@@ -3341,6 +3358,14 @@ struct SummaSchemeHandlerNode_t {
     SummaSchemeValue       handler;
 };
 
+struct SummaSchemeSynId_t {
+    SummaSchemeGCNode      gc;
+    SummaSchemeSymbolName  sym;
+    SummaSchemeEnvironment def_env;
+    uint64_t               mark;
+    SummaSchemeSynId       fallback_id;
+};
+
 struct SummaSchemeContFrame_t {
     SummaSchemeGCNode      gc;
     SummaSchemeContKind    kind;
@@ -3476,6 +3501,10 @@ static void summa_scheme_describe(const SummaSchemeValue* value, char* buffer, s
     } break;
     case SummaSchemeSymbolType: {
         snprintf(buffer, size, "%.120s", value->value.symbol.value->value);
+    } break;
+    case SummaSchemeSynIdType: {
+        const char* sn = (value->value.syn_id && value->value.syn_id->sym) ? value->value.syn_id->sym->value : "";
+        snprintf(buffer, size, "%.120s", sn);
     } break;
     case SummaSchemeSyntaxType: {
         snprintf(buffer, size, "#<syntax %s>", value->value.syntax.name->value);
@@ -3860,6 +3889,10 @@ static SummaSchemeError summa_scheme_print_node(
     } break;
     case SummaSchemeSyntaxType: {
         fprintf(out, "#<syntax %s>", value.value.syntax.name->value);
+    } break;
+    case SummaSchemeSynIdType: {
+        const char* sn = (value.value.syn_id && value.value.syn_id->sym) ? value.value.syn_id->sym->value : "";
+        fputs(sn, out);
     } break;
     case SummaSchemeContinuationType: {
         fputs("#<continuation>", out);
@@ -4407,6 +4440,7 @@ SummaSchemeError summa_scheme_value_copy(SummaSchemeValue* dest, const SummaSche
     case SummaSchemeProcedureType: {
         dest->value.procedure.name            = src->value.procedure.name;
         dest->value.procedure.rest_param      = src->value.procedure.rest_param;
+        dest->value.procedure.rest_mark       = src->value.procedure.rest_mark;
         dest->value.procedure.body_counted    = src->value.procedure.body_counted;
         dest->value.procedure.role            = src->value.procedure.role;
         dest->value.procedure.proc_id         = src->value.procedure.proc_id;
@@ -4445,13 +4479,18 @@ SummaSchemeError summa_scheme_value_copy(SummaSchemeValue* dest, const SummaSche
     } break;
     case SummaSchemeSymbolType: {
         dest->value.symbol.value = src->value.symbol.value;
+        dest->value.symbol.mark  = src->value.symbol.mark;
+    } break;
+    case SummaSchemeSynIdType: {
+        dest->value.syn_id = summa_scheme_rc_retain(src->value.syn_id);
     } break;
     case SummaSchemeSyntaxType: {
         dest->value.syntax.name             = src->value.syntax.name;
         dest->value.syntax.form_id          = src->value.syntax.form_id;
         dest->value.syntax.payloads_counted = src->value.syntax.payloads_counted;
+        dest->value.syntax.def_env          = summa_scheme_environment_acquire(src->value.syntax.def_env);
         dest->value.syntax.literals =
-            src->value.syntax.literals ? summa_scheme_symbol_list_copy(src->value.syntax.literals) : nullptr;
+            src->value.syntax.literals ? summa_scheme_list_retain(src->value.syntax.literals) : nullptr;
         if (src->value.syntax.payloads_counted) {
             dest->value.syntax.patterns  = summa_scheme_list_retain(src->value.syntax.patterns);
             dest->value.syntax.templates = summa_scheme_list_retain(src->value.syntax.templates);
@@ -4536,8 +4575,12 @@ void summa_scheme_value_free(SummaSchemeValue* value) {
     case SummaSchemeStringType: {
         SUMMA_SCHEME_FREE_HANDLE(value->value.string.value, summa_scheme_string_release);
     } break;
+    case SummaSchemeSynIdType: {
+        SUMMA_SCHEME_FREE_HANDLE(value->value.syn_id, summa_scheme_rc_release);
+    } break;
     case SummaSchemeSyntaxType: {
-        SUMMA_SCHEME_FREE_HANDLE(value->value.syntax.literals, summa_symbol_list_free);
+        SUMMA_SCHEME_FREE_HANDLE(value->value.syntax.def_env, summa_scheme_environment_release);
+        SUMMA_SCHEME_FREE_HANDLE(value->value.syntax.literals, summa_scheme_list_release);
         if (value->value.syntax.payloads_counted) {
             SUMMA_SCHEME_FREE_HANDLE(value->value.syntax.patterns, summa_scheme_list_release);
             SUMMA_SCHEME_FREE_HANDLE(value->value.syntax.templates, summa_scheme_list_release);
@@ -4686,9 +4729,14 @@ summa_scheme_value_equals_rec(const SummaSchemeValue* left, const SummaSchemeVal
     case SummaSchemeSymbolType: {
         return left->value.symbol.value == right->value.symbol.value;
     }
+    case SummaSchemeSynIdType: {
+        return left->value.syn_id == right->value.syn_id;
+    }
     case SummaSchemeSyntaxType: {
         return left->value.syntax.form_id == right->value.syntax.form_id &&
                left->value.syntax.name == right->value.syntax.name &&
+               left->value.syntax.def_env == right->value.syntax.def_env &&
+               left->value.syntax.literals == right->value.syntax.literals &&
                left->value.syntax.patterns == right->value.syntax.patterns &&
                left->value.syntax.templates == right->value.syntax.templates;
     }
@@ -4855,7 +4903,24 @@ static void summa_scheme_gc_visit_value(SummaSchemeValue* val, SummaSchemeGCOp o
             }
         }
     } break;
+    case SummaSchemeSynIdType: {
+        if (val->value.syn_id) {
+            SummaSchemeGCNode* target = &val->value.syn_id->gc;
+            if (op == SUMMA_GC_EDGE_BREAK) {
+                val->value.syn_id = nullptr;
+            }
+            summa_scheme_gc_visit_child(target, op, worklist);
+        }
+    } break;
     case SummaSchemeSyntaxType: {
+        SUMMA_SCHEME_GC_VISIT_PTR(val->value.syntax.def_env, &val->value.syntax.def_env->gc, op, worklist);
+        if (val->value.syntax.literals) {
+            SummaSchemeGCNode* ltarget = &((SummaSchemeCountedList_t*)val->value.syntax.literals)->gc;
+            if (op == SUMMA_GC_EDGE_BREAK) {
+                val->value.syntax.literals = nullptr;
+            }
+            summa_scheme_gc_visit_child(ltarget, op, worklist);
+        }
         if (val->value.syntax.payloads_counted) {
             if (val->value.syntax.patterns) {
                 SummaSchemeGCNode* ptarget = &((SummaSchemeCountedList_t*)val->value.syntax.patterns)->gc;
@@ -4976,6 +5041,11 @@ static void summa_scheme_gc_visit_node(SummaSchemeGCNode* node, SummaSchemeGCOp 
         for (size_t i = 0; i < r->field_count; i++) {
             summa_scheme_gc_visit_value(&r->fields[i], op, worklist);
         }
+    } break;
+    case SUMMA_GC_SYN_ID: {
+        const SummaSchemeSynId id = (SummaSchemeSynId)node->payload_base;
+        SUMMA_SCHEME_GC_VISIT_PTR(id->def_env, &id->def_env->gc, op, worklist);
+        SUMMA_SCHEME_GC_VISIT_PTR(id->fallback_id, &id->fallback_id->gc, op, worklist);
     } break;
     }
 }
@@ -5164,6 +5234,98 @@ static void summa_scheme_record_destroy(void* payload) {
     free(r->fields);
     r->fields      = nullptr;
     r->field_count = 0;
+}
+
+static void summa_scheme_syn_id_destroy(void* payload) {
+    SummaSchemeSynId cur = (SummaSchemeSynId)payload;
+    while (cur) {
+        SummaSchemeSynId fb = cur->fallback_id;
+        cur->fallback_id    = nullptr;
+        summa_scheme_gc_unregister(&cur->gc);
+        summa_scheme_environment_release(cur->def_env);
+        if (cur != payload) {
+            free((RefCount)cur - 1);
+        }
+        if (!fb) {
+            return;
+        }
+        const RefCount fref = (RefCount)fb - 1;
+        if (fref->count != 1) {
+            ref_count_release(fref);
+            return;
+        }
+        fref->count = 0;
+        cur         = fb;
+    }
+}
+
+static uint64_t summa_scheme_mix_mark(uint64_t prev_mark, uint64_t step_stamp) {
+    if (prev_mark == 0u) {
+        return step_stamp;
+    }
+    uint64_t x = (prev_mark * UINT64_C(0x9e3779b97f4a7c15)) ^ step_stamp;
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    x ^= x >> 31;
+    return x ? x : UINT64_C(1);
+}
+
+static bool summa_scheme_is_id(const SummaSchemeValue* val) {
+    return val && (val->type == SummaSchemeSymbolType || val->type == SummaSchemeSynIdType);
+}
+
+static SummaSchemeSymbolName summa_scheme_id_sym(const SummaSchemeValue* val) {
+    if (!val) {
+        return nullptr;
+    }
+    if (val->type == SummaSchemeSymbolType) {
+        return val->value.symbol.value;
+    }
+    if (val->type == SummaSchemeSynIdType && val->value.syn_id) {
+        return val->value.syn_id->sym;
+    }
+    return nullptr;
+}
+
+static uint64_t summa_scheme_id_mark(const SummaSchemeValue* val) {
+    if (!val) {
+        return 0u;
+    }
+    if (val->type == SummaSchemeSymbolType) {
+        return val->value.symbol.mark;
+    }
+    if (val->type == SummaSchemeSynIdType && val->value.syn_id) {
+        return val->value.syn_id->mark;
+    }
+    return 0u;
+}
+
+static SummaSchemeValue summa_scheme_syn_id_make(SummaSchemeSymbolName  sym,
+                                                 SummaSchemeEnvironment def_env,
+                                                 uint64_t               mark,
+                                                 SummaSchemeSynId       fallback_id) {
+    const RefCount ref = ref_count_make_with_destructor(struct SummaSchemeSynId_t, summa_scheme_syn_id_destroy);
+    assert(ref);
+    const SummaSchemeSynId id = ref_count_as(ref, SummaSchemeSynId);
+    *id                       = (struct SummaSchemeSynId_t){
+        .sym         = sym,
+        .def_env     = summa_scheme_environment_acquire(def_env),
+        .mark        = mark,
+        .fallback_id = summa_scheme_rc_retain(fallback_id),
+    };
+    summa_scheme_gc_register(&id->gc, SUMMA_GC_SYN_ID, id);
+    return (SummaSchemeValue){.type = SummaSchemeSynIdType, .value.syn_id = id};
+}
+
+static SummaSchemeValue
+summa_scheme_syn_id_stamp(const SummaSchemeValue* tmpl_id, const SummaSchemeEnvironment def_env, uint64_t step_stamp) {
+    const SummaSchemeSymbolName sym      = summa_scheme_id_sym(tmpl_id);
+    const uint64_t              prev     = summa_scheme_id_mark(tmpl_id);
+    const uint64_t              new_mark = summa_scheme_mix_mark(prev, step_stamp);
+    const SummaSchemeSynId      fb       = (tmpl_id->type == SummaSchemeSynIdType) ? tmpl_id->value.syn_id : nullptr;
+    return summa_scheme_syn_id_make(sym, def_env, new_mark, fb);
 }
 
 static SummaSchemeContFrame summa_scheme_cont_frame_make(SummaSchemeContKind    kind,
@@ -5398,7 +5560,7 @@ void summa_scheme_environment_init_global(SummaSchemeEnvironment env) {
 SummaSchemeError summa_scheme_environment_set(const SummaSchemeEnvironment env, SummaSchemeBinding newBinding) {
     for (size_t i = 0; i < env->bindings.length; i++) {
         SummaSchemeBinding* binding = &env->bindings.value[i];
-        if (binding->name == newBinding.name) {
+        if (binding->name == newBinding.name && binding->mark == newBinding.mark) {
             summa_scheme_value_free(&binding->value);
             binding->value = newBinding.value;
             return summa_success();
@@ -5428,7 +5590,7 @@ SummaSchemeError summa_scheme_environment_get_owner(const SummaSchemeEnvironment
     for (SummaSchemeEnvironment scope = env; scope; scope = scope->parent) {
         const SummaSchemeBindingList bindings = &scope->bindings;
         for (size_t i = 0; i < bindings->length; i++) {
-            if (bindings->value[i].name == name) {
+            if (bindings->value[i].name == name && bindings->value[i].mark == 0u) {
                 *out       = bindings->value[i];
                 *out_owner = scope;
                 return summa_success();
@@ -5442,19 +5604,256 @@ SummaSchemeError summa_scheme_environment_get_owner(const SummaSchemeEnvironment
 SummaSchemeError summa_scheme_environment_assign(const SummaSchemeEnvironment env,
                                                  const SummaSchemeSymbolName  name,
                                                  SummaSchemeValue             value) {
-    for (size_t i = 0; i < env->bindings.length; i++) {
-        SummaSchemeBinding* binding = &env->bindings.value[i];
-        if (binding->name == name) {
-            summa_scheme_value_free(&binding->value);
-            binding->value = value;
-            return summa_success();
+    for (SummaSchemeEnvironment scope = env; scope; scope = scope->parent) {
+        for (size_t i = 0; i < scope->bindings.length; i++) {
+            SummaSchemeBinding* binding = &scope->bindings.value[i];
+            if (binding->name == name && binding->mark == 0u) {
+                summa_scheme_value_free(&binding->value);
+                binding->value = value;
+                return summa_success();
+            }
         }
-    }
-    if (env->parent) {
-        return summa_scheme_environment_assign(env->parent, name, value);
     }
     snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "set! - unbound variable: %.960s", name->value);
     return summa_make_error(ERROR_MESSAGE);
+}
+
+static SummaSchemeError summa_scheme_environment_set_id(const SummaSchemeEnvironment env,
+                                                        const SummaSchemeValue*      id_val,
+                                                        SummaSchemeValue             value) {
+    const SummaSchemeSymbolName name = summa_scheme_id_sym(id_val);
+    const uint64_t              mark = summa_scheme_id_mark(id_val);
+    return summa_scheme_environment_set(env, summa_scheme_binding_make_marked(name, mark, value));
+}
+
+static SummaSchemeError summa_scheme_environment_get_id_owner(const SummaSchemeEnvironment env,
+                                                              const SummaSchemeValue*      id_val,
+                                                              SummaSchemeBinding*          out,
+                                                              SummaSchemeEnvironment*      out_owner) {
+    const SummaSchemeSymbolName name      = summa_scheme_id_sym(id_val);
+    uint64_t                    cur_mark  = summa_scheme_id_mark(id_val);
+    SummaSchemeEnvironment      scope_env = env;
+    SummaSchemeSynId cur_syn = (id_val && id_val->type == SummaSchemeSynIdType) ? id_val->value.syn_id : nullptr;
+    size_t           steps   = 0;
+
+    while (scope_env && steps < 4096u) {
+        for (SummaSchemeEnvironment s = scope_env; s; s = s->parent) {
+            const SummaSchemeBindingList bindings = &s->bindings;
+            for (size_t i = 0; i < bindings->length; i++) {
+                if (bindings->value[i].name == name && bindings->value[i].mark == cur_mark) {
+                    if (out) {
+                        *out = bindings->value[i];
+                    }
+                    if (out_owner) {
+                        *out_owner = s;
+                    }
+                    return summa_success();
+                }
+            }
+        }
+        if (cur_syn && cur_syn->def_env) {
+            scope_env = cur_syn->def_env;
+            if (cur_syn->fallback_id) {
+                cur_syn  = cur_syn->fallback_id;
+                cur_mark = cur_syn->mark;
+            } else {
+                cur_syn  = nullptr;
+                cur_mark = 0u;
+            }
+            steps++;
+        } else {
+            break;
+        }
+    }
+    snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "Unbound variable: %.960s", name ? name->value : "");
+    return summa_make_error(ERROR_MESSAGE);
+}
+
+static SummaSchemeError summa_scheme_environment_get_id(const SummaSchemeEnvironment env,
+                                                        const SummaSchemeValue*      id_val,
+                                                        SummaSchemeBinding*          out) {
+    SummaSchemeEnvironment owner = nullptr;
+    return summa_scheme_environment_get_id_owner(env, id_val, out, &owner);
+}
+
+static SummaSchemeError summa_scheme_environment_assign_id(const SummaSchemeEnvironment env,
+                                                           const SummaSchemeValue*      id_val,
+                                                           SummaSchemeValue             value) {
+    const SummaSchemeSymbolName name      = summa_scheme_id_sym(id_val);
+    uint64_t                    cur_mark  = summa_scheme_id_mark(id_val);
+    SummaSchemeEnvironment      scope_env = env;
+    SummaSchemeSynId cur_syn = (id_val && id_val->type == SummaSchemeSynIdType) ? id_val->value.syn_id : nullptr;
+    size_t           steps   = 0;
+
+    while (scope_env && steps < 4096u) {
+        for (SummaSchemeEnvironment s = scope_env; s; s = s->parent) {
+            for (size_t i = 0; i < s->bindings.length; i++) {
+                SummaSchemeBinding* binding = &s->bindings.value[i];
+                if (binding->name == name && binding->mark == cur_mark) {
+                    summa_scheme_value_free(&binding->value);
+                    binding->value = value;
+                    return summa_success();
+                }
+            }
+        }
+        if (cur_syn && cur_syn->def_env) {
+            scope_env = cur_syn->def_env;
+            if (cur_syn->fallback_id) {
+                cur_syn  = cur_syn->fallback_id;
+                cur_mark = cur_syn->mark;
+            } else {
+                cur_syn  = nullptr;
+                cur_mark = 0u;
+            }
+            steps++;
+        } else {
+            break;
+        }
+    }
+    snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "set! - unbound variable: %.960s", name ? name->value : "");
+    return summa_make_error(ERROR_MESSAGE);
+}
+
+static bool summa_scheme_free_identifier_eq(const SummaSchemeEnvironment env1,
+                                            const SummaSchemeValue*      id1,
+                                            const SummaSchemeEnvironment env2,
+                                            const SummaSchemeValue*      id2) {
+    if (!summa_scheme_is_id(id1) || !summa_scheme_is_id(id2)) {
+        return false;
+    }
+    SummaSchemeBinding     b1 = {}, b2 = {};
+    SummaSchemeEnvironment o1 = nullptr, o2 = nullptr;
+    const bool             unbound1 = summa_scheme_environment_get_id_owner(env1, id1, &b1, &o1).had;
+    const bool             unbound2 = summa_scheme_environment_get_id_owner(env2, id2, &b2, &o2).had;
+    if (!unbound1 && !unbound2) {
+        return o1 == o2 && b1.name == b2.name && b1.mark == b2.mark;
+    }
+    if (unbound1 && unbound2) {
+        return summa_scheme_id_sym(id1) == summa_scheme_id_sym(id2);
+    }
+    return false;
+}
+
+static bool
+summa_scheme_contains_syn_id_rec(const SummaSchemeValue* val, const void*** visited, size_t* len, size_t* cap) {
+    if (!val) {
+        return false;
+    }
+    if (val->type == SummaSchemeSynIdType) {
+        return true;
+    }
+    if (val->type == SummaSchemePairType && val->value.pair) {
+        const void* key = val->value.pair;
+        for (size_t i = 0; i < *len; i++) {
+            if ((*visited)[i] == key) {
+                return false;
+            }
+        }
+        if (*len == *cap) {
+            *cap     = *cap ? *cap * 2u : 16u;
+            *visited = realloc(*visited, *cap * sizeof(void*));
+            assert(*visited);
+        }
+        (*visited)[(*len)++] = key;
+        return summa_scheme_contains_syn_id_rec(&val->value.pair->car, visited, len, cap) ||
+               summa_scheme_contains_syn_id_rec(&val->value.pair->cdr, visited, len, cap);
+    }
+    if (val->type == SummaSchemeVectorType && val->value.vector.value) {
+        const SummaList v = val->value.vector.value;
+        for (size_t i = 0; i < *len; i++) {
+            if ((*visited)[i] == v) {
+                return false;
+            }
+        }
+        if (*len == *cap) {
+            *cap     = *cap ? *cap * 2u : 16u;
+            *visited = realloc(*visited, *cap * sizeof(void*));
+            assert(*visited);
+        }
+        (*visited)[(*len)++] = v;
+        for (size_t i = 0; i < v->length; i++) {
+            if (summa_scheme_contains_syn_id_rec(&v->value[i], visited, len, cap)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    const void* src;
+    void*       dst;
+    bool        is_pair;
+} SummaSchemeStripMapEntry;
+
+static SummaSchemeError summa_scheme_strip_syntax_rec(
+    const SummaSchemeValue* src, SummaSchemeStripMapEntry** map, size_t* len, size_t* cap, SummaSchemeValue* out) {
+    if (src->type == SummaSchemeSynIdType) {
+        *out = summa_make_scheme_symbol_name(summa_scheme_id_sym(src));
+        return summa_success();
+    }
+    if (src->type == SummaSchemePairType && src->value.pair) {
+        const SummaSchemePair sp = src->value.pair;
+        for (size_t i = 0; i < *len; i++) {
+            if ((*map)[i].is_pair && (*map)[i].src == sp) {
+                *out = summa_make_scheme_pair(summa_scheme_pair_retain((SummaSchemePair)(*map)[i].dst));
+                return summa_success();
+            }
+        }
+        const SummaSchemePair np = summa_scheme_pair_make_raw(summa_make_scheme_null(), summa_make_scheme_null());
+        if (*len == *cap) {
+            *cap = *cap ? *cap * 2u : 16u;
+            *map = realloc(*map, *cap * sizeof(SummaSchemeStripMapEntry));
+            assert(*map);
+        }
+        (*map)[(*len)++]    = (SummaSchemeStripMapEntry){.src = sp, .dst = np, .is_pair = true};
+        SummaSchemeValue ca = {}, cd = {};
+        summa_scheme_strip_syntax_rec(&sp->car, map, len, cap, &ca);
+        summa_scheme_strip_syntax_rec(&sp->cdr, map, len, cap, &cd);
+        np->car = ca;
+        np->cdr = cd;
+        *out    = summa_make_scheme_pair(np);
+        return summa_success();
+    }
+    if (src->type == SummaSchemeVectorType && src->value.vector.value) {
+        const SummaList sv = src->value.vector.value;
+        for (size_t i = 0; i < *len; i++) {
+            if (!(*map)[i].is_pair && (*map)[i].src == sv) {
+                *out = summa_make_scheme_vector(summa_scheme_list_retain((SummaList)(*map)[i].dst));
+                return summa_success();
+            }
+        }
+        const SummaList nv = summa_scheme_list_make_with_capacity(sv->length);
+        if (*len == *cap) {
+            *cap = *cap ? *cap * 2u : 16u;
+            *map = realloc(*map, *cap * sizeof(SummaSchemeStripMapEntry));
+            assert(*map);
+        }
+        (*map)[(*len)++] = (SummaSchemeStripMapEntry){.src = sv, .dst = nv, .is_pair = false};
+        for (size_t i = 0; i < sv->length; i++) {
+            SummaSchemeValue el = {};
+            summa_scheme_strip_syntax_rec(&sv->value[i], map, len, cap, &el);
+            summa_list_push(nv, &el);
+        }
+        *out = summa_make_scheme_vector(nv);
+        return summa_success();
+    }
+    return summa_scheme_value_copy(out, src);
+}
+
+static SummaSchemeError summa_scheme_strip_syntax(const SummaSchemeValue* src, SummaSchemeValue* out) {
+    const void** visited = nullptr;
+    size_t       vlen = 0, vcap = 0;
+    const bool   has_id = summa_scheme_contains_syn_id_rec(src, &visited, &vlen, &vcap);
+    free(visited);
+    if (!has_id) {
+        return summa_scheme_value_copy(out, src);
+    }
+    SummaSchemeStripMapEntry* map  = nullptr;
+    size_t                    mlen = 0, mcap = 0;
+    const SummaSchemeError    err = summa_scheme_strip_syntax_rec(src, &map, &mlen, &mcap, out);
+    free(map);
+    return err;
 }
 
 static void summa_scheme_argument_list_dispose(const SummaList args) {
@@ -5552,6 +5951,8 @@ static const char* summa_scheme_type_name(SummaSchemeValueType type) {
         return "string";
     case SummaSchemeSymbolType:
         return "symbol";
+    case SummaSchemeSynIdType:
+        return "identifier";
     case SummaSchemeSyntaxType:
         return "syntax";
     case SummaSchemeUnspecifiedType:
@@ -6855,6 +7256,8 @@ static bool summa_scheme_value_eq(const SummaSchemeValue* left, const SummaSchem
         return left->value.pair == right->value.pair;
     case SummaSchemeSymbolType:
         return left->value.symbol.value == right->value.symbol.value;
+    case SummaSchemeSynIdType:
+        return left->value.syn_id == right->value.syn_id;
     case SummaSchemeStringType:
         return left->value.string.value == right->value.string.value;
     case SummaSchemeVectorType:
@@ -6871,6 +7274,8 @@ static bool summa_scheme_value_eq(const SummaSchemeValue* left, const SummaSchem
     case SummaSchemeSyntaxType:
         return left->value.syntax.form_id == right->value.syntax.form_id &&
                left->value.syntax.name == right->value.syntax.name &&
+               left->value.syntax.def_env == right->value.syntax.def_env &&
+               left->value.syntax.literals == right->value.syntax.literals &&
                left->value.syntax.patterns == right->value.syntax.patterns &&
                left->value.syntax.templates == right->value.syntax.templates;
     case SummaSchemeContinuationType:
@@ -10723,7 +11128,8 @@ SummaSchemeError summa_scheme_procedure_dispatch_global(const SummaSchemeEnviron
 static SummaSchemeError summa_scheme_parse_formals(const char*             name,
                                                    const SummaSchemeValue* formals,
                                                    SummaSchemeSymbolList*  out_bindings,
-                                                   SummaSchemeSymbolName*  out_rest) {
+                                                   SummaSchemeSymbolName*  out_rest,
+                                                   uint64_t*               out_rest_mark) {
     SummaSchemeFormView     view = {};
     const SummaSchemeValue* tail = nullptr;
     const SummaSchemeError  verr = summa_scheme_flatten_list_view(
@@ -10732,9 +11138,11 @@ static SummaSchemeError summa_scheme_parse_formals(const char*             name,
         return verr;
     }
 
-    SummaSchemeSymbolName rest = nullptr;
-    if (tail->type == SummaSchemeSymbolType) {
-        rest = tail->value.symbol.value;
+    SummaSchemeSymbolName rest      = nullptr;
+    uint64_t              rest_mark = 0u;
+    if (summa_scheme_is_id(tail)) {
+        rest      = summa_scheme_id_sym(tail);
+        rest_mark = summa_scheme_id_mark(tail);
     } else if (tail->type != SummaSchemeNullType) {
         summa_scheme_form_view_dispose(&view);
         snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%.900s - parameter list must be a list or symbol", name);
@@ -10742,7 +11150,7 @@ static SummaSchemeError summa_scheme_parse_formals(const char*             name,
     }
 
     for (size_t i = 0; i < view.length; i++) {
-        if (view.ptrs[i]->type != SummaSchemeSymbolType) {
+        if (!summa_scheme_is_id(view.ptrs[i])) {
             summa_scheme_form_view_dispose(&view);
             snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%.900s - parameter names must be symbols", name);
             return summa_make_error(ERROR_MESSAGE);
@@ -10754,13 +11162,19 @@ static SummaSchemeError summa_scheme_parse_formals(const char*             name,
     const SummaSchemeSymbolList bindings = ref_count_as(ref, SummaSchemeSymbolList);
     summa_symbol_list_init_with_capacity(bindings, view.length);
     for (size_t i = 0; i < view.length; i++) {
-        SummaSchemeSymbol sym = view.ptrs[i]->value.symbol;
+        SummaSchemeSymbol sym = {
+            .value = summa_scheme_id_sym(view.ptrs[i]),
+            .mark  = summa_scheme_id_mark(view.ptrs[i]),
+        };
         summa_symbol_list_push(bindings, &sym);
     }
     summa_scheme_form_view_dispose(&view);
 
     *out_bindings = bindings;
     *out_rest     = rest;
+    if (out_rest_mark) {
+        *out_rest_mark = rest_mark;
+    }
     return summa_success();
 }
 
@@ -10775,9 +11189,10 @@ static SummaSchemeError summa_scheme_make_closure(const SummaSchemeEnvironment e
         return summa_make_error(ERROR_MESSAGE);
     }
 
-    SummaSchemeSymbolList  bindings = nullptr;
-    SummaSchemeSymbolName  rest     = nullptr;
-    const SummaSchemeError perr     = summa_scheme_parse_formals(name->value, formals, &bindings, &rest);
+    SummaSchemeSymbolList  bindings  = nullptr;
+    SummaSchemeSymbolName  rest      = nullptr;
+    uint64_t               rest_mark = 0u;
+    const SummaSchemeError perr      = summa_scheme_parse_formals(name->value, formals, &bindings, &rest, &rest_mark);
     if (perr.had) {
         return perr;
     }
@@ -10792,6 +11207,7 @@ static SummaSchemeError summa_scheme_make_closure(const SummaSchemeEnvironment e
 
     SummaSchemeValue closure = summa_make_scheme_closure(name, bindings, body, summa_scheme_environment_acquire(env));
     closure.value.procedure.rest_param   = rest;
+    closure.value.procedure.rest_mark    = rest_mark;
     closure.value.procedure.body_counted = true;
     closure.value.procedure.proc_id      = ++SUMMA_SCHEME_PROC_ID_COUNTER;
     *out                                 = closure;
@@ -10809,6 +11225,7 @@ typedef struct SummaSchemeMacroVal {
 
 typedef struct {
     SummaSchemeSymbolName name;
+    uint64_t              mark;
     SummaSchemeMacroVal   val;
 } SummaSchemeMacroBinding;
 
@@ -10819,21 +11236,29 @@ typedef struct {
 } SummaSchemeMacroEnv;
 
 typedef struct {
-    SummaSchemeSymbolName* items;
+    SummaSchemeSymbolName name;
+    uint64_t              mark;
+} SummaSchemeMacroIdKey;
+
+typedef struct {
+    SummaSchemeMacroIdKey* items;
     size_t                 len;
     size_t                 cap;
 } SummaSchemeMacroSymSet;
 
-typedef struct {
-    SummaSchemeSymbolName orig;
-    SummaSchemeSymbolName renamed;
-} SummaSchemeMacroHygEntry;
-
-typedef struct {
-    SummaSchemeMacroHygEntry* items;
-    size_t                    len;
-    size_t                    cap;
-} SummaSchemeMacroHygMap;
+static void summa_scheme_macro_vector_view(const SummaList vec, SummaSchemeFormView* out) {
+    *out        = (SummaSchemeFormView){};
+    out->length = vec ? vec->length : 0u;
+    if (out->length == 0u) {
+        return;
+    }
+    const size_t inline_cap = sizeof(out->inline_ptrs) / sizeof(out->inline_ptrs[0]);
+    out->ptrs = (out->length <= inline_cap) ? out->inline_ptrs : malloc(out->length * sizeof(const SummaSchemeValue*));
+    assert(out->ptrs);
+    for (size_t i = 0; i < out->length; i++) {
+        out->ptrs[i] = &vec->value[i];
+    }
+}
 
 static void summa_scheme_macro_val_free(SummaSchemeMacroVal* val) {
     if (!val) {
@@ -10861,20 +11286,22 @@ static void summa_scheme_macro_env_free(SummaSchemeMacroEnv* env) {
     env->cap   = 0;
 }
 
-static const SummaSchemeMacroBinding* summa_scheme_macro_env_find(const SummaSchemeMacroEnv*  env,
-                                                                  const SummaSchemeSymbolName name) {
+static const SummaSchemeMacroBinding*
+summa_scheme_macro_env_find(const SummaSchemeMacroEnv* env, const SummaSchemeSymbolName name, uint64_t mark) {
     for (size_t i = 0; env && i < env->len; i++) {
-        if (env->items[i].name == name) {
+        if (env->items[i].name == name && env->items[i].mark == mark) {
             return &env->items[i];
         }
     }
     return nullptr;
 }
 
-static void
-summa_scheme_macro_env_push(SummaSchemeMacroEnv* env, const SummaSchemeSymbolName name, SummaSchemeMacroVal val) {
+static void summa_scheme_macro_env_push(SummaSchemeMacroEnv*        env,
+                                        const SummaSchemeSymbolName name,
+                                        uint64_t                    mark,
+                                        SummaSchemeMacroVal         val) {
     for (size_t i = 0; i < env->len; i++) {
-        if (env->items[i].name == name) {
+        if (env->items[i].name == name && env->items[i].mark == mark) {
             summa_scheme_macro_val_free(&env->items[i].val);
             env->items[i].val = val;
             return;
@@ -10885,74 +11312,128 @@ summa_scheme_macro_env_push(SummaSchemeMacroEnv* env, const SummaSchemeSymbolNam
         env->items = realloc(env->items, env->cap * sizeof(SummaSchemeMacroBinding));
         assert(env->items);
     }
-    env->items[env->len++] = (SummaSchemeMacroBinding){.name = name, .val = val};
+    env->items[env->len++] = (SummaSchemeMacroBinding){.name = name, .mark = mark, .val = val};
 }
 
-static bool summa_scheme_macro_is_literal(const SummaSchemeSymbolList literals, const SummaSchemeSymbolName sym) {
-    for (size_t i = 0; literals && i < literals->length; i++) {
-        if (literals->value[i].value == sym) {
+static bool summa_scheme_is_syntax_id(const SummaSchemeEnvironment env,
+                                      const SummaSchemeValue*      node,
+                                      SummaSchemeBuiltinFormId     expected);
+
+static bool summa_scheme_macro_is_ellipsis(const SummaSchemeSyntax* syn, const SummaSchemeValue* node) {
+    if (!syn || !syn->literals || syn->literals->length < 1u || !summa_scheme_is_id(node)) {
+        return false;
+    }
+    const SummaSchemeValue* el_spec = &syn->literals->value[0];
+    if (el_spec->type == SummaSchemeNullType) {
+        return false;
+    }
+    if (el_spec->type == SummaSchemeBooleanType) {
+        return summa_scheme_is_syntax_id(syn->def_env, node, SUMMA_SYNTAX_ELLIPSIS);
+    }
+    return summa_scheme_free_identifier_eq(syn->def_env, el_spec, syn->def_env, node);
+}
+
+static bool summa_scheme_macro_is_literal_in(const SummaSchemeSyntax*     syn,
+                                             const SummaSchemeEnvironment env,
+                                             const SummaSchemeValue*      node,
+                                             size_t*                      out_index) {
+    if (!syn || !syn->literals || !summa_scheme_is_id(node)) {
+        return false;
+    }
+    for (size_t i = 1; i < syn->literals->length; i++) {
+        if (summa_scheme_free_identifier_eq(syn->def_env, &syn->literals->value[i], env, node)) {
+            if (out_index) {
+                *out_index = i;
+            }
             return true;
         }
     }
     return false;
 }
 
-static bool summa_scheme_macro_is_patvar(const SummaSchemeSymbolList literals, const SummaSchemeSymbolName sym) {
-    return sym != SUMMA_SCHEME_SYMBOL_ELLIPSIS && sym != SUMMA_SCHEME_SYMBOL_UNDERSCORE &&
-           !summa_scheme_macro_is_literal(literals, sym);
+static bool summa_scheme_macro_is_wildcard(const SummaSchemeSyntax* syn, const SummaSchemeValue* node) {
+    return summa_scheme_is_id(node) && summa_scheme_id_sym(node) == SUMMA_SCHEME_SYMBOL_UNDERSCORE &&
+           !summa_scheme_macro_is_literal_in(syn, syn->def_env, node, nullptr);
 }
 
-static void summa_scheme_macro_symset_add(SummaSchemeMacroSymSet* set, const SummaSchemeSymbolName sym) {
+static bool summa_scheme_macro_is_patvar(const SummaSchemeSyntax* syn, const SummaSchemeValue* node) {
+    return summa_scheme_is_id(node) && !summa_scheme_macro_is_ellipsis(syn, node) &&
+           !summa_scheme_macro_is_wildcard(syn, node) &&
+           !summa_scheme_macro_is_literal_in(syn, syn->def_env, node, nullptr);
+}
+
+static bool
+summa_scheme_macro_symset_add(SummaSchemeMacroSymSet* set, const SummaSchemeSymbolName sym, uint64_t mark) {
     for (size_t i = 0; i < set->len; i++) {
-        if (set->items[i] == sym) {
-            return;
+        if (set->items[i].name == sym && set->items[i].mark == mark) {
+            return false;
         }
     }
     if (set->len == set->cap) {
         set->cap   = set->cap ? set->cap * 2 : 8;
-        set->items = realloc(set->items, set->cap * sizeof(SummaSchemeSymbolName));
+        set->items = realloc(set->items, set->cap * sizeof(SummaSchemeMacroIdKey));
         assert(set->items);
     }
-    set->items[set->len++] = sym;
+    set->items[set->len++] = (SummaSchemeMacroIdKey){.name = sym, .mark = mark};
+    return true;
 }
 
-static void summa_scheme_macro_collect_patvars(const SummaSchemeValue*     pat,
-                                               const SummaSchemeSymbolList literals,
-                                               SummaSchemeMacroSymSet*     out) {
-    while (pat->type == SummaSchemePairType && pat->value.pair) {
-        summa_scheme_macro_collect_patvars(&pat->value.pair->car, literals, out);
-        pat = &pat->value.pair->cdr;
+static void summa_scheme_macro_collect_patvars_rec(const SummaSchemeSyntax* syn,
+                                                   const SummaSchemeValue*  pat,
+                                                   bool                     is_top,
+                                                   SummaSchemeMacroSymSet*  out,
+                                                   bool*                    out_dup) {
+    if (!pat) {
+        return;
     }
-    if (pat->type == SummaSchemeSymbolType) {
-        const SummaSchemeSymbolName sym = pat->value.symbol.value;
-        if (summa_scheme_macro_is_patvar(literals, sym)) {
-            summa_scheme_macro_symset_add(out, sym);
+    if (pat->type == SummaSchemePairType && pat->value.pair) {
+        if (is_top) {
+            summa_scheme_macro_collect_patvars_rec(syn, &pat->value.pair->cdr, false, out, out_dup);
+            return;
+        }
+        while (pat->type == SummaSchemePairType && pat->value.pair) {
+            summa_scheme_macro_collect_patvars_rec(syn, &pat->value.pair->car, false, out, out_dup);
+            pat = &pat->value.pair->cdr;
+        }
+        summa_scheme_macro_collect_patvars_rec(syn, pat, false, out, out_dup);
+        return;
+    }
+    if (pat->type == SummaSchemeVectorType && pat->value.vector.value) {
+        const SummaList v = pat->value.vector.value;
+        for (size_t i = 0; i < v->length; i++) {
+            summa_scheme_macro_collect_patvars_rec(syn, &v->value[i], false, out, out_dup);
+        }
+        return;
+    }
+    if (summa_scheme_macro_is_patvar(syn, pat)) {
+        if (!summa_scheme_macro_symset_add(out, summa_scheme_id_sym(pat), summa_scheme_id_mark(pat)) && out_dup) {
+            *out_dup = true;
         }
     }
 }
 
-static size_t summa_scheme_macro_var_depth_in_pat(const SummaSchemeValue*     pat,
+static size_t summa_scheme_macro_var_depth_in_pat(const SummaSchemeSyntax*    syn,
+                                                  const SummaSchemeValue*     pat,
                                                   const SummaSchemeSymbolName target,
-                                                  const SummaSchemeSymbolList literals) {
-    if (pat->type == SummaSchemeSymbolType) {
+                                                  uint64_t                    target_mark) {
+    if (!pat || summa_scheme_is_id(pat)) {
         return 0u;
     }
     if (pat->type == SummaSchemePairType && pat->value.pair) {
         SummaSchemeFormView     view = {};
         const SummaSchemeValue* tail = nullptr;
-        const SummaSchemeError  verr = summa_scheme_flatten_list_view(
-            pat, &view, &tail, "syntax-rules - circular pattern", "syntax-rules - invalid pattern");
-        if (verr.had) {
+        if (summa_scheme_flatten_list_view(
+                pat, &view, &tail, "syntax-rules - circular pattern", "syntax-rules - invalid pattern")
+                .had) {
             return 0u;
         }
         for (size_t i = 0; i < view.length; i++) {
-            const bool is_el            = (i + 1 < view.length) && (view.ptrs[i + 1]->type == SummaSchemeSymbolType) &&
-                                          (view.ptrs[i + 1]->value.symbol.value == SUMMA_SCHEME_SYMBOL_ELLIPSIS);
+            const bool is_el = (i + 1u < view.length) && summa_scheme_macro_is_ellipsis(syn, view.ptrs[i + 1u]);
             SummaSchemeMacroSymSet vars = {};
-            summa_scheme_macro_collect_patvars(view.ptrs[i], literals, &vars);
+            summa_scheme_macro_collect_patvars_rec(syn, view.ptrs[i], false, &vars, nullptr);
             bool found = false;
             for (size_t v = 0; v < vars.len; v++) {
-                if (vars.items[v] == target) {
+                if (vars.items[v].name == target && vars.items[v].mark == target_mark) {
                     found = true;
                     break;
                 }
@@ -10961,32 +11442,56 @@ static size_t summa_scheme_macro_var_depth_in_pat(const SummaSchemeValue*     pa
             if (found) {
                 const SummaSchemeValue* elem = view.ptrs[i];
                 summa_scheme_form_view_dispose(&view);
-                return summa_scheme_macro_var_depth_in_pat(elem, target, literals) + (is_el ? 1u : 0u);
+                return summa_scheme_macro_var_depth_in_pat(syn, elem, target, target_mark) + (is_el ? 1u : 0u);
             }
             if (is_el) {
                 i++;
             }
         }
         summa_scheme_form_view_dispose(&view);
-        return summa_scheme_macro_var_depth_in_pat(tail, target, literals);
+        return summa_scheme_macro_var_depth_in_pat(syn, tail, target, target_mark);
+    }
+    if (pat->type == SummaSchemeVectorType && pat->value.vector.value) {
+        const SummaList v = pat->value.vector.value;
+        for (size_t i = 0; i < v->length; i++) {
+            const bool is_el = (i + 1u < v->length) && summa_scheme_macro_is_ellipsis(syn, &v->value[i + 1u]);
+            SummaSchemeMacroSymSet vars = {};
+            summa_scheme_macro_collect_patvars_rec(syn, &v->value[i], false, &vars, nullptr);
+            bool found = false;
+            for (size_t j = 0; j < vars.len; j++) {
+                if (vars.items[j].name == target && vars.items[j].mark == target_mark) {
+                    found = true;
+                    break;
+                }
+            }
+            free(vars.items);
+            if (found) {
+                return summa_scheme_macro_var_depth_in_pat(syn, &v->value[i], target, target_mark) + (is_el ? 1u : 0u);
+            }
+            if (is_el) {
+                i++;
+            }
+        }
     }
     return 0u;
 }
 
-static bool summa_scheme_macro_match_node(const SummaSchemeValue*     pat,
-                                          const SummaSchemeValue*     input,
-                                          const SummaSchemeSymbolList literals,
-                                          SummaSchemeMacroEnv*        env,
-                                          bool                        is_top);
+static bool summa_scheme_macro_match_node(const SummaSchemeEnvironment use_env,
+                                          const SummaSchemeSyntax*     syn,
+                                          const SummaSchemeValue*      pat,
+                                          const SummaSchemeValue*      input,
+                                          SummaSchemeMacroEnv*         env,
+                                          bool                         is_top);
 
-static bool summa_scheme_macro_match_sequence(const SummaSchemeFormView*  p_view,
-                                              const SummaSchemeValue*     p_tail,
-                                              const SummaSchemeFormView*  f_view,
-                                              const SummaSchemeValue*     f_tail,
-                                              const SummaSchemeValue*     raw_input,
-                                              const SummaSchemeSymbolList literals,
-                                              SummaSchemeMacroEnv*        env,
-                                              bool                        is_top) {
+static bool summa_scheme_macro_match_sequence(const SummaSchemeEnvironment use_env,
+                                              const SummaSchemeSyntax*     syn,
+                                              const SummaSchemeFormView*   p_view,
+                                              const SummaSchemeValue*      p_tail,
+                                              const SummaSchemeFormView*   f_view,
+                                              const SummaSchemeValue*      f_tail,
+                                              const SummaSchemeValue*      raw_input,
+                                              SummaSchemeMacroEnv*         env,
+                                              bool                         is_top) {
     const size_t p_len = p_view->length;
     const size_t f_len = f_view->length;
     const size_t start = is_top ? 1u : 0u;
@@ -10995,9 +11500,8 @@ static bool summa_scheme_macro_match_sequence(const SummaSchemeFormView*  p_view
     }
 
     size_t ellipsis_pos = SIZE_MAX;
-    for (size_t i = start; i + 1 < p_len; i++) {
-        if (p_view->ptrs[i + 1]->type == SummaSchemeSymbolType &&
-            p_view->ptrs[i + 1]->value.symbol.value == SUMMA_SCHEME_SYMBOL_ELLIPSIS) {
+    for (size_t i = start; i + 1u < p_len; i++) {
+        if (summa_scheme_macro_is_ellipsis(syn, p_view->ptrs[i + 1u])) {
             ellipsis_pos = i;
             break;
         }
@@ -11017,7 +11521,7 @@ static bool summa_scheme_macro_match_sequence(const SummaSchemeFormView*  p_view
                 return false;
             }
             for (size_t i = start; i < p_len; i++) {
-                if (!summa_scheme_macro_match_node(p_view->ptrs[i], f_view->ptrs[i], literals, env, false)) {
+                if (!summa_scheme_macro_match_node(use_env, syn, p_view->ptrs[i], f_view->ptrs[i], env, false)) {
                     return false;
                 }
             }
@@ -11030,12 +11534,12 @@ static bool summa_scheme_macro_match_sequence(const SummaSchemeFormView*  p_view
             if (!cur || cur->type != SummaSchemePairType || !cur->value.pair) {
                 return false;
             }
-            if (!summa_scheme_macro_match_node(p_view->ptrs[i], &cur->value.pair->car, literals, env, false)) {
+            if (!summa_scheme_macro_match_node(use_env, syn, p_view->ptrs[i], &cur->value.pair->car, env, false)) {
                 return false;
             }
             cur = &cur->value.pair->cdr;
         }
-        return summa_scheme_macro_match_node(p_tail, cur, literals, env, false);
+        return summa_scheme_macro_match_node(use_env, syn, p_tail, cur, env, false);
     }
 
     if (p_tail->type == SummaSchemeNullType && f_tail->type != SummaSchemeNullType) {
@@ -11051,18 +11555,20 @@ static bool summa_scheme_macro_match_sequence(const SummaSchemeFormView*  p_view
     const size_t rep_count = avail - pre_len - suf_len;
 
     for (size_t i = 0; i < pre_len; i++) {
-        if (!summa_scheme_macro_match_node(p_view->ptrs[start + i], f_view->ptrs[start + i], literals, env, false)) {
+        if (!summa_scheme_macro_match_node(
+                use_env, syn, p_view->ptrs[start + i], f_view->ptrs[start + i], env, false)) {
             return false;
         }
     }
 
     const SummaSchemeValue* subpat  = p_view->ptrs[ellipsis_pos];
     SummaSchemeMacroSymSet  subvars = {};
-    summa_scheme_macro_collect_patvars(subpat, literals, &subvars);
+    summa_scheme_macro_collect_patvars_rec(syn, subpat, false, &subvars, nullptr);
 
     SummaSchemeMacroEnv* sub_envs = rep_count ? calloc(rep_count, sizeof(SummaSchemeMacroEnv)) : nullptr;
     for (size_t r = 0; r < rep_count; r++) {
-        if (!summa_scheme_macro_match_node(subpat, f_view->ptrs[start + pre_len + r], literals, &sub_envs[r], false)) {
+        if (!summa_scheme_macro_match_node(
+                use_env, syn, subpat, f_view->ptrs[start + pre_len + r], &sub_envs[r], false)) {
             for (size_t j = 0; j < rep_count; j++) {
                 summa_scheme_macro_env_free(&sub_envs[j]);
             }
@@ -11073,18 +11579,22 @@ static bool summa_scheme_macro_match_sequence(const SummaSchemeFormView*  p_view
     }
 
     for (size_t v = 0; v < subvars.len; v++) {
-        const SummaSchemeSymbolName vname = subvars.items[v];
-        if (rep_count == 0) {
-            const size_t sub_d = summa_scheme_macro_var_depth_in_pat(subpat, vname, literals);
+        const SummaSchemeSymbolName vname = subvars.items[v].name;
+        const uint64_t              vmark = subvars.items[v].mark;
+        if (rep_count == 0u) {
+            const size_t sub_d = summa_scheme_macro_var_depth_in_pat(syn, subpat, vname, vmark);
             summa_scheme_macro_env_push(
-                env, vname, (SummaSchemeMacroVal){.leaf = nullptr, .items = nullptr, .count = 0, .depth = sub_d + 1u});
+                env,
+                vname,
+                vmark,
+                (SummaSchemeMacroVal){.leaf = nullptr, .items = nullptr, .count = 0, .depth = sub_d + 1u});
         } else {
             SummaSchemeMacroVal* slices = calloc(rep_count, sizeof(SummaSchemeMacroVal));
             assert(slices);
             size_t sub_d = 0;
             for (size_t r = 0; r < rep_count; r++) {
                 for (size_t k = 0; k < sub_envs[r].len; k++) {
-                    if (sub_envs[r].items[k].name == vname) {
+                    if (sub_envs[r].items[k].name == vname && sub_envs[r].items[k].mark == vmark) {
                         slices[r]                = sub_envs[r].items[k].val;
                         sub_d                    = slices[r].depth;
                         sub_envs[r].items[k].val = (SummaSchemeMacroVal){};
@@ -11095,6 +11605,7 @@ static bool summa_scheme_macro_match_sequence(const SummaSchemeFormView*  p_view
             summa_scheme_macro_env_push(
                 env,
                 vname,
+                vmark,
                 (SummaSchemeMacroVal){.leaf = nullptr, .items = slices, .count = rep_count, .depth = sub_d + 1u});
         }
     }
@@ -11105,38 +11616,41 @@ static bool summa_scheme_macro_match_sequence(const SummaSchemeFormView*  p_view
     free(subvars.items);
 
     for (size_t s = 0; s < suf_len; s++) {
-        if (!summa_scheme_macro_match_node(p_view->ptrs[ellipsis_pos + 2u + s],
+        if (!summa_scheme_macro_match_node(use_env,
+                                           syn,
+                                           p_view->ptrs[ellipsis_pos + 2u + s],
                                            f_view->ptrs[start + pre_len + rep_count + s],
-                                           literals,
                                            env,
                                            false)) {
             return false;
         }
     }
     if (p_tail->type != SummaSchemeNullType) {
-        return summa_scheme_macro_match_node(p_tail, f_tail, literals, env, false);
+        return summa_scheme_macro_match_node(use_env, syn, p_tail, f_tail, env, false);
     }
     return true;
 }
 
-static bool summa_scheme_macro_match_node(const SummaSchemeValue*     pat,
-                                          const SummaSchemeValue*     input,
-                                          const SummaSchemeSymbolList literals,
-                                          SummaSchemeMacroEnv*        env,
-                                          bool                        is_top) {
-    if (pat->type == SummaSchemeSymbolType) {
-        const SummaSchemeSymbolName sym = pat->value.symbol.value;
-        if (sym == SUMMA_SCHEME_SYMBOL_UNDERSCORE) {
+static bool summa_scheme_macro_match_node(const SummaSchemeEnvironment use_env,
+                                          const SummaSchemeSyntax*     syn,
+                                          const SummaSchemeValue*      pat,
+                                          const SummaSchemeValue*      input,
+                                          SummaSchemeMacroEnv*         env,
+                                          bool                         is_top) {
+    if (summa_scheme_is_id(pat)) {
+        if (summa_scheme_macro_is_wildcard(syn, pat)) {
             return true;
         }
-        if (sym == SUMMA_SCHEME_SYMBOL_ELLIPSIS) {
+        if (summa_scheme_macro_is_ellipsis(syn, pat)) {
             return false;
         }
-        if (summa_scheme_macro_is_literal(literals, sym)) {
-            return input->type == SummaSchemeSymbolType && input->value.symbol.value == sym;
+        if (summa_scheme_macro_is_literal_in(syn, syn->def_env, pat, nullptr)) {
+            return summa_scheme_is_id(input) && summa_scheme_free_identifier_eq(syn->def_env, pat, use_env, input);
         }
-        summa_scheme_macro_env_push(
-            env, sym, (SummaSchemeMacroVal){.leaf = input, .items = nullptr, .count = 0, .depth = 0});
+        summa_scheme_macro_env_push(env,
+                                    summa_scheme_id_sym(pat),
+                                    summa_scheme_id_mark(pat),
+                                    (SummaSchemeMacroVal){.leaf = input, .items = nullptr, .count = 0, .depth = 0});
         return true;
     }
 
@@ -11164,7 +11678,22 @@ static bool summa_scheme_macro_match_node(const SummaSchemeValue*     pat,
             return false;
         }
         const bool ok =
-            summa_scheme_macro_match_sequence(&p_view, p_tail, &f_view, f_tail, input, literals, env, is_top);
+            summa_scheme_macro_match_sequence(use_env, syn, &p_view, p_tail, &f_view, f_tail, input, env, is_top);
+        summa_scheme_form_view_dispose(&f_view);
+        summa_scheme_form_view_dispose(&p_view);
+        return ok;
+    }
+
+    if (pat->type == SummaSchemeVectorType) {
+        if (input->type != SummaSchemeVectorType) {
+            return false;
+        }
+        SummaSchemeFormView p_view = {}, f_view = {};
+        summa_scheme_macro_vector_view(pat->value.vector.value, &p_view);
+        summa_scheme_macro_vector_view(input->value.vector.value, &f_view);
+        const SummaSchemeValue null_tail = summa_make_scheme_null();
+        const bool             ok        = summa_scheme_macro_match_sequence(
+            use_env, syn, &p_view, &null_tail, &f_view, &null_tail, nullptr, env, false);
         summa_scheme_form_view_dispose(&f_view);
         summa_scheme_form_view_dispose(&p_view);
         return ok;
@@ -11173,26 +11702,54 @@ static bool summa_scheme_macro_match_node(const SummaSchemeValue*     pat,
     return summa_scheme_value_equals(pat, input);
 }
 
-static SummaSchemeError summa_scheme_macro_ellipsis_count(const SummaSchemeValue*    tmpl,
+static SummaSchemeError summa_scheme_macro_ellipsis_count(const SummaSchemeSyntax*   syn,
+                                                          const SummaSchemeValue*    tmpl,
                                                           const SummaSchemeMacroEnv* env,
                                                           const size_t*              idx_stack,
                                                           size_t                     idx_depth,
+                                                          bool                       ellipsis_disabled,
                                                           bool*                      found_driving,
                                                           size_t*                    out_count) {
+    if (!ellipsis_disabled && tmpl->type == SummaSchemePairType && tmpl->value.pair) {
+        SummaSchemeFormView     list = {};
+        const SummaSchemeValue* tail = nullptr;
+        if (!summa_scheme_flatten_list_view(tmpl, &list, &tail, "", "").had) {
+            const bool is_esc = (tail->type == SummaSchemeNullType && list.length == 2u &&
+                                 summa_scheme_macro_is_ellipsis(syn, list.ptrs[0]));
+            if (is_esc) {
+                const SummaSchemeValue* inner = list.ptrs[1];
+                summa_scheme_form_view_dispose(&list);
+                return summa_scheme_macro_ellipsis_count(
+                    syn, inner, env, idx_stack, idx_depth, true, found_driving, out_count);
+            }
+            summa_scheme_form_view_dispose(&list);
+        }
+    }
     while (tmpl->type == SummaSchemePairType && tmpl->value.pair) {
         const SummaSchemeError err = summa_scheme_macro_ellipsis_count(
-            &tmpl->value.pair->car, env, idx_stack, idx_depth, found_driving, out_count);
+            syn, &tmpl->value.pair->car, env, idx_stack, idx_depth, ellipsis_disabled, found_driving, out_count);
         if (err.had) {
             return err;
         }
         tmpl = &tmpl->value.pair->cdr;
     }
-    if (tmpl->type == SummaSchemeSymbolType) {
-        const SummaSchemeSymbolName sym = tmpl->value.symbol.value;
-        if (sym == SUMMA_SCHEME_SYMBOL_ELLIPSIS) {
+    if (tmpl->type == SummaSchemeVectorType && tmpl->value.vector.value) {
+        const SummaList v = tmpl->value.vector.value;
+        for (size_t i = 0; i < v->length; i++) {
+            const SummaSchemeError err = summa_scheme_macro_ellipsis_count(
+                syn, &v->value[i], env, idx_stack, idx_depth, ellipsis_disabled, found_driving, out_count);
+            if (err.had) {
+                return err;
+            }
+        }
+        return summa_success();
+    }
+    if (summa_scheme_is_id(tmpl)) {
+        if (!ellipsis_disabled && summa_scheme_macro_is_ellipsis(syn, tmpl)) {
             return summa_success();
         }
-        const SummaSchemeMacroBinding* b = summa_scheme_macro_env_find(env, sym);
+        const SummaSchemeMacroBinding* b =
+            summa_scheme_macro_env_find(env, summa_scheme_id_sym(tmpl), summa_scheme_id_mark(tmpl));
         if (!b) {
             return summa_success();
         }
@@ -11216,130 +11773,87 @@ static SummaSchemeError summa_scheme_macro_ellipsis_count(const SummaSchemeValue
     return summa_success();
 }
 
-static SummaSchemeSymbolName summa_scheme_macro_hyg_lookup(const SummaSchemeMacroHygMap* hyg,
-                                                           const SummaSchemeSymbolName   sym) {
-    for (size_t i = hyg->len; i > 0; i--) {
-        if (hyg->items[i - 1].orig == sym) {
-            return hyg->items[i - 1].renamed;
-        }
-    }
-    return sym;
-}
-
-static void summa_scheme_macro_hyg_push(SummaSchemeMacroHygMap*     hyg,
-                                        const SummaSchemeSymbolName orig,
-                                        const SummaSchemeSymbolName renamed) {
-    if (hyg->len == hyg->cap) {
-        hyg->cap   = hyg->cap ? hyg->cap * 2 : 16;
-        hyg->items = realloc(hyg->items, hyg->cap * sizeof(SummaSchemeMacroHygEntry));
-        assert(hyg->items);
-    }
-    hyg->items[hyg->len++] = (SummaSchemeMacroHygEntry){.orig = orig, .renamed = renamed};
-}
-
-static SummaSchemeSymbolName summa_scheme_macro_gensym(const SummaSchemeSymbolName orig) {
-    char buf[128];
-    SUMMA_SCHEME_GENSYM_COUNTER++;
-    snprintf(buf, sizeof(buf), "__summa_hyg_%" PRIu64 "_%.90s", SUMMA_SCHEME_GENSYM_COUNTER, orig->value);
-    return summa_scheme_symbol_intern(buf);
-}
-
-static bool summa_scheme_macro_is_tmpl_lit(const SummaSchemeValue*    node,
-                                           const SummaSchemeMacroEnv* env,
-                                           SummaSchemeSymbolName*     out_sym) {
-    if (node->type != SummaSchemeSymbolType) {
-        return false;
-    }
-    const SummaSchemeSymbolName sym = node->value.symbol.value;
-    if (sym == SUMMA_SCHEME_SYMBOL_ELLIPSIS || summa_scheme_macro_env_find(env, sym) != nullptr) {
-        return false;
-    }
-    if (out_sym) {
-        *out_sym = sym;
-    }
-    return true;
-}
-
-static SummaSchemeError summa_scheme_macro_expand_tmpl(const SummaSchemeValue*    tmpl,
+static SummaSchemeError summa_scheme_macro_expand_tmpl(const SummaSchemeSyntax*   syn,
+                                                       const SummaSchemeValue*    tmpl,
                                                        const SummaSchemeMacroEnv* env,
                                                        size_t*                    idx_stack,
                                                        size_t                     idx_depth,
-                                                       SummaSchemeMacroHygMap*    hyg,
-                                                       bool                       in_quote,
-                                                       bool                       in_local,
+                                                       uint64_t                   step_stamp,
+                                                       bool                       ellipsis_disabled,
                                                        SummaSchemeValue*          out);
 
-static SummaSchemeError summa_scheme_macro_collect_internal_defines(const SummaSchemeFormView* seq,
-                                                                    size_t                     start,
-                                                                    const SummaSchemeMacroEnv* env,
-                                                                    SummaSchemeMacroHygMap*    hyg) {
-    for (size_t i = start; i < seq->length; i++) {
-        if (seq->ptrs[i]->type != SummaSchemePairType || !seq->ptrs[i]->value.pair) {
-            continue;
-        }
-        SummaSchemeFormView     stmt = {};
-        const SummaSchemeValue* tail = nullptr;
-        if (summa_scheme_flatten_list_view(seq->ptrs[i], &stmt, &tail, "define - circular", "define - invalid").had) {
-            continue;
-        }
-        SummaSchemeSymbolName head_sym = nullptr;
-        if (stmt.length >= 3 && summa_scheme_macro_is_tmpl_lit(stmt.ptrs[0], env, &head_sym) &&
-            head_sym == SUMMA_SCHEME_SYMBOL_DEFINE_KW) {
-            SummaSchemeSymbolName binder = nullptr;
-            if (summa_scheme_macro_is_tmpl_lit(stmt.ptrs[1], env, &binder)) {
-                summa_scheme_macro_hyg_push(hyg, binder, summa_scheme_macro_gensym(binder));
-            } else if (stmt.ptrs[1]->type == SummaSchemePairType && stmt.ptrs[1]->value.pair &&
-                       summa_scheme_macro_is_tmpl_lit(&stmt.ptrs[1]->value.pair->car, env, &binder)) {
-                summa_scheme_macro_hyg_push(hyg, binder, summa_scheme_macro_gensym(binder));
+static SummaSchemeError summa_scheme_macro_expand_repeated(const SummaSchemeSyntax*   syn,
+                                                           const SummaSchemeValue*    elem,
+                                                           const SummaSchemeMacroEnv* env,
+                                                           size_t*                    idx_stack,
+                                                           size_t                     idx_depth,
+                                                           size_t                     rem_ellipses,
+                                                           uint64_t                   step_stamp,
+                                                           bool                       ellipsis_disabled,
+                                                           const SummaList            dest) {
+    bool             found = false;
+    size_t           count = 0;
+    SummaSchemeError err =
+        summa_scheme_macro_ellipsis_count(syn, elem, env, idx_stack, idx_depth, ellipsis_disabled, &found, &count);
+    if (err.had) {
+        return err;
+    }
+    if (!found) {
+        return summa_make_error("syntax-rules - too many ellipses in template");
+    }
+    if (idx_depth >= SUMMA_SCHEME_READ_MAX_DEPTH) {
+        return summa_make_error("syntax-rules - template ellipsis depth limit exceeded");
+    }
+    for (size_t k = 0; k < count; k++) {
+        idx_stack[idx_depth] = k;
+        if (rem_ellipses == 1u) {
+            SummaSchemeValue item = {};
+            err                   = summa_scheme_macro_expand_tmpl(
+                syn, elem, env, idx_stack, idx_depth + 1u, step_stamp, ellipsis_disabled, &item);
+            if (err.had) {
+                return err;
+            }
+            summa_list_push(dest, &item);
+        } else {
+            err = summa_scheme_macro_expand_repeated(
+                syn, elem, env, idx_stack, idx_depth + 1u, rem_ellipses - 1u, step_stamp, ellipsis_disabled, dest);
+            if (err.had) {
+                return err;
             }
         }
-        summa_scheme_form_view_dispose(&stmt);
     }
     return summa_success();
 }
 
-static SummaSchemeError summa_scheme_macro_expand_seq(const SummaSchemeFormView* seq,
+static SummaSchemeError summa_scheme_macro_expand_seq(const SummaSchemeSyntax*   syn,
+                                                      const SummaSchemeFormView* seq,
                                                       size_t                     start,
                                                       const SummaSchemeMacroEnv* env,
                                                       size_t*                    idx_stack,
                                                       size_t                     idx_depth,
-                                                      SummaSchemeMacroHygMap*    hyg,
-                                                      bool                       in_quote,
-                                                      bool                       in_local,
+                                                      uint64_t                   step_stamp,
+                                                      bool                       ellipsis_disabled,
                                                       const SummaList            dest) {
     for (size_t i = start; i < seq->length; i++) {
-        const bool is_el = (i + 1 < seq->length) && (seq->ptrs[i + 1]->type == SummaSchemeSymbolType) &&
-                           (seq->ptrs[i + 1]->value.symbol.value == SUMMA_SCHEME_SYMBOL_ELLIPSIS) &&
-                           !summa_scheme_macro_env_find(env, SUMMA_SCHEME_SYMBOL_ELLIPSIS);
-        if (is_el) {
-            bool             found = false;
-            size_t           count = 0;
-            SummaSchemeError err =
-                summa_scheme_macro_ellipsis_count(seq->ptrs[i], env, idx_stack, idx_depth, &found, &count);
+        if (!ellipsis_disabled && summa_scheme_macro_is_ellipsis(syn, seq->ptrs[i])) {
+            return summa_make_error("syntax-rules - misplaced ellipsis in template");
+        }
+        size_t el_depth = 0;
+        while (!ellipsis_disabled && (i + 1u + el_depth < seq->length) &&
+               summa_scheme_macro_is_ellipsis(syn, seq->ptrs[i + 1u + el_depth])) {
+            el_depth++;
+        }
+        if (el_depth > 0u) {
+            const SummaSchemeError err = summa_scheme_macro_expand_repeated(
+                syn, seq->ptrs[i], env, idx_stack, idx_depth, el_depth, step_stamp, ellipsis_disabled, dest);
             if (err.had) {
                 return err;
             }
-            if (!found) {
-                return summa_make_error("syntax-rules - too many ellipses in template");
-            }
-            if (idx_depth >= SUMMA_SCHEME_READ_MAX_DEPTH) {
-                return summa_make_error("syntax-rules - template ellipsis depth limit exceeded");
-            }
-            for (size_t k = 0; k < count; k++) {
-                idx_stack[idx_depth]  = k;
-                SummaSchemeValue item = {};
-                err                   = summa_scheme_macro_expand_tmpl(
-                    seq->ptrs[i], env, idx_stack, idx_depth + 1u, hyg, in_quote, in_local, &item);
-                if (err.had) {
-                    return err;
-                }
-                summa_list_push(dest, &item);
-            }
-            i++;
+            i += el_depth;
         } else {
             SummaSchemeValue       item = {};
             const SummaSchemeError err  = summa_scheme_macro_expand_tmpl(
-                seq->ptrs[i], env, idx_stack, idx_depth, hyg, in_quote, in_local, &item);
+                syn, seq->ptrs[i], env, idx_stack, idx_depth, step_stamp, ellipsis_disabled, &item);
             if (err.had) {
                 return err;
             }
@@ -11349,34 +11863,18 @@ static SummaSchemeError summa_scheme_macro_expand_seq(const SummaSchemeFormView*
     return summa_success();
 }
 
-static void summa_scheme_macro_hyg_push_formals(const SummaSchemeValue*    formals,
-                                                const SummaSchemeMacroEnv* env,
-                                                SummaSchemeMacroHygMap*    hyg) {
-    const SummaSchemeValue* cur = formals;
-    while (cur->type == SummaSchemePairType && cur->value.pair) {
-        SummaSchemeSymbolName psym = nullptr;
-        if (summa_scheme_macro_is_tmpl_lit(&cur->value.pair->car, env, &psym)) {
-            summa_scheme_macro_hyg_push(hyg, psym, summa_scheme_macro_gensym(psym));
-        }
-        cur = &cur->value.pair->cdr;
-    }
-    SummaSchemeSymbolName rsym = nullptr;
-    if (summa_scheme_macro_is_tmpl_lit(cur, env, &rsym)) {
-        summa_scheme_macro_hyg_push(hyg, rsym, summa_scheme_macro_gensym(rsym));
-    }
-}
-
-static SummaSchemeError summa_scheme_macro_expand_tmpl(const SummaSchemeValue*    tmpl,
+static SummaSchemeError summa_scheme_macro_expand_tmpl(const SummaSchemeSyntax*   syn,
+                                                       const SummaSchemeValue*    tmpl,
                                                        const SummaSchemeMacroEnv* env,
                                                        size_t*                    idx_stack,
                                                        size_t                     idx_depth,
-                                                       SummaSchemeMacroHygMap*    hyg,
-                                                       bool                       in_quote,
-                                                       bool                       in_local,
+                                                       uint64_t                   step_stamp,
+                                                       bool                       ellipsis_disabled,
                                                        SummaSchemeValue*          out) {
-    if (tmpl->type == SummaSchemeSymbolType) {
-        const SummaSchemeSymbolName    sym = tmpl->value.symbol.value;
-        const SummaSchemeMacroBinding* b   = summa_scheme_macro_env_find(env, sym);
+    if (summa_scheme_is_id(tmpl)) {
+        const SummaSchemeSymbolName    sym  = summa_scheme_id_sym(tmpl);
+        const uint64_t                 mark = summa_scheme_id_mark(tmpl);
+        const SummaSchemeMacroBinding* b    = summa_scheme_macro_env_find(env, sym, mark);
         if (b) {
             const SummaSchemeMacroVal* v = &b->val;
             for (size_t d = 0; d < idx_depth && v->depth > 0; d++) {
@@ -11390,8 +11888,10 @@ static SummaSchemeError summa_scheme_macro_expand_tmpl(const SummaSchemeValue*  
             }
             return summa_scheme_value_copy(out, v->leaf);
         }
-        const SummaSchemeSymbolName resolved = in_quote ? sym : summa_scheme_macro_hyg_lookup(hyg, sym);
-        *out                                 = summa_make_scheme_symbol_name(resolved);
+        if (!ellipsis_disabled && summa_scheme_macro_is_ellipsis(syn, tmpl)) {
+            return summa_make_error("syntax-rules - misplaced ellipsis in template");
+        }
+        *out = summa_scheme_syn_id_stamp(tmpl, syn->def_env, step_stamp);
         return summa_success();
     }
 
@@ -11409,213 +11909,22 @@ static SummaSchemeError summa_scheme_macro_expand_tmpl(const SummaSchemeValue*  
             return err;
         }
 
+        if (!ellipsis_disabled && tail->type == SummaSchemeNullType && list.length == 2u &&
+            summa_scheme_macro_is_ellipsis(syn, list.ptrs[0])) {
+            const SummaSchemeValue* escaped = list.ptrs[1];
+            summa_scheme_form_view_dispose(&list);
+            return summa_scheme_macro_expand_tmpl(syn, escaped, env, idx_stack, idx_depth, step_stamp, true, out);
+        }
+
         SummaList_t items = {};
         summa_list_init_with_capacity(&items, list.length);
-
-        SummaSchemeSymbolName head     = nullptr;
-        const bool            lit_head = !in_quote && summa_scheme_macro_is_tmpl_lit(list.ptrs[0], env, &head);
-
-        if (lit_head && head == SUMMA_SCHEME_SYMBOL_QUOTE && tail->type == SummaSchemeNullType) {
-            SummaSchemeValue qhead = summa_make_scheme_symbol_name(head);
-            summa_list_push(&items, &qhead);
-            err = summa_scheme_macro_expand_seq(&list, 1u, env, idx_stack, idx_depth, hyg, true, false, &items);
-        } else if (lit_head && head == SUMMA_SCHEME_SYMBOL_LAMBDA_KW && tail->type == SummaSchemeNullType &&
-                   list.length >= 3 &&
-                   (list.ptrs[1]->type == SummaSchemePairType || list.ptrs[1]->type == SummaSchemeNullType ||
-                    list.ptrs[1]->type == SummaSchemeSymbolType)) {
-            const size_t saved_hyg = hyg->len;
-            summa_scheme_macro_hyg_push_formals(list.ptrs[1], env, hyg);
-            SummaSchemeValue lhead = summa_make_scheme_symbol_name(head);
-            summa_list_push(&items, &lhead);
-            SummaSchemeValue exp_params = {};
-            err                         = summa_scheme_macro_expand_tmpl(
-                list.ptrs[1], env, idx_stack, idx_depth, hyg, false, false, &exp_params);
-            if (!err.had) {
-                summa_list_push(&items, &exp_params);
-                summa_scheme_macro_collect_internal_defines(&list, 2u, env, hyg);
-                err = summa_scheme_macro_expand_seq(&list, 2u, env, idx_stack, idx_depth, hyg, false, true, &items);
-            }
-            hyg->len = saved_hyg;
-        } else if (lit_head &&
-                   (head == SUMMA_SCHEME_SYMBOL_LET || head == SUMMA_SCHEME_SYMBOL_LET_STAR ||
-                    head == SUMMA_SCHEME_SYMBOL_LETREC) &&
-                   tail->type == SummaSchemeNullType && list.length >= 3 &&
-                   (list.ptrs[1]->type == SummaSchemePairType || list.ptrs[1]->type == SummaSchemeNullType)) {
-            const size_t saved_hyg = hyg->len;
-            const bool   is_let    = (head == SUMMA_SCHEME_SYMBOL_LET);
-            const bool   is_star   = (head == SUMMA_SCHEME_SYMBOL_LET_STAR);
-
-            SummaSchemeValue lhead = summa_make_scheme_symbol_name(head);
-            summa_list_push(&items, &lhead);
-
-            SummaSchemeFormView     binds = {};
-            const SummaSchemeValue* btail = nullptr;
-            err                           = summa_scheme_flatten_list_view(
-                list.ptrs[1], &binds, &btail, "syntax-rules - circular let bindings", "syntax-rules - invalid let");
-            if (!err.had && btail->type != SummaSchemeNullType) {
-                err = summa_make_error("syntax-rules - improper let bindings");
-            }
-
-            if (!err.had) {
-                SummaList_t exp_binds = {};
-                summa_list_init_with_capacity(&exp_binds, binds.length);
-
-                if (is_let || head == SUMMA_SCHEME_SYMBOL_LETREC) {
-                    const size_t pre_init_hyg = hyg->len;
-                    for (size_t i = 0; i < binds.length; i++) {
-                        if (binds.ptrs[i]->type == SummaSchemePairType && binds.ptrs[i]->value.pair) {
-                            SummaSchemeSymbolName bsym = nullptr;
-                            if (summa_scheme_macro_is_tmpl_lit(&binds.ptrs[i]->value.pair->car, env, &bsym)) {
-                                summa_scheme_macro_hyg_push(hyg, bsym, summa_scheme_macro_gensym(bsym));
-                            }
-                        }
-                    }
-                    const size_t full_bind_hyg = hyg->len;
-                    for (size_t i = 0; i < binds.length && !err.had; i++) {
-                        const bool is_el = (i + 1 < binds.length) &&
-                                           (binds.ptrs[i + 1]->type == SummaSchemeSymbolType) &&
-                                           (binds.ptrs[i + 1]->value.symbol.value == SUMMA_SCHEME_SYMBOL_ELLIPSIS) &&
-                                           !summa_scheme_macro_env_find(env, SUMMA_SCHEME_SYMBOL_ELLIPSIS);
-                        if (is_el) {
-                            bool   found = false;
-                            size_t count = 0;
-                            err          = summa_scheme_macro_ellipsis_count(
-                                binds.ptrs[i], env, idx_stack, idx_depth, &found, &count);
-                            if (!err.had && !found) {
-                                err = summa_make_error("syntax-rules - too many ellipses in template");
-                            }
-                            for (size_t k = 0; k < count && !err.had; k++) {
-                                idx_stack[idx_depth]  = k;
-                                SummaSchemeValue pair = {};
-                                hyg->len              = is_let ? pre_init_hyg : full_bind_hyg;
-                                err                   = summa_scheme_macro_expand_tmpl(
-                                    binds.ptrs[i], env, idx_stack, idx_depth + 1u, hyg, false, false, &pair);
-                                hyg->len = full_bind_hyg;
-                                if (!err.had) {
-                                    summa_list_push(&exp_binds, &pair);
-                                }
-                            }
-                            i++;
-                        } else {
-                            SummaSchemeFormView     bpair     = {};
-                            const SummaSchemeValue* pair_tail = nullptr;
-                            const bool              is_two =
-                                (binds.ptrs[i]->type == SummaSchemePairType &&
-                                 !summa_scheme_flatten_list_view(binds.ptrs[i], &bpair, &pair_tail, "", "").had &&
-                                 pair_tail->type == SummaSchemeNullType && bpair.length == 2);
-                            if (is_two) {
-                                SummaSchemeValue b_name = {};
-                                SummaSchemeValue b_init = {};
-                                err                     = summa_scheme_macro_expand_tmpl(
-                                    bpair.ptrs[0], env, idx_stack, idx_depth, hyg, false, false, &b_name);
-                                if (!err.had) {
-                                    hyg->len = is_let ? pre_init_hyg : full_bind_hyg;
-                                    err      = summa_scheme_macro_expand_tmpl(
-                                        bpair.ptrs[1], env, idx_stack, idx_depth, hyg, false, false, &b_init);
-                                    hyg->len = full_bind_hyg;
-                                }
-                                if (!err.had) {
-                                    SummaSchemeValue pv = summa_scheme_pair_make(
-                                        b_name, summa_scheme_pair_make(b_init, summa_make_scheme_null()));
-                                    summa_list_push(&exp_binds, &pv);
-                                } else {
-                                    summa_scheme_value_free(&b_name);
-                                    summa_scheme_value_free(&b_init);
-                                }
-                            } else {
-                                SummaSchemeValue item = {};
-                                hyg->len              = is_let ? pre_init_hyg : full_bind_hyg;
-                                err                   = summa_scheme_macro_expand_tmpl(
-                                    binds.ptrs[i], env, idx_stack, idx_depth, hyg, false, false, &item);
-                                hyg->len = full_bind_hyg;
-                                if (!err.had) {
-                                    summa_list_push(&exp_binds, &item);
-                                }
-                            }
-                            summa_scheme_form_view_dispose(&bpair);
-                        }
-                    }
-                    hyg->len = full_bind_hyg;
-                } else if (is_star) {
-                    for (size_t i = 0; i < binds.length && !err.had; i++) {
-                        SummaSchemeFormView     bpair     = {};
-                        const SummaSchemeValue* pair_tail = nullptr;
-                        const bool              is_two =
-                            (binds.ptrs[i]->type == SummaSchemePairType &&
-                             !summa_scheme_flatten_list_view(binds.ptrs[i], &bpair, &pair_tail, "", "").had &&
-                             pair_tail->type == SummaSchemeNullType && bpair.length == 2);
-                        if (is_two) {
-                            SummaSchemeValue b_init = {};
-                            err                     = summa_scheme_macro_expand_tmpl(
-                                bpair.ptrs[1], env, idx_stack, idx_depth, hyg, false, false, &b_init);
-                            SummaSchemeSymbolName bsym = nullptr;
-                            if (!err.had && summa_scheme_macro_is_tmpl_lit(bpair.ptrs[0], env, &bsym)) {
-                                summa_scheme_macro_hyg_push(hyg, bsym, summa_scheme_macro_gensym(bsym));
-                            }
-                            SummaSchemeValue b_name = {};
-                            if (!err.had) {
-                                err = summa_scheme_macro_expand_tmpl(
-                                    bpair.ptrs[0], env, idx_stack, idx_depth, hyg, false, false, &b_name);
-                            }
-                            if (!err.had) {
-                                SummaSchemeValue pv = summa_scheme_pair_make(
-                                    b_name, summa_scheme_pair_make(b_init, summa_make_scheme_null()));
-                                summa_list_push(&exp_binds, &pv);
-                            } else {
-                                summa_scheme_value_free(&b_name);
-                                summa_scheme_value_free(&b_init);
-                            }
-                        } else {
-                            SummaSchemeValue item = {};
-                            err                   = summa_scheme_macro_expand_tmpl(
-                                binds.ptrs[i], env, idx_stack, idx_depth, hyg, false, false, &item);
-                            if (!err.had) {
-                                summa_list_push(&exp_binds, &item);
-                            }
-                        }
-                        summa_scheme_form_view_dispose(&bpair);
-                    }
-                }
-
-                if (!err.had) {
-                    SummaSchemeValue binds_val = summa_scheme_list_from_array(exp_binds.value, exp_binds.length);
-                    summa_list_push(&items, &binds_val);
-                } else {
-                    for (size_t i = 0; i < exp_binds.length; i++) {
-                        summa_scheme_value_free(&exp_binds.value[i]);
-                    }
-                }
-                summa_list_dispose(&exp_binds);
-            }
-            summa_scheme_form_view_dispose(&binds);
-
-            if (!err.had) {
-                summa_scheme_macro_collect_internal_defines(&list, 2u, env, hyg);
-                err = summa_scheme_macro_expand_seq(&list, 2u, env, idx_stack, idx_depth, hyg, false, true, &items);
-            }
-            hyg->len = saved_hyg;
-        } else if (lit_head && head == SUMMA_SCHEME_SYMBOL_DEFINE_KW && tail->type == SummaSchemeNullType &&
-                   in_local && list.length >= 3 && list.ptrs[1]->type == SummaSchemePairType &&
-                   list.ptrs[1]->value.pair) {
-            const size_t saved_hyg = hyg->len;
-            summa_scheme_macro_hyg_push_formals(&list.ptrs[1]->value.pair->cdr, env, hyg);
-            SummaSchemeValue dhead = summa_make_scheme_symbol_name(head);
-            summa_list_push(&items, &dhead);
-            SummaSchemeValue exp_sig = {};
-            err = summa_scheme_macro_expand_tmpl(list.ptrs[1], env, idx_stack, idx_depth, hyg, false, false, &exp_sig);
-            if (!err.had) {
-                summa_list_push(&items, &exp_sig);
-                summa_scheme_macro_collect_internal_defines(&list, 2u, env, hyg);
-                err = summa_scheme_macro_expand_seq(&list, 2u, env, idx_stack, idx_depth, hyg, false, true, &items);
-            }
-            hyg->len = saved_hyg;
-        } else {
-            err = summa_scheme_macro_expand_seq(&list, 0u, env, idx_stack, idx_depth, hyg, in_quote, in_local, &items);
-        }
+        err = summa_scheme_macro_expand_seq(
+            syn, &list, 0u, env, idx_stack, idx_depth, step_stamp, ellipsis_disabled, &items);
 
         SummaSchemeValue exp_tail = summa_make_scheme_null();
         if (!err.had && tail->type != SummaSchemeNullType) {
-            err = summa_scheme_macro_expand_tmpl(tail, env, idx_stack, idx_depth, hyg, in_quote, in_local, &exp_tail);
+            err = summa_scheme_macro_expand_tmpl(
+                syn, tail, env, idx_stack, idx_depth, step_stamp, ellipsis_disabled, &exp_tail);
         }
         summa_scheme_form_view_dispose(&list);
 
@@ -11637,13 +11946,38 @@ static SummaSchemeError summa_scheme_macro_expand_tmpl(const SummaSchemeValue*  
         return summa_success();
     }
 
+    if (tmpl->type == SummaSchemeVectorType) {
+        SummaSchemeFormView vview = {};
+        summa_scheme_macro_vector_view(tmpl->value.vector.value, &vview);
+        SummaList_t items = {};
+        summa_list_init_with_capacity(&items, vview.length);
+        const SummaSchemeError err = summa_scheme_macro_expand_seq(
+            syn, &vview, 0u, env, idx_stack, idx_depth, step_stamp, ellipsis_disabled, &items);
+        summa_scheme_form_view_dispose(&vview);
+        if (err.had) {
+            for (size_t i = 0; i < items.length; i++) {
+                summa_scheme_value_free(&items.value[i]);
+            }
+            summa_list_dispose(&items);
+            return err;
+        }
+        const SummaList vec = summa_scheme_list_make_with_capacity(items.length);
+        for (size_t i = 0; i < items.length; i++) {
+            summa_list_push(vec, &items.value[i]);
+        }
+        summa_list_dispose(&items);
+        *out = summa_make_scheme_vector(vec);
+        return summa_success();
+    }
+
     return summa_scheme_value_copy(out, tmpl);
 }
 
-static SummaSchemeError summa_scheme_macro_expand(const SummaSchemeSyntax    syntax,
-                                                  const SummaSchemeFormView* form,
-                                                  const SummaSchemeValue*    raw_form,
-                                                  SummaSchemeValue*          out) {
+static SummaSchemeError summa_scheme_macro_expand(const SummaSchemeEnvironment use_env,
+                                                  const SummaSchemeSyntax      syntax,
+                                                  const SummaSchemeFormView*   form,
+                                                  const SummaSchemeValue*      raw_form,
+                                                  SummaSchemeValue*            out) {
     const SummaSchemeValue null_tail = summa_make_scheme_null();
     const size_t           rcount    = syntax.patterns ? syntax.patterns->length : 0u;
     for (size_t i = 0; i < rcount; i++) {
@@ -11661,15 +11995,14 @@ static SummaSchemeError summa_scheme_macro_expand(const SummaSchemeSyntax    syn
 
         SummaSchemeMacroEnv env     = {};
         const bool          matched = summa_scheme_macro_match_sequence(
-            &p_view, p_tail, form, &null_tail, raw_form, syntax.literals, &env, true);
+            use_env, &syntax, &p_view, p_tail, form, &null_tail, raw_form, &env, true);
         summa_scheme_form_view_dispose(&p_view);
 
         if (matched) {
             size_t                 idx_stack[SUMMA_SCHEME_READ_MAX_DEPTH] = {0};
-            SummaSchemeMacroHygMap hyg                                    = {};
+            const uint64_t         step_stamp                             = ++SUMMA_SCHEME_HYG_MARK_COUNTER;
             const SummaSchemeError err                                    = summa_scheme_macro_expand_tmpl(
-                &syntax.templates->value[i], &env, idx_stack, 0u, &hyg, false, false, out);
-            free(hyg.items);
+                &syntax, &syntax.templates->value[i], &env, idx_stack, 0u, step_stamp, false, out);
             summa_scheme_macro_env_free(&env);
             return err;
         }
@@ -11679,16 +12012,77 @@ static SummaSchemeError summa_scheme_macro_expand(const SummaSchemeSyntax    syn
     return summa_make_error(ERROR_MESSAGE);
 }
 
-static SummaSchemeError summa_scheme_special_define_syntax(const SummaSchemeEnvironment env,
-                                                           const SummaSchemeFormView*   form,
-                                                           SummaSchemeValue*            out) {
-    if (form->length != 3 || form->ptrs[1]->type != SummaSchemeSymbolType) {
-        return summa_make_error("define-syntax - expects (define-syntax name (syntax-rules (literals ...) rule ...))");
+static SummaSchemeError summa_scheme_macro_validate_pattern_seq(const SummaSchemeSyntax*   syn,
+                                                                const SummaSchemeFormView* view,
+                                                                size_t                     start,
+                                                                const SummaSchemeValue*    tail,
+                                                                bool*                      out_ok,
+                                                                const char**               out_err) {
+    bool saw_el = false;
+    for (size_t i = start; i < view->length; i++) {
+        if (summa_scheme_macro_is_ellipsis(syn, view->ptrs[i])) {
+            *out_ok  = false;
+            *out_err = saw_el ? "syntax-rules - consecutive ellipsis in pattern"
+                              : "syntax-rules - misplaced ellipsis in pattern";
+            return summa_success();
+        }
+        if (view->ptrs[i]->type == SummaSchemePairType && view->ptrs[i]->value.pair) {
+            SummaSchemeFormView     sv = {};
+            const SummaSchemeValue* st = nullptr;
+            const SummaSchemeError  e  = summa_scheme_flatten_list_view(
+                view->ptrs[i], &sv, &st, "syntax-rules - circular pattern", "syntax-rules - invalid pattern");
+            if (e.had) {
+                return e;
+            }
+            const SummaSchemeError ve = summa_scheme_macro_validate_pattern_seq(syn, &sv, 0u, st, out_ok, out_err);
+            summa_scheme_form_view_dispose(&sv);
+            if (ve.had || !*out_ok) {
+                return ve;
+            }
+        } else if (view->ptrs[i]->type == SummaSchemeVectorType && view->ptrs[i]->value.vector.value) {
+            SummaSchemeFormView sv = {};
+            summa_scheme_macro_vector_view(view->ptrs[i]->value.vector.value, &sv);
+            const SummaSchemeValue null_v = summa_make_scheme_null();
+            const SummaSchemeError ve =
+                summa_scheme_macro_validate_pattern_seq(syn, &sv, 0u, &null_v, out_ok, out_err);
+            summa_scheme_form_view_dispose(&sv);
+            if (ve.had || !*out_ok) {
+                return ve;
+            }
+        }
+        if (i + 1u < view->length && summa_scheme_macro_is_ellipsis(syn, view->ptrs[i + 1u])) {
+            if (saw_el) {
+                *out_ok  = false;
+                *out_err = "syntax-rules - multiple ellipses at same pattern level";
+                return summa_success();
+            }
+            saw_el = true;
+            i++;
+        }
     }
+    if (tail && summa_scheme_macro_is_ellipsis(syn, tail)) {
+        *out_ok  = false;
+        *out_err = "syntax-rules - misplaced ellipsis in improper pattern tail";
+        return summa_success();
+    }
+    if (tail && tail->type == SummaSchemeVectorType && tail->value.vector.value) {
+        SummaSchemeFormView sv = {};
+        summa_scheme_macro_vector_view(tail->value.vector.value, &sv);
+        const SummaSchemeValue null_v = summa_make_scheme_null();
+        const SummaSchemeError ve = summa_scheme_macro_validate_pattern_seq(syn, &sv, 0u, &null_v, out_ok, out_err);
+        summa_scheme_form_view_dispose(&sv);
+        return ve;
+    }
+    return summa_success();
+}
 
+static SummaSchemeError summa_scheme_parse_syntax_rules(const SummaSchemeEnvironment env,
+                                                        SummaSchemeSymbolName        macro_name,
+                                                        const SummaSchemeValue*      transformer,
+                                                        SummaSchemeValue*            out) {
     SummaSchemeFormView    sr = {};
     const SummaSchemeError ser =
-        summa_scheme_flatten_list_view(form->ptrs[2],
+        summa_scheme_flatten_list_view(transformer,
                                        &sr,
                                        nullptr,
                                        "define-syntax - circular transformer",
@@ -11696,38 +12090,75 @@ static SummaSchemeError summa_scheme_special_define_syntax(const SummaSchemeEnvi
     if (ser.had) {
         return ser;
     }
-    if (sr.length < 3 || sr.ptrs[0]->type != SummaSchemeSymbolType ||
-        sr.ptrs[0]->value.symbol.value != SUMMA_SCHEME_SYMBOL_SYNTAX_RULES) {
+    if (sr.length < 2u || !summa_scheme_is_syntax_id(env, sr.ptrs[0], SUMMA_SYNTAX_SYNTAX_RULES)) {
         summa_scheme_form_view_dispose(&sr);
         return summa_make_error("define-syntax - expects (syntax-rules (literals ...) (pattern template) ...)");
     }
 
+    const bool has_custom_el = (sr.length >= 3u && summa_scheme_is_id(sr.ptrs[1]));
+    if ((!has_custom_el && sr.length < 3u) || (has_custom_el && sr.length < 4u)) {
+        summa_scheme_form_view_dispose(&sr);
+        return summa_make_error("define-syntax - expects (syntax-rules (literals ...) (pattern template) ...)");
+    }
+    const size_t lit_idx   = has_custom_el ? 2u : 1u;
+    const size_t rules_idx = lit_idx + 1u;
+
     SummaSchemeFormView    lit_view = {};
-    const SummaSchemeError ler      = summa_scheme_flatten_list_view(
-        sr.ptrs[1], &lit_view, nullptr, "syntax-rules - circular literals", "syntax-rules - literals must be a list");
+    const SummaSchemeError ler      = summa_scheme_flatten_list_view(sr.ptrs[lit_idx],
+                                                                     &lit_view,
+                                                                     nullptr,
+                                                                     "syntax-rules - circular literals",
+                                                                     "syntax-rules - literals must be a list");
     if (ler.had) {
         summa_scheme_form_view_dispose(&sr);
         return ler;
     }
 
-    const SummaSchemeSymbolName macro_name = form->ptrs[1]->value.symbol.value;
-    SummaSchemeSymbolList       literals   = summa_symbol_list_make_empty();
+    const SummaList  literals    = summa_scheme_list_make_with_capacity(1u + lit_view.length);
+    SummaSchemeValue placeholder = summa_make_scheme_boolean(true);
+    summa_list_push(literals, &placeholder);
+    bool ellipsis_disabled = false;
     for (size_t i = 0; i < lit_view.length; i++) {
-        if (lit_view.ptrs[i]->type != SummaSchemeSymbolType) {
-            summa_symbol_list_free(literals);
+        if (!summa_scheme_is_id(lit_view.ptrs[i])) {
+            summa_scheme_list_release(literals);
             summa_scheme_form_view_dispose(&lit_view);
             summa_scheme_form_view_dispose(&sr);
             return summa_make_error("syntax-rules - literals must be symbols");
         }
-        SummaSchemeSymbol sym = lit_view.ptrs[i]->value.symbol;
-        summa_symbol_list_push(literals, &sym);
+        if (has_custom_el) {
+            if (summa_scheme_free_identifier_eq(env, sr.ptrs[1], env, lit_view.ptrs[i])) {
+                ellipsis_disabled = true;
+            }
+        } else {
+            const SummaSchemeValue def_el = summa_make_scheme_symbol_name(SUMMA_SCHEME_SYMBOL_ELLIPSIS);
+            if (summa_scheme_free_identifier_eq(env, &def_el, env, lit_view.ptrs[i])) {
+                ellipsis_disabled = true;
+            }
+        }
+        SummaSchemeValue lcp = {};
+        summa_scheme_value_copy(&lcp, lit_view.ptrs[i]);
+        summa_list_push(literals, &lcp);
     }
     summa_scheme_form_view_dispose(&lit_view);
 
-    const size_t rule_count = sr.length - 2u;
+    if (ellipsis_disabled) {
+        literals->value[0] = summa_make_scheme_null();
+    } else if (has_custom_el) {
+        summa_scheme_value_free(&literals->value[0]);
+        summa_scheme_value_copy(&literals->value[0], sr.ptrs[1]);
+    }
+
+    const SummaSchemeSyntax syn_meta = {
+        .name     = macro_name,
+        .def_env  = env,
+        .literals = literals,
+        .form_id  = SUMMA_SYNTAX_MACRO,
+    };
+
+    const size_t rule_count = sr.length - rules_idx;
     SummaList    patterns   = summa_scheme_list_make_with_capacity(rule_count);
     SummaList    templates  = summa_scheme_list_make_with_capacity(rule_count);
-    for (size_t i = 2; i < sr.length; i++) {
+    for (size_t i = rules_idx; i < sr.length; i++) {
         SummaSchemeFormView    rule = {};
         const SummaSchemeError rer =
             summa_scheme_flatten_list_view(sr.ptrs[i],
@@ -11737,7 +12168,7 @@ static SummaSchemeError summa_scheme_special_define_syntax(const SummaSchemeEnvi
                                            "syntax-rules - each rule must be (pattern template)");
         if (rer.had || rule.length != 2) {
             summa_scheme_form_view_dispose(&rule);
-            summa_symbol_list_free(literals);
+            summa_scheme_list_release(literals);
             summa_scheme_list_release(patterns);
             summa_scheme_list_release(templates);
             summa_scheme_form_view_dispose(&sr);
@@ -11745,12 +12176,45 @@ static SummaSchemeError summa_scheme_special_define_syntax(const SummaSchemeEnvi
         }
         if (rule.ptrs[0]->type != SummaSchemePairType || !rule.ptrs[0]->value.pair) {
             summa_scheme_form_view_dispose(&rule);
-            summa_symbol_list_free(literals);
+            summa_scheme_list_release(literals);
             summa_scheme_list_release(patterns);
             summa_scheme_list_release(templates);
             summa_scheme_form_view_dispose(&sr);
             return summa_make_error("syntax-rules - rule pattern must be a non-empty list");
         }
+
+        SummaSchemeFormView     pv = {};
+        const SummaSchemeValue* pt = nullptr;
+        SummaSchemeError        pe = summa_scheme_flatten_list_view(
+            rule.ptrs[0], &pv, &pt, "syntax-rules - circular pattern", "syntax-rules - invalid pattern");
+        bool        pat_ok  = true;
+        const char* pat_err = nullptr;
+        if (!pe.had) {
+            pe = summa_scheme_macro_validate_pattern_seq(&syn_meta, &pv, 1u, pt, &pat_ok, &pat_err);
+        }
+        summa_scheme_form_view_dispose(&pv);
+        if (pe.had || !pat_ok) {
+            summa_scheme_form_view_dispose(&rule);
+            summa_scheme_list_release(literals);
+            summa_scheme_list_release(patterns);
+            summa_scheme_list_release(templates);
+            summa_scheme_form_view_dispose(&sr);
+            return pe.had ? pe : summa_make_error(pat_err ? pat_err : "syntax-rules - invalid pattern");
+        }
+
+        SummaSchemeMacroSymSet pvars = {};
+        bool                   dup   = false;
+        summa_scheme_macro_collect_patvars_rec(&syn_meta, rule.ptrs[0], true, &pvars, &dup);
+        free(pvars.items);
+        if (dup) {
+            summa_scheme_form_view_dispose(&rule);
+            summa_scheme_list_release(literals);
+            summa_scheme_list_release(patterns);
+            summa_scheme_list_release(templates);
+            summa_scheme_form_view_dispose(&sr);
+            return summa_make_error("syntax-rules - duplicate pattern variable");
+        }
+
         SummaSchemeValue p = {};
         SummaSchemeValue t = {};
         summa_scheme_value_copy(&p, rule.ptrs[0]);
@@ -11761,9 +12225,26 @@ static SummaSchemeError summa_scheme_special_define_syntax(const SummaSchemeEnvi
     }
     summa_scheme_form_view_dispose(&sr);
 
-    SummaSchemeValue syn_val              = summa_make_scheme_syntax(macro_name, literals, patterns, templates);
+    SummaSchemeValue syn_val =
+        summa_make_scheme_syntax(macro_name, summa_scheme_environment_acquire(env), literals, patterns, templates);
     syn_val.value.syntax.payloads_counted = true;
-    const SummaSchemeError err = summa_scheme_environment_set(env, summa_scheme_binding_make(macro_name, syn_val));
+    *out                                  = syn_val;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_special_define_syntax(const SummaSchemeEnvironment env,
+                                                           const SummaSchemeFormView*   form,
+                                                           SummaSchemeValue*            out) {
+    if (form->length != 3 || !summa_scheme_is_id(form->ptrs[1])) {
+        return summa_make_error("define-syntax - expects (define-syntax name (syntax-rules (literals ...) rule ...))");
+    }
+    const SummaSchemeSymbolName macro_name = summa_scheme_id_sym(form->ptrs[1]);
+    SummaSchemeValue            syn_val    = {};
+    const SummaSchemeError      perr       = summa_scheme_parse_syntax_rules(env, macro_name, form->ptrs[2], &syn_val);
+    if (perr.had) {
+        return perr;
+    }
+    const SummaSchemeError err = summa_scheme_environment_set_id(env, form->ptrs[1], syn_val);
     *out                       = summa_scheme_unspecified();
     return err;
 }
@@ -11806,6 +12287,10 @@ static const SummaSchemeSyntaxKeywordDef SUMMA_SCHEME_SYNTAX_KEYWORDS[] = {
     {"guard", SUMMA_SYNTAX_GUARD},
     {"define-record-type", SUMMA_SYNTAX_DEFINE_RECORD_TYPE},
     {"define-syntax", SUMMA_SYNTAX_DEFINE_SYNTAX},
+    {"let-syntax", SUMMA_SYNTAX_LET_SYNTAX},
+    {"letrec-syntax", SUMMA_SYNTAX_LETREC_SYNTAX},
+    {"syntax-error", SUMMA_SYNTAX_SYNTAX_ERROR},
+    {"syntax-rules", SUMMA_SYNTAX_SYNTAX_RULES},
     {"else", SUMMA_SYNTAX_ELSE},
     {"=>", SUMMA_SYNTAX_ARROW},
     {"_", SUMMA_SYNTAX_UNDERSCORE},
@@ -11884,32 +12369,23 @@ static void summa_scheme_symbols_ensure(void) {
     for (size_t i = 0; i < (size_t)SUMMA_CEK_INTR_COUNT; i++) {
         SUMMA_SCHEME_CEK_INTRINSIC_SYMBOLS[i] = summa_scheme_symbol_intern(SUMMA_SCHEME_CEK_INTRINSIC_NAMES[i]);
     }
-    SUMMA_SCHEME_SYMBOL_LAMBDA       = summa_scheme_symbol_intern("lambda");
-    SUMMA_SCHEME_SYMBOL_ELSE         = summa_scheme_symbol_intern("else");
-    SUMMA_SCHEME_SYMBOL_SYNTAX_RULES = summa_scheme_symbol_intern("syntax-rules");
-    SUMMA_SCHEME_SYMBOL_ELLIPSIS     = summa_scheme_symbol_intern("...");
-    SUMMA_SCHEME_SYMBOL_UNDERSCORE   = summa_scheme_symbol_intern("_");
-    SUMMA_SCHEME_SYMBOL_QUOTE        = summa_scheme_symbol_intern("quote");
-    SUMMA_SCHEME_SYMBOL_LET          = summa_scheme_symbol_intern("let");
-    SUMMA_SCHEME_SYMBOL_LET_STAR     = summa_scheme_symbol_intern("let*");
-    SUMMA_SCHEME_SYMBOL_LETREC       = summa_scheme_symbol_intern("letrec");
-    SUMMA_SCHEME_SYMBOL_LAMBDA_KW    = summa_scheme_symbol_intern("lambda");
-    SUMMA_SCHEME_SYMBOL_DEFINE_KW    = summa_scheme_symbol_intern("define");
+    SUMMA_SCHEME_SYMBOL_LAMBDA     = summa_scheme_symbol_intern("lambda");
+    SUMMA_SCHEME_SYMBOL_ELLIPSIS   = summa_scheme_symbol_intern("...");
+    SUMMA_SCHEME_SYMBOL_UNDERSCORE = summa_scheme_symbol_intern("_");
 }
 
 static bool summa_scheme_resolve_syntax_id(const SummaSchemeEnvironment env,
                                            const SummaSchemeValue*      node,
                                            int*                         out_id,
                                            SummaSchemeSyntax*           out_syntax) {
-    if (!node || node->type != SummaSchemeSymbolType) {
+    if (!summa_scheme_is_id(node)) {
         if (out_id) {
             *out_id = -1;
         }
         return false;
     }
     SummaSchemeBinding b = {};
-    if (summa_scheme_environment_get_name(env, node->value.symbol.value, &b).had ||
-        b.value.type != SummaSchemeSyntaxType) {
+    if (summa_scheme_environment_get_id(env, node, &b).had || b.value.type != SummaSchemeSyntaxType) {
         if (out_id) {
             *out_id = -1;
         }
@@ -12001,7 +12477,9 @@ static SummaSchemeError summa_scheme_procedure_frame_impl(const SummaSchemeEnvir
         if (!move) {
             summa_scheme_value_copy(&argument, &args->value[i]);
         }
-        summa_scheme_environment_set(frame, summa_scheme_binding_make(proc.bindings->value[i].value, argument));
+        summa_scheme_environment_set(
+            frame,
+            summa_scheme_binding_make_marked(proc.bindings->value[i].value, proc.bindings->value[i].mark, argument));
     }
 
     if (proc.rest_param) {
@@ -12013,7 +12491,8 @@ static SummaSchemeError summa_scheme_procedure_frame_impl(const SummaSchemeEnvir
             }
             rest_list = summa_scheme_pair_make(elem, rest_list);
         }
-        summa_scheme_environment_set(frame, summa_scheme_binding_make(proc.rest_param, rest_list));
+        summa_scheme_environment_set(frame,
+                                     summa_scheme_binding_make_marked(proc.rest_param, proc.rest_mark, rest_list));
     }
 
     *out = frame;
@@ -12189,9 +12668,9 @@ summa_scheme_proper_list_check(const SummaSchemeValue* v, const char* circ_err, 
 
 static SummaSchemeError
 summa_scheme_eval_atom(const SummaSchemeEnvironment env, const SummaSchemeValue* in, SummaSchemeValue* out) {
-    if (in->type == SummaSchemeSymbolType) {
+    if (summa_scheme_is_id(in)) {
         SummaSchemeBinding     binding = {};
-        const SummaSchemeError err     = summa_scheme_environment_get(env, in->value.symbol, &binding);
+        const SummaSchemeError err     = summa_scheme_environment_get_id(env, in, &binding);
         if (err.had) {
             return err;
         }
@@ -12199,7 +12678,7 @@ summa_scheme_eval_atom(const SummaSchemeEnvironment env, const SummaSchemeValue*
             snprintf(ERROR_MESSAGE,
                      ERROR_MESSAGE_LENGTH,
                      "Syntax keyword used as expression: %.960s",
-                     in->value.symbol.value->value);
+                     summa_scheme_id_sym(in)->value);
             return summa_make_error(ERROR_MESSAGE);
         }
         return summa_scheme_value_copy(out, &binding.value);
@@ -12242,14 +12721,13 @@ summa_scheme_make_role_proc(SummaSchemeSymbolName name, SummaSchemeProcedureRole
 
 static SummaSchemeError summa_scheme_define_record_type_exec(const SummaSchemeEnvironment env,
                                                              const SummaSchemeFormView*   form) {
-    if (form->length < 4 || form->ptrs[1]->type != SummaSchemeSymbolType ||
-        form->ptrs[3]->type != SummaSchemeSymbolType) {
+    if (form->length < 4 || !summa_scheme_is_id(form->ptrs[1]) || !summa_scheme_is_id(form->ptrs[3])) {
         return summa_make_error(
             "define-record-type - expects (define-record-type name (ctor field ...) pred (field acc [mut]) ...)");
     }
 
-    const SummaSchemeSymbolName type_name = form->ptrs[1]->value.symbol.value;
-    const SummaSchemeSymbolName pred_name = form->ptrs[3]->value.symbol.value;
+    const SummaSchemeSymbolName type_name = summa_scheme_id_sym(form->ptrs[1]);
+    const SummaSchemeSymbolName pred_name = summa_scheme_id_sym(form->ptrs[3]);
 
     SummaSchemeFormView    ctor_view = {};
     const SummaSchemeError cerr      = summa_scheme_flatten_list_view(form->ptrs[2],
@@ -12260,11 +12738,11 @@ static SummaSchemeError summa_scheme_define_record_type_exec(const SummaSchemeEn
     if (cerr.had) {
         return cerr;
     }
-    if (ctor_view.length < 1 || ctor_view.ptrs[0]->type != SummaSchemeSymbolType) {
+    if (ctor_view.length < 1 || !summa_scheme_is_id(ctor_view.ptrs[0])) {
         summa_scheme_form_view_dispose(&ctor_view);
         return summa_make_error("define-record-type - constructor name must be a symbol");
     }
-    const SummaSchemeSymbolName ctor_name = ctor_view.ptrs[0]->value.symbol.value;
+    const SummaSchemeSymbolName ctor_name = summa_scheme_id_sym(ctor_view.ptrs[0]);
 
     const size_t   field_count = form->length - 4u;
     const RefCount fref = ref_count_make_with_destructor(SummaSchemeSymbolList_t, summa_scheme_symbol_list_destroy);
@@ -12272,8 +12750,8 @@ static SummaSchemeError summa_scheme_define_record_type_exec(const SummaSchemeEn
     const SummaSchemeSymbolList fnames = ref_count_as(fref, SummaSchemeSymbolList);
     summa_symbol_list_init_with_capacity(fnames, field_count);
 
-    SummaSchemeSymbolName* acc_names = field_count ? calloc(field_count, sizeof(SummaSchemeSymbolName)) : nullptr;
-    SummaSchemeSymbolName* mut_names = field_count ? calloc(field_count, sizeof(SummaSchemeSymbolName)) : nullptr;
+    SummaSchemeValue* acc_nodes = field_count ? calloc(field_count, sizeof(SummaSchemeValue)) : nullptr;
+    SummaSchemeValue* mut_nodes = field_count ? calloc(field_count, sizeof(SummaSchemeValue)) : nullptr;
 
     SummaSchemeError err = summa_success();
     for (size_t i = 0; i < field_count; i++) {
@@ -12286,25 +12764,27 @@ static SummaSchemeError summa_scheme_define_record_type_exec(const SummaSchemeEn
         if (err.had) {
             break;
         }
-        if (fs.length < 2 || fs.length > 3 || fs.ptrs[0]->type != SummaSchemeSymbolType ||
-            fs.ptrs[1]->type != SummaSchemeSymbolType ||
-            (fs.length == 3 && fs.ptrs[2]->type != SummaSchemeSymbolType)) {
+        if (fs.length < 2 || fs.length > 3 || !summa_scheme_is_id(fs.ptrs[0]) || !summa_scheme_is_id(fs.ptrs[1]) ||
+            (fs.length == 3 && !summa_scheme_is_id(fs.ptrs[2]))) {
             summa_scheme_form_view_dispose(&fs);
             err = summa_make_error("define-record-type - field spec must be (field accessor [mutator])");
             break;
         }
-        const SummaSchemeSymbolName fn = fs.ptrs[0]->value.symbol.value;
+        const SummaSchemeSymbolName fn    = summa_scheme_id_sym(fs.ptrs[0]);
+        const uint64_t              fmark = summa_scheme_id_mark(fs.ptrs[0]);
         for (size_t j = 0; j < fnames->length; j++) {
-            if (fnames->value[j].value == fn) {
+            if (fnames->value[j].value == fn && fnames->value[j].mark == fmark) {
                 err = summa_make_error("define-record-type - duplicate field name");
                 break;
             }
         }
         if (!err.had) {
-            SummaSchemeSymbol s = {.value = fn};
+            SummaSchemeSymbol s = {.value = fn, .mark = fmark};
             summa_symbol_list_push(fnames, &s);
-            acc_names[i] = fs.ptrs[1]->value.symbol.value;
-            mut_names[i] = (fs.length == 3) ? fs.ptrs[2]->value.symbol.value : nullptr;
+            summa_scheme_value_copy(&acc_nodes[i], fs.ptrs[1]);
+            if (fs.length == 3) {
+                summa_scheme_value_copy(&mut_nodes[i], fs.ptrs[2]);
+            }
         }
         summa_scheme_form_view_dispose(&fs);
         if (err.had) {
@@ -12315,14 +12795,15 @@ static SummaSchemeError summa_scheme_define_record_type_exec(const SummaSchemeEn
     const size_t ctor_argc    = ctor_view.length - 1u;
     size_t*      ctor_indices = ctor_argc ? calloc(ctor_argc, sizeof(size_t)) : nullptr;
     for (size_t i = 0; !err.had && i < ctor_argc; i++) {
-        if (ctor_view.ptrs[i + 1]->type != SummaSchemeSymbolType) {
+        if (!summa_scheme_is_id(ctor_view.ptrs[i + 1])) {
             err = summa_make_error("define-record-type - constructor field tags must be symbols");
             break;
         }
-        const SummaSchemeSymbolName tag   = ctor_view.ptrs[i + 1]->value.symbol.value;
+        const SummaSchemeSymbolName tag   = summa_scheme_id_sym(ctor_view.ptrs[i + 1]);
+        const uint64_t              tmark = summa_scheme_id_mark(ctor_view.ptrs[i + 1]);
         bool                        found = false;
         for (size_t j = 0; j < field_count; j++) {
-            if (fnames->value[j].value == tag) {
+            if (fnames->value[j].value == tag && fnames->value[j].mark == tmark) {
                 ctor_indices[i] = j;
                 found           = true;
                 break;
@@ -12342,8 +12823,10 @@ static SummaSchemeError summa_scheme_define_record_type_exec(const SummaSchemeEn
 
     if (err.had) {
         free(ctor_indices);
-        free(acc_names);
-        free(mut_names);
+        summa_scheme_free_values(acc_nodes, field_count);
+        summa_scheme_free_values(mut_nodes, field_count);
+        free(acc_nodes);
+        free(mut_nodes);
         summa_scheme_symbol_list_release(fnames);
         summa_scheme_form_view_dispose(&ctor_view);
         return err;
@@ -12361,20 +12844,16 @@ static SummaSchemeError summa_scheme_define_record_type_exec(const SummaSchemeEn
         SummaSchemeValue idxv = summa_make_scheme_integer((int64_t)ctor_indices[i]);
         summa_list_push(ctor_pay, &idxv);
     }
-    summa_scheme_environment_set(
-        env,
-        summa_scheme_binding_make(ctor_name,
-                                  summa_scheme_make_role_proc(ctor_name, SUMMA_SCHEME_PROC_RECORD_CTOR, ctor_pay)));
+    summa_scheme_environment_set_id(
+        env, ctor_view.ptrs[0], summa_scheme_make_role_proc(ctor_name, SUMMA_SCHEME_PROC_RECORD_CTOR, ctor_pay));
 
     /* Predicate */
     const SummaList pred_pay = summa_scheme_list_make_with_capacity(1);
     dv                       = (SummaSchemeValue){};
     summa_scheme_value_copy(&dv, &desc_val);
     summa_list_push(pred_pay, &dv);
-    summa_scheme_environment_set(
-        env,
-        summa_scheme_binding_make(pred_name,
-                                  summa_scheme_make_role_proc(pred_name, SUMMA_SCHEME_PROC_RECORD_PRED, pred_pay)));
+    summa_scheme_environment_set_id(
+        env, form->ptrs[3], summa_scheme_make_role_proc(pred_name, SUMMA_SCHEME_PROC_RECORD_PRED, pred_pay));
 
     /* Accessors & Mutators */
     for (size_t i = 0; i < field_count; i++) {
@@ -12384,29 +12863,31 @@ static SummaSchemeError summa_scheme_define_record_type_exec(const SummaSchemeEn
         summa_list_push(apay, &dv);
         SummaSchemeValue iv = summa_make_scheme_integer((int64_t)i);
         summa_list_push(apay, &iv);
-        summa_scheme_environment_set(
+        summa_scheme_environment_set_id(
             env,
-            summa_scheme_binding_make(acc_names[i],
-                                      summa_scheme_make_role_proc(acc_names[i], SUMMA_SCHEME_PROC_RECORD_GET, apay)));
+            &acc_nodes[i],
+            summa_scheme_make_role_proc(summa_scheme_id_sym(&acc_nodes[i]), SUMMA_SCHEME_PROC_RECORD_GET, apay));
 
-        if (mut_names[i]) {
+        if (summa_scheme_is_id(&mut_nodes[i])) {
             const SummaList mpay = summa_scheme_list_make_with_capacity(2);
             dv                   = (SummaSchemeValue){};
             summa_scheme_value_copy(&dv, &desc_val);
             summa_list_push(mpay, &dv);
             iv = summa_make_scheme_integer((int64_t)i);
             summa_list_push(mpay, &iv);
-            summa_scheme_environment_set(
+            summa_scheme_environment_set_id(
                 env,
-                summa_scheme_binding_make(
-                    mut_names[i], summa_scheme_make_role_proc(mut_names[i], SUMMA_SCHEME_PROC_RECORD_SET, mpay)));
+                &mut_nodes[i],
+                summa_scheme_make_role_proc(summa_scheme_id_sym(&mut_nodes[i]), SUMMA_SCHEME_PROC_RECORD_SET, mpay));
         }
     }
 
     summa_scheme_rc_release(desc);
     free(ctor_indices);
-    free(acc_names);
-    free(mut_names);
+    summa_scheme_free_values(acc_nodes, field_count);
+    summa_scheme_free_values(mut_nodes, field_count);
+    free(acc_nodes);
+    free(mut_nodes);
     summa_scheme_form_view_dispose(&ctor_view);
     return summa_success();
 }
@@ -12488,17 +12969,20 @@ summa_scheme_apply_record_proc(const SummaSchemeProcedure proc, const SummaList 
 
 static SummaSchemeError
 summa_scheme_cek_pack_formals(const char* name, const SummaSchemeValue* formals, SummaSchemeValue* out_spec) {
-    SummaSchemeSymbolList  bindings = nullptr;
-    SummaSchemeSymbolName  rest     = nullptr;
-    const SummaSchemeError err      = summa_scheme_parse_formals(name, formals, &bindings, &rest);
+    SummaSchemeSymbolList  bindings  = nullptr;
+    SummaSchemeSymbolName  rest      = nullptr;
+    uint64_t               rest_mark = 0u;
+    const SummaSchemeError err       = summa_scheme_parse_formals(name, formals, &bindings, &rest, &rest_mark);
     if (err.had) {
         return err;
     }
     const SummaList  vec = summa_scheme_list_make_with_capacity(bindings->length + 1u);
-    SummaSchemeValue rv  = rest ? summa_make_scheme_symbol_name(rest) : summa_make_scheme_null();
+    SummaSchemeValue rv =
+        rest ? ((SummaSchemeValue){.type = SummaSchemeSymbolType, .value.symbol = {.value = rest, .mark = rest_mark}})
+             : summa_make_scheme_null();
     summa_list_push(vec, &rv);
     for (size_t i = 0; i < bindings->length; i++) {
-        SummaSchemeValue sv = summa_make_scheme_symbol_name(bindings->value[i].value);
+        SummaSchemeValue sv = {.type = SummaSchemeSymbolType, .value.symbol = bindings->value[i]};
         summa_list_push(vec, &sv);
     }
     summa_scheme_symbol_list_release(bindings);
@@ -12512,10 +12996,11 @@ static SummaSchemeError summa_scheme_cek_bind_formals_spec(const SummaSchemeEnvi
                                                            const SummaSchemeValue*      val) {
     const SummaList             spec = spec_vec->value.vector.value;
     const SummaSchemeSymbolName rest =
-        (spec->value[0].type == SummaSchemeSymbolType) ? spec->value[0].value.symbol.value : nullptr;
-    const size_t            need  = spec->length - 1u;
-    const SummaSchemeValue* src   = val;
-    size_t                  count = 1;
+        summa_scheme_is_id(&spec->value[0]) ? summa_scheme_id_sym(&spec->value[0]) : nullptr;
+    const uint64_t          rest_mark = rest ? summa_scheme_id_mark(&spec->value[0]) : 0u;
+    const size_t            need      = spec->length - 1u;
+    const SummaSchemeValue* src       = val;
+    size_t                  count     = 1;
     if (val->type == SummaSchemeValuesType) {
         count = val->value.values_list ? val->value.values_list->length : 0;
         src   = count ? val->value.values_list->value : nullptr;
@@ -12537,7 +13022,7 @@ static SummaSchemeError summa_scheme_cek_bind_formals_spec(const SummaSchemeEnvi
     for (size_t i = 0; i < need; i++) {
         SummaSchemeValue cp = {};
         summa_scheme_value_copy(&cp, &src[i]);
-        summa_scheme_environment_set(env, summa_scheme_binding_make(spec->value[1u + i].value.symbol.value, cp));
+        summa_scheme_environment_set_id(env, &spec->value[1u + i], cp);
     }
     if (rest) {
         SummaSchemeValue rl = summa_make_scheme_null();
@@ -12546,7 +13031,7 @@ static SummaSchemeError summa_scheme_cek_bind_formals_spec(const SummaSchemeEnvi
             summa_scheme_value_copy(&cp, &src[i - 1u]);
             rl = summa_scheme_pair_make(cp, rl);
         }
-        summa_scheme_environment_set(env, summa_scheme_binding_make(rest, rl));
+        summa_scheme_environment_set(env, summa_scheme_binding_make_marked(rest, rest_mark, rl));
     }
     return summa_success();
 }
@@ -12560,7 +13045,8 @@ static bool summa_scheme_form_starts_with_body_head(const SummaSchemeEnvironment
         return false;
     }
     return sid == (int)SUMMA_SYNTAX_MACRO || sid == (int)SUMMA_SYNTAX_BEGIN || sid == (int)SUMMA_SYNTAX_DEFINE ||
-           sid == (int)SUMMA_SYNTAX_DEFINE_VALUES || sid == (int)SUMMA_SYNTAX_DEFINE_RECORD_TYPE;
+           sid == (int)SUMMA_SYNTAX_DEFINE_VALUES || sid == (int)SUMMA_SYNTAX_DEFINE_RECORD_TYPE ||
+           sid == (int)SUMMA_SYNTAX_DEFINE_SYNTAX;
 }
 
 static SummaSchemeError summa_scheme_enter_sequence(const SummaSchemeEnvironment env,
@@ -12660,7 +13146,7 @@ static SummaSchemeError summa_scheme_enter_body(const SummaSchemeEnvironment env
             err                    = summa_scheme_form_view_init(item, &fv);
             if (!err.had) {
                 SummaSchemeValue exp_val = {};
-                err                      = summa_scheme_macro_expand(syn, &fv, item, &exp_val);
+                err                      = summa_scheme_macro_expand(env, syn, &fv, item, &exp_val);
                 summa_scheme_form_view_dispose(&fv);
                 if (!err.had) {
                     summa_scheme_value_free(&work.value[pos]);
@@ -12708,32 +13194,34 @@ static SummaSchemeError summa_scheme_enter_body(const SummaSchemeEnvironment env
             }
             if (fv.ptrs[1]->type == SummaSchemePairType) {
                 const SummaSchemePair sig = fv.ptrs[1]->value.pair;
-                if (!sig || sig->car.type != SummaSchemeSymbolType) {
+                if (!sig || !summa_scheme_is_id(&sig->car)) {
                     err = summa_make_error("define - procedure name must be a symbol");
                     summa_scheme_form_view_dispose(&fv);
                     break;
                 }
-                const SummaSchemeSymbolName fname   = sig->car.value.symbol.value;
+                const SummaSchemeSymbolName fname   = summa_scheme_id_sym(&sig->car);
                 SummaSchemeValue            closure = {};
                 err = summa_scheme_make_closure(env, fname, &sig->cdr, &fv, 2, &closure);
                 if (!err.had) {
-                    summa_scheme_environment_set(env, summa_scheme_binding_make(fname, closure));
+                    summa_scheme_environment_set_id(env, &sig->car, closure);
                 }
                 pos++;
                 summa_scheme_form_view_dispose(&fv);
                 continue;
             }
-            if (fv.ptrs[1]->type != SummaSchemeSymbolType || fv.length != 3) {
+            if (!summa_scheme_is_id(fv.ptrs[1]) || fv.length != 3) {
                 err = summa_make_error("define - invalid internal definition");
                 summa_scheme_form_view_dispose(&fv);
                 break;
             }
-            const SummaSchemeSymbolName vname = fv.ptrs[1]->value.symbol.value;
-            summa_scheme_environment_set(env, summa_scheme_binding_make(vname, summa_scheme_unspecified()));
+            summa_scheme_environment_set_id(env, fv.ptrs[1], summa_scheme_unspecified());
             SummaSchemeValue rhs = {};
             summa_scheme_value_copy(&rhs, fv.ptrs[2]);
             summa_list_push(&init_rhs, &rhs);
-            SummaSchemeValue spec = summa_make_scheme_symbol_name(vname);
+            SummaSchemeValue spec = {
+                .type         = SummaSchemeSymbolType,
+                .value.symbol = {.value = summa_scheme_id_sym(fv.ptrs[1]), .mark = summa_scheme_id_mark(fv.ptrs[1])},
+            };
             summa_list_push(&init_specs, &spec);
             pos++;
             summa_scheme_form_view_dispose(&fv);
@@ -12751,12 +13239,10 @@ static SummaSchemeError summa_scheme_enter_body(const SummaSchemeEnvironment env
             if (!err.had) {
                 const SummaList svec = spec.value.vector.value;
                 for (size_t i = 1; i < svec->length; i++) {
-                    summa_scheme_environment_set(
-                        env, summa_scheme_binding_make(svec->value[i].value.symbol.value, summa_scheme_unspecified()));
+                    summa_scheme_environment_set_id(env, &svec->value[i], summa_scheme_unspecified());
                 }
-                if (svec->value[0].type == SummaSchemeSymbolType) {
-                    summa_scheme_environment_set(
-                        env, summa_scheme_binding_make(svec->value[0].value.symbol.value, summa_scheme_unspecified()));
+                if (summa_scheme_is_id(&svec->value[0])) {
+                    summa_scheme_environment_set_id(env, &svec->value[0], summa_scheme_unspecified());
                 }
                 SummaSchemeValue rhs = {};
                 summa_scheme_value_copy(&rhs, fv.ptrs[2]);
@@ -12770,6 +13256,15 @@ static SummaSchemeError summa_scheme_enter_body(const SummaSchemeEnvironment env
 
         if (sid == (int)SUMMA_SYNTAX_DEFINE_RECORD_TYPE) {
             err = summa_scheme_define_record_type_exec(env, &fv);
+            pos++;
+            summa_scheme_form_view_dispose(&fv);
+            continue;
+        }
+
+        if (sid == (int)SUMMA_SYNTAX_DEFINE_SYNTAX) {
+            SummaSchemeValue ignored = summa_scheme_unspecified();
+            err                      = summa_scheme_special_define_syntax(env, &fv, &ignored);
+            summa_scheme_value_free(&ignored);
             pos++;
             summa_scheme_form_view_dispose(&fv);
             continue;
@@ -13005,7 +13500,7 @@ static SummaSchemeError summa_scheme_qq_advance_container(SummaSchemeContFrame* 
                 tail    = *io_val;
                 *io_val = summa_make_scheme_unspecified();
             } else {
-                summa_scheme_value_copy(&tail, &f->a);
+                summa_scheme_strip_syntax(&f->a, &tail);
             }
             SummaSchemeValue acc = tail;
             for (size_t i = f->list0.length; i > 0; i--) {
@@ -13132,7 +13627,11 @@ static SummaSchemeError summa_scheme_qq_start(const SummaSchemeEnvironment env,
                                               bool*                        io_eval) {
     if (tmpl->type != SummaSchemePairType && tmpl->type != SummaSchemeVectorType) {
         summa_scheme_value_free(io_val);
-        summa_scheme_value_copy(io_val, tmpl);
+        if (tmpl->type == SummaSchemeSynIdType) {
+            *io_val = summa_make_scheme_symbol_name(summa_scheme_id_sym(tmpl));
+        } else {
+            summa_scheme_value_copy(io_val, tmpl);
+        }
         *io_eval = false;
         return summa_success();
     }
@@ -13176,8 +13675,9 @@ static SummaSchemeError summa_scheme_qq_start(const SummaSchemeEnvironment env,
                 env, &sub, qq_depth - 1u, io_k, winds, params, handlers, io_env, io_expr, io_val, io_eval);
             summa_scheme_value_free(&sub);
             if (!err.had && !*io_eval && *io_k == wf) {
-                const SummaSchemeValue tag      = wf->a;
-                const SummaSchemeValue inner    = *io_val;
+                const SummaSchemeValue tag   = summa_make_scheme_symbol_name(summa_scheme_id_sym(&wf->a));
+                const SummaSchemeValue inner = *io_val;
+                summa_scheme_value_free(&wf->a);
                 wf->a                           = summa_make_scheme_unspecified();
                 const SummaSchemeContFrame next = summa_scheme_rc_retain(wf->next);
                 summa_scheme_rc_release(*io_k);
@@ -13200,8 +13700,9 @@ static SummaSchemeError summa_scheme_qq_start(const SummaSchemeEnvironment env,
                 env, &sub, qq_depth + 1u, io_k, winds, params, handlers, io_env, io_expr, io_val, io_eval);
             summa_scheme_value_free(&sub);
             if (!err.had && !*io_eval && *io_k == wf) {
-                const SummaSchemeValue tag      = wf->a;
-                const SummaSchemeValue inner    = *io_val;
+                const SummaSchemeValue tag   = summa_make_scheme_symbol_name(summa_scheme_id_sym(&wf->a));
+                const SummaSchemeValue inner = *io_val;
+                summa_scheme_value_free(&wf->a);
                 wf->a                           = summa_make_scheme_unspecified();
                 const SummaSchemeContFrame next = summa_scheme_rc_retain(wf->next);
                 summa_scheme_rc_release(*io_k);
@@ -13225,8 +13726,9 @@ static SummaSchemeError summa_scheme_qq_start(const SummaSchemeEnvironment env,
                 env, &cdr_cp, qq_depth - 1u, io_k, winds, params, handlers, io_env, io_expr, io_val, io_eval);
             summa_scheme_value_free(&cdr_cp);
             if (!err.had && !*io_eval && *io_k == wf) {
-                const SummaSchemeValue tag      = wf->a;
-                const SummaSchemeValue inner    = *io_val;
+                const SummaSchemeValue tag   = summa_make_scheme_symbol_name(summa_scheme_id_sym(&wf->a));
+                const SummaSchemeValue inner = *io_val;
+                summa_scheme_value_free(&wf->a);
                 wf->a                           = summa_make_scheme_unspecified();
                 const SummaSchemeContFrame next = summa_scheme_rc_retain(wf->next);
                 summa_scheme_rc_release(*io_k);
@@ -14042,7 +14544,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                                                                               orig_gk->winds,
                                                                               orig_gk->params,
                                                                               orig_gk->handlers);
-                gf2->sym                       = orig_gk->frame->sym;
+                summa_scheme_value_copy(&gf2->a, &orig_gk->frame->a);
                 summa_list_init_with_capacity(&gf2->list0, orig_gk->frame->list0.length);
                 summa_scheme_list_copy_elements(&gf2->list0, &orig_gk->frame->list0);
                 summa_list_init_with_capacity(&gf2->list2, 2);
@@ -14200,8 +14702,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             const SummaSchemeValue* head_node = &cur_expr.value.pair->car;
             int                     sid       = -1;
             SummaSchemeSyntax       syn       = {};
-            if (head_node->type == SummaSchemeSymbolType &&
-                summa_scheme_resolve_syntax_id(cur_env, head_node, &sid, &syn)) {
+            if (summa_scheme_is_id(head_node) && summa_scheme_resolve_syntax_id(cur_env, head_node, &sid, &syn)) {
                 if (sid == (int)SUMMA_SYNTAX_MACRO) {
                     macro_steps++;
                     if (macro_steps > SUMMA_SCHEME_MACRO_MAX_DEPTH) {
@@ -14214,7 +14715,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                         goto raise_err_label;
                     }
                     SummaSchemeValue exp_val = {};
-                    result_err               = summa_scheme_macro_expand(syn, &fv, &cur_expr, &exp_val);
+                    result_err               = summa_scheme_macro_expand(cur_env, syn, &fv, &cur_expr, &exp_val);
                     summa_scheme_form_view_dispose(&fv);
                     if (result_err.had) {
                         goto raise_err_label;
@@ -14239,8 +14740,11 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                         goto raise_err_label;
                     }
                     summa_scheme_value_free(&cur_val);
-                    summa_scheme_value_copy(&cur_val, fv.ptrs[1]);
+                    result_err = summa_scheme_strip_syntax(fv.ptrs[1], &cur_val);
                     summa_scheme_form_view_dispose(&fv);
+                    if (result_err.had) {
+                        goto raise_err_label;
+                    }
                     evaluating = false;
                     continue;
                 }
@@ -14350,19 +14854,21 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     const SummaSchemeValue* target = fv.ptrs[1];
                     if (target->type == SummaSchemePairType) {
                         const SummaSchemePair sig = target->value.pair;
-                        if (!sig || sig->car.type != SummaSchemeSymbolType) {
+                        if (!sig || !summa_scheme_is_id(&sig->car)) {
                             summa_scheme_form_view_dispose(&fv);
                             result_err = summa_make_error("define - procedure name must be a symbol");
                             goto raise_err_label;
                         }
-                        const SummaSchemeSymbolName fname = sig->car.value.symbol.value;
+                        const SummaSchemeSymbolName fname = summa_scheme_id_sym(&sig->car);
                         SummaSchemeValue            p     = {};
                         result_err = summa_scheme_make_closure(cur_env, fname, &sig->cdr, &fv, 2, &p);
+                        if (!result_err.had) {
+                            summa_scheme_environment_set_id(cur_env, &sig->car, p);
+                        }
                         summa_scheme_form_view_dispose(&fv);
                         if (result_err.had) {
                             goto raise_err_label;
                         }
-                        summa_scheme_environment_set(cur_env, summa_scheme_binding_make(fname, p));
                         summa_scheme_value_free(&cur_val);
                         cur_val    = summa_make_scheme_symbol_name(fname);
                         evaluating = false;
@@ -14373,7 +14879,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                         result_err = summa_make_error("define - procedure name must be a symbol");
                         goto raise_err_label;
                     }
-                    if (target->type != SummaSchemeSymbolType) {
+                    if (!summa_scheme_is_id(target)) {
                         summa_scheme_form_view_dispose(&fv);
                         result_err = summa_make_error("define - name must be a symbol");
                         goto raise_err_label;
@@ -14391,7 +14897,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     }
                     const SummaSchemeContFrame f =
                         summa_scheme_cont_frame_make(SUMMA_CONT_DEFINE_VAR, k, cur_env, winds, params, handlers);
-                    f->sym               = target->value.symbol.value;
+                    summa_scheme_value_copy(&f->a, target);
                     SummaSchemeValue rhs = {};
                     summa_scheme_value_copy(&rhs, fv.ptrs[2]);
                     summa_scheme_form_view_dispose(&fv);
@@ -14438,7 +14944,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                         result_err = summa_make_error("set! - expects (set! name value)");
                         goto raise_err_label;
                     }
-                    if (fv.ptrs[1]->type != SummaSchemeSymbolType) {
+                    if (!summa_scheme_is_id(fv.ptrs[1])) {
                         summa_scheme_form_view_dispose(&fv);
                         result_err = summa_make_error("set! - name must be a symbol");
                         goto raise_err_label;
@@ -14451,7 +14957,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     }
                     const SummaSchemeContFrame f =
                         summa_scheme_cont_frame_make(SUMMA_CONT_SET, k, cur_env, winds, params, handlers);
-                    f->sym               = fv.ptrs[1]->value.symbol.value;
+                    summa_scheme_value_copy(&f->a, fv.ptrs[1]);
                     SummaSchemeValue rhs = {};
                     summa_scheme_value_copy(&rhs, fv.ptrs[2]);
                     summa_scheme_form_view_dispose(&fv);
@@ -14485,8 +14991,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                 case SUMMA_SYNTAX_LETREC:
                 case SUMMA_SYNTAX_LETREC_STAR: {
                     const SummaSchemeBuiltinFormId fid = (SummaSchemeBuiltinFormId)sid;
-                    const bool                     named =
-                        (fid == SUMMA_SYNTAX_LET && fv.length >= 4u && fv.ptrs[1]->type == SummaSchemeSymbolType);
+                    const bool  named = (fid == SUMMA_SYNTAX_LET && fv.length >= 4u && summa_scheme_is_id(fv.ptrs[1]));
                     const char* lname =
                         (fid == SUMMA_SYNTAX_LET)
                             ? "let"
@@ -14528,15 +15033,19 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                                                                     "let - circular binding",
                                                                     "let - each binding must be (name value)");
                         if (!result_err.had) {
-                            if (cv.length != 2u || cv.ptrs[0]->type != SummaSchemeSymbolType) {
+                            if (cv.length != 2u || !summa_scheme_is_id(cv.ptrs[0])) {
                                 snprintf(ERROR_MESSAGE,
                                          ERROR_MESSAGE_LENGTH,
                                          "%.900s - each binding must be (name value)",
                                          lname);
                                 result_err = summa_make_error(ERROR_MESSAGE);
                             } else {
-                                SummaSchemeValue nsv = summa_make_scheme_symbol_name(cv.ptrs[0]->value.symbol.value);
-                                SummaSchemeValue ev  = {};
+                                SummaSchemeValue nsv = {
+                                    .type         = SummaSchemeSymbolType,
+                                    .value.symbol = {.value = summa_scheme_id_sym(cv.ptrs[0]),
+                                                     .mark  = summa_scheme_id_mark(cv.ptrs[0])},
+                                };
+                                SummaSchemeValue ev = {};
                                 summa_scheme_value_copy(&ev, cv.ptrs[1]);
                                 summa_list_push(&names, &nsv);
                                 summa_list_push(&inits, &ev);
@@ -14564,8 +15073,8 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     }
 
                     if (named) {
-                        const SummaSchemeSymbolName tag = fv.ptrs[1]->value.symbol.value;
-                        summa_scheme_form_view_dispose(&fv);
+                        const SummaSchemeSymbolName  tag      = summa_scheme_id_sym(fv.ptrs[1]);
+                        const uint64_t               tag_mark = summa_scheme_id_mark(fv.ptrs[1]);
                         const SummaSchemeEnvironment tenv = summa_scheme_environment_make_with_capacity(cur_env, 1);
                         const RefCount               bref =
                             ref_count_make_with_destructor(SummaSchemeSymbolList_t, summa_scheme_symbol_list_destroy);
@@ -14573,18 +15082,17 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                         const SummaSchemeSymbolList bl = ref_count_as(bref, SummaSchemeSymbolList);
                         summa_symbol_list_init_with_capacity(bl, cn);
                         for (size_t i = 0; i < cn; i++) {
-                            SummaSchemeSymbol s = {.value = names.value[i].value.symbol.value};
+                            SummaSchemeSymbol s = names.value[i].value.symbol;
                             summa_symbol_list_push(bl, &s);
                         }
                         SummaSchemeValue loop_proc =
                             summa_make_scheme_closure(tag, bl, body_vec, summa_scheme_environment_acquire(tenv));
                         loop_proc.value.procedure.body_counted = true;
                         loop_proc.value.procedure.proc_id      = ++SUMMA_SCHEME_PROC_ID_COUNTER;
-                        summa_scheme_environment_set(tenv, summa_scheme_binding_make(tag, loop_proc));
-                        SummaSchemeValue   proc_copy = {};
-                        SummaSchemeBinding b         = {};
-                        summa_scheme_environment_get_name(tenv, tag, &b);
-                        summa_scheme_value_copy(&proc_copy, &b.value);
+                        SummaSchemeValue proc_copy             = {};
+                        summa_scheme_value_copy(&proc_copy, &loop_proc);
+                        summa_scheme_environment_set(tenv, summa_scheme_binding_make_marked(tag, tag_mark, loop_proc));
+                        summa_scheme_form_view_dispose(&fv);
                         summa_scheme_environment_release(tenv);
                         summa_scheme_free_values(names.value, names.length);
                         summa_list_dispose(&names);
@@ -14666,9 +15174,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     if (fid == SUMMA_SYNTAX_LETREC || fid == SUMMA_SYNTAX_LETREC_STAR) {
                         target_env = summa_scheme_environment_make_with_capacity(cur_env, cn);
                         for (size_t i = 0; i < cn; i++) {
-                            summa_scheme_environment_set(target_env,
-                                                         summa_scheme_binding_make(names.value[i].value.symbol.value,
-                                                                                   summa_scheme_unspecified()));
+                            summa_scheme_environment_set_id(target_env, &names.value[i], summa_scheme_unspecified());
                         }
                     } else {
                         summa_scheme_environment_acquire(target_env);
@@ -14980,24 +15486,29 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                         result_err             = summa_scheme_flatten_list_view(
                             bspecs.ptrs[i], &bv, nullptr, "do - circular var", "do - var must be (var init [step])");
                         if (!result_err.had) {
-                            if (bv.length < 2u || bv.length > 3u || bv.ptrs[0]->type != SummaSchemeSymbolType) {
+                            if (bv.length < 2u || bv.length > 3u || !summa_scheme_is_id(bv.ptrs[0])) {
                                 result_err = summa_make_error("do - var clause must be (var init [step])");
                             } else {
-                                const SummaSchemeSymbolName vn = bv.ptrs[0]->value.symbol.value;
+                                const SummaSchemeSymbolName vn    = summa_scheme_id_sym(bv.ptrs[0]);
+                                const uint64_t              vmark = summa_scheme_id_mark(bv.ptrs[0]);
                                 for (size_t j = 0; j < vnames.length; j++) {
-                                    if (vnames.value[j].value.symbol.value == vn) {
+                                    if (vnames.value[j].value.symbol.value == vn &&
+                                        vnames.value[j].value.symbol.mark == vmark) {
                                         result_err = summa_make_error("do - duplicate loop variable");
                                         break;
                                     }
                                 }
                                 if (!result_err.had) {
-                                    SummaSchemeValue s  = summa_make_scheme_symbol_name(vn);
+                                    SummaSchemeValue s = {
+                                        .type         = SummaSchemeSymbolType,
+                                        .value.symbol = {.value = vn, .mark = vmark},
+                                    };
                                     SummaSchemeValue iv = {}, stv = {};
                                     summa_scheme_value_copy(&iv, bv.ptrs[1]);
                                     if (bv.length == 3u) {
                                         summa_scheme_value_copy(&stv, bv.ptrs[2]);
                                     } else {
-                                        stv = summa_make_scheme_symbol_name(vn);
+                                        summa_scheme_value_copy(&stv, bv.ptrs[0]);
                                     }
                                     summa_list_push(&vnames, &s);
                                     summa_list_push(&inits, &iv);
@@ -15249,7 +15760,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                         summa_scheme_form_view_dispose(&fv);
                         goto raise_err_label;
                     }
-                    if (gv.length < 1u || gv.ptrs[0]->type != SummaSchemeSymbolType) {
+                    if (gv.length < 1u || !summa_scheme_is_id(gv.ptrs[0])) {
                         summa_scheme_form_view_dispose(&gv);
                         summa_scheme_form_view_dispose(&fv);
                         result_err = summa_make_error("guard - variable must be a symbol");
@@ -15265,7 +15776,11 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
 
                     const SummaSchemeContFrame gf =
                         summa_scheme_cont_frame_make(SUMMA_CONT_GUARD_BODY, k, cur_env, winds, params, handlers);
-                    gf->sym = gv.ptrs[0]->value.symbol.value;
+                    gf->a = (SummaSchemeValue){
+                        .type         = SummaSchemeSymbolType,
+                        .value.symbol = {.value = summa_scheme_id_sym(gv.ptrs[0]),
+                                         .mark  = summa_scheme_id_mark(gv.ptrs[0])},
+                    };
                     summa_list_init_with_capacity(&gf->list0, gv.length - 1u);
                     for (size_t i = 1; i < gv.length; i++) {
                         SummaSchemeValue cp = {};
@@ -15334,12 +15849,99 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     evaluating = false;
                     continue;
                 }
+                case SUMMA_SYNTAX_LET_SYNTAX:
+                case SUMMA_SYNTAX_LETREC_SYNTAX: {
+                    const bool is_rec = (sid == (int)SUMMA_SYNTAX_LETREC_SYNTAX);
+                    if (fv.length < 3u) {
+                        summa_scheme_form_view_dispose(&fv);
+                        result_err = summa_make_error(
+                            is_rec ? "letrec-syntax - expects (letrec-syntax ((kw (syntax-rules ...)) ...) body ...)"
+                                   : "let-syntax - expects (let-syntax ((kw (syntax-rules ...)) ...) body ...)");
+                        goto raise_err_label;
+                    }
+                    SummaSchemeFormView specs_v = {};
+                    result_err                  = summa_scheme_flatten_list_view(fv.ptrs[1],
+                                                                                 &specs_v,
+                                                                                 nullptr,
+                                                                                 "let-syntax - circular bindings",
+                                                                                 "let-syntax - invalid bindings");
+                    if (result_err.had) {
+                        summa_scheme_form_view_dispose(&fv);
+                        goto raise_err_label;
+                    }
+                    const size_t                 cn        = specs_v.length;
+                    const SummaSchemeEnvironment m_env     = summa_scheme_environment_make_with_capacity(cur_env, cn);
+                    const SummaSchemeEnvironment parse_env = is_rec ? m_env : cur_env;
+                    for (size_t i = 0; i < cn && !result_err.had; i++) {
+                        SummaSchemeFormView sp = {};
+                        result_err = summa_scheme_flatten_list_view(specs_v.ptrs[i],
+                                                                    &sp,
+                                                                    nullptr,
+                                                                    "let-syntax - circular binding",
+                                                                    "let-syntax - binding must be (kw spec)");
+                        if (!result_err.had) {
+                            if (sp.length != 2u || !summa_scheme_is_id(sp.ptrs[0])) {
+                                result_err = summa_make_error("let-syntax - binding must be (keyword transformer)");
+                            } else {
+                                SummaSchemeValue syn_v = {};
+                                result_err             = summa_scheme_parse_syntax_rules(
+                                    parse_env, summa_scheme_id_sym(sp.ptrs[0]), sp.ptrs[1], &syn_v);
+                                if (!result_err.had) {
+                                    summa_scheme_environment_set_id(m_env, sp.ptrs[0], syn_v);
+                                }
+                            }
+                            summa_scheme_form_view_dispose(&sp);
+                        }
+                    }
+                    summa_scheme_form_view_dispose(&specs_v);
+                    if (result_err.had) {
+                        summa_scheme_environment_release(m_env);
+                        summa_scheme_form_view_dispose(&fv);
+                        goto raise_err_label;
+                    }
+                    SummaList_t body = {};
+                    summa_list_init_with_capacity(&body, fv.length - 2u);
+                    for (size_t i = 2; i < fv.length; i++) {
+                        SummaSchemeValue cp = {};
+                        summa_scheme_value_copy(&cp, fv.ptrs[i]);
+                        summa_list_push(&body, &cp);
+                    }
+                    summa_scheme_form_view_dispose(&fv);
+                    result_err = summa_scheme_enter_body(
+                        m_env, body.value, body.length, &k, winds, params, handlers, &cur_env, &cur_expr, &evaluating);
+                    summa_scheme_free_values(body.value, body.length);
+                    summa_list_dispose(&body);
+                    summa_scheme_environment_release(m_env);
+                    if (result_err.had) {
+                        goto raise_err_label;
+                    }
+                    continue;
+                }
+                case SUMMA_SYNTAX_SYNTAX_ERROR: {
+                    if (fv.length < 2u || fv.ptrs[1]->type != SummaSchemeStringType) {
+                        summa_scheme_form_view_dispose(&fv);
+                        result_err = summa_make_error("syntax-error - expects (syntax-error message obj ...)");
+                        goto raise_err_label;
+                    }
+                    SummaSchemeValue irrs = summa_make_scheme_null();
+                    for (size_t i = fv.length; i > 2u; i--) {
+                        SummaSchemeValue s = {};
+                        summa_scheme_strip_syntax(fv.ptrs[i - 1u], &s);
+                        irrs = summa_scheme_pair_make(s, irrs);
+                    }
+                    const SummaSchemeErrorObj eo =
+                        summa_scheme_make_error_obj(SUMMA_ERR_GENERAL, fv.ptrs[1]->value.string.value->value, irrs);
+                    summa_scheme_form_view_dispose(&fv);
+                    summa_scheme_value_free(&cur_val);
+                    cur_val = (SummaSchemeValue){.type = SummaSchemeErrorObjType, .value.error_obj = eo};
+                    goto raise_val_noncont_label;
+                }
                 default: {
                     summa_scheme_form_view_dispose(&fv);
                     snprintf(ERROR_MESSAGE,
                              ERROR_MESSAGE_LENGTH,
-                             "Auxiliary syntax keyword used as expression: %.900s",
-                             head_node->value.symbol.value->value);
+                             "Syntax keyword used in invalid position: %.900s",
+                             summa_scheme_id_sym(head_node)->value);
                     result_err = summa_make_error(ERROR_MESSAGE);
                     goto raise_err_label;
                 }
@@ -15356,8 +15958,8 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                 goto raise_err_label;
             }
 
-            /* Fast path: head resolves directly (symbol), AND all operands are atoms/symbols */
-            if (head_node->type == SummaSchemeSymbolType) {
+            /* Fast path: head resolves directly (identifier), AND all operands are atoms/identifiers */
+            if (summa_scheme_is_id(head_node)) {
                 SummaSchemeValue head_val = {};
                 result_err                = summa_scheme_eval_atom(cur_env, head_node, &head_val);
                 if (result_err.had) {
@@ -15533,8 +16135,8 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             }
             SummaSchemeValue v = {};
             summa_scheme_value_copy(&v, &cur_val);
-            summa_scheme_environment_set(k->env, summa_scheme_binding_make(k->sym, v));
-            const SummaSchemeSymbolName nm   = k->sym;
+            summa_scheme_environment_set_id(k->env, &k->a, v);
+            const SummaSchemeSymbolName nm   = summa_scheme_id_sym(&k->a);
             const SummaSchemeContFrame  next = summa_scheme_rc_retain(k->next);
             summa_scheme_rc_release(k);
             k = next;
@@ -15561,14 +16163,14 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             SummaSchemeContFrame    f   = summa_scheme_cont_frame_cow(&k);
             const size_t            idx = f->idx;
             const SummaSchemeValue* sp  = &f->list2.value[idx];
-            if (sp->type == SummaSchemeSymbolType) {
+            if (summa_scheme_is_id(sp)) {
                 result_err = summa_scheme_require_single_value(&cur_val);
                 if (result_err.had) {
                     goto raise_err_label;
                 }
                 SummaSchemeValue cp = {};
                 summa_scheme_value_copy(&cp, &cur_val);
-                summa_scheme_environment_set(f->env, summa_scheme_binding_make(sp->value.symbol.value, cp));
+                summa_scheme_environment_set_id(f->env, sp, cp);
             } else {
                 result_err = summa_scheme_cek_bind_formals_spec(f->env, "define-values", sp, &cur_val);
                 if (result_err.had) {
@@ -15615,7 +16217,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             }
             SummaSchemeValue cp = {};
             summa_scheme_value_copy(&cp, &cur_val);
-            result_err = summa_scheme_environment_assign(k->env, k->sym, cp);
+            result_err = summa_scheme_environment_assign_id(k->env, &k->a, cp);
             if (result_err.had) {
                 summa_scheme_value_free(&cp);
                 goto raise_err_label;
@@ -15685,15 +16287,13 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                 const SummaSchemeEnvironment child = summa_scheme_environment_make_with_capacity(f->env, 1);
                 SummaSchemeValue             cp    = {};
                 summa_scheme_value_copy(&cp, &cur_val);
-                summa_scheme_environment_set(child,
-                                             summa_scheme_binding_make(f->list1.value[f->idx].value.symbol.value, cp));
+                summa_scheme_environment_set_id(child, &f->list1.value[f->idx], cp);
                 summa_scheme_environment_release(f->env);
                 f->env = child;
             } else if (fid == SUMMA_SYNTAX_LETREC_STAR) {
                 SummaSchemeValue cp = {};
                 summa_scheme_value_copy(&cp, &cur_val);
-                summa_scheme_environment_set(f->env,
-                                             summa_scheme_binding_make(f->list1.value[f->idx].value.symbol.value, cp));
+                summa_scheme_environment_set_id(f->env, &f->list1.value[f->idx], cp);
             } else {
                 SummaSchemeValue cp = {};
                 summa_scheme_value_copy(&cp, &cur_val);
@@ -15718,16 +16318,14 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                 for (size_t i = 0; i < cn; i++) {
                     SummaSchemeValue cp = {};
                     summa_scheme_value_copy(&cp, &f->list2.value[i]);
-                    summa_scheme_environment_set(body_env,
-                                                 summa_scheme_binding_make(f->list1.value[i].value.symbol.value, cp));
+                    summa_scheme_environment_set_id(body_env, &f->list1.value[i], cp);
                 }
             } else if (fid == SUMMA_SYNTAX_LETREC) {
                 body_env = summa_scheme_environment_acquire(f->env);
                 for (size_t i = 0; i < cn; i++) {
                     SummaSchemeValue cp = {};
                     summa_scheme_value_copy(&cp, &f->list2.value[i]);
-                    summa_scheme_environment_set(body_env,
-                                                 summa_scheme_binding_make(f->list1.value[i].value.symbol.value, cp));
+                    summa_scheme_environment_set_id(body_env, &f->list1.value[i], cp);
                 }
             } else {
                 body_env = summa_scheme_environment_acquire(f->env);
@@ -16049,7 +16647,9 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                         goto raise_err_label;
                     }
                     for (size_t j = 0; j < dv.length; j++) {
-                        if (summa_scheme_value_eq(&cur_val, dv.ptrs[j])) {
+                        if (summa_scheme_value_eq(&cur_val, dv.ptrs[j]) ||
+                            (dv.ptrs[j]->type == SummaSchemeSynIdType && cur_val.type == SummaSchemeSymbolType &&
+                             cur_val.value.symbol.value == dv.ptrs[j]->value.syn_id->sym)) {
                             hit = true;
                             break;
                         }
@@ -16137,8 +16737,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             const SummaSchemeEnvironment oenv   = f->b.value.procedure.closure;
             const SummaSchemeEnvironment ienv   = summa_scheme_environment_make_with_capacity(oenv, vnames->length);
             for (size_t i = 0; i < vnames->length; i++) {
-                summa_scheme_environment_set(
-                    ienv, summa_scheme_binding_make(vnames->value[i].value.symbol.value, f->list1.value[i]));
+                summa_scheme_environment_set_id(ienv, &vnames->value[i], f->list1.value[i]);
             }
             f->list1.length = 0;
             summa_list_dispose(&f->list1);
@@ -16278,8 +16877,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             const SummaSchemeEnvironment oenv = f->b.value.procedure.closure;
             const SummaSchemeEnvironment nenv = summa_scheme_environment_make_with_capacity(oenv, vvec->length);
             for (size_t i = 0; i < vvec->length; i++) {
-                summa_scheme_environment_set(
-                    nenv, summa_scheme_binding_make(vvec->value[i].value.symbol.value, f->list1.value[i]));
+                summa_scheme_environment_set_id(nenv, &vvec->value[i], f->list1.value[i]);
             }
             f->list1.length = 0;
             summa_list_dispose(&f->list1);
@@ -16477,7 +17075,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             const SummaSchemeEnvironment cenv = summa_scheme_environment_make_with_capacity(k->env, 1);
             SummaSchemeValue             ev   = {};
             summa_scheme_value_copy(&ev, &cur_val);
-            summa_scheme_environment_set(cenv, summa_scheme_binding_make(k->sym, ev));
+            summa_scheme_environment_set_id(cenv, &k->a, ev);
 
             if (k->list0.length == 0) {
                 SummaSchemeValue reraise_val = {};
@@ -16783,11 +17381,12 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             }
             SummaSchemeContFrame f = summa_scheme_cont_frame_cow(&k);
             if (f->substate == 4u) {
-                const SummaSchemeValue tag  = f->a;
-                const bool             is_s = summa_scheme_is_syntax_id(f->env, &tag, SUMMA_SYNTAX_UNQUOTE_SPLICING);
+                const SummaSchemeValue tag  = summa_make_scheme_symbol_name(summa_scheme_id_sym(&f->a));
+                const bool             is_s = summa_scheme_is_syntax_id(f->env, &f->a, SUMMA_SYNTAX_UNQUOTE_SPLICING);
                 const SummaSchemeValue cell =
                     is_s ? summa_scheme_pair_make(tag, cur_val)
                          : summa_scheme_pair_make(tag, summa_scheme_pair_make(cur_val, summa_make_scheme_null()));
+                summa_scheme_value_free(&f->a);
                 f->a                            = summa_make_scheme_unspecified();
                 cur_val                         = summa_make_scheme_unspecified();
                 const SummaSchemeContFrame next = summa_scheme_rc_retain(f->next);
