@@ -1,4 +1,6 @@
 module(name = "summa", version = "0.1.0")
 
-# Build rules only (Bazel 9 no longer ships cc_* natively) — not a library dep.
+# Build rules (Bazel 9 no longer ships cc_* natively) plus SDL3 for komodo/ & bred/.
+# Library headers under include/summa/ remain strictly zero-dependency C23.
 bazel_dep(name = "rules_cc", version = "0.2.25")
+bazel_dep(name = "sdl3", version = "3.4.22")

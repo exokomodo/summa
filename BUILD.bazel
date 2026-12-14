@@ -1,8 +1,10 @@
 load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//:defs.bzl", "SUMMA_COPTS")
 
 cc_library(
     name = "summa",
     hdrs = glob(["include/summa/**/*.h"]),
+    copts = SUMMA_COPTS,
     includes = ["include"],
     visibility = ["//visibility:public"],
 )

@@ -1,0 +1,105 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+cc_library(
+    name = "core",
+    srcs = [
+        "src/km_draw.c",
+        "src/km_engine.c",
+        "src/km_raster.c",
+        "src/km_spirv_impl.c",
+        "src/km_ui.c",
+    ],
+    hdrs = [
+        "include/komodo/km_draw.h",
+        "include/komodo/km_engine.h",
+        "include/komodo/km_font.h",
+        "include/komodo/km_raster.h",
+        "include/komodo/km_types.h",
+        "include/komodo/km_ui.h",
+    ],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    linkopts = ["-lm"],
+    visibility = ["//visibility:public"],
+    deps = ["//:summa"],
+)
+
+cc_library(
+    name = "scheme",
+    srcs = [
+        "src/km_cartridge.c",
+        "src/km_mcp.c",
+    ],
+    hdrs = [
+        "include/komodo/km_cartridge.h",
+        "include/komodo/km_mcp.h",
+    ],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":core",
+        "//:summa",
+    ],
+)
+
+cc_library(
+    name = "sdl3",
+    srcs = ["src/km_sdl3.c"],
+    hdrs = ["include/komodo/km_sdl3.h"],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":core",
+        "//:summa",
+        "@sdl3//:sdl3",
+    ],
+)
+
+cc_binary(
+    name = "komodo",
+    srcs = ["main.c"],
+    copts = SUMMA_COPTS,
+    data = ["cartridges/paint/main.scm"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":core",
+        ":scheme",
+        ":sdl3",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_core",
+    srcs = ["tests/komodo_core.test.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        ":core",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_ui",
+    srcs = ["tests/komodo_ui.test.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        ":core",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_scheme",
+    srcs = ["tests/komodo_scheme.test.c"],
+    copts = SUMMA_COPTS,
+    data = ["cartridges/paint/main.scm"],
+    deps = [
+        ":core",
+        ":scheme",
+        "//:summa",
+    ],
+)

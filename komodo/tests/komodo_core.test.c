@@ -1,0 +1,127 @@
+#define SUMMA_TEST_IMPLEMENTATION
+#include <komodo/km_draw.h>
+#include <komodo/km_engine.h>
+#include <komodo/km_raster.h>
+#include <komodo/km_types.h>
+#include <stdlib.h>
+#include <string.h>
+#include <summa/dron/dron.h>
+#include <summa/test/test.h>
+
+static void test_rng_determinism(void) {
+    KmRng a = km_rng_seed(42);
+    KmRng b = km_rng_seed(42);
+    KmRng c = km_rng_seed(99);
+    for (int i = 0; i < 16; ++i) {
+        SUMMA_TEST_ASSERT_EQ(km_rng_u32(&a), km_rng_u32(&b));
+    }
+    SUMMA_TEST_ASSERT(km_rng_u32(&a) != km_rng_u32(&c));
+}
+
+static void test_draw_raster_clip_and_text(void) {
+    KmFramebuffer fb = {0};
+    SUMMA_TEST_ASSERT(km_fb_init(&fb, 64, 64));
+
+    KmDrawList dl = {0};
+    km_draw_init(&dl);
+    km_clear(&dl, km_color_rgb(10, 20, 30));
+    km_draw_push_clip(&dl, (KmRect){10.0f, 10.0f, 20.0f, 20.0f});
+    km_draw_rect(&dl, (KmRect){0.0f, 0.0f, 64.0f, 64.0f}, km_color_rgb(200, 50, 60));
+    km_draw_pop_clip(&dl);
+    km_draw_circle(&dl, 48.0f, 48.0f, 6.0f, km_color_rgb(40, 220, 120));
+    km_draw_line(&dl, 2.0f, 58.0f, 20.0f, 58.0f, 2.0f, km_color_rgb(255, 255, 0));
+    km_draw_text(&dl, "A", 4.0f, 4.0f, 1.0f, km_color_rgb(255, 255, 255));
+
+    km_raster_draw_list(&fb, &dl);
+
+    KmColor out_clip = km_fb_get_pixel(&fb, 5, 5);
+    SUMMA_TEST_ASSERT_EQ(10u, out_clip.r);
+    KmColor in_clip = km_fb_get_pixel(&fb, 15, 15);
+    SUMMA_TEST_ASSERT_EQ(200u, in_clip.r);
+    KmColor circ = km_fb_get_pixel(&fb, 48, 48);
+    SUMMA_TEST_ASSERT_EQ(220u, circ.g);
+
+    km_draw_free(&dl);
+    km_fb_free(&fb);
+}
+
+static void test_png_encode_structure(void) {
+    KmFramebuffer fb = {0};
+    SUMMA_TEST_ASSERT(km_fb_init(&fb, 12, 8));
+    KmDrawList dl = {0};
+    km_draw_init(&dl);
+    km_clear(&dl, km_color_rgb(12, 34, 56));
+    km_draw_rect(&dl, (KmRect){2.0f, 2.0f, 4.0f, 4.0f}, km_color_rgb(250, 100, 10));
+    km_raster_draw_list(&fb, &dl);
+
+    uint8_t* png = nullptr;
+    size_t   len = 0;
+    SUMMA_TEST_ASSERT(km_png_encode(fb.width, fb.height, fb.pixels, &png, &len));
+    SUMMA_TEST_ASSERT(len > 50u);
+    static const uint8_t SIG[8] = {137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u};
+    SUMMA_TEST_ASSERT(memcmp(png, SIG, 8u) == 0);
+    SUMMA_TEST_ASSERT(memcmp(png + 12u, "IHDR", 4u) == 0);
+    SUMMA_TEST_ASSERT_EQ(12u, png[19]);
+    SUMMA_TEST_ASSERT_EQ(8u, png[23]);
+    SUMMA_TEST_ASSERT_EQ(6u, png[25]); /* RGBA */
+    SUMMA_TEST_ASSERT(memcmp(png + len - 8u, "IEND", 4u) == 0);
+
+    free(png);
+    km_draw_free(&dl);
+    km_fb_free(&fb);
+}
+
+static void sim_update(KmEngine* eng, float dt, void* ud) {
+    (void)dt;
+    int* counter = ud;
+    (*counter)++;
+    km_engine_set_state(eng, "ticks", summa_dron_make_int(*counter));
+}
+
+static void sim_draw(KmEngine* eng, float dt, void* ud) {
+    (void)dt;
+    (void)ud;
+    km_clear(&eng->draw, km_color_rgb(20, 24, 32));
+    km_draw_rect(&eng->draw, (KmRect){10.0f, 10.0f, 20.0f, 20.0f}, km_color_rgb(92, 184, 255));
+}
+
+static void test_engine_step_and_dron_snapshot(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 64, 64, 777));
+    int counter           = 0;
+    eng.on_update         = sim_update;
+    eng.on_draw           = sim_draw;
+    eng.callback_userdata = &counter;
+
+    SUMMA_TEST_ASSERT(km_engine_step(&eng, 0.25f, false));
+    SUMMA_TEST_ASSERT(km_engine_step(&eng, 0.25f, true));
+    SUMMA_TEST_ASSERT_EQ(2u, eng.frame);
+    SUMMA_TEST_ASSERT_EQ(2, counter);
+
+    size_t dlen = 0;
+    char*  snap = km_engine_snapshot_dron(&eng, false, &dlen);
+    SUMMA_TEST_ASSERT(snap != nullptr);
+    SummaDronResult parsed = summa_dron_parse_cstr(snap);
+    SUMMA_TEST_ASSERT(parsed.ok);
+    const SummaDron* frame_val = summa_dron_map_get_keyword(&parsed.value, "frame");
+    SUMMA_TEST_ASSERT(frame_val != nullptr);
+    SUMMA_TEST_ASSERT_EQ(2, frame_val->as.integer);
+    const SummaDron* state_val = summa_dron_map_get_keyword(&parsed.value, "state");
+    SUMMA_TEST_ASSERT(state_val != nullptr);
+    const SummaDron* ticks_val = summa_dron_map_get_keyword(state_val, "ticks");
+    SUMMA_TEST_ASSERT(ticks_val != nullptr);
+    SUMMA_TEST_ASSERT_EQ(2, ticks_val->as.integer);
+
+    summa_dron_free(&parsed.value);
+    free(snap);
+    km_engine_free(&eng);
+}
+
+int main(int argc, char** argv) {
+    summa_test_begin("komodo_core", argc, argv);
+    SUMMA_TEST_RUN(test_rng_determinism);
+    SUMMA_TEST_RUN(test_draw_raster_clip_and_text);
+    SUMMA_TEST_RUN(test_png_encode_structure);
+    SUMMA_TEST_RUN(test_engine_step_and_dron_snapshot);
+    return summa_test_end();
+}
