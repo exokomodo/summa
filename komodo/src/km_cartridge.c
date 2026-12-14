@@ -17,6 +17,8 @@ struct KmCartridge {
     char*                  custom_vert_scm;
     char*                  custom_frag_scm;
     bool                   has_custom_shader;
+    KmHostDispatchFn       host_fn;
+    void*                  host_userdata;
 };
 
 static char* km_cstr_dup(const char* s) {
@@ -857,6 +859,23 @@ km_ffi_set_state(const SummaSchemeEnvironment env, const SummaList args, void* u
     return summa_success();
 }
 
+static SummaSchemeError
+km_ffi_host_call(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    const char*  cmd = args->length >= 1 ? km_scm_cstr(args->value[0]) : nullptr;
+    const char*  arg = args->length >= 2 ? km_scm_cstr(args->value[1]) : "";
+    if (!cmd || args->length < 1 || args->length > 2)
+        return summa_make_error("km/host-call expects (cmd [arg])");
+    if (!c->host_fn)
+        return summa_make_error("km/host-call: no host dispatcher attached");
+    char resp[4096] = {0};
+    if (!c->host_fn(cmd, arg ? arg : "", resp, sizeof(resp), c->host_userdata))
+        return summa_make_error(resp[0] ? resp : "km/host-call failed");
+    *out = summa_make_scheme_string(resp);
+    return summa_success();
+}
+
 typedef struct {
     const char*         name;
     SummaSchemeNativeFn fn;
@@ -921,6 +940,7 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/compile-msl", km_ffi_compile_msl},
         {"km/set-shader!", km_ffi_set_shader},
         {"km/set-state!", km_ffi_set_state},
+        {"km/host-call", km_ffi_host_call},
     };
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
         summa_scheme_environment_define_native(cart->env, NATIVES[i].name, NATIVES[i].fn, cart);
@@ -942,6 +962,13 @@ void km_cartridge_destroy(KmCartridge* cart) {
 
 KmEngine* km_cartridge_engine(KmCartridge* cart) {
     return cart ? cart->engine : nullptr;
+}
+
+void km_cartridge_set_host_dispatch(KmCartridge* cart, KmHostDispatchFn fn, void* userdata) {
+    if (!cart)
+        return;
+    cart->host_fn       = fn;
+    cart->host_userdata = userdata;
 }
 
 static bool km_call_optional_proc(

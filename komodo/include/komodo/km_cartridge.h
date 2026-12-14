@@ -12,8 +12,11 @@
 
 typedef struct KmCartridge KmCartridge;
 
+typedef bool (*KmHostDispatchFn)(const char* cmd, const char* arg, char* out, size_t out_cap, void* userdata);
+
 KmCartridge* km_cartridge_create(KmEngine* engine);
 void         km_cartridge_destroy(KmCartridge* cart);
+void         km_cartridge_set_host_dispatch(KmCartridge* cart, KmHostDispatchFn fn, void* userdata);
 
 KmEngine* km_cartridge_engine(KmCartridge* cart);
 bool      km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf, size_t err_cap);

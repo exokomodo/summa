@@ -37,6 +37,7 @@ struct KmWindow {
     Uint32                   vertex_buf_cap_bytes;
     SDL_GPUTransferBuffer*   transfer_buf;
     Uint32                   transfer_buf_cap_bytes;
+    bool                     frag_has_uniforms;
     KmTessellator            tess;
 };
 
@@ -333,8 +334,10 @@ bool km_window_set_shaders(KmWindow* win, const char* vert_scm, const char* frag
         win->gpu, SDL_GPU_SHADERSTAGE_VERTEX, vert_scm ? vert_scm : KM_DEFAULT_VERT_SCM, 1, err_buf, err_cap);
     if (!vs)
         return false;
-    SDL_GPUShader* fs = km_compile_gpu_shader(
-        win->gpu, SDL_GPU_SHADERSTAGE_FRAGMENT, frag_scm ? frag_scm : KM_DEFAULT_FRAG_SCM, 0, err_buf, err_cap);
+    const char*    fsrc   = frag_scm ? frag_scm : KM_DEFAULT_FRAG_SCM;
+    bool           frag_u = (strstr(fsrc, "(uniforms") != nullptr);
+    SDL_GPUShader* fs =
+        km_compile_gpu_shader(win->gpu, SDL_GPU_SHADERSTAGE_FRAGMENT, fsrc, frag_u ? 1u : 0u, err_buf, err_cap);
     if (!fs) {
         SDL_ReleaseGPUShader(win->gpu, vs);
         return false;
@@ -386,7 +389,8 @@ bool km_window_set_shaders(KmWindow* win, const char* vert_scm, const char* frag
     }
     if (win->pipeline)
         SDL_ReleaseGPUGraphicsPipeline(win->gpu, win->pipeline);
-    win->pipeline = pipe;
+    win->pipeline          = pipe;
+    win->frag_has_uniforms = frag_u;
     return true;
 }
 
@@ -606,6 +610,19 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
         1.0f,
     };
     SDL_PushGPUVertexUniformData(cmd, 0, mvp, sizeof(mvp));
+    if (win->frag_has_uniforms) {
+        float frag_u[8] = {
+            (float)eng->elapsed,
+            w,
+            h,
+            eng->input.mouse_x,
+            eng->input.mouse_y,
+            (float)eng->frame,
+            0.0f,
+            0.0f,
+        };
+        SDL_PushGPUFragmentUniformData(cmd, 0, frag_u, sizeof(frag_u));
+    }
 
     if (need_bytes > 0 && win->vertex_buf) {
         SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){.buffer = win->vertex_buf, .offset = 0}, 1);

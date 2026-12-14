@@ -1,63 +1,52 @@
 # summa
 
-A mega-repo of single-file C libraries, plus applications built on top of them.
+A core toolkit of zero-dependency single-file C23 libraries, plus flagship applications built on top
+of them.
 
-Zero external dependencies. C23.
+## Libraries (`include/summa/`)
 
-## Structure
+Zero external dependencies — only standard C23:
 
-```plaintext
-include/summa/   # Public headers — one .h per library
-tests/           # Tests — one .test.c per library (uses test.h)
-examples/        # Usage examples
-docs/            # Reference documents
-<app>/           # Application subdirectories (scheme/, engine/, …)
-```
+| Library           | Description                                                      |
+| ----------------- | ---------------------------------------------------------------- |
+| `array/`          | Generic dynamic arrays (`SummaArray`, typed macro generators)    |
+| `dron/`           | S-expression DRON text & binary (`v1`) codec                     |
+| `hash_map/`       | Open-addressed hash maps                                         |
+| `hash_set/`       | Open-addressed hash sets                                         |
+| `macros/`         | Token pasting & utility macros                                   |
+| `ref_count/`      | Intrusive atomic/non-atomic reference counting                   |
+| `scheme/`         | R7RS-inspired Scheme interpreter + native host FFI               |
+| `spirv/`          | Direct Scheme S-expression → SPIR-V 1.3 binary + Metal MSL       |
+| `string/`         | Reference-tracked growable strings (`SummaString`)               |
+| `test/`           | Minimal unit test runner + scoped cleanup helpers                |
 
-## Usage
+## Applications
 
-Headers are included directly — no linking required.
+Hardware-facing GUI apps depend on `@sdl3//:sdl3` exclusively for windowing, input, and SDL3 GPU:
 
-```c
-#include <summa/identity.h>
+- **`komodo/`** — Unified 2D game engine (`km_*`): Love2D/Raylib-style draw API, native
+  immediate-mode UI, SDL3 GPU renderer with Scheme shaders, seeded deterministic loop + DRON input
+  recording/replay, `summa/scheme` cartridges, `paint` showcase, and stdio MCP server.
+- **`bred/`** — Graphical Emacs-inspired programmable editor rendered over `komodo`, with split
+  panes, live `summa/scheme` evaluation (`C-x C-e`), and Scheme-defined commands/keybinds.
+- **`daybreak/`** — Daybreak-to-C23 compiler and Summa-backed runtime (`//daybreak:daybreak`,
+  `//daybreak:runtime`).
 
-int x = summa_identity(42); /* 42 */
-```
-
-The test framework needs one translation unit to define the implementation:
-
-```c
-#define SUMMA_TEST_IMPLEMENTATION
-#include <summa/test/test.h>
-
-void test_something(void)
-{
-    SUMMA_TEST_ASSERT_EQ_INT(42, summa_identity(42));
-}
-
-int main(void)
-{
-    summa_test_begin("my suite");
-    SUMMA_TEST_RUN(test_something);
-    return summa_test_end();
-}
-```
-
-## Building
+## Building & Testing
 
 ```sh
-make setup      # Install tools (bazelisk, clang-format) and git hooks
+make setup      # Install Bazel / clang-format and git hooks
 make build      # bazel build --config=asan //...
 make test       # bazel test --config=asan //...
-make format     # auto-format all .h/.c files
-make check      # dry-run format check (also runs in pre-commit hook)
-```
+make check      # Format check (clang-format + markdownlint)
 
-`asan` is a debug build with ASan + UBSan. Pass `CONFIG=release` to any target
-for an optimized build:
-
-```sh
+# Release mode
 make test CONFIG=release
+
+# Launch Komodo paint showcase, Bred, or Daybreak
+bazel run //komodo:komodo -- paint
+bazel run //bred:bred
+bazel run //daybreak:daybreak -- emit -I daybreak/examples daybreak/examples/euler/001.day
 ```
 
 ## License

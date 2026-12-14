@@ -117,11 +117,60 @@ static void test_engine_step_and_dron_snapshot(void) {
     km_engine_free(&eng);
 }
 
+static void test_replay_dron_determinism(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 64, 64, 515));
+    eng.on_update = sim_update;
+    eng.on_draw   = sim_draw;
+
+    KmReplayLog rec = {0};
+    km_replay_init(&rec, eng.seed);
+    int counter           = 0;
+    eng.callback_userdata = &counter;
+
+    for (int f = 0; f < 4; ++f) {
+        if (f == 1)
+            km_engine_inject_mouse(&eng, 20.0f, 30.0f, KM_MOUSE_LEFT, true);
+        if (f == 2)
+            km_engine_inject_key(&eng, 'a', true);
+        km_replay_record_frame(&rec, &eng.input);
+        SUMMA_TEST_ASSERT(km_engine_step(&eng, 1.0f / 60.0f, f == 3));
+    }
+    uint64_t    expected_sum = km_fb_checksum(&eng.fb);
+    const char* path         = "komodo_replay_test.dron";
+    SUMMA_TEST_ASSERT(km_replay_save_dron(&rec, path));
+    km_replay_free(&rec);
+    km_engine_free(&eng);
+
+    KmReplayLog loaded = {0};
+    SUMMA_TEST_ASSERT(km_replay_load_dron(&loaded, path));
+    remove(path);
+    SUMMA_TEST_ASSERT_EQ(4u, loaded.count);
+    SUMMA_TEST_ASSERT_EQ(515u, loaded.seed);
+
+    KmEngine eng2 = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng2, 64, 64, loaded.seed));
+    eng2.on_update         = sim_update;
+    eng2.on_draw           = sim_draw;
+    int counter2           = 0;
+    eng2.callback_userdata = &counter2;
+    for (size_t f = 0; f < loaded.count; ++f) {
+        km_replay_apply_frame(&loaded, f, &eng2);
+        SUMMA_TEST_ASSERT(km_engine_step(&eng2, 1.0f / 60.0f, f + 1u == loaded.count));
+    }
+    SUMMA_TEST_ASSERT_EQ(expected_sum, km_fb_checksum(&eng2.fb));
+    SUMMA_TEST_ASSERT(eng2.input.keys_down['a'] == false || loaded.frames[3].keys_down['a']);
+
+    km_replay_free(&loaded);
+    km_engine_free(&eng2);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_core", argc, argv);
     SUMMA_TEST_RUN(test_rng_determinism);
     SUMMA_TEST_RUN(test_draw_raster_clip_and_text);
     SUMMA_TEST_RUN(test_png_encode_structure);
     SUMMA_TEST_RUN(test_engine_step_and_dron_snapshot);
+    SUMMA_TEST_RUN(test_replay_dron_determinism);
     return summa_test_end();
 }

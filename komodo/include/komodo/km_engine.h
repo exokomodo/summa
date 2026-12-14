@@ -57,4 +57,27 @@ const SummaDron* km_engine_get_state(const KmEngine* eng, const char* key);
 char*            km_engine_snapshot_dron(const KmEngine* eng, bool pretty, size_t* out_len);
 bool             km_engine_snapshot_png(KmEngine* eng, const char* path);
 
+typedef struct {
+    float  mouse_x;
+    float  mouse_y;
+    bool   mouse_down[KM_MOUSE_BUTTON_COUNT];
+    bool   keys_down[KM_KEY_COUNT];
+    char   text[KM_INPUT_TEXT_CAP];
+    size_t text_len;
+} KmReplayFrame;
+
+typedef struct {
+    uint64_t       seed;
+    KmReplayFrame* frames;
+    size_t         count;
+    size_t         capacity;
+} KmReplayLog;
+
+void km_replay_init(KmReplayLog* log, uint64_t seed);
+void km_replay_free(KmReplayLog* log);
+bool km_replay_record_frame(KmReplayLog* log, const KmInputState* in);
+void km_replay_apply_frame(const KmReplayLog* log, size_t idx, KmEngine* eng);
+bool km_replay_save_dron(const KmReplayLog* log, const char* path);
+bool km_replay_load_dron(KmReplayLog* log, const char* path);
+
 #endif /* KOMODO_KM_ENGINE_H */

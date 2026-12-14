@@ -12,10 +12,21 @@
 #include <stddef.h>
 
 enum {
-    BRED_MAX_BUFFERS = 16,
-    BRED_MAX_PANES   = 4,
-    BRED_ECHO_CAP    = 256,
+    BRED_MAX_BUFFERS     = 16,
+    BRED_MAX_PANES       = 4,
+    BRED_ECHO_CAP        = 256,
+    BRED_MAX_SCHEME_CMDS = 32,
 };
+
+typedef struct {
+    char name[64];
+    char expr[256];
+} BredSchemeCmd;
+
+typedef struct {
+    int  key;
+    char cmd_name[64];
+} BredSchemeBind;
 
 typedef enum {
     BRED_SPLIT_SINGLE = 0,
@@ -51,6 +62,11 @@ typedef struct {
     char               mini_input[128];
     char               echo[BRED_ECHO_CAP];
     char*              kill_ring;
+
+    BredSchemeCmd  scheme_cmds[BRED_MAX_SCHEME_CMDS];
+    size_t         scheme_cmd_count;
+    BredSchemeBind scheme_cx_binds[BRED_MAX_SCHEME_CMDS];
+    size_t         scheme_cx_count;
 
     KmCartridge* scheme;
 } BredEditor;
