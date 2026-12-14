@@ -384,46 +384,226 @@ bool bred_show_help_text(BredEditor* ed, char* owned_text) {
     return bred_editor_switch_to_buffer_idx(ed, hidx);
 }
 
+bool bred_pane_ordered_region(const BredPane* p, size_t* l0, size_t* c0, size_t* l1, size_t* c1) {
+    if (!p || !p->mark_active)
+        return false;
+    size_t a_l = p->mark_line, a_c = p->mark_col;
+    size_t b_l = p->cursor_line, b_c = p->cursor_col;
+    if (a_l > b_l || (a_l == b_l && a_c > b_c)) {
+        *l0 = b_l;
+        *c0 = b_c;
+        *l1 = a_l;
+        *c1 = a_c;
+    } else {
+        *l0 = a_l;
+        *c0 = a_c;
+        *l1 = b_l;
+        *c1 = b_c;
+    }
+    return true;
+}
+
+const char* bred_editor_kill_newest(const BredEditor* ed) {
+    if (!ed || ed->kill_ring_len == 0)
+        return nullptr;
+    return ed->kill_ring[ed->kill_ring_head];
+}
+
+static const char* bred_kill_ring_at(const BredEditor* ed, size_t offset) {
+    if (!ed || ed->kill_ring_len == 0)
+        return nullptr;
+    size_t idx = (ed->kill_ring_head + ed->kill_ring_len - (offset % ed->kill_ring_len)) % ed->kill_ring_len;
+    return ed->kill_ring[idx];
+}
+
+static void bred_kill_ring_push(BredEditor* ed, char* owned_text, bool append_if_consecutive, bool sync_clipboard) {
+    if (!ed || !owned_text)
+        return;
+    if (append_if_consecutive && ed->prev_cmd_was_kill && ed->kill_ring_len > 0) {
+        char*  cur   = ed->kill_ring[ed->kill_ring_head];
+        size_t clen  = strlen(cur);
+        size_t alen  = strlen(owned_text);
+        char*  grown = realloc(cur, clen + alen + 1u);
+        if (grown) {
+            memcpy(grown + clen, owned_text, alen + 1u);
+            ed->kill_ring[ed->kill_ring_head] = grown;
+        }
+        free(owned_text);
+    } else {
+        size_t head = (ed->kill_ring_len == 0) ? 0u : ((ed->kill_ring_head + 1u) % BRED_KILL_RING_CAP);
+        if (ed->kill_ring_len < BRED_KILL_RING_CAP) {
+            ed->kill_ring_len++;
+        } else {
+            free(ed->kill_ring[head]);
+            ed->kill_ring[head] = nullptr;
+        }
+        ed->kill_ring[head] = owned_text;
+        ed->kill_ring_head  = head;
+    }
+    const char* newest = bred_editor_kill_newest(ed);
+    if (sync_clipboard && newest && ed->engine) {
+        km_engine_clipboard_set(ed->engine, newest);
+        free(ed->last_clipboard_pushed);
+        ed->last_clipboard_pushed = bred_cstr_dup_n(newest, strlen(newest));
+    }
+}
+
+static void bred_clear_shift_mark(BredEditor* ed) {
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (ap && ap->mark_active && ap->mark_from_shift) {
+        ap->mark_active     = false;
+        ap->mark_from_shift = false;
+    }
+}
+
+static void bred_ensure_shift_mark(BredEditor* ed) {
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (ap && !ap->mark_active) {
+        ap->mark_active     = true;
+        ap->mark_from_shift = true;
+        ap->mark_line       = ap->cursor_line;
+        ap->mark_col        = ap->cursor_col;
+    }
+}
+
 /* ── Built-in Commands ─────────────────────────────────────────────────────── */
 
 static bool bred_cmd_forward_char(BredEditor* ed) {
+    bred_clear_shift_mark(ed);
     bred_buffer_move(bred_editor_active_buffer(ed), 0, 1);
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_backward_char(BredEditor* ed) {
+    bred_clear_shift_mark(ed);
     bred_buffer_move(bred_editor_active_buffer(ed), 0, -1);
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_next_line(BredEditor* ed) {
-    bred_buffer_move(bred_editor_active_buffer(ed), 1, 0);
+    bred_clear_shift_mark(ed);
+    bred_buffer_move_vert(bred_editor_active_buffer(ed), 1);
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_previous_line(BredEditor* ed) {
-    bred_buffer_move(bred_editor_active_buffer(ed), -1, 0);
+    bred_clear_shift_mark(ed);
+    bred_buffer_move_vert(bred_editor_active_buffer(ed), -1);
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_bol(BredEditor* ed) {
+    bred_clear_shift_mark(ed);
     bred_buffer_move_bol(bred_editor_active_buffer(ed));
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_eol(BredEditor* ed) {
+    bred_clear_shift_mark(ed);
     bred_buffer_move_eol(bred_editor_active_buffer(ed));
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_bob(BredEditor* ed) {
+    bred_clear_shift_mark(ed);
     bred_buffer_move_bob(bred_editor_active_buffer(ed));
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_eob(BredEditor* ed) {
+    bred_clear_shift_mark(ed);
     bred_buffer_move_eob(bred_editor_active_buffer(ed));
     bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_shift_forward_char(BredEditor* ed) {
+    bred_ensure_shift_mark(ed);
+    bred_buffer_move(bred_editor_active_buffer(ed), 0, 1);
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_shift_backward_char(BredEditor* ed) {
+    bred_ensure_shift_mark(ed);
+    bred_buffer_move(bred_editor_active_buffer(ed), 0, -1);
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_shift_next_line(BredEditor* ed) {
+    bred_ensure_shift_mark(ed);
+    bred_buffer_move_vert(bred_editor_active_buffer(ed), 1);
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_shift_previous_line(BredEditor* ed) {
+    bred_ensure_shift_mark(ed);
+    bred_buffer_move_vert(bred_editor_active_buffer(ed), -1);
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_shift_bol(BredEditor* ed) {
+    bred_ensure_shift_mark(ed);
+    bred_buffer_move_bol(bred_editor_active_buffer(ed));
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_shift_eol(BredEditor* ed) {
+    bred_ensure_shift_mark(ed);
+    bred_buffer_move_eol(bred_editor_active_buffer(ed));
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_set_mark(BredEditor* ed) {
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap)
+        return false;
+    if (ap->mark_active && ap->mark_line == ap->cursor_line && ap->mark_col == ap->cursor_col) {
+        ap->mark_active     = false;
+        ap->mark_from_shift = false;
+        snprintf(ed->echo, sizeof(ed->echo), "Mark deactivated");
+    } else {
+        ap->mark_active     = true;
+        ap->mark_from_shift = false;
+        ap->mark_line       = ap->cursor_line;
+        ap->mark_col        = ap->cursor_col;
+        snprintf(ed->echo, sizeof(ed->echo), "Mark set");
+    }
+    return true;
+}
+static bool bred_cmd_exchange_point_and_mark(BredEditor* ed) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!ap || !buf)
+        return false;
+    size_t ml           = ap->mark_line;
+    size_t mc           = ap->mark_col;
+    ap->mark_line       = ap->cursor_line;
+    ap->mark_col        = ap->cursor_col;
+    ap->cursor_line     = ml;
+    ap->cursor_col      = mc;
+    ap->goal_col        = mc;
+    ap->mark_active     = true;
+    ap->mark_from_shift = false;
+    bred_pane_clamp_cursor(buf, ap);
+    buf->cursor_line          = ap->cursor_line;
+    buf->cursor_col           = ap->cursor_col;
+    buf->goal_col             = ap->cursor_col;
+    ap->ensure_cursor_visible = true;
+    ed->synced_cursor_line    = ap->cursor_line;
+    ed->synced_cursor_col     = ap->cursor_col;
+    return true;
+}
+static bool bred_cmd_mark_whole_buffer(BredEditor* ed) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!ap || !buf || buf->line_count == 0)
+        return false;
+    ap->mark_active     = true;
+    ap->mark_from_shift = false;
+    ap->mark_line       = buf->line_count - 1u;
+    ap->mark_col        = buf->lines[ap->mark_line].len;
+    bred_buffer_move_bob(buf);
+    bred_sync_active_pane_from_buf(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Mark set whole buffer");
     return true;
 }
 static bool bred_cmd_delete_char(BredEditor* ed) {
@@ -454,23 +634,204 @@ static bool bred_cmd_kill_line(BredEditor* ed) {
     }
     char* killed = bred_buffer_kill_line(buf, true);
     if (killed) {
-        free(ed->kill_ring);
-        ed->kill_ring = killed;
+        bred_kill_ring_push(ed, killed, true, true);
+        ed->last_cmd_was_kill = true;
     }
     bred_sync_active_pane_from_buf(ed);
     return killed != nullptr;
 }
-static bool bred_cmd_yank(BredEditor* ed) {
+static bool bred_cmd_kill_region(BredEditor* ed) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
     BredBuffer* buf = bred_editor_active_buffer(ed);
-    if (buf && buf->read_only) {
+    if (!ap || !buf)
+        return false;
+    if (buf->read_only) {
         snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
         return false;
     }
-    if (!ed->kill_ring)
+    size_t l0 = 0, c0 = 0, l1 = 0, c1 = 0;
+    if (!bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1) || (l0 == l1 && c0 == c1)) {
+        snprintf(ed->echo, sizeof(ed->echo), "The mark is not set now");
         return false;
-    bool ok = bred_buffer_insert_text(buf, ed->kill_ring, strlen(ed->kill_ring), true);
+    }
+    char* text = bred_buffer_get_range(buf, l0, c0, l1, c1, nullptr);
+    if (!text)
+        return false;
+    if (!bred_buffer_delete_range(buf, l0, c0, l1, c1, true)) {
+        free(text);
+        return false;
+    }
+    ap->mark_active     = false;
+    ap->mark_from_shift = false;
+    bred_kill_ring_push(ed, text, false, true);
+    ed->last_cmd_was_kill = true;
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_kill_ring_save(BredEditor* ed) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!ap || !buf)
+        return false;
+    size_t l0 = 0, c0 = 0, l1 = 0, c1 = 0;
+    if (!bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1) || (l0 == l1 && c0 == c1)) {
+        snprintf(ed->echo, sizeof(ed->echo), "The mark is not set now");
+        return false;
+    }
+    char* text = bred_buffer_get_range(buf, l0, c0, l1, c1, nullptr);
+    if (!text)
+        return false;
+    ap->mark_active     = false;
+    ap->mark_from_shift = false;
+    bred_kill_ring_push(ed, text, false, true);
+    ed->last_cmd_was_kill = true;
+    snprintf(ed->echo, sizeof(ed->echo), "Copied region");
+    return true;
+}
+static bool bred_cmd_yank(BredEditor* ed) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!ap || !buf)
+        return false;
+    if (buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+    char* clip = km_engine_clipboard_get(ed->engine);
+    if (clip && clip[0] != '\0' && (!ed->last_clipboard_pushed || strcmp(clip, ed->last_clipboard_pushed) != 0)) {
+        bred_kill_ring_push(ed, clip, false, false);
+        free(ed->last_clipboard_pushed);
+        ed->last_clipboard_pushed = bred_cstr_dup_n(clip, strlen(clip));
+    } else {
+        free(clip);
+    }
+
+    const char* txt = bred_editor_kill_newest(ed);
+    if (!txt)
+        return false;
+    ed->yank_start_line = buf->cursor_line;
+    ed->yank_start_col  = buf->cursor_col;
+    bool ok             = bred_buffer_insert_text(buf, txt, strlen(txt), true);
+    if (ok) {
+        ed->yank_end_line     = buf->cursor_line;
+        ed->yank_end_col      = buf->cursor_col;
+        ed->yank_ring_offset  = 0;
+        ed->last_cmd_was_yank = true;
+        ap->mark_active       = false;
+        ap->mark_from_shift   = false;
+    }
     bred_sync_active_pane_from_buf(ed);
     return ok;
+}
+static bool bred_cmd_yank_pop(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!buf)
+        return false;
+    if (buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+    if (!ed->prev_cmd_was_yank || ed->kill_ring_len == 0) {
+        snprintf(ed->echo, sizeof(ed->echo), "Previous command was not a yank");
+        return false;
+    }
+    ed->yank_ring_offset = (ed->yank_ring_offset + 1u) % ed->kill_ring_len;
+    const char* txt      = bred_kill_ring_at(ed, ed->yank_ring_offset);
+    if (!txt)
+        return false;
+    bool ok = bred_buffer_replace_range(
+        buf, ed->yank_start_line, ed->yank_start_col, ed->yank_end_line, ed->yank_end_col, txt, strlen(txt), true);
+    if (ok) {
+        ed->yank_end_line     = buf->cursor_line;
+        ed->yank_end_col      = buf->cursor_col;
+        ed->last_cmd_was_yank = true;
+    }
+    bred_sync_active_pane_from_buf(ed);
+    return ok;
+}
+static bool bred_cmd_comment_dwim(BredEditor* ed) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!ap || !buf || buf->line_count == 0)
+        return false;
+    if (buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+
+    size_t l0 = ap->cursor_line, c0 = 0, l1 = ap->cursor_line, c1 = 0;
+    if (bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1)) {
+        if (l1 > l0 && c1 == 0)
+            l1--;
+    }
+
+    const char* cmt     = bred_mode_line_comment(buf->mode);
+    size_t      cmt_len = strlen(cmt);
+    char        tok[16] = {0};
+    size_t      tok_len = cmt_len;
+    while (tok_len > 0 && cmt[tok_len - 1u] == ' ')
+        tok_len--;
+    if (tok_len >= sizeof(tok))
+        tok_len = sizeof(tok) - 1u;
+    memcpy(tok, cmt, tok_len);
+    tok[tok_len] = '\0';
+
+    bool   has_non_blank = false;
+    bool   all_commented = true;
+    size_t min_indent    = SIZE_MAX;
+
+    for (size_t li = l0; li <= l1 && li < buf->line_count; ++li) {
+        const BredLine* ln  = &buf->lines[li];
+        size_t          ind = 0;
+        while (ind < ln->len && (ln->text[ind] == ' ' || ln->text[ind] == '\t'))
+            ind++;
+        if (ind == ln->len)
+            continue;
+        has_non_blank = true;
+        if (ind < min_indent)
+            min_indent = ind;
+        if (ln->len < ind + tok_len || memcmp(ln->text + ind, tok, tok_len) != 0)
+            all_commented = false;
+    }
+
+    bred_buffer_undo_begin_group(buf);
+    if (!has_non_blank) {
+        buf->cursor_line = l0;
+        buf->cursor_col  = 0;
+        bred_buffer_insert_text(buf, cmt, cmt_len, true);
+    } else if (all_commented) {
+        for (size_t li = l0; li <= l1 && li < buf->line_count; ++li) {
+            const BredLine* ln  = &buf->lines[li];
+            size_t          ind = 0;
+            while (ind < ln->len && (ln->text[ind] == ' ' || ln->text[ind] == '\t'))
+                ind++;
+            if (ind == ln->len)
+                continue;
+            size_t del = tok_len;
+            if (ind + del < ln->len && ln->text[ind + del] == ' ')
+                del++;
+            bred_buffer_delete_range(buf, li, ind, li, ind + del, true);
+        }
+    } else {
+        if (min_indent == SIZE_MAX)
+            min_indent = 0;
+        for (size_t li = l0; li <= l1 && li < buf->line_count; ++li) {
+            const BredLine* ln  = &buf->lines[li];
+            size_t          ind = 0;
+            while (ind < ln->len && (ln->text[ind] == ' ' || ln->text[ind] == '\t'))
+                ind++;
+            if (ind == ln->len)
+                continue;
+            buf->cursor_line = li;
+            buf->cursor_col  = min_indent <= ln->len ? min_indent : ln->len;
+            bred_buffer_insert_text(buf, cmt, cmt_len, true);
+        }
+    }
+    bred_buffer_undo_end_group(buf);
+    ap->mark_active     = false;
+    ap->mark_from_shift = false;
+    bred_sync_active_pane_from_buf(ed);
+    return true;
 }
 static bool bred_cmd_newline(BredEditor* ed) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
@@ -510,8 +871,8 @@ static bool bred_cmd_kill_word(BredEditor* ed) {
     }
     char* killed = bred_buffer_kill_word_forward(buf, true);
     if (killed) {
-        free(ed->kill_ring);
-        ed->kill_ring = killed;
+        bred_kill_ring_push(ed, killed, false, true);
+        ed->last_cmd_was_kill = true;
     }
     bred_sync_active_pane_from_buf(ed);
     return killed != nullptr;
@@ -524,18 +885,20 @@ static bool bred_cmd_backward_kill_word(BredEditor* ed) {
     }
     char* killed = bred_buffer_kill_word_backward(buf, true);
     if (killed) {
-        free(ed->kill_ring);
-        ed->kill_ring = killed;
+        bred_kill_ring_push(ed, killed, false, true);
+        ed->last_cmd_was_kill = true;
     }
     bred_sync_active_pane_from_buf(ed);
     return killed != nullptr;
 }
 static bool bred_cmd_forward_sexp(BredEditor* ed) {
+    bred_clear_shift_mark(ed);
     bred_buffer_move_sexp_forward(bred_editor_active_buffer(ed));
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_backward_sexp(BredEditor* ed) {
+    bred_clear_shift_mark(ed);
     bred_buffer_move_sexp_backward(bred_editor_active_buffer(ed));
     bred_sync_active_pane_from_buf(ed);
     return true;
@@ -548,8 +911,8 @@ static bool bred_cmd_kill_sexp(BredEditor* ed) {
     }
     char* killed = bred_buffer_kill_sexp(buf, true);
     if (killed) {
-        free(ed->kill_ring);
-        ed->kill_ring = killed;
+        bred_kill_ring_push(ed, killed, false, true);
+        ed->last_cmd_was_kill = true;
     }
     bred_sync_active_pane_from_buf(ed);
     return killed != nullptr;
@@ -893,6 +1256,11 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     ed->mini_input[0] = '\0';
     ed->mini_cursor   = 0;
     bred_minibuffer_clear_candidates(ed);
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (ap) {
+        ap->mark_active     = false;
+        ap->mark_from_shift = false;
+    }
     snprintf(ed->echo, sizeof(ed->echo), "Quit");
     return true;
 }
@@ -956,13 +1324,32 @@ static void bred_register_builtins(BredEditor* ed) {
         {"scroll-up-command", "Navigation", "Scroll viewport forward by one page", bred_cmd_scroll_up},
         {"scroll-down-command", "Navigation", "Scroll viewport backward by one page", bred_cmd_scroll_down},
         {"recenter-top-bottom", "Navigation", "Recenter viewport line (center/top/bottom)", bred_cmd_recenter},
+        {"shift-forward-char", "Selection", "Move forward one char extending selection", bred_cmd_shift_forward_char},
+        {"shift-backward-char",
+         "Selection",
+         "Move backward one char extending selection",
+         bred_cmd_shift_backward_char},
+        {"shift-next-line", "Selection", "Move down one line extending selection", bred_cmd_shift_next_line},
+        {"shift-previous-line", "Selection", "Move up one line extending selection", bred_cmd_shift_previous_line},
+        {"shift-move-bol", "Selection", "Move to start of line extending selection", bred_cmd_shift_bol},
+        {"shift-move-eol", "Selection", "Move to end of line extending selection", bred_cmd_shift_eol},
+        {"set-mark-command", "Selection", "Set or deactivate the region mark at point", bred_cmd_set_mark},
+        {"exchange-point-and-mark",
+         "Selection",
+         "Swap point and mark and activate region",
+         bred_cmd_exchange_point_and_mark},
+        {"mark-whole-buffer", "Selection", "Select entire buffer contents", bred_cmd_mark_whole_buffer},
         {"delete-char", "Editing", "Delete character under cursor", bred_cmd_delete_char},
         {"backward-delete-char", "Editing", "Delete character before cursor", bred_cmd_backspace},
         {"kill-line", "Editing", "Kill rest of line to kill ring", bred_cmd_kill_line},
+        {"kill-region", "Editing", "Cut active region into kill ring and clipboard", bred_cmd_kill_region},
+        {"kill-ring-save", "Editing", "Copy active region into kill ring and clipboard", bred_cmd_kill_ring_save},
         {"kill-word", "Editing", "Kill word forward to kill ring", bred_cmd_kill_word},
         {"backward-kill-word", "Editing", "Kill word backward to kill ring", bred_cmd_backward_kill_word},
         {"kill-sexp", "Editing", "Kill balanced s-expr forward", bred_cmd_kill_sexp},
-        {"yank", "Editing", "Insert most recently killed text", bred_cmd_yank},
+        {"yank", "Editing", "Insert most recently killed or copied text", bred_cmd_yank},
+        {"yank-pop", "Editing", "Replace prior yank with older kill-ring entry", bred_cmd_yank_pop},
+        {"comment-dwim", "Editing", "Toggle line or region comments for active mode", bred_cmd_comment_dwim},
         {"newline", "Editing", "Insert newline and match indentation", bred_cmd_newline},
         {"open-line", "Editing", "Insert newline after cursor without moving", bred_cmd_open_line},
         {"indent-tab", "Editing", "Insert indentation spaces", bred_cmd_indent_tab},
@@ -1049,6 +1436,20 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"Up", "previous-line"},
         {"Home", "move-beginning-of-line"},
         {"End", "move-end-of-line"},
+        {"S-Right", "shift-forward-char"},
+        {"S-Left", "shift-backward-char"},
+        {"S-Down", "shift-next-line"},
+        {"S-Up", "shift-previous-line"},
+        {"S-Home", "shift-move-bol"},
+        {"S-End", "shift-move-eol"},
+        {"C-SPC", "set-mark-command"},
+        {"C-x C-x", "exchange-point-and-mark"},
+        {"C-x h", "mark-whole-buffer"},
+        {"Cmd-a", "mark-whole-buffer"},
+        {"C-w", "kill-region"},
+        {"Cmd-x", "kill-region"},
+        {"M-w", "kill-ring-save"},
+        {"Cmd-c", "kill-ring-save"},
         {"C-d", "delete-char"},
         {"Delete", "delete-char"},
         {"Backspace", "backward-delete-char"},
@@ -1057,6 +1458,9 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-M-k", "kill-sexp"},
         {"C-k", "kill-line"},
         {"C-y", "yank"},
+        {"Cmd-v", "yank"},
+        {"M-y", "yank-pop"},
+        {"M-;", "comment-dwim"},
         {"RET", "newline"},
         {"C-o", "open-line"},
         {"TAB", "indent-tab"},
@@ -1323,7 +1727,10 @@ void bred_editor_free(BredEditor* ed) {
     free(ed->buffers);
     bred_split_free(ed->split_root);
     free(ed->panes);
-    free(ed->kill_ring);
+    for (size_t i = 0; i < BRED_KILL_RING_CAP; ++i) {
+        free(ed->kill_ring[i]);
+    }
+    free(ed->last_clipboard_pushed);
     bred_cmds_free(ed->cmds, ed->cmd_count);
     free(ed->binds);
     bred_minibuffer_free(ed);
@@ -1461,6 +1868,10 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
         return false;
     if (strcmp(cmd_name, "recenter-top-bottom") != 0)
         ed->recenter_cycle = 0;
+    ed->prev_cmd_was_kill = ed->last_cmd_was_kill;
+    ed->prev_cmd_was_yank = ed->last_cmd_was_yank;
+    ed->last_cmd_was_kill = false;
+    ed->last_cmd_was_yank = false;
     bred_sync_buf_from_active_pane(ed);
     const BredCommand* cmd = bred_cmd_find(ed->cmds, ed->cmd_count, cmd_name);
     if (!cmd) {
@@ -1642,6 +2053,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             }
         }
         if (inserted) {
+            ed->last_cmd_was_kill = false;
+            ed->last_cmd_was_yank = false;
             bred_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
         }
     }

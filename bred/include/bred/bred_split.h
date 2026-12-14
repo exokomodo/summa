@@ -24,6 +24,7 @@ typedef struct {
     size_t scroll_line;
     size_t scroll_col;
     bool   mark_active;
+    bool   mark_from_shift;
     size_t mark_line;
     size_t mark_col;
     bool   ensure_cursor_visible;

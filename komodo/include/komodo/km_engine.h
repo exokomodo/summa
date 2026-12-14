@@ -17,6 +17,8 @@
 typedef struct KmEngine KmEngine;
 
 typedef void (*KmEngineCallback)(KmEngine* engine, float dt, void* userdata);
+typedef char* (*KmClipboardGetFn)(void* userdata);
+typedef bool (*KmClipboardSetFn)(const char* text, void* userdata);
 
 struct KmEngine {
     uint32_t      width;
@@ -37,6 +39,10 @@ struct KmEngine {
     KmEngineCallback on_update;
     KmEngineCallback on_draw;
     void*            callback_userdata;
+
+    KmClipboardGetFn clipboard_get;
+    KmClipboardSetFn clipboard_set;
+    void*            clipboard_userdata;
 };
 
 bool km_engine_init(KmEngine* eng, uint32_t width, uint32_t height, uint64_t seed);
@@ -57,6 +63,10 @@ const SummaDron* km_engine_get_state(const KmEngine* eng, const char* key);
 char*            km_engine_snapshot_dron(const KmEngine* eng, bool pretty, size_t* out_len);
 bool             km_engine_snapshot_png(KmEngine* eng, const char* path);
 
+void  km_engine_set_clipboard_hooks(KmEngine* eng, KmClipboardGetFn get_fn, KmClipboardSetFn set_fn, void* userdata);
+char* km_engine_clipboard_get(const KmEngine* eng);
+bool  km_engine_clipboard_set(const KmEngine* eng, const char* text);
+
 typedef struct {
     float  mouse_x;
     float  mouse_y;
@@ -65,6 +75,10 @@ typedef struct {
     char   text[KM_INPUT_TEXT_CAP];
     size_t text_len;
 } KmReplayFrame;
+
+void  km_engine_set_clipboard_hooks(KmEngine* eng, KmClipboardGetFn get_fn, KmClipboardSetFn set_fn, void* userdata);
+char* km_engine_clipboard_get(const KmEngine* eng);
+bool  km_engine_clipboard_set(const KmEngine* eng, const char* text);
 
 typedef struct {
     uint64_t       seed;

@@ -103,6 +103,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Failed to open SDL3 window: %s\n", err);
             exit_code = 1;
         } else {
+            km_sdl3_attach_clipboard(&engine);
             int64_t f = 0;
             while (!engine.quit_requested && !ed.quit_requested && (frames < 0 || f < frames)) {
                 km_window_poll(win, &engine);

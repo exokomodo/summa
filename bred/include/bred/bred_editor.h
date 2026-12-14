@@ -20,6 +20,7 @@
 enum {
     BRED_ECHO_CAP         = 256,
     BRED_MINI_HISTORY_CAP = 32,
+    BRED_KILL_RING_CAP    = 32,
 };
 
 typedef enum {
@@ -83,8 +84,20 @@ typedef struct BredEditor {
     bool               mini_cand_cycled;
     size_t             confirm_buf_idx;
 
-    char  echo[BRED_ECHO_CAP];
-    char* kill_ring;
+    char   echo[BRED_ECHO_CAP];
+    char*  kill_ring[BRED_KILL_RING_CAP];
+    size_t kill_ring_len;
+    size_t kill_ring_head;
+    bool   last_cmd_was_kill;
+    bool   prev_cmd_was_kill;
+    bool   last_cmd_was_yank;
+    bool   prev_cmd_was_yank;
+    size_t yank_start_line;
+    size_t yank_start_col;
+    size_t yank_end_line;
+    size_t yank_end_col;
+    size_t yank_ring_offset;
+    char*  last_clipboard_pushed;
 
     BredCommand*    cmds;
     size_t          cmd_count;
@@ -108,14 +121,16 @@ bool        bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx);
 BredBuffer* bred_editor_active_buffer(BredEditor* ed);
 BredPane*   bred_editor_active_pane(BredEditor* ed);
 
-void   bred_editor_ensure_layout(BredEditor* ed);
-void   bred_editor_sync_for_render(BredEditor* ed);
-void   bred_pane_clamp_cursor(const BredBuffer* buf, BredPane* p);
-size_t bred_editor_pane_index_by_id(const BredEditor* ed, size_t pane_id);
-bool   bred_editor_split_window(BredEditor* ed, BredSplitDir dir);
-bool   bred_editor_delete_window(BredEditor* ed);
-bool   bred_editor_delete_other_windows(BredEditor* ed);
-bool   bred_editor_other_window(BredEditor* ed);
+void        bred_editor_ensure_layout(BredEditor* ed);
+void        bred_editor_sync_for_render(BredEditor* ed);
+void        bred_pane_clamp_cursor(const BredBuffer* buf, BredPane* p);
+bool        bred_pane_ordered_region(const BredPane* p, size_t* l0, size_t* c0, size_t* l1, size_t* c1);
+size_t      bred_editor_pane_index_by_id(const BredEditor* ed, size_t pane_id);
+const char* bred_editor_kill_newest(const BredEditor* ed);
+bool        bred_editor_split_window(BredEditor* ed, BredSplitDir dir);
+bool        bred_editor_delete_window(BredEditor* ed);
+bool        bred_editor_delete_other_windows(BredEditor* ed);
+bool        bred_editor_other_window(BredEditor* ed);
 
 void bred_editor_log(BredEditor* ed, const char* msg);
 bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap);

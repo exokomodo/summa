@@ -50,6 +50,11 @@ static void bred_draw_line_slice(KmDrawList*         dl,
                                  float               ly,
                                  float               scale,
                                  float               char_w,
+                                 bool                has_region,
+                                 size_t              rl0,
+                                 size_t              rc0,
+                                 size_t              rl1,
+                                 size_t              rc1,
                                  bool                has_paren,
                                  bool                p_mismatch,
                                  size_t              line_idx,
@@ -60,6 +65,22 @@ static void bred_draw_line_slice(KmDrawList*         dl,
                                  bool                draw_cursor,
                                  bool                active,
                                  size_t              cursor_col) {
+    if (has_region && line_idx >= rl0 && line_idx <= rl1) {
+        size_t sel_s = (line_idx == rl0) ? rc0 : 0u;
+        size_t sel_e = (line_idx == rl1) ? rc1 : (line->len + 1u);
+        if (sel_s < col_start)
+            sel_s = col_start;
+        if (sel_e > col_end)
+            sel_e = col_end;
+        if (sel_e > sel_s) {
+            km_draw_rect(dl,
+                         (KmRect){text_x + (float)(sel_s - col_start) * char_w,
+                                  ly - 1.0f,
+                                  (float)(sel_e - sel_s) * char_w,
+                                  7.0f * scale + 2.0f},
+                         th->region_bg);
+        }
+    }
     if (has_paren) {
         KmColor pbg = p_mismatch ? th->paren_mismatch_bg : th->paren_match_bg;
         if (line_idx == p_src_line && p_src_col >= col_start && p_src_col < col_end) {
@@ -158,6 +179,9 @@ static void bred_render_pane(
         pane->scroll_col = 0;
     }
 
+    size_t rl0 = 0, rc0 = 0, rl1 = 0, rc1 = 0;
+    bool   has_region = bred_pane_ordered_region(pane, &rl0, &rc0, &rl1, &rc1);
+
     size_t p_src_line = 0, p_src_col = 0, p_dst_line = 0, p_dst_col = 0;
     bool   p_mismatch = false;
     bool   has_paren =
@@ -204,6 +228,11 @@ static void bred_render_pane(
                                  ly,
                                  scale,
                                  char_w,
+                                 has_region,
+                                 rl0,
+                                 rc0,
+                                 rl1,
+                                 rc1,
                                  has_paren,
                                  p_mismatch,
                                  line_idx,
@@ -248,6 +277,11 @@ static void bred_render_pane(
                                      ly,
                                      scale,
                                      char_w,
+                                     has_region,
+                                     rl0,
+                                     rc0,
+                                     rl1,
+                                     rc1,
                                      has_paren,
                                      p_mismatch,
                                      line_idx,

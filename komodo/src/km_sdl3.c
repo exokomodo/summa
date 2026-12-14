@@ -685,3 +685,26 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
     }
     return true;
 }
+
+static char* km_sdl3_clip_get(void* userdata) {
+    (void)userdata;
+    char* sdl_txt = SDL_GetClipboardText();
+    if (!sdl_txt)
+        return nullptr;
+    size_t len  = strlen(sdl_txt);
+    char*  copy = malloc(len + 1u);
+    if (copy)
+        memcpy(copy, sdl_txt, len + 1u);
+    SDL_free(sdl_txt);
+    return copy;
+}
+
+static bool km_sdl3_clip_set(const char* text, void* userdata) {
+    (void)userdata;
+    return text ? SDL_SetClipboardText(text) : false;
+}
+
+void km_sdl3_attach_clipboard(KmEngine* eng) {
+    if (eng)
+        km_engine_set_clipboard_hooks(eng, km_sdl3_clip_get, km_sdl3_clip_set, nullptr);
+}

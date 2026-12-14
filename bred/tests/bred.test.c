@@ -845,6 +845,142 @@ static void test_navigation_scrolling_and_ergonomics(void) {
     km_engine_free(&eng);
 }
 
+typedef struct {
+    char buf[512];
+} MockClipboard;
+
+static char* mock_clip_get(void* ud) {
+    MockClipboard* mc  = ud;
+    size_t         len = strlen(mc->buf);
+    char*          out = malloc(len + 1u);
+    if (out)
+        memcpy(out, mc->buf, len + 1u);
+    return out;
+}
+
+static bool mock_clip_set(const char* text, void* ud) {
+    MockClipboard* mc = ud;
+    snprintf(mc->buf, sizeof(mc->buf), "%.511s", text ? text : "");
+    return true;
+}
+
+static void test_mark_region_kill_ring_and_clipboard(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    MockClipboard clip = {0};
+    km_engine_set_clipboard_hooks(&eng, mock_clip_get, mock_clip_set, &clip);
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    size_t bi = bred_editor_find_or_create_buffer(&ed, "region.scm");
+    SUMMA_TEST_ASSERT(bi != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(&ed, bi));
+    BredBuffer* buf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "hello world\nfoo bar"));
+
+    /* C-SPC + move + M-w (copy) + clipboard sync */
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    send_key_step(&eng, &ed, ' ', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.panes[0].mark_active);
+    for (int i = 0; i < 5; ++i)
+        send_key_step(&eng, &ed, KM_KEY_RIGHT, 0);
+    send_key_step(&eng, &ed, 'w', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT(!ed.panes[0].mark_active);
+    SUMMA_TEST_ASSERT(strcmp(clip.buf, "hello") == 0);
+
+    /* Shift+Arrow selection & plain arrow cancel */
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 6;
+    send_key_step(&eng, &ed, KM_KEY_RIGHT, KM_MOD_SHIFT);
+    send_key_step(&eng, &ed, KM_KEY_RIGHT, KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(ed.panes[0].mark_active && ed.panes[0].mark_from_shift);
+    SUMMA_TEST_ASSERT_EQ(6u, ed.panes[0].mark_col);
+    SUMMA_TEST_ASSERT_EQ(8u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, KM_KEY_RIGHT, 0);
+    SUMMA_TEST_ASSERT(!ed.panes[0].mark_active);
+
+    /* C-x C-x exchange point and mark, then C-w kill-region */
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 6;
+    send_key_step(&eng, &ed, ' ', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'e', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(6u, ed.panes[0].cursor_col);
+    SUMMA_TEST_ASSERT_EQ(11u, ed.panes[0].mark_col);
+    send_key_step(&eng, &ed, 'w', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "hello ") == 0);
+    SUMMA_TEST_ASSERT(strcmp(clip.buf, "world") == 0);
+
+    /* Consecutive C-k appends (after C-a breaks previous kill sequence) */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "one\ntwo\nthree"));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    send_key_step(&eng, &ed, 'a', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'k', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'k', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'k', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_kill_newest(&ed), "one\ntwo") == 0);
+
+    /* C-y + M-y yank-pop cycling */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, ""));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    send_key_step(&eng, &ed, 'y', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "one") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[1].text, "two") == 0);
+    send_key_step(&eng, &ed, 'y', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "world") == 0);
+
+    /* External clipboard paste via Cmd-v, and Cmd-a + Cmd-c + Cmd-x */
+    snprintf(clip.buf, sizeof(clip.buf), "from_os");
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, ""));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    send_key_step(&eng, &ed, 'v', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "from_os") == 0);
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(ed.panes[0].mark_active);
+    send_key_step(&eng, &ed, 'x', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "") == 0);
+    SUMMA_TEST_ASSERT(strcmp(clip.buf, "from_os") == 0);
+
+    /* comment-dwim (M-;) across Scheme, C, Daybreak, Bazel */
+    struct ModeCase {
+        const char* cmd;
+        const char* expected;
+    };
+    static const struct ModeCase CASES[] = {
+        {"scheme-mode", "; alpha"},
+        {"c-mode", "// alpha"},
+        {"daybreak-mode", "? alpha"},
+        {"bazel-mode", "# alpha"},
+    };
+    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); ++i) {
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, CASES[i].cmd));
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "alpha\nbeta"));
+        ed.panes[0].cursor_line = 0;
+        ed.panes[0].cursor_col  = 0;
+        send_key_step(&eng, &ed, ' ', KM_MOD_CTRL);
+        send_key_step(&eng, &ed, 'n', KM_MOD_CTRL);
+        send_key_step(&eng, &ed, 'e', KM_MOD_CTRL);
+        send_key_step(&eng, &ed, ';', KM_MOD_ALT);
+        SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, CASES[i].expected) == 0);
+        /* Toggle back off */
+        ed.panes[0].cursor_line = 0;
+        ed.panes[0].cursor_col  = 0;
+        send_key_step(&eng, &ed, ' ', KM_MOD_CTRL);
+        send_key_step(&eng, &ed, 'n', KM_MOD_CTRL);
+        send_key_step(&eng, &ed, 'e', KM_MOD_CTRL);
+        send_key_step(&eng, &ed, ';', KM_MOD_ALT);
+        SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "alpha") == 0);
+    }
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -856,5 +992,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_minibuffer_completion_history_and_lifecycle);
     SUMMA_TEST_RUN(test_syntax_highlighting_modes_and_parens);
     SUMMA_TEST_RUN(test_navigation_scrolling_and_ergonomics);
+    SUMMA_TEST_RUN(test_mark_region_kill_ring_and_clipboard);
     return summa_test_end();
 }
