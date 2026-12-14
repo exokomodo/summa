@@ -112,6 +112,8 @@ int main(int argc, char** argv) {
     uint32_t    height       = 600;
     float       dt           = 1.0f / 60.0f;
     const char* capture_path = nullptr;
+    const char* record_path  = nullptr;
+    const char* replay_path  = nullptr;
 
     for (int i = arg_start; i < argc; ++i) {
         if (strcmp(argv[i], "--headless") == 0) {
@@ -130,6 +132,10 @@ int main(int argc, char** argv) {
             dt = strtof(argv[++i], nullptr);
         } else if (strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
             capture_path = argv[++i];
+        } else if (strcmp(argv[i], "--record") == 0 && i + 1 < argc) {
+            record_path = argv[++i];
+        } else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) {
+            replay_path = argv[++i];
         } else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc) {
             cart_path = argv[++i];
         } else {
@@ -137,6 +143,22 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+
+    KmReplayLog replay_log = {0};
+    bool        has_replay = false;
+    if (replay_path) {
+        if (!km_replay_load_dron(&replay_log, replay_path)) {
+            fprintf(stderr, "Failed to load replay: %s\n", replay_path);
+            return 1;
+        }
+        has_replay = true;
+        seed       = replay_log.seed;
+        if (frames <= 0)
+            frames = (int64_t)replay_log.count;
+    }
+    KmReplayLog rec_log = {0};
+    if (record_path)
+        km_replay_init(&rec_log, seed);
 
     KmEngine engine = {0};
     if (!km_engine_init(&engine, width, height, seed)) {
@@ -180,6 +202,12 @@ int main(int argc, char** argv) {
         if (frames <= 0)
             frames = 1;
         for (int64_t f = 0; f < frames; ++f) {
+            if (has_replay && (size_t)f < replay_log.count) {
+                km_replay_apply_frame(&replay_log, (size_t)f, &engine);
+            }
+            if (record_path) {
+                km_replay_record_frame(&rec_log, &engine.input);
+            }
             bool rasterize = (f + 1 == frames) && (capture_path != nullptr);
             if (!km_cartridge_step(cart, dt, rasterize, err, sizeof(err))) {
                 fprintf(stderr, "Cartridge error on frame %lld: %s\n", (long long)f, err);
@@ -216,6 +244,12 @@ int main(int argc, char** argv) {
                 km_window_poll(win, &engine);
                 if (engine.quit_requested)
                     break;
+                if (has_replay && (size_t)f < replay_log.count) {
+                    km_replay_apply_frame(&replay_log, (size_t)f, &engine);
+                }
+                if (record_path) {
+                    km_replay_record_frame(&rec_log, &engine.input);
+                }
                 if (!km_cartridge_step(cart, dt, false, err, sizeof(err))) {
                     fprintf(stderr, "Cartridge error: %s\n", err);
                     exit_code = 1;
@@ -243,6 +277,14 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (record_path && exit_code == 0) {
+        if (!km_replay_save_dron(&rec_log, record_path)) {
+            fprintf(stderr, "Failed to write replay: %s\n", record_path);
+            exit_code = 1;
+        }
+    }
+    km_replay_free(&rec_log);
+    km_replay_free(&replay_log);
     km_cartridge_destroy(cart);
     km_engine_free(&engine);
     return exit_code;

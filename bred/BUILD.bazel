@@ -24,6 +24,7 @@ cc_binary(
     name = "bred",
     srcs = ["main.c"],
     copts = SUMMA_COPTS,
+    data = ["lisp/init.scm"],
     visibility = ["//visibility:public"],
     deps = [
         ":core",
@@ -36,6 +37,7 @@ cc_test(
     name = "bred_test",
     srcs = ["tests/bred.test.c"],
     copts = SUMMA_COPTS,
+    data = ["lisp/init.scm"],
     deps = [
         ":core",
         "//:summa",

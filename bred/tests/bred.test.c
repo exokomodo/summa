@@ -79,9 +79,52 @@ static void test_sexpr_extraction_and_editor_eval(void) {
     km_engine_free(&eng);
 }
 
+static void test_scheme_programmable_commands_and_keybinds(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    /* M-x word-count runs Scheme handler in init.scm */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "word-count"));
+    SUMMA_TEST_ASSERT(strstr(ed.echo, "Words:") != nullptr);
+    SUMMA_TEST_ASSERT(strstr(ed.echo, "Lines:") != nullptr);
+
+    /* Scheme keybinding C-x w -> word-count */
+    snprintf(ed.echo, sizeof(ed.echo), "cleared");
+    km_engine_inject_key(&eng, 'x', true);
+    eng.input.mods = KM_MOD_CTRL;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(ed.prefix_cx);
+
+    km_engine_inject_key(&eng, 'w', true);
+    eng.input.mods = 0;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(!ed.prefix_cx);
+    SUMMA_TEST_ASSERT(strstr(ed.echo, "Words:") != nullptr);
+
+    /* M-x duplicate-line + direct (bred/insert! ...) */
+    BredBuffer* buf      = bred_editor_active_buffer(&ed);
+    size_t      before_n = buf->line_count;
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "duplicate-line"));
+    SUMMA_TEST_ASSERT_EQ(before_n + 1u, buf->line_count);
+
+    char out[128] = {0};
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred/insert! \" ;; ok\")", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(buf->lines[buf->cursor_line].text, ";; ok") != nullptr);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
     SUMMA_TEST_RUN(test_sexpr_extraction_and_editor_eval);
+    SUMMA_TEST_RUN(test_scheme_programmable_commands_and_keybinds);
     return summa_test_end();
 }
