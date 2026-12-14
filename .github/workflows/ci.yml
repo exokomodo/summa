@@ -14,8 +14,12 @@ jobs:
       fail-fast: false
       matrix:
         # asan: debug + ASan/UBSan. release: -c opt. See .bazelrc.
-        config: [asan, release]
-    name: ci (${{ matrix.config }})
+        include:
+          - label: Debug
+            config: asan
+          - label: Release
+            config: release
+    name: ci (${{ matrix.label }})
     env:
       CONFIG: ${{ matrix.config }}
     steps:
