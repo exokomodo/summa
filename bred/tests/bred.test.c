@@ -981,6 +981,148 @@ static void test_mark_region_kill_ring_and_clipboard(void) {
     km_engine_free(&eng);
 }
 
+static void test_isearch_query_replace_and_goto_line(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    BredBuffer* buf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "foo one\nbar foo two\nfoo three\nline four\nfoo five"));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 5;
+    ed.panes[0].scroll_line = 1;
+    bred_editor_load_pane_cursor(&ed);
+
+    /* C-s incremental search forward: matches foo on lines 0, 1, 2, 4 (total 4) */
+    send_key_step(&eng, &ed, 's', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_ISEARCH_FWD, ed.mini_mode);
+    send_text_step(&eng, &ed, "foo");
+    SUMMA_TEST_ASSERT(ed.isearch_found);
+    SUMMA_TEST_ASSERT(!ed.isearch_wrapped);
+    SUMMA_TEST_ASSERT_EQ(4u, ed.isearch_match_total);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.isearch_match_idx);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(7u, ed.panes[0].cursor_col);
+
+    /* Render while active isearch highlights visible matches */
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, true);
+    SUMMA_TEST_ASSERT(eng.draw.count > 10u);
+
+    /* C-g cancels and restores cursor and scroll */
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(5u, ed.panes[0].cursor_col);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].scroll_line);
+
+    /* Forward search stepping and wrap-around */
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, 's', KM_MOD_CTRL);
+    send_text_step(&eng, &ed, "foo");
+    SUMMA_TEST_ASSERT_EQ(1u, ed.isearch_match_idx);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_line);
+
+    send_key_step(&eng, &ed, 's', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.isearch_match_idx);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+
+    send_key_step(&eng, &ed, 's', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(3u, ed.isearch_match_idx);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
+
+    send_key_step(&eng, &ed, 's', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(4u, ed.isearch_match_idx);
+    SUMMA_TEST_ASSERT_EQ(4u, ed.panes[0].cursor_line);
+
+    send_key_step(&eng, &ed, 's', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.isearch_wrapped);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.isearch_match_idx);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_line);
+
+    /* Accept with Enter saves last_search; C-s C-s recalls it */
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(strcmp(ed.last_search, "foo") == 0);
+    SUMMA_TEST_ASSERT_EQ(3u, ed.panes[0].cursor_col);
+
+    send_key_step(&eng, &ed, 's', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 's', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.isearch_match_idx);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+
+    /* C-r incremental search backward + wrap */
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 2;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, 'r', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_ISEARCH_BWD, ed.mini_mode);
+    send_text_step(&eng, &ed, "foo");
+    SUMMA_TEST_ASSERT_EQ(1u, ed.isearch_match_idx);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, 'r', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.isearch_wrapped);
+    SUMMA_TEST_ASSERT_EQ(4u, ed.isearch_match_idx);
+    SUMMA_TEST_ASSERT_EQ(4u, ed.panes[0].cursor_line);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+
+    /* M-% query-replace with y, n, q, then ! (replace all + undo) */
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, '5', KM_MOD_ALT | KM_MOD_SHIFT); /* M-% */
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_QREPL_FROM, ed.mini_mode);
+    send_text_step(&eng, &ed, "foo");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_QREPL_TO, ed.mini_mode);
+    send_text_step(&eng, &ed, "BAZ");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_QREPL_ACT, ed.mini_mode);
+    send_key_step(&eng, &ed, 'y', 0); /* replace line 0 */
+    send_key_step(&eng, &ed, 'n', 0); /* skip line 1 */
+    send_key_step(&eng, &ed, 'q', 0); /* quit before line 2 */
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "BAZ one") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[1].text, "bar foo two") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[2].text, "foo three") == 0);
+
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, '5', KM_MOD_ALT | KM_MOD_SHIFT);
+    send_text_step(&eng, &ed, "foo");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    send_text_step(&eng, &ed, "QUX");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    send_key_step(&eng, &ed, '!', 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[1].text, "bar QUX two") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[2].text, "QUX three") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[4].text, "QUX five") == 0);
+    /* Single undo reverts the entire '!' group */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "undo"));
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[1].text, "bar foo two") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[2].text, "foo three") == 0);
+
+    /* M-g g goto-line and M-x goto-line */
+    send_key_step(&eng, &ed, 'g', KM_MOD_ALT);
+    send_key_step(&eng, &ed, 'g', 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_GOTO_LINE, ed.mini_mode);
+    send_text_step(&eng, &ed, "4");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(3u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_col);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -993,5 +1135,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_syntax_highlighting_modes_and_parens);
     SUMMA_TEST_RUN(test_navigation_scrolling_and_ergonomics);
     SUMMA_TEST_RUN(test_mark_region_kill_ring_and_clipboard);
+    SUMMA_TEST_RUN(test_isearch_query_replace_and_goto_line);
     return summa_test_end();
 }

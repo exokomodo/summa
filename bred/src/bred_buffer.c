@@ -581,18 +581,25 @@ void bred_buffer_break_undo_coalesce(BredBuffer* buf) {
 }
 
 void bred_buffer_undo_begin_group(BredBuffer* buf) {
-    if (!buf || buf->in_group)
+    if (!buf)
         return;
-    buf->in_group          = true;
-    buf->active_group_id   = ++buf->next_group_id;
-    buf->undo_can_coalesce = false;
+    if (buf->group_depth == 0) {
+        buf->in_group          = true;
+        buf->active_group_id   = ++buf->next_group_id;
+        buf->undo_can_coalesce = false;
+    }
+    buf->group_depth++;
 }
 
 void bred_buffer_undo_end_group(BredBuffer* buf) {
     if (!buf)
         return;
-    buf->in_group          = false;
-    buf->undo_can_coalesce = false;
+    if (buf->group_depth > 0)
+        buf->group_depth--;
+    if (buf->group_depth == 0) {
+        buf->in_group          = false;
+        buf->undo_can_coalesce = false;
+    }
 }
 
 bool bred_buffer_undo(BredBuffer* buf) {

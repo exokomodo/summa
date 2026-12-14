@@ -65,6 +65,7 @@ typedef struct BredBuffer {
     uint64_t     next_revision;
     uint64_t     active_group_id;
     uint64_t     next_group_id;
+    uint32_t     group_depth;
     bool         in_group;
     bool         undo_can_coalesce;
     BredEditKind undo_last_kind;

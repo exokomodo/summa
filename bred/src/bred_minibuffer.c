@@ -1,11 +1,155 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_editor.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+static bool bred_has_upper(const char* s) {
+    if (!s)
+        return false;
+    for (; *s; ++s) {
+        if (isupper((unsigned char)*s))
+            return true;
+    }
+    return false;
+}
+
+bool bred_search_find_on_line(const char* text, size_t len, const char* query, size_t start_col, size_t* out_col) {
+    if (!text || !query || !*query)
+        return false;
+    size_t qlen = strlen(query);
+    if (qlen > len || start_col > len - qlen)
+        return false;
+    bool cs = bred_has_upper(query);
+    for (size_t c = start_col; c <= len - qlen; ++c) {
+        bool ok = true;
+        for (size_t k = 0; k < qlen; ++k) {
+            unsigned char a = (unsigned char)text[c + k];
+            unsigned char b = (unsigned char)query[k];
+            if (cs ? (a != b) : (tolower(a) != tolower(b))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            if (out_col)
+                *out_col = c;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool bred_search_run(BredEditor* ed,
+                            const char* query,
+                            size_t      from_line,
+                            size_t      from_col,
+                            bool        forward,
+                            bool        allow_same,
+                            bool        allow_wrap,
+                            bool        cursor_at_end) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!ap || !buf)
+        return false;
+
+    ed->isearch_found       = false;
+    ed->isearch_wrapped     = false;
+    ed->isearch_match_idx   = 0;
+    ed->isearch_match_total = 0;
+    ed->isearch_match_len   = 0;
+
+    if (!query || !*query)
+        return false;
+    size_t qlen = strlen(query);
+
+    bool   has_first_any = false, has_last_any = false, has_after = false, has_before = false;
+    size_t first_any_l = 0, first_any_c = 0, last_any_l = 0, last_any_c = 0;
+    size_t after_l = 0, after_c = 0, after_idx = 0;
+    size_t before_l = 0, before_c = 0, before_idx = 0;
+
+    for (size_t li = 0; li < buf->line_count; ++li) {
+        const BredLine* ln  = &buf->lines[li];
+        size_t          col = 0;
+        size_t          mc  = 0;
+        while (bred_search_find_on_line(ln->text, ln->len, query, col, &mc)) {
+            ed->isearch_match_total++;
+            if (!has_first_any) {
+                has_first_any = true;
+                first_any_l   = li;
+                first_any_c   = mc;
+            }
+            has_last_any = true;
+            last_any_l   = li;
+            last_any_c   = mc;
+
+            if (!has_after && (li > from_line || (li == from_line && (allow_same ? mc >= from_col : mc > from_col)))) {
+                has_after = true;
+                after_l   = li;
+                after_c   = mc;
+                after_idx = ed->isearch_match_total;
+            }
+            if (li < from_line || (li == from_line && (allow_same ? mc <= from_col : mc < from_col))) {
+                has_before = true;
+                before_l   = li;
+                before_c   = mc;
+                before_idx = ed->isearch_match_total;
+            }
+            col = mc + (qlen > 0 ? qlen : 1u);
+        }
+    }
+
+    if (ed->isearch_match_total == 0)
+        return false;
+
+    size_t ml = 0, mc = 0, midx = 0;
+    if (forward) {
+        if (has_after) {
+            ml                  = after_l;
+            mc                  = after_c;
+            midx                = after_idx;
+            ed->isearch_wrapped = false;
+        } else if (allow_wrap && has_first_any) {
+            ml                  = first_any_l;
+            mc                  = first_any_c;
+            midx                = 1;
+            ed->isearch_wrapped = true;
+        } else {
+            return false;
+        }
+    } else {
+        if (has_before) {
+            ml                  = before_l;
+            mc                  = before_c;
+            midx                = before_idx;
+            ed->isearch_wrapped = false;
+        } else if (allow_wrap && has_last_any) {
+            ml                  = last_any_l;
+            mc                  = last_any_c;
+            midx                = ed->isearch_match_total;
+            ed->isearch_wrapped = true;
+        } else {
+            return false;
+        }
+    }
+
+    ed->isearch_found      = true;
+    ed->isearch_match_line = ml;
+    ed->isearch_match_col  = mc;
+    ed->isearch_match_len  = qlen;
+    ed->isearch_match_idx  = midx;
+
+    ap->cursor_line           = ml;
+    ap->cursor_col            = cursor_at_end ? (mc + qlen) : mc;
+    ap->goal_col              = ap->cursor_col;
+    ap->ensure_cursor_visible = true;
+    bred_editor_load_pane_cursor(ed);
+    return true;
+}
 
 static char* bred_mb_strdup(const char* s) {
     if (!s)
@@ -323,12 +467,234 @@ static void bred_mb_submit(BredEditor* ed) {
         char* txt = bred_help_build_apropos(arg, ed->cmds, ed->cmd_count, ed->binds, ed->bind_count);
         snprintf(ed->echo, sizeof(ed->echo), "Apropos: %.200s", arg);
         bred_show_help_text(ed, txt);
+    } else if (mode == BRED_MINI_GOTO_LINE && arg[0]) {
+        BredPane*   ap  = bred_editor_active_pane(ed);
+        BredBuffer* buf = bred_editor_active_buffer(ed);
+        if (ap && buf && buf->line_count > 0) {
+            size_t target = (size_t)strtoul(arg, nullptr, 10);
+            if (target > 0)
+                target--;
+            if (target >= buf->line_count)
+                target = buf->line_count - 1u;
+            ap->cursor_line           = target;
+            ap->cursor_col            = 0;
+            ap->goal_col              = 0;
+            ap->ensure_cursor_visible = true;
+            bred_editor_load_pane_cursor(ed);
+            snprintf(ed->echo, sizeof(ed->echo), "Line %zu", target + 1u);
+        }
+    } else if (mode == BRED_MINI_QREPL_FROM) {
+        if (!arg[0]) {
+            snprintf(ed->echo, sizeof(ed->echo), "Quit");
+            return;
+        }
+        snprintf(ed->qrepl_from, sizeof(ed->qrepl_from), "%.511s", arg);
+        bred_minibuffer_open(ed, BRED_MINI_QREPL_TO, "");
+    } else if (mode == BRED_MINI_QREPL_TO) {
+        snprintf(ed->qrepl_to, sizeof(ed->qrepl_to), "%.511s", arg);
+        ed->qrepl_replaced_count = 0;
+        BredPane* ap             = bred_editor_active_pane(ed);
+        size_t    fl             = ap ? ap->cursor_line : 0;
+        size_t    fc             = ap ? ap->cursor_col : 0;
+        if (!bred_search_run(ed, ed->qrepl_from, fl, fc, true, true, false, false)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Replaced 0 occurrences");
+            return;
+        }
+        bred_minibuffer_open(ed, BRED_MINI_QREPL_ACT, "");
     }
+}
+
+static bool bred_handle_qrepl_act(BredEditor* ed, const KmInputState* input, bool ctrl) {
+    if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g']) ||
+        input->keys_pressed[KM_KEY_ENTER] || input->keys_pressed['q'] ||
+        (input->text_len > 0 && input->text_input[0] == 'q')) {
+        ed->mini_mode = BRED_MINI_NONE;
+        snprintf(ed->echo, sizeof(ed->echo), "Replaced %zu occurrences", ed->qrepl_replaced_count);
+        return true;
+    }
+
+    char act = 0;
+    if (input->text_len > 0)
+        act = input->text_input[0];
+    else if (input->keys_pressed[' '])
+        act = 'y';
+    else if (input->keys_pressed['y'])
+        act = 'y';
+    else if (input->keys_pressed['n'] || input->keys_pressed[KM_KEY_BACKSPACE])
+        act = 'n';
+    else if (input->keys_pressed['!'])
+        act = '!';
+
+    if (!act)
+        return true;
+
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    if (!buf || buf->read_only) {
+        ed->mini_mode = BRED_MINI_NONE;
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return true;
+    }
+
+    size_t flen = strlen(ed->qrepl_from);
+    size_t tlen = strlen(ed->qrepl_to);
+
+    if (act == 'y' || act == ' ') {
+        size_t ml = ed->isearch_match_line;
+        size_t mc = ed->isearch_match_col;
+        if (bred_buffer_replace_range(buf, ml, mc, ml, mc + flen, ed->qrepl_to, tlen, true)) {
+            ed->qrepl_replaced_count++;
+            if (ap) {
+                ap->cursor_line           = buf->cursor_line;
+                ap->cursor_col            = buf->cursor_col;
+                ap->goal_col              = ap->cursor_col;
+                ap->ensure_cursor_visible = true;
+                bred_pane_clamp_cursor(buf, ap);
+                bred_editor_load_pane_cursor(ed);
+            }
+        }
+        if (!bred_search_run(ed, ed->qrepl_from, buf->cursor_line, buf->cursor_col, true, true, false, false)) {
+            ed->mini_mode = BRED_MINI_NONE;
+            snprintf(ed->echo, sizeof(ed->echo), "Replaced %zu occurrences", ed->qrepl_replaced_count);
+        }
+    } else if (act == 'n') {
+        size_t ml = ed->isearch_match_line;
+        size_t mc = ed->isearch_match_col;
+        if (!bred_search_run(ed, ed->qrepl_from, ml, mc + flen, true, true, false, false)) {
+            ed->mini_mode = BRED_MINI_NONE;
+            snprintf(ed->echo, sizeof(ed->echo), "Replaced %zu occurrences", ed->qrepl_replaced_count);
+        }
+    } else if (act == '!') {
+        bred_buffer_undo_begin_group(buf);
+        for (;;) {
+            size_t ml = ed->isearch_match_line;
+            size_t mc = ed->isearch_match_col;
+            if (!bred_buffer_replace_range(buf, ml, mc, ml, mc + flen, ed->qrepl_to, tlen, true))
+                break;
+            ed->qrepl_replaced_count++;
+            if (ap) {
+                ap->cursor_line           = buf->cursor_line;
+                ap->cursor_col            = buf->cursor_col;
+                ap->goal_col              = ap->cursor_col;
+                ap->ensure_cursor_visible = true;
+                bred_pane_clamp_cursor(buf, ap);
+                bred_editor_load_pane_cursor(ed);
+            }
+            if (!bred_search_run(ed, ed->qrepl_from, buf->cursor_line, buf->cursor_col, true, true, false, false))
+                break;
+        }
+        bred_buffer_undo_end_group(buf);
+        ed->mini_mode = BRED_MINI_NONE;
+        snprintf(ed->echo, sizeof(ed->echo), "Replaced %zu occurrences", ed->qrepl_replaced_count);
+    }
+    return true;
+}
+
+static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool ctrl, bool alt) {
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {
+        if (ap) {
+            ap->cursor_line           = ed->isearch_orig_line;
+            ap->cursor_col            = ed->isearch_orig_col;
+            ap->goal_col              = ap->cursor_col;
+            ap->scroll_line           = ed->isearch_orig_scroll_line;
+            ap->scroll_col            = ed->isearch_orig_scroll_col;
+            ap->ensure_cursor_visible = false;
+            bred_editor_load_pane_cursor(ed);
+        }
+        ed->mini_mode     = BRED_MINI_NONE;
+        ed->mini_input[0] = '\0';
+        ed->mini_cursor   = 0;
+        snprintf(ed->echo, sizeof(ed->echo), "Quit");
+        return true;
+    }
+
+    if (input->keys_pressed[KM_KEY_ENTER]) {
+        if (ed->mini_input[0])
+            snprintf(ed->last_search, sizeof(ed->last_search), "%.511s", ed->mini_input);
+        ed->mini_mode     = BRED_MINI_NONE;
+        ed->mini_input[0] = '\0';
+        ed->mini_cursor   = 0;
+        return true;
+    }
+
+    if (ctrl && input->keys_pressed['s']) {
+        ed->mini_mode = BRED_MINI_ISEARCH_FWD;
+        if (!ed->mini_input[0] && ed->last_search[0]) {
+            snprintf(ed->mini_input, sizeof(ed->mini_input), "%.511s", ed->last_search);
+            ed->mini_cursor = strlen(ed->mini_input);
+            bred_search_run(ed, ed->mini_input, ed->isearch_orig_line, ed->isearch_orig_col, true, true, true, true);
+        } else if (ed->mini_input[0]) {
+            size_t fl = ed->isearch_found ? ed->isearch_match_line : (ap ? ap->cursor_line : 0);
+            size_t fc = ed->isearch_found ? (ed->isearch_match_col + 1u) : (ap ? ap->cursor_col : 0);
+            bred_search_run(ed, ed->mini_input, fl, fc, true, true, true, true);
+        }
+        return true;
+    }
+    if (ctrl && input->keys_pressed['r']) {
+        ed->mini_mode = BRED_MINI_ISEARCH_BWD;
+        if (!ed->mini_input[0] && ed->last_search[0]) {
+            snprintf(ed->mini_input, sizeof(ed->mini_input), "%.511s", ed->last_search);
+            ed->mini_cursor = strlen(ed->mini_input);
+            bred_search_run(ed, ed->mini_input, ed->isearch_orig_line, ed->isearch_orig_col, false, true, true, false);
+        } else if (ed->mini_input[0]) {
+            size_t fl = ed->isearch_found ? ed->isearch_match_line : (ap ? ap->cursor_line : 0);
+            size_t fc = ed->isearch_found ? ed->isearch_match_col : (ap ? ap->cursor_col : 0);
+            bred_search_run(ed, ed->mini_input, fl, fc, false, false, true, false);
+        }
+        return true;
+    }
+
+    bool   fwd     = (ed->mini_mode == BRED_MINI_ISEARCH_FWD);
+    bool   changed = false;
+    size_t len     = strlen(ed->mini_input);
+    if (input->keys_pressed[KM_KEY_BACKSPACE] && len > 0) {
+        ed->mini_input[--len] = '\0';
+        ed->mini_cursor       = len;
+        changed               = true;
+    }
+    if (!ctrl && !alt) {
+        for (size_t i = 0; i < input->text_len; ++i) {
+            unsigned char ch = (unsigned char)input->text_input[i];
+            if (ch >= 32 && ch < 127 && len + 1u < sizeof(ed->mini_input)) {
+                ed->mini_input[len++] = (char)ch;
+                ed->mini_input[len]   = '\0';
+                ed->mini_cursor       = len;
+                changed               = true;
+            }
+        }
+    }
+    if (changed) {
+        if (!ed->mini_input[0]) {
+            if (ap) {
+                ap->cursor_line           = ed->isearch_orig_line;
+                ap->cursor_col            = ed->isearch_orig_col;
+                ap->goal_col              = ap->cursor_col;
+                ap->ensure_cursor_visible = true;
+                bred_editor_load_pane_cursor(ed);
+            }
+            ed->isearch_found       = false;
+            ed->isearch_match_total = 0;
+            ed->isearch_match_idx   = 0;
+        } else {
+            bred_search_run(ed, ed->mini_input, ed->isearch_orig_line, ed->isearch_orig_col, fwd, true, true, fwd);
+        }
+    }
+    return true;
 }
 
 void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     bool ctrl = (input->mods & KM_MOD_CTRL) != 0;
     bool alt  = (input->mods & KM_MOD_ALT) != 0;
+
+    if (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD) {
+        bred_handle_isearch(ed, input, ctrl, alt);
+        return;
+    }
+    if (ed->mini_mode == BRED_MINI_QREPL_ACT) {
+        bred_handle_qrepl_act(ed, input, ctrl);
+        return;
+    }
 
     if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {
         ed->mini_mode     = BRED_MINI_NONE;

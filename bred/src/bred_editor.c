@@ -135,6 +135,10 @@ static void bred_load_pane_into_buf(BredEditor* ed) {
     ed->synced_cursor_col  = p->cursor_col;
 }
 
+void bred_editor_load_pane_cursor(BredEditor* ed) {
+    bred_load_pane_into_buf(ed);
+}
+
 static void bred_adjust_other_panes(BredEditor* ed,
                                     size_t      buf_idx,
                                     size_t      before_lines,
@@ -1300,6 +1304,42 @@ static bool bred_cmd_apropos(BredEditor* ed) {
     bred_minibuffer_open(ed, BRED_MINI_APROPOS, "");
     return true;
 }
+static void bred_begin_isearch(BredEditor* ed, BredMinibufferMode mode) {
+    BredPane* ap                 = bred_editor_active_pane(ed);
+    ed->isearch_orig_line        = ap ? ap->cursor_line : 0;
+    ed->isearch_orig_col         = ap ? ap->cursor_col : 0;
+    ed->isearch_orig_scroll_line = ap ? ap->scroll_line : 0;
+    ed->isearch_orig_scroll_col  = ap ? ap->scroll_col : 0;
+    ed->isearch_found            = false;
+    ed->isearch_wrapped          = false;
+    ed->isearch_match_line       = 0;
+    ed->isearch_match_col        = 0;
+    ed->isearch_match_len        = 0;
+    ed->isearch_match_idx        = 0;
+    ed->isearch_match_total      = 0;
+    bred_minibuffer_open(ed, mode, "");
+}
+static bool bred_cmd_isearch_forward(BredEditor* ed) {
+    bred_begin_isearch(ed, BRED_MINI_ISEARCH_FWD);
+    return true;
+}
+static bool bred_cmd_isearch_backward(BredEditor* ed) {
+    bred_begin_isearch(ed, BRED_MINI_ISEARCH_BWD);
+    return true;
+}
+static bool bred_cmd_query_replace(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+    bred_minibuffer_open(ed, BRED_MINI_QREPL_FROM, "");
+    return true;
+}
+static bool bred_cmd_goto_line(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_GOTO_LINE, "");
+    return true;
+}
 
 static void bred_register_builtins(BredEditor* ed) {
     struct Reg {
@@ -1382,6 +1422,10 @@ static void bred_register_builtins(BredEditor* ed) {
         {"eval-last-sexp", "Scheme", "Evaluate s-expression before point", bred_cmd_eval_last_sexp},
         {"eval-buffer", "Scheme", "Evaluate entire active buffer as Scheme", bred_cmd_eval_buffer},
         {"execute-extended-command", "Scheme", "Run a named command via minibuffer", bred_cmd_mx},
+        {"isearch-forward", "Search", "Incremental search forward from point", bred_cmd_isearch_forward},
+        {"isearch-backward", "Search", "Incremental search backward from point", bred_cmd_isearch_backward},
+        {"query-replace", "Search", "Interactively search and replace text", bred_cmd_query_replace},
+        {"goto-line", "Search", "Jump cursor to 1-based line number", bred_cmd_goto_line},
         {"help-menu", "Help", "Open categorized Bred quick-reference help", bred_cmd_help_menu},
         {"describe-bindings", "Help", "List all active keybindings and docstrings", bred_cmd_describe_bindings},
         {"describe-key", "Help", "Inspect the command bound to next key chord", bred_cmd_describe_key},
@@ -1471,6 +1515,10 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"M-_", "redo"},
         {"Cmd-S-z", "redo"},
         {"C-g", "keyboard-quit"},
+        {"C-s", "isearch-forward"},
+        {"C-r", "isearch-backward"},
+        {"M-%", "query-replace"},
+        {"M-g g", "goto-line"},
         {"M-x", "execute-extended-command"},
         {"C-x C-e", "eval-last-sexp"},
         {"C-x C-s", "save-buffer"},

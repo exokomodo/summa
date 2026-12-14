@@ -34,6 +34,12 @@ typedef enum {
     BRED_MINI_APROPOS,
     BRED_MINI_CONFIRM_QUIT,
     BRED_MINI_CONFIRM_KILL,
+    BRED_MINI_ISEARCH_FWD,
+    BRED_MINI_ISEARCH_BWD,
+    BRED_MINI_QREPL_FROM,
+    BRED_MINI_QREPL_TO,
+    BRED_MINI_QREPL_ACT,
+    BRED_MINI_GOTO_LINE,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -84,6 +90,22 @@ typedef struct BredEditor {
     bool               mini_cand_cycled;
     size_t             confirm_buf_idx;
 
+    char   last_search[BRED_PATH_CAP];
+    size_t isearch_orig_line;
+    size_t isearch_orig_col;
+    size_t isearch_orig_scroll_line;
+    size_t isearch_orig_scroll_col;
+    bool   isearch_found;
+    bool   isearch_wrapped;
+    size_t isearch_match_line;
+    size_t isearch_match_col;
+    size_t isearch_match_len;
+    size_t isearch_match_idx;
+    size_t isearch_match_total;
+    char   qrepl_from[BRED_PATH_CAP];
+    char   qrepl_to[BRED_PATH_CAP];
+    size_t qrepl_replaced_count;
+
     char   echo[BRED_ECHO_CAP];
     char*  kill_ring[BRED_KILL_RING_CAP];
     size_t kill_ring_len;
@@ -123,6 +145,7 @@ BredPane*   bred_editor_active_pane(BredEditor* ed);
 
 void        bred_editor_ensure_layout(BredEditor* ed);
 void        bred_editor_sync_for_render(BredEditor* ed);
+void        bred_editor_load_pane_cursor(BredEditor* ed);
 void        bred_pane_clamp_cursor(const BredBuffer* buf, BredPane* p);
 bool        bred_pane_ordered_region(const BredPane* p, size_t* l0, size_t* c0, size_t* l1, size_t* c1);
 size_t      bred_editor_pane_index_by_id(const BredEditor* ed, size_t pane_id);
@@ -143,6 +166,7 @@ bool bred_minibuffer_complete(BredEditor* ed);
 void bred_minibuffer_clear_candidates(BredEditor* ed);
 void bred_minibuffer_free(BredEditor* ed);
 void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input);
+bool bred_search_find_on_line(const char* text, size_t len, const char* query, size_t start_col, size_t* out_col);
 
 bool bred_show_help_text(BredEditor* ed, char* owned_text);
 void bred_editor_update(BredEditor* ed, const KmInputState* input);
