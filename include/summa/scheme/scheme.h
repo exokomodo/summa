@@ -209,7 +209,13 @@ typedef struct {
 
 SUMMA_ARRAY_GENERATE_TYPE(SummaSchemeSymbolList, symbol_list, SummaSchemeSymbol)
 
-/* A null `body` marks a builtin; dispatch sends it to the procedure table.
+typedef SummaSchemeError (*SummaSchemeNativeFn)(const SummaSchemeEnvironment env,
+                                                const SummaList              args,
+                                                void*                        userdata,
+                                                SummaSchemeValue*            out);
+
+/* A null `body` marks a builtin or native host procedure; `native` is checked
+ * before the builtin dispatch table.
  *
  * `closure` is the defining environment, retained like
  * SummaSchemeEnvironment_t::parent: a procedure holds the frame it was defined
@@ -221,24 +227,41 @@ typedef struct {
     SummaSchemeSymbolList  bindings;
     SummaList              body;
     SummaSchemeEnvironment closure;
+    SummaSchemeNativeFn    native;
+    void*                  native_userdata;
 } SummaSchemeProcedure;
 
 #define summa_make_scheme_procedure(name_, bindings_, body_)         \
     ((SummaSchemeValue){.type            = SummaSchemeProcedureType, \
                         .value.procedure = {                         \
-                            .name     = (name_),                     \
-                            .bindings = (bindings_),                 \
-                            .body     = (body_),                     \
-                            .closure  = nullptr,                     \
+                            .name            = (name_),              \
+                            .bindings        = (bindings_),          \
+                            .body            = (body_),              \
+                            .closure         = nullptr,              \
+                            .native          = nullptr,              \
+                            .native_userdata = nullptr,              \
                         }})
 
 #define summa_make_scheme_closure(name_, bindings_, body_, closure_) \
     ((SummaSchemeValue){.type            = SummaSchemeProcedureType, \
                         .value.procedure = {                         \
-                            .name     = (name_),                     \
-                            .bindings = (bindings_),                 \
-                            .body     = (body_),                     \
-                            .closure  = (closure_),                  \
+                            .name            = (name_),              \
+                            .bindings        = (bindings_),          \
+                            .body            = (body_),              \
+                            .closure         = (closure_),           \
+                            .native          = nullptr,              \
+                            .native_userdata = nullptr,              \
+                        }})
+
+#define summa_make_scheme_native(name_, fn_, userdata_)              \
+    ((SummaSchemeValue){.type            = SummaSchemeProcedureType, \
+                        .value.procedure = {                         \
+                            .name            = (name_),              \
+                            .bindings        = nullptr,              \
+                            .body            = nullptr,              \
+                            .closure         = nullptr,              \
+                            .native          = (fn_),                \
+                            .native_userdata = (userdata_),          \
                         }})
 
 typedef struct {
@@ -457,6 +480,22 @@ SummaSchemeError summa_scheme_read_escape(const char* input, const char** rest, 
 
 SummaSchemeError
 summa_scheme_evaluate(const SummaSchemeEnvironment env, const SummaSchemeValue in, SummaSchemeValue* out);
+
+/* Binds a C callback under `name` in `env` as a first-class Scheme procedure. */
+SummaSchemeError summa_scheme_environment_define_native(SummaSchemeEnvironment env,
+                                                        const char*            name,
+                                                        SummaSchemeNativeFn    fn,
+                                                        void*                  userdata);
+
+/* Invokes a Scheme or native procedure directly from C with pre-evaluated `args`. */
+SummaSchemeError summa_scheme_call_procedure(SummaSchemeEnvironment env,
+                                             SummaSchemeProcedure   proc,
+                                             const SummaList        args,
+                                             SummaSchemeValue*      out);
+
+/* Reads and evaluates every top-level expression in `input` in order, writing
+ * the final expression's value (or unspecified if `input` has no datums) to `out`. */
+SummaSchemeError summa_scheme_eval_cstr(SummaSchemeEnvironment env, const char* input, SummaSchemeValue* out);
 
 /* `print` is R7RS `write`: output reads back as source, so strings are quoted
  * and characters carry their `#\` prefix. `display` is the same traversal
@@ -1560,13 +1599,17 @@ static SummaSchemeError summa_scheme_print_styled(const SummaSchemeValue value, 
     case SummaSchemeProcedureType: {
         fprintf(out, "#<procedure %s (", value.value.procedure.name->value);
         SummaSchemeSymbolList bindings = value.value.procedure.bindings;
-        for (size_t i = 0; i < bindings->length; i++) {
-            SummaSchemeSymbol binding = bindings->value[i];
-            if (i != 0) {
-                fprintf(out, " %s", binding.value->value);
-            } else {
-                fprintf(out, "%s", binding.value->value);
+        if (bindings) {
+            for (size_t i = 0; i < bindings->length; i++) {
+                SummaSchemeSymbol binding = bindings->value[i];
+                if (i != 0) {
+                    fprintf(out, " %s", binding.value->value);
+                } else {
+                    fprintf(out, "%s", binding.value->value);
+                }
             }
+        } else if (value.value.procedure.native) {
+            fprintf(out, "native");
         }
         fprintf(out, ")>");
     } break;
@@ -1804,9 +1847,11 @@ SummaSchemeError summa_scheme_value_copy(SummaSchemeValue* dest, const SummaSche
          * each one is built fresh before being copied into -- the same shape
          * the list and vector branches use. A procedure may legitimately carry
          * no bindings or no body, and a null handle stays null. */
-        dest->value.procedure.name     = src->value.procedure.name; /* Interned; borrowed. */
-        dest->value.procedure.bindings = nullptr;
-        dest->value.procedure.body     = nullptr;
+        dest->value.procedure.name            = src->value.procedure.name; /* Interned; borrowed. */
+        dest->value.procedure.bindings        = nullptr;
+        dest->value.procedure.body            = nullptr;
+        dest->value.procedure.native          = src->value.procedure.native;
+        dest->value.procedure.native_userdata = src->value.procedure.native_userdata;
         /* Retained: the copy is another thing pointing at that environment, and
          * the count is what keeps the environment there for it. Released again
          * by summa_scheme_value_free -- the two are the counted edge set, and
@@ -1930,7 +1975,9 @@ bool summa_scheme_value_equals(const SummaSchemeValue* left, const SummaSchemeVa
         return true;
     }
     case SummaSchemeProcedureType: {
-        return left->value.procedure.name == right->value.procedure.name;
+        return left->value.procedure.name == right->value.procedure.name &&
+               left->value.procedure.native == right->value.procedure.native &&
+               left->value.procedure.native_userdata == right->value.procedure.native_userdata;
     }
     case SummaSchemeStringType: {
         /* Strings are values rather than names, so this one stays a compare of
@@ -2538,7 +2585,9 @@ static SummaSchemeError summa_scheme_apply(const SummaSchemeEnvironment env,
     SummaList_t      args = {};
     SummaSchemeError err  = summa_scheme_evaluate_arguments_into(env, form, &args);
     if (!err.had) {
-        if (!proc.body) {
+        if (proc.native) {
+            err = proc.native(env, &args, proc.native_userdata, out);
+        } else if (!proc.body) {
             /* A builtin runs to a value here and now -- there is no body to
              * continue into, so nothing to hand back. It *borrows* the list:
              * every builtin that returns something built out of an argument
@@ -3845,6 +3894,9 @@ SummaSchemeError summa_scheme_procedure_dispatch(SummaSchemeEnvironment env,
                                                  SummaSchemeProcedure   proc,
                                                  const SummaList        args,
                                                  SummaSchemeValue*      out) {
+    if (proc.native) {
+        return proc.native(env, args, proc.native_userdata, out);
+    }
     /* No body means the table owns the behavior. */
     if (!proc.body) {
         return summa_scheme_procedure_dispatch_global(proc, args, out);
@@ -3863,6 +3915,65 @@ SummaSchemeError summa_scheme_procedure_dispatch(SummaSchemeEnvironment env,
      * survives with it rather than being freed under it. */
     summa_scheme_environment_release(frame);
     return err;
+}
+
+SummaSchemeError summa_scheme_environment_define_native(SummaSchemeEnvironment env,
+                                                        const char*            name,
+                                                        SummaSchemeNativeFn    fn,
+                                                        void*                  userdata) {
+    if (!env || !name || !fn) {
+        return summa_make_error("summa_scheme_environment_define_native - invalid argument");
+    }
+    const SummaSchemeSymbolName sym = summa_scheme_symbol_intern(name);
+    return summa_scheme_environment_set(env,
+                                        summa_scheme_binding_make(sym, summa_make_scheme_native(sym, fn, userdata)));
+}
+
+SummaSchemeError summa_scheme_call_procedure(SummaSchemeEnvironment env,
+                                             SummaSchemeProcedure   proc,
+                                             const SummaList        args,
+                                             SummaSchemeValue*      out) {
+    return summa_scheme_procedure_dispatch(env, proc, args, out);
+}
+
+SummaSchemeError summa_scheme_eval_cstr(SummaSchemeEnvironment env, const char* input, SummaSchemeValue* out) {
+    if (!env || !input || !out) {
+        return summa_make_error("summa_scheme_eval_cstr - invalid argument");
+    }
+    SummaSchemeValue last   = summa_scheme_unspecified();
+    const char*      cursor = input;
+    while (*cursor) {
+        /* Skip leading whitespace/comments so empty trailing text does not error. */
+        while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' || *cursor == '\r' || *cursor == ';') {
+            if (*cursor == ';') {
+                while (*cursor && *cursor != '\n') {
+                    cursor++;
+                }
+            } else {
+                cursor++;
+            }
+        }
+        if (!*cursor) {
+            break;
+        }
+        SummaSchemeValue datum = {};
+        SummaSchemeError err   = summa_scheme_read(env, cursor, &cursor, &datum);
+        if (err.had) {
+            summa_scheme_value_free(&last);
+            return err;
+        }
+        SummaSchemeValue result = {};
+        err                     = summa_scheme_evaluate(env, datum, &result);
+        summa_scheme_value_free(&datum);
+        if (err.had) {
+            summa_scheme_value_free(&last);
+            return err;
+        }
+        summa_scheme_value_free(&last);
+        last = result;
+    }
+    *out = last;
+    return summa_success();
 }
 
 #endif
