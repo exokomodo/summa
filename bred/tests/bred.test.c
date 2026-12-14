@@ -580,6 +580,128 @@ static void test_minibuffer_completion_history_and_lifecycle(void) {
     km_engine_free(&eng);
 }
 
+static bool span_has_kind(const BredSpanList* spans, BredTokKind kind) {
+    for (size_t i = 0; i < spans->count; ++i) {
+        if (spans->items[i].kind == kind)
+            return true;
+    }
+    return false;
+}
+
+static void test_syntax_highlighting_modes_and_parens(void) {
+    /* Mode detection */
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_SCHEME, bred_mode_detect("*scratch*", ""));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_SCHEME, bred_mode_detect("init.scm", "bred/lisp/init.scm"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_C, bred_mode_detect("main.c", "bred/main.c"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_DAYBREAK, bred_mode_detect("001.day", "daybreak/examples/euler/001.day"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_DRON, bred_mode_detect("snap.dron", "snap.dron"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_MARKDOWN, bred_mode_detect("README.md", "bred/README.md"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_BAZEL, bred_mode_detect("BUILD.bazel", "bred/BUILD.bazel"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_BAZEL, bred_mode_detect("defs.bzl", "defs.bzl"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_FUNDAMENTAL, bred_mode_detect("notes.txt", "notes.txt"));
+
+    BredSpanList spans = {0};
+    BredLexState st    = {0};
+
+    /* Scheme multi-line block comment & tokens */
+    const char* s1 = "#| outer #| inner";
+    const char* s2 = "still comment |# (define x (+ 1 2)) ; inline";
+    const char* s3 = "comment end |# (bred/insert! \"hi\")";
+    bred_syntax_tokenize_line(BRED_MODE_SCHEME, s1, strlen(s1), &st, &spans);
+    SUMMA_TEST_ASSERT_EQ(2u, st.block_comment_depth);
+    bred_syntax_tokenize_line(BRED_MODE_SCHEME, s2, strlen(s2), &st, &spans);
+    SUMMA_TEST_ASSERT_EQ(1u, st.block_comment_depth);
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_COMMENT));
+    bred_syntax_tokenize_line(BRED_MODE_SCHEME, s3, strlen(s3), &st, &spans);
+    SUMMA_TEST_ASSERT_EQ(0u, st.block_comment_depth);
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_BUILTIN));
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_STRING));
+
+    /* C multi-line block comment, preproc, types, constants */
+    st = (BredLexState){0};
+    bred_syntax_tokenize_line(BRED_MODE_C, "#include <stdio.h>", 18, &st, &spans);
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_PREPROC));
+    bred_syntax_tokenize_line(BRED_MODE_C, "/* start", 8, &st, &spans);
+    SUMMA_TEST_ASSERT(st.block_comment_depth == 1u);
+    bred_syntax_tokenize_line(BRED_MODE_C, "end */ size_t n = 0x2a; void* p = nullptr;", 42, &st, &spans);
+    SUMMA_TEST_ASSERT(st.block_comment_depth == 0u);
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_TYPE));
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_NUMBER));
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_CONSTANT));
+
+    /* Daybreak, DRON, Markdown, Bazel */
+    st = (BredLexState){0};
+    bred_syntax_tokenize_line(BRED_MODE_DAYBREAK, "fun main() do ? note", 20, &st, &spans);
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_KEYWORD));
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_COMMENT));
+
+    st = (BredLexState){0};
+    bred_syntax_tokenize_line(BRED_MODE_DRON, "{:tag ^Node @root nil #x\"ff\"}", 28, &st, &spans);
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_KEYWORD));
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_TYPE));
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_BUILTIN));
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_CONSTANT));
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_STRING));
+
+    st = (BredLexState){0};
+    bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, "# Heading", 9, &st, &spans);
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_KEYWORD));
+    bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, "```c", 4, &st, &spans);
+    SUMMA_TEST_ASSERT(st.in_code_fence);
+    bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, "int x = 1;", 10, &st, &spans);
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_STRING));
+    bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, "```", 3, &st, &spans);
+    SUMMA_TEST_ASSERT(!st.in_code_fence);
+
+    st = (BredLexState){0};
+    bred_syntax_tokenize_line(BRED_MODE_BAZEL, "\"\"\"multi", 8, &st, &spans);
+    SUMMA_TEST_ASSERT(st.in_triple_quote);
+    bred_syntax_tokenize_line(BRED_MODE_BAZEL, "end\"\"\" cc_library(name = \"a\")", 29, &st, &spans);
+    SUMMA_TEST_ASSERT(!st.in_triple_quote);
+    SUMMA_TEST_ASSERT(span_has_kind(&spans, BRED_TOK_BUILTIN));
+    bred_span_list_free(&spans);
+
+    /* show-paren-mode & headless multi-color render */
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    BredBuffer* scratch = bred_editor_active_buffer(&ed);
+    size_t      sl = 0, sc = 0, dl = 0, dc = 0;
+    bool        mm = false;
+    /* Cursor starts right after ')' on line 6: `(fact 6)` */
+    SUMMA_TEST_ASSERT(bred_syntax_find_matching_paren(scratch, 6, scratch->lines[6].len, &sl, &sc, &dl, &dc, &mm));
+    SUMMA_TEST_ASSERT(!mm);
+    SUMMA_TEST_ASSERT_EQ(6u, dl);
+    SUMMA_TEST_ASSERT_EQ(0u, dc);
+
+    /* Render *scratch* and verify multiple distinct text colors in KmDrawList */
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, true);
+    KmColor seen[16];
+    size_t  n_colors = 0;
+    for (size_t i = 0; i < eng.draw.count; ++i) {
+        if (eng.draw.cmds[i].kind != KM_CMD_TEXT)
+            continue;
+        KmColor c   = eng.draw.cmds[i].color;
+        bool    dup = false;
+        for (size_t j = 0; j < n_colors; ++j) {
+            if (memcmp(&seen[j], &c, sizeof(c)) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && n_colors < 16)
+            seen[n_colors++] = c;
+    }
+    SUMMA_TEST_ASSERT(n_colors >= 4u);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -589,5 +711,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_split_tree_and_per_pane_cursors);
     SUMMA_TEST_RUN(test_help_system_and_command_registry);
     SUMMA_TEST_RUN(test_minibuffer_completion_history_and_lifecycle);
+    SUMMA_TEST_RUN(test_syntax_highlighting_modes_and_parens);
     return summa_test_end();
 }

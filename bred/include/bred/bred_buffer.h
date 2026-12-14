@@ -5,6 +5,7 @@
  * bred/bred_buffer.h — line-array text buffer with delta undo/redo and s-expr scanner.
  */
 
+#include <bred/bred_syntax.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -42,17 +43,18 @@ typedef struct {
     uint64_t     group_id;
 } BredEditOp;
 
-typedef struct {
-    char      name[BRED_NAME_CAP];
-    char      path[BRED_PATH_CAP];
-    BredLine* lines;
-    size_t    line_count;
-    size_t    line_cap;
-    size_t    cursor_line;
-    size_t    cursor_col;
-    size_t    goal_col;
-    bool      dirty;
-    bool      read_only;
+typedef struct BredBuffer {
+    char          name[BRED_NAME_CAP];
+    char          path[BRED_PATH_CAP];
+    BredMajorMode mode;
+    BredLine*     lines;
+    size_t        line_count;
+    size_t        line_cap;
+    size_t        cursor_line;
+    size_t        cursor_col;
+    size_t        goal_col;
+    bool          dirty;
+    bool          read_only;
 
     BredEditOp*  undo_ops;
     size_t       undo_len;

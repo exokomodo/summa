@@ -1,0 +1,113 @@
+#ifndef BRED_BRED_SYNTAX_H
+#define BRED_BRED_SYNTAX_H
+
+/*
+ * bred/bred_syntax.h — language modes, stateful per-line tokenizers, theme tokens, and paren matching.
+ */
+
+#include <komodo/km_types.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct BredBuffer BredBuffer;
+
+typedef enum {
+    BRED_MODE_FUNDAMENTAL = 0,
+    BRED_MODE_SCHEME,
+    BRED_MODE_C,
+    BRED_MODE_DAYBREAK,
+    BRED_MODE_DRON,
+    BRED_MODE_MARKDOWN,
+    BRED_MODE_BAZEL,
+} BredMajorMode;
+
+typedef enum {
+    BRED_TOK_DEFAULT = 0,
+    BRED_TOK_COMMENT,
+    BRED_TOK_KEYWORD,
+    BRED_TOK_BUILTIN,
+    BRED_TOK_TYPE,
+    BRED_TOK_STRING,
+    BRED_TOK_NUMBER,
+    BRED_TOK_CONSTANT,
+    BRED_TOK_PREPROC,
+    BRED_TOK_OPERATOR,
+} BredTokKind;
+
+typedef struct {
+    size_t      start;
+    size_t      len;
+    BredTokKind kind;
+} BredTokenSpan;
+
+typedef struct {
+    BredTokenSpan* items;
+    size_t         count;
+    size_t         cap;
+} BredSpanList;
+
+typedef struct {
+    uint8_t block_comment_depth;
+    bool    in_string;
+    char    string_delim;
+    bool    in_triple_quote;
+    bool    in_code_fence;
+} BredLexState;
+
+typedef struct {
+    KmColor bg;
+    KmColor bg_inactive;
+    KmColor gutter_bg;
+    KmColor gutter_fg;
+    KmColor fg;
+    KmColor accent;
+    KmColor cursor_bg;
+    KmColor cursor_fg;
+    KmColor modeline_active_bg;
+    KmColor modeline_inactive_bg;
+    KmColor modeline_fg;
+    KmColor border;
+
+    KmColor comment_fg;
+    KmColor keyword_fg;
+    KmColor builtin_fg;
+    KmColor type_fg;
+    KmColor string_fg;
+    KmColor number_fg;
+    KmColor constant_fg;
+    KmColor preproc_fg;
+    KmColor operator_fg;
+
+    KmColor paren_match_bg;
+    KmColor paren_mismatch_bg;
+    KmColor current_line_bg;
+    KmColor region_bg;
+    KmColor search_match_bg;
+    KmColor search_cur_bg;
+    KmColor scrollbar_bg;
+    KmColor scrollbar_fg;
+} BredTheme;
+
+BredMajorMode bred_mode_detect(const char* name, const char* path);
+const char*   bred_mode_name(BredMajorMode mode);
+bool          bred_mode_from_name(const char* name, BredMajorMode* out);
+const char*   bred_mode_line_comment(BredMajorMode mode);
+
+void bred_span_list_free(BredSpanList* list);
+void bred_syntax_tokenize_line(
+    BredMajorMode mode, const char* text, size_t len, BredLexState* state, BredSpanList* out);
+
+BredTheme bred_theme_default(bool dark);
+KmColor   bred_theme_tok_color(const BredTheme* th, BredTokKind kind);
+
+bool bred_syntax_find_matching_paren(const BredBuffer* buf,
+                                     size_t            line,
+                                     size_t            col,
+                                     size_t*           out_src_line,
+                                     size_t*           out_src_col,
+                                     size_t*           out_dst_line,
+                                     size_t*           out_dst_col,
+                                     bool*             out_mismatch);
+
+#endif /* BRED_BRED_SYNTAX_H */

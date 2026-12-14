@@ -419,6 +419,7 @@ bool bred_buffer_init(BredBuffer* buf, const char* name) {
         return false;
     memset(buf, 0, sizeof(*buf));
     snprintf(buf->name, sizeof(buf->name), "%s", (name && *name) ? name : "*scratch*");
+    buf->mode = bred_mode_detect(buf->name, "");
     if (!bred_lines_ensure_cap(buf, 4u))
         return false;
     if (!bred_line_init_n(&buf->lines[0], "", 0)) {
@@ -530,6 +531,7 @@ bool bred_buffer_load_file(BredBuffer* buf, const char* path) {
         snprintf(buf->path, sizeof(buf->path), "%.511s", path);
         const char* base = strrchr(path, '/');
         snprintf(buf->name, sizeof(buf->name), "%.63s", base ? base + 1 : path);
+        buf->mode = bred_mode_detect(buf->name, buf->path);
     }
     return ok;
 }
@@ -557,6 +559,7 @@ bool bred_buffer_save_file(BredBuffer* buf, const char* path_override) {
             snprintf(buf->path, sizeof(buf->path), "%.511s", path_override);
             const char* base = strrchr(path_override, '/');
             snprintf(buf->name, sizeof(buf->name), "%.63s", base ? base + 1 : path_override);
+            buf->mode = bred_mode_detect(buf->name, buf->path);
         }
         buf->saved_revision    = buf->revision;
         buf->dirty             = false;

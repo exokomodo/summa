@@ -8,6 +8,7 @@
 #include <bred/bred_buffer.h>
 #include <bred/bred_keymap.h>
 #include <bred/bred_split.h>
+#include <bred/bred_syntax.h>
 #include <komodo/km_cartridge.h>
 #include <komodo/km_engine.h>
 #include <stdbool.h>
@@ -64,6 +65,7 @@ typedef struct BredEditor {
     BredKeyStroke describe_key_prefix;
     bool          quit_requested;
     bool          dark_theme;
+    bool          show_paren_mode;
 
     BredMinibufferMode mini_mode;
     char               mini_input[BRED_PATH_CAP];
@@ -103,11 +105,14 @@ bool        bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx);
 BredBuffer* bred_editor_active_buffer(BredEditor* ed);
 BredPane*   bred_editor_active_pane(BredEditor* ed);
 
-void bred_editor_ensure_layout(BredEditor* ed);
-bool bred_editor_split_window(BredEditor* ed, BredSplitDir dir);
-bool bred_editor_delete_window(BredEditor* ed);
-bool bred_editor_delete_other_windows(BredEditor* ed);
-bool bred_editor_other_window(BredEditor* ed);
+void   bred_editor_ensure_layout(BredEditor* ed);
+void   bred_editor_sync_for_render(BredEditor* ed);
+void   bred_pane_clamp_cursor(const BredBuffer* buf, BredPane* p);
+size_t bred_editor_pane_index_by_id(const BredEditor* ed, size_t pane_id);
+bool   bred_editor_split_window(BredEditor* ed, BredSplitDir dir);
+bool   bred_editor_delete_window(BredEditor* ed);
+bool   bred_editor_delete_other_windows(BredEditor* ed);
+bool   bred_editor_other_window(BredEditor* ed);
 
 void bred_editor_log(BredEditor* ed, const char* msg);
 bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap);
