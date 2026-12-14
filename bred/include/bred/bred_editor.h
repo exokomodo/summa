@@ -12,10 +12,13 @@
 #include <komodo/km_engine.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+
+#define BRED_INVALID_IDX ((size_t)-1)
 
 enum {
-    BRED_MAX_BUFFERS = 16,
-    BRED_ECHO_CAP    = 256,
+    BRED_ECHO_CAP         = 256,
+    BRED_MINI_HISTORY_CAP = 32,
 };
 
 typedef enum {
@@ -23,13 +26,24 @@ typedef enum {
     BRED_MINI_MX,
     BRED_MINI_SWITCH_BUFFER,
     BRED_MINI_FIND_FILE,
+    BRED_MINI_WRITE_FILE,
+    BRED_MINI_KILL_BUFFER,
     BRED_MINI_DESCRIBE_CMD,
     BRED_MINI_APROPOS,
+    BRED_MINI_CONFIRM_QUIT,
+    BRED_MINI_CONFIRM_KILL,
+    BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
+typedef struct {
+    char*  items[BRED_MINI_HISTORY_CAP];
+    size_t count;
+} BredMiniHistory;
+
 typedef struct BredEditor {
-    BredBuffer     buffers[BRED_MAX_BUFFERS];
+    BredBuffer*    buffers;
     size_t         buffer_count;
+    size_t         buffer_cap;
     BredPane*      panes;
     size_t         pane_count;
     size_t         pane_cap;
@@ -52,9 +66,20 @@ typedef struct BredEditor {
     bool          dark_theme;
 
     BredMinibufferMode mini_mode;
-    char               mini_input[128];
-    char               echo[BRED_ECHO_CAP];
-    char*              kill_ring;
+    char               mini_input[BRED_PATH_CAP];
+    size_t             mini_cursor;
+    BredMiniHistory    mini_history[BRED_MINI_MODE_COUNT];
+    int                mini_hist_pos;
+    char               mini_hist_draft[BRED_PATH_CAP];
+    char**             mini_candidates;
+    size_t             mini_cand_count;
+    size_t             mini_cand_cap;
+    size_t             mini_cand_index;
+    bool               mini_cand_cycled;
+    size_t             confirm_buf_idx;
+
+    char  echo[BRED_ECHO_CAP];
+    char* kill_ring;
 
     BredCommand*    cmds;
     size_t          cmd_count;
@@ -72,6 +97,9 @@ void bred_editor_free(BredEditor* ed);
 
 size_t      bred_editor_open_file(BredEditor* ed, const char* path);
 size_t      bred_editor_find_or_create_buffer(BredEditor* ed, const char* name);
+size_t      bred_editor_find_buffer(const BredEditor* ed, const char* name);
+bool        bred_editor_kill_buffer(BredEditor* ed, size_t idx);
+bool        bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx);
 BredBuffer* bred_editor_active_buffer(BredEditor* ed);
 BredPane*   bred_editor_active_pane(BredEditor* ed);
 
@@ -87,6 +115,13 @@ bool bred_editor_eval_before_point(BredEditor* ed);
 bool bred_editor_eval_buffer(BredEditor* ed);
 bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name);
 
+void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* initial);
+bool bred_minibuffer_complete(BredEditor* ed);
+void bred_minibuffer_clear_candidates(BredEditor* ed);
+void bred_minibuffer_free(BredEditor* ed);
+void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input);
+
+bool bred_show_help_text(BredEditor* ed, char* owned_text);
 void bred_editor_update(BredEditor* ed, const KmInputState* input);
 void bred_editor_render(BredEditor* ed, KmEngine* engine);
 

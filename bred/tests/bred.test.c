@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_buffer.h>
 #include <bred/bred_editor.h>
@@ -5,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <summa/test/test.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef char* BredOwnedStr;
@@ -443,6 +445,141 @@ static void test_help_system_and_command_registry(void) {
     km_engine_free(&eng);
 }
 
+static void test_minibuffer_completion_history_and_lifecycle(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    /* Dynamic buffer table (> 16 buffers) & BRED_INVALID_IDX sentinel */
+    SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_or_create_buffer(&ed, ""));
+    SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_open_file(&ed, nullptr));
+    for (int i = 0; i < 20; ++i) {
+        char bname[32];
+        snprintf(bname, sizeof(bname), "dyn-%d", i);
+        size_t idx = bred_editor_find_or_create_buffer(&ed, bname);
+        SUMMA_TEST_ASSERT(idx != BRED_INVALID_IDX);
+    }
+    SUMMA_TEST_ASSERT(ed.buffer_count >= 22u);
+
+    /* *messages* is read-only and blocks typing */
+    size_t msg_idx = bred_editor_find_buffer(&ed, "*messages*");
+    SUMMA_TEST_ASSERT(msg_idx != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(ed.buffers[msg_idx].read_only);
+    SUMMA_TEST_ASSERT(!bred_buffer_insert_char(&ed.buffers[msg_idx], 'Z', true));
+
+    /* Minibuffer cursor editing (C-a, C-e, Left, Delete) and > 128 byte capacity */
+    send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_MX, ed.mini_mode);
+    send_text_step(&eng, &ed, "abXYcd");
+    send_key_step(&eng, &ed, 'a', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.mini_cursor);
+    send_key_step(&eng, &ed, KM_KEY_RIGHT, 0);
+    send_key_step(&eng, &ed, KM_KEY_RIGHT, 0);
+    send_key_step(&eng, &ed, KM_KEY_DELETE, 0);
+    send_key_step(&eng, &ed, KM_KEY_DELETE, 0);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "abcd") == 0);
+    send_key_step(&eng, &ed, 'e', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(4u, ed.mini_cursor);
+    char long_pad[181];
+    memset(long_pad, 'z', 180);
+    long_pad[180] = '\0';
+    for (int p = 0; p < 180; p += 30) {
+        char chunk[31];
+        memcpy(chunk, long_pad + p, 30);
+        chunk[30] = '\0';
+        send_text_step(&eng, &ed, chunk);
+    }
+    SUMMA_TEST_ASSERT(strlen(ed.mini_input) == 184u);
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+
+    /* Command completion (Tab LCP + cycling) + per-mode history */
+    send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
+    send_text_step(&eng, &ed, "split-w");
+    send_key_step(&eng, &ed, KM_KEY_TAB, 0);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "split-window-") == 0);
+    SUMMA_TEST_ASSERT(ed.mini_cand_count >= 2u);
+    send_key_step(&eng, &ed, KM_KEY_TAB, 0);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "split-window-below") == 0);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.pane_count);
+
+    send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
+    send_key_step(&eng, &ed, KM_KEY_UP, 0);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "split-window-below") == 0);
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+
+    /* Filesystem path Tab completion in temp dir */
+    char tmp_dir[128];
+    char tmp_file[160];
+    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/bred_comp_%d", (int)getpid());
+    mkdir(tmp_dir, 0755);
+    snprintf(tmp_file, sizeof(tmp_file), "%s/alpha_target.scm", tmp_dir);
+    FILE* tf = fopen(tmp_file, "wb");
+    SUMMA_TEST_ASSERT(tf != nullptr);
+    if (tf) {
+        fprintf(tf, "(+ 1 2)\n");
+        fclose(tf);
+    }
+    char pfx[160];
+    snprintf(pfx, sizeof(pfx), "%s/alp", tmp_dir);
+    bred_minibuffer_open(&ed, BRED_MINI_FIND_FILE, pfx);
+    SUMMA_TEST_ASSERT(bred_minibuffer_complete(&ed));
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, tmp_file) == 0);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, tmp_file) == 0);
+
+    /* Write-file (Save As) + revert-buffer */
+    char tmp_file2[160];
+    snprintf(tmp_file2, sizeof(tmp_file2), "%s/beta_saved.scm", tmp_dir);
+    bred_minibuffer_open(&ed, BRED_MINI_WRITE_FILE, tmp_file2);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, tmp_file2) == 0);
+    SUMMA_TEST_ASSERT(!bred_editor_active_buffer(&ed)->dirty);
+
+    BredBuffer* fbuf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(bred_buffer_insert_text(fbuf, "; extra", 7, true));
+    SUMMA_TEST_ASSERT(fbuf->dirty);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "revert-buffer"));
+    SUMMA_TEST_ASSERT(!fbuf->dirty);
+    SUMMA_TEST_ASSERT(strcmp(fbuf->lines[0].text, "(+ 1 2)") == 0);
+
+    /* list-buffers (*buffers* read-only) & kill-buffer with pane remapping */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "list-buffers"));
+    BredBuffer* lbuf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(strcmp(lbuf->name, "*buffers*") == 0);
+    SUMMA_TEST_ASSERT(lbuf->read_only);
+    send_key_step(&eng, &ed, 'q', 0);
+
+    size_t dyn5 = bred_editor_find_buffer(&ed, "dyn-5");
+    SUMMA_TEST_ASSERT(dyn5 != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(bred_editor_kill_buffer(&ed, dyn5));
+    SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_buffer(&ed, "dyn-5"));
+
+    /* Dirty-quit confirmation on C-x C-c */
+    fbuf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(bred_buffer_insert_text(fbuf, "dirty", 5, true));
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_CONFIRM_QUIT, ed.mini_mode);
+    SUMMA_TEST_ASSERT(!ed.quit_requested);
+    send_key_step(&eng, &ed, 'n', 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(!ed.quit_requested);
+
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'y', 0);
+    SUMMA_TEST_ASSERT(ed.quit_requested);
+
+    remove(tmp_file);
+    remove(tmp_file2);
+    rmdir(tmp_dir);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -451,5 +588,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_delta_undo_redo_coalescing_and_dirty);
     SUMMA_TEST_RUN(test_split_tree_and_per_pane_cursors);
     SUMMA_TEST_RUN(test_help_system_and_command_registry);
+    SUMMA_TEST_RUN(test_minibuffer_completion_history_and_lifecycle);
     return summa_test_end();
 }

@@ -179,6 +179,20 @@ static size_t bred_find_pane_index_by_id(const BredEditor* ed, size_t pane_id) {
     return 0;
 }
 
+static bool bred_buffers_ensure_cap(BredEditor* ed, size_t need) {
+    if (need <= ed->buffer_cap)
+        return true;
+    size_t next = ed->buffer_cap ? ed->buffer_cap * 2u : 8u;
+    while (next < need)
+        next *= 2u;
+    BredBuffer* grown = realloc(ed->buffers, next * sizeof(BredBuffer));
+    if (!grown)
+        return false;
+    ed->buffers    = grown;
+    ed->buffer_cap = next;
+    return true;
+}
+
 static bool bred_panes_ensure_cap(BredEditor* ed, size_t need) {
     if (need <= ed->pane_cap)
         return true;
@@ -290,11 +304,68 @@ bool bred_editor_other_window(BredEditor* ed) {
     return true;
 }
 
-static bool bred_show_help_text(BredEditor* ed, char* owned_text) {
+bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {
+    if (!ed || idx >= ed->buffer_count)
+        return false;
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap)
+        return false;
+    ap->buffer_idx  = idx;
+    ap->cursor_line = ed->buffers[idx].cursor_line;
+    ap->cursor_col  = ed->buffers[idx].cursor_col;
+    ap->goal_col    = ed->buffers[idx].goal_col;
+    ap->scroll_line = 0;
+    ap->scroll_col  = 0;
+    ap->mark_active = false;
+    bred_load_pane_into_buf(ed);
+    return true;
+}
+
+bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
+    if (!ed || idx >= ed->buffer_count)
+        return false;
+    bred_buffer_free(&ed->buffers[idx]);
+    if (idx + 1u < ed->buffer_count) {
+        memmove(&ed->buffers[idx], &ed->buffers[idx + 1u], (ed->buffer_count - idx - 1u) * sizeof(BredBuffer));
+    }
+    ed->buffer_count--;
+    if (ed->buffer_count == 0) {
+        if (!bred_buffers_ensure_cap(ed, 1u) || !bred_buffer_init(&ed->buffers[0], "*scratch*"))
+            return false;
+        ed->buffer_count = 1;
+    }
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        BredPane* p = &ed->panes[i];
+        if (p->buffer_idx == idx) {
+            p->buffer_idx  = 0;
+            p->cursor_line = 0;
+            p->cursor_col  = 0;
+            p->goal_col    = 0;
+            p->scroll_line = 0;
+            p->scroll_col  = 0;
+            p->mark_active = false;
+        } else if (p->buffer_idx > idx) {
+            p->buffer_idx--;
+        }
+        bred_clamp_pane_cursor(&ed->buffers[p->buffer_idx], p);
+    }
+    if (ed->help_prev_buffer_idx == idx)
+        ed->help_prev_buffer_idx = 0;
+    else if (ed->help_prev_buffer_idx > idx)
+        ed->help_prev_buffer_idx--;
+    bred_load_pane_into_buf(ed);
+    return true;
+}
+
+bool bred_show_help_text(BredEditor* ed, char* owned_text) {
     if (!ed || !owned_text)
         return false;
-    size_t    hidx = bred_editor_find_or_create_buffer(ed, "*help*");
-    BredPane* ap   = bred_editor_active_pane(ed);
+    size_t hidx = bred_editor_find_or_create_buffer(ed, "*help*");
+    if (hidx == BRED_INVALID_IDX) {
+        free(owned_text);
+        return false;
+    }
+    BredPane* ap = bred_editor_active_pane(ed);
     if (ap && ap->buffer_idx != hidx)
         ed->help_prev_buffer_idx = ap->buffer_idx;
 
@@ -305,17 +376,7 @@ static bool bred_show_help_text(BredEditor* ed, char* owned_text) {
     hbuf->dirty     = false;
     free(owned_text);
 
-    if (ap) {
-        ap->buffer_idx  = hidx;
-        ap->cursor_line = 0;
-        ap->cursor_col  = 0;
-        ap->goal_col    = 0;
-        ap->scroll_line = 0;
-        ap->scroll_col  = 0;
-        ap->mark_active = false;
-        bred_load_pane_into_buf(ed);
-    }
-    return true;
+    return bred_editor_switch_to_buffer_idx(ed, hidx);
 }
 
 /* ── Built-in Commands ─────────────────────────────────────────────────────── */
@@ -361,17 +422,32 @@ static bool bred_cmd_eob(BredEditor* ed) {
     return true;
 }
 static bool bred_cmd_delete_char(BredEditor* ed) {
-    bool ok = bred_buffer_delete_char(bred_editor_active_buffer(ed), true);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+    bool ok = bred_buffer_delete_char(buf, true);
     bred_sync_active_pane_from_buf(ed);
     return ok;
 }
 static bool bred_cmd_backspace(BredEditor* ed) {
-    bool ok = bred_buffer_backspace(bred_editor_active_buffer(ed), true);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+    bool ok = bred_buffer_backspace(buf, true);
     bred_sync_active_pane_from_buf(ed);
     return ok;
 }
 static bool bred_cmd_kill_line(BredEditor* ed) {
-    char* killed = bred_buffer_kill_line(bred_editor_active_buffer(ed), true);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+    char* killed = bred_buffer_kill_line(buf, true);
     if (killed) {
         free(ed->kill_ring);
         ed->kill_ring = killed;
@@ -380,19 +456,34 @@ static bool bred_cmd_kill_line(BredEditor* ed) {
     return killed != nullptr;
 }
 static bool bred_cmd_yank(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
     if (!ed->kill_ring)
         return false;
-    bool ok = bred_buffer_insert_text(bred_editor_active_buffer(ed), ed->kill_ring, strlen(ed->kill_ring), true);
+    bool ok = bred_buffer_insert_text(buf, ed->kill_ring, strlen(ed->kill_ring), true);
     bred_sync_active_pane_from_buf(ed);
     return ok;
 }
 static bool bred_cmd_newline(BredEditor* ed) {
-    bool ok = bred_buffer_insert_char(bred_editor_active_buffer(ed), '\n', true);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+    bool ok = bred_buffer_insert_char(buf, '\n', true);
     bred_sync_active_pane_from_buf(ed);
     return ok;
 }
 static bool bred_cmd_indent_tab(BredEditor* ed) {
-    bool ok = bred_buffer_insert_text(bred_editor_active_buffer(ed), "  ", 2, true);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+    bool ok = bred_buffer_insert_text(buf, "  ", 2, true);
     bred_sync_active_pane_from_buf(ed);
     return ok;
 }
@@ -493,22 +584,117 @@ static bool bred_cmd_save_buffer(BredEditor* ed) {
     snprintf(ed->echo, sizeof(ed->echo), "No file path on buffer");
     return false;
 }
+static bool bred_cmd_write_file(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    bred_minibuffer_open(ed, BRED_MINI_WRITE_FILE, buf ? buf->path : "");
+    return true;
+}
+static bool bred_cmd_revert_buffer(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!buf || !buf->path[0]) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer has no file on disk");
+        return false;
+    }
+    char path_copy[BRED_PATH_CAP];
+    snprintf(path_copy, sizeof(path_copy), "%.511s", buf->path);
+    bool was_ro    = buf->read_only;
+    buf->read_only = false;
+    bool ok        = bred_buffer_load_file(buf, path_copy);
+    buf->read_only = was_ro;
+    if (!ok) {
+        snprintf(ed->echo, sizeof(ed->echo), "Failed to revert %.200s", path_copy);
+        return false;
+    }
+    BredPane* ap      = bred_editor_active_pane(ed);
+    size_t    buf_idx = ap ? ap->buffer_idx : 0;
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        if (ed->panes[i].buffer_idx == buf_idx)
+            bred_clamp_pane_cursor(buf, &ed->panes[i]);
+    }
+    bred_load_pane_into_buf(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Reverted %.200s", path_copy);
+    return true;
+}
+static bool bred_cmd_read_only_mode(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!buf)
+        return false;
+    buf->read_only = !buf->read_only;
+    snprintf(ed->echo, sizeof(ed->echo), "Read-only mode %s", buf->read_only ? "enabled" : "disabled");
+    return true;
+}
+static bool bred_cmd_kill_buffer(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_KILL_BUFFER, "");
+    return true;
+}
+static bool bred_cmd_list_buffers(BredEditor* ed) {
+    size_t bidx = bred_editor_find_or_create_buffer(ed, "*buffers*");
+    if (bidx == BRED_INVALID_IDX)
+        return false;
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (ap && ap->buffer_idx != bidx)
+        ed->help_prev_buffer_idx = ap->buffer_idx;
+
+    size_t cap = 256u + ed->buffer_count * 640u;
+    char*  txt = malloc(cap);
+    if (!txt)
+        return false;
+    size_t pos = 0;
+    int    w   = snprintf(txt, cap, "; *buffers* - Active Buffers (press 'q' to close)\n\n");
+    if (w > 0)
+        pos += (size_t)w;
+    w = snprintf(txt + pos, cap - pos, "%-3s %-24s %7s  %s\n", "MR", "Buffer", "Lines", "Path");
+    if (w > 0 && pos + (size_t)w < cap)
+        pos += (size_t)w;
+    w = snprintf(txt + pos, cap - pos, "%-3s %-24s %7s  %s\n", "--", "------", "-----", "----");
+    if (w > 0 && pos + (size_t)w < cap)
+        pos += (size_t)w;
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        const BredBuffer* b = &ed->buffers[i];
+        char              mr[4];
+        mr[0] = b->dirty ? '*' : ' ';
+        mr[1] = b->read_only ? '%' : ' ';
+        mr[2] = '\0';
+        w     = snprintf(txt + pos,
+                         cap - pos,
+                         "%-3s %-24.24s %7zu  %.240s\n",
+                         mr,
+                         b->name,
+                         b->line_count,
+                         b->path[0] ? b->path : "(none)");
+        if (w > 0 && pos + (size_t)w < cap)
+            pos += (size_t)w;
+    }
+
+    BredBuffer* lbuf = &ed->buffers[bidx];
+    lbuf->read_only  = false;
+    bred_buffer_set_text(lbuf, txt);
+    lbuf->read_only = true;
+    lbuf->dirty     = false;
+    free(txt);
+
+    snprintf(ed->echo, sizeof(ed->echo), "Listed %zu buffers (*buffers*)", ed->buffer_count);
+    return bred_editor_switch_to_buffer_idx(ed, bidx);
+}
 static bool bred_cmd_find_file(BredEditor* ed) {
-    ed->mini_mode     = BRED_MINI_FIND_FILE;
-    ed->mini_input[0] = '\0';
+    bred_minibuffer_open(ed, BRED_MINI_FIND_FILE, "");
     return true;
 }
 static bool bred_cmd_switch_buffer(BredEditor* ed) {
-    ed->mini_mode     = BRED_MINI_SWITCH_BUFFER;
-    ed->mini_input[0] = '\0';
+    bred_minibuffer_open(ed, BRED_MINI_SWITCH_BUFFER, "");
     return true;
 }
 static bool bred_cmd_mx(BredEditor* ed) {
-    ed->mini_mode     = BRED_MINI_MX;
-    ed->mini_input[0] = '\0';
+    bred_minibuffer_open(ed, BRED_MINI_MX, "");
     return true;
 }
 static bool bred_cmd_quit_editor(BredEditor* ed) {
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        if (ed->buffers[i].path[0] != '\0' && ed->buffers[i].dirty) {
+            bred_minibuffer_open(ed, BRED_MINI_CONFIRM_QUIT, "");
+            return true;
+        }
+    }
     ed->quit_requested = true;
     return true;
 }
@@ -517,6 +703,8 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     ed->prefix_cx     = false;
     ed->mini_mode     = BRED_MINI_NONE;
     ed->mini_input[0] = '\0';
+    ed->mini_cursor   = 0;
+    bred_minibuffer_clear_candidates(ed);
     snprintf(ed->echo, sizeof(ed->echo), "Quit");
     return true;
 }
@@ -528,15 +716,8 @@ static bool bred_cmd_quit_window(BredEditor* ed) {
     size_t target = ed->help_prev_buffer_idx < ed->buffer_count ? ed->help_prev_buffer_idx : 0;
     if (&ed->buffers[target] == buf)
         target = 0;
-    ap->buffer_idx  = target;
-    ap->cursor_line = ed->buffers[target].cursor_line;
-    ap->cursor_col  = ed->buffers[target].cursor_col;
-    ap->goal_col    = ed->buffers[target].goal_col;
-    ap->scroll_line = 0;
-    ap->scroll_col  = 0;
-    ap->mark_active = false;
-    bred_load_pane_into_buf(ed);
-    snprintf(ed->echo, sizeof(ed->echo), "Buffer: %s", ed->buffers[target].name);
+    bred_editor_switch_to_buffer_idx(ed, target);
+    snprintf(ed->echo, sizeof(ed->echo), "Buffer: %.200s", ed->buffers[target].name);
     return true;
 }
 static bool bred_cmd_help_menu(BredEditor* ed) {
@@ -556,13 +737,11 @@ static bool bred_cmd_describe_key(BredEditor* ed) {
     return true;
 }
 static bool bred_cmd_describe_command(BredEditor* ed) {
-    ed->mini_mode     = BRED_MINI_DESCRIBE_CMD;
-    ed->mini_input[0] = '\0';
+    bred_minibuffer_open(ed, BRED_MINI_DESCRIBE_CMD, "");
     return true;
 }
 static bool bred_cmd_apropos(BredEditor* ed) {
-    ed->mini_mode     = BRED_MINI_APROPOS;
-    ed->mini_input[0] = '\0';
+    bred_minibuffer_open(ed, BRED_MINI_APROPOS, "");
     return true;
 }
 
@@ -603,8 +782,16 @@ static void bred_register_builtins(BredEditor* ed) {
         {"balance-windows", "Windows", "Rebalance split tree ratios evenly", bred_cmd_balance_windows},
         {"find-file", "Buffers & Files", "Open a file into a buffer", bred_cmd_find_file},
         {"switch-to-buffer", "Buffers & Files", "Switch to or create a named buffer", bred_cmd_switch_buffer},
+        {"kill-buffer", "Buffers & Files", "Close a buffer by name", bred_cmd_kill_buffer},
+        {"list-buffers", "Buffers & Files", "List all open buffers in *buffers*", bred_cmd_list_buffers},
         {"save-buffer", "Buffers & Files", "Save active buffer to disk", bred_cmd_save_buffer},
-        {"save-buffers-kill-terminal", "Buffers & Files", "Exit Bred editor", bred_cmd_quit_editor},
+        {"write-file", "Buffers & Files", "Save active buffer to a new file path", bred_cmd_write_file},
+        {"revert-buffer", "Buffers & Files", "Reload active buffer from disk", bred_cmd_revert_buffer},
+        {"read-only-mode", "Buffers & Files", "Toggle read-only protection on active buffer", bred_cmd_read_only_mode},
+        {"save-buffers-kill-terminal",
+         "Buffers & Files",
+         "Exit Bred editor (prompt if unsaved)",
+         bred_cmd_quit_editor},
         {"quit-window", "Buffers & Files", "Close read-only help or list buffer", bred_cmd_quit_window},
         {"eval-last-sexp", "Scheme", "Evaluate s-expression before point", bred_cmd_eval_last_sexp},
         {"eval-buffer", "Scheme", "Evaluate entire active buffer as Scheme", bred_cmd_eval_buffer},
@@ -659,9 +846,13 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"M-x", "execute-extended-command"},
         {"C-x C-e", "eval-last-sexp"},
         {"C-x C-s", "save-buffer"},
+        {"C-x C-w", "write-file"},
+        {"C-x C-q", "read-only-mode"},
         {"C-x C-c", "save-buffers-kill-terminal"},
         {"C-x C-f", "find-file"},
+        {"C-x C-b", "list-buffers"},
         {"C-x b", "switch-to-buffer"},
+        {"C-x k", "kill-buffer"},
         {"C-x 0", "delete-window"},
         {"C-x 1", "delete-other-windows"},
         {"C-x 2", "split-window-below"},
@@ -696,6 +887,10 @@ static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size
     if (strcmp(cmd, "insert") == 0) {
         if (!buf)
             return false;
+        if (buf->read_only) {
+            snprintf(out, out_cap, "buffer is read-only");
+            return false;
+        }
         size_t blines = buf->line_count;
         size_t bline  = buf->cursor_line;
         size_t bcol   = buf->cursor_col;
@@ -822,18 +1017,25 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
     ed->dark_theme   = true;
     ed->next_pane_id = 1;
 
-    if (!bred_buffer_init(&ed->buffers[0], "*scratch*"))
+    if (!bred_buffers_ensure_cap(ed, 8u))
         return false;
+
+    if (!bred_buffer_init(&ed->buffers[0], "*scratch*")) {
+        bred_editor_free(ed);
+        return false;
+    }
+    ed->buffer_count = 1;
     bred_buffer_set_text(&ed->buffers[0], BRED_SCRATCH_WELCOME);
     ed->buffers[0].cursor_line = 6;
     bred_buffer_move_eol(&ed->buffers[0]);
 
     if (!bred_buffer_init(&ed->buffers[1], "*messages*")) {
-        bred_buffer_free(&ed->buffers[0]);
+        bred_editor_free(ed);
         return false;
     }
-    bred_buffer_set_text(&ed->buffers[1], "; *messages* - live summa/scheme evaluation log");
     ed->buffer_count = 2;
+    bred_buffer_set_text(&ed->buffers[1], "; *messages* - live summa/scheme evaluation log");
+    ed->buffers[1].read_only = true;
 
     if (!bred_panes_ensure_cap(ed, 4u)) {
         bred_editor_free(ed);
@@ -887,58 +1089,59 @@ void bred_editor_free(BredEditor* ed) {
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         bred_buffer_free(&ed->buffers[i]);
     }
+    free(ed->buffers);
     bred_split_free(ed->split_root);
     free(ed->panes);
     free(ed->kill_ring);
     bred_cmds_free(ed->cmds, ed->cmd_count);
     free(ed->binds);
+    bred_minibuffer_free(ed);
     if (ed->scheme)
         km_cartridge_destroy(ed->scheme);
     memset(ed, 0, sizeof(*ed));
 }
 
-size_t bred_editor_find_or_create_buffer(BredEditor* ed, const char* name) {
+size_t bred_editor_find_buffer(const BredEditor* ed, const char* name) {
     if (!ed || !name || !*name)
-        return 0;
+        return BRED_INVALID_IDX;
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (strcmp(ed->buffers[i].name, name) == 0)
             return i;
     }
-    if (ed->buffer_count >= BRED_MAX_BUFFERS)
-        return 0;
+    return BRED_INVALID_IDX;
+}
+
+size_t bred_editor_find_or_create_buffer(BredEditor* ed, const char* name) {
+    if (!ed || !name || !*name)
+        return BRED_INVALID_IDX;
+    size_t existing = bred_editor_find_buffer(ed, name);
+    if (existing != BRED_INVALID_IDX)
+        return existing;
+    if (!bred_buffers_ensure_cap(ed, ed->buffer_count + 1u))
+        return BRED_INVALID_IDX;
     size_t idx = ed->buffer_count;
     if (!bred_buffer_init(&ed->buffers[idx], name))
-        return 0;
+        return BRED_INVALID_IDX;
     ed->buffer_count++;
     return idx;
 }
 
 size_t bred_editor_open_file(BredEditor* ed, const char* path) {
     if (!ed || !path || !*path)
-        return 0;
-    BredPane* ap = bred_editor_active_pane(ed);
+        return BRED_INVALID_IDX;
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (strcmp(ed->buffers[i].path, path) == 0) {
-            if (ap) {
-                ap->buffer_idx  = i;
-                ap->cursor_line = ed->buffers[i].cursor_line;
-                ap->cursor_col  = ed->buffers[i].cursor_col;
-                ap->goal_col    = ed->buffers[i].goal_col;
-                ap->scroll_line = 0;
-                ap->scroll_col  = 0;
-                ap->mark_active = false;
-                bred_load_pane_into_buf(ed);
-            }
+            bred_editor_switch_to_buffer_idx(ed, i);
             return i;
         }
     }
-    if (ed->buffer_count >= BRED_MAX_BUFFERS)
-        return 0;
+    if (!bred_buffers_ensure_cap(ed, ed->buffer_count + 1u))
+        return BRED_INVALID_IDX;
     size_t      idx   = ed->buffer_count;
     const char* slash = strrchr(path, '/');
     const char* name  = slash ? slash + 1 : path;
     if (!bred_buffer_init(&ed->buffers[idx], name))
-        return 0;
+        return BRED_INVALID_IDX;
     ed->buffer_count++;
     if (!bred_buffer_load_file(&ed->buffers[idx], path)) {
         snprintf(ed->buffers[idx].path, sizeof(ed->buffers[idx].path), "%.511s", path);
@@ -946,16 +1149,7 @@ size_t bred_editor_open_file(BredEditor* ed, const char* path) {
     } else {
         snprintf(ed->echo, sizeof(ed->echo), "Opened %.200s", path);
     }
-    if (ap) {
-        ap->buffer_idx  = idx;
-        ap->cursor_line = 0;
-        ap->cursor_col  = 0;
-        ap->goal_col    = 0;
-        ap->scroll_line = 0;
-        ap->scroll_col  = 0;
-        ap->mark_active = false;
-        bred_load_pane_into_buf(ed);
-    }
+    bred_editor_switch_to_buffer_idx(ed, idx);
     return idx;
 }
 
@@ -1051,62 +1245,6 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     return cmd->fn ? cmd->fn(ed) : false;
 }
 
-static void bred_handle_minibuffer(BredEditor* ed, const KmInputState* input) {
-    bool ctrl = (input->mods & KM_MOD_CTRL) != 0;
-    if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {
-        ed->mini_mode     = BRED_MINI_NONE;
-        ed->mini_input[0] = '\0';
-        snprintf(ed->echo, sizeof(ed->echo), "Quit");
-        return;
-    }
-    size_t len = strlen(ed->mini_input);
-    if (input->keys_pressed[KM_KEY_BACKSPACE] && len > 0) {
-        ed->mini_input[--len] = '\0';
-    }
-    for (size_t i = 0; i < input->text_len; ++i) {
-        unsigned char ch = (unsigned char)input->text_input[i];
-        if (ch >= 32 && ch < 127 && len + 1u < sizeof(ed->mini_input)) {
-            ed->mini_input[len++] = (char)ch;
-            ed->mini_input[len]   = '\0';
-        }
-    }
-    if (input->keys_pressed[KM_KEY_ENTER]) {
-        BredMinibufferMode mode = ed->mini_mode;
-        char               arg[128];
-        snprintf(arg, sizeof(arg), "%s", ed->mini_input);
-        ed->mini_mode     = BRED_MINI_NONE;
-        ed->mini_input[0] = '\0';
-        if (mode == BRED_MINI_MX) {
-            bred_editor_exec_command(ed, arg);
-        } else if (mode == BRED_MINI_SWITCH_BUFFER && arg[0]) {
-            size_t    bi = bred_editor_find_or_create_buffer(ed, arg);
-            BredPane* ap = bred_editor_active_pane(ed);
-            if (ap) {
-                ap->buffer_idx  = bi;
-                ap->cursor_line = ed->buffers[bi].cursor_line;
-                ap->cursor_col  = ed->buffers[bi].cursor_col;
-                ap->goal_col    = ed->buffers[bi].goal_col;
-                ap->scroll_line = 0;
-                ap->scroll_col  = 0;
-                ap->mark_active = false;
-                bred_load_pane_into_buf(ed);
-            }
-            snprintf(ed->echo, sizeof(ed->echo), "Buffer: %s", ed->buffers[bi].name);
-        } else if (mode == BRED_MINI_FIND_FILE && arg[0]) {
-            bred_editor_open_file(ed, arg);
-        } else if (mode == BRED_MINI_DESCRIBE_CMD && arg[0]) {
-            const BredCommand* cmd = bred_cmd_find(ed->cmds, ed->cmd_count, arg);
-            char*              txt = bred_help_build_command(cmd, ed->binds, ed->bind_count);
-            snprintf(ed->echo, sizeof(ed->echo), "Describe command: %.200s", arg);
-            bred_show_help_text(ed, txt);
-        } else if (mode == BRED_MINI_APROPOS) {
-            char* txt = bred_help_build_apropos(arg, ed->cmds, ed->cmd_count, ed->binds, ed->bind_count);
-            snprintf(ed->echo, sizeof(ed->echo), "Apropos: %.200s", arg);
-            bred_show_help_text(ed, txt);
-        }
-    }
-}
-
 static bool bred_handle_describe_key(BredEditor* ed, const KmInputState* input) {
     int pressed_k = -1;
     for (int k = 0; k < KM_KEY_COUNT; ++k) {
@@ -1178,7 +1316,7 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     }
 
     if (ed->mini_mode != BRED_MINI_NONE) {
-        bred_handle_minibuffer(ed, input);
+        bred_minibuffer_handle(ed, input);
         return;
     }
 
@@ -1257,6 +1395,10 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     }
 
     if (!ctrl && !alt && !gui && !ed->has_prefix && input->text_len > 0) {
+        if (buf->read_only) {
+            snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+            return;
+        }
         bool inserted = false;
         for (size_t i = 0; i < input->text_len; ++i) {
             unsigned char ch = (unsigned char)input->text_input[i];
@@ -1391,7 +1533,7 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
     char status[256];
     snprintf(status,
              sizeof(status),
-             "-uu-%s- %s  L%zu C%zu  (Scheme)",
+             "-uu-%s- %.64s  L%zu C%zu  (Scheme)",
              buf->read_only ? "%" : (buf->dirty ? "*" : "-"),
              buf->name,
              pane->cursor_line + 1u,
@@ -1399,6 +1541,31 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
     km_draw_text(dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
 
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
+}
+
+static const char* bred_mini_prompt(const BredEditor* ed) {
+    switch (ed->mini_mode) {
+    case BRED_MINI_MX:
+        return "M-x ";
+    case BRED_MINI_SWITCH_BUFFER:
+        return "Switch to buffer: ";
+    case BRED_MINI_FIND_FILE:
+        return "Find file: ";
+    case BRED_MINI_WRITE_FILE:
+        return "Write file: ";
+    case BRED_MINI_KILL_BUFFER:
+        return "Kill buffer: ";
+    case BRED_MINI_DESCRIBE_CMD:
+        return "Describe command: ";
+    case BRED_MINI_APROPOS:
+        return "Apropos: ";
+    case BRED_MINI_CONFIRM_QUIT:
+        return "Modified buffers exist; exit anyway? (y/n) ";
+    case BRED_MINI_CONFIRM_KILL:
+        return "Buffer modified; kill anyway? (y/n) ";
+    default:
+        return "";
+    }
 }
 
 void bred_editor_render(BredEditor* ed, KmEngine* engine) {
@@ -1425,21 +1592,39 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         }
     }
 
+    if (ed->mini_mode != BRED_MINI_NONE && ed->mini_cand_count > 0) {
+        KmRect cand_r = {0.0f, h - echo_h - 22.0f, w, 22.0f};
+        km_draw_rect(&engine->draw, cand_r, th.modeline_inactive_bg);
+        char   cbar[512];
+        size_t pos = 0;
+        int    hdr = snprintf(cbar, sizeof(cbar), "[%zu/%zu] ", ed->mini_cand_index + 1u, ed->mini_cand_count);
+        if (hdr > 0)
+            pos = (size_t)hdr;
+        size_t start = ed->mini_cand_index > 2u ? ed->mini_cand_index - 2u : 0;
+        for (size_t i = start; i < ed->mini_cand_count && i < start + 6u; ++i) {
+            int cw = snprintf(cbar + pos,
+                              sizeof(cbar) - pos,
+                              "%s%s%s ",
+                              (i == ed->mini_cand_index) ? ">" : "",
+                              ed->mini_candidates[i],
+                              (i == ed->mini_cand_index) ? "<" : "");
+            if (cw <= 0 || pos + (size_t)cw >= sizeof(cbar))
+                break;
+            pos += (size_t)cw;
+        }
+        km_draw_text(&engine->draw, cbar, 8.0f, cand_r.y + 4.0f, 2.0f, th.fg);
+    }
+
     KmRect echo_r = {0.0f, h - echo_h, w, echo_h};
     km_draw_rect(&engine->draw, echo_r, th.gutter_bg);
-    char line[300];
-    if (ed->mini_mode == BRED_MINI_MX) {
-        snprintf(line, sizeof(line), "M-x %s_", ed->mini_input);
-    } else if (ed->mini_mode == BRED_MINI_SWITCH_BUFFER) {
-        snprintf(line, sizeof(line), "Switch to buffer: %s_", ed->mini_input);
-    } else if (ed->mini_mode == BRED_MINI_FIND_FILE) {
-        snprintf(line, sizeof(line), "Find file: %s_", ed->mini_input);
-    } else if (ed->mini_mode == BRED_MINI_DESCRIBE_CMD) {
-        snprintf(line, sizeof(line), "Describe command: %s_", ed->mini_input);
-    } else if (ed->mini_mode == BRED_MINI_APROPOS) {
-        snprintf(line, sizeof(line), "Apropos: %s_", ed->mini_input);
+    if (ed->mini_mode != BRED_MINI_NONE) {
+        const char* prompt = bred_mini_prompt(ed);
+        char        line[640];
+        snprintf(line, sizeof(line), "%.64s%.511s", prompt, ed->mini_input);
+        km_draw_text(&engine->draw, line, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
+        float cx = 8.0f + (float)(strlen(prompt) + ed->mini_cursor) * 12.0f;
+        km_draw_rect(&engine->draw, (KmRect){cx, echo_r.y + 4.0f, 3.0f, 16.0f}, th.cursor_bg);
     } else {
-        snprintf(line, sizeof(line), "%s", ed->echo);
+        km_draw_text(&engine->draw, ed->echo, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
     }
-    km_draw_text(&engine->draw, line, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
 }
