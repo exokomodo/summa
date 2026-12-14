@@ -6,10 +6,12 @@ cc_library(
     srcs = [
         "src/bred_buffer.c",
         "src/bred_editor.c",
+        "src/bred_split.c",
     ],
     hdrs = [
         "include/bred/bred_buffer.h",
         "include/bred/bred_editor.h",
+        "include/bred/bred_split.h",
     ],
     copts = SUMMA_COPTS,
     includes = ["include"],

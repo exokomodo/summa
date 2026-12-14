@@ -11,8 +11,8 @@ static void print_usage(void) {
     printf("  --headless       Run without opening an SDL3 window\n");
     printf("  --file PATH      Open file into initial buffer\n");
     printf("  --eval EXPR      Evaluate Scheme expression at startup\n");
-    printf("  --split-v        Start in horizontal side-by-side split (C-x 3)\n");
-    printf("  --split-h        Start in vertical stacked split (C-x 2)\n");
+    printf("  --split-right    Start split side-by-side (C-x 3; alias: --split-v)\n");
+    printf("  --split-below    Start split stacked top/bottom (C-x 2; alias: --split-h)\n");
     printf("  --width W        Window/framebuffer width (default: 900)\n");
     printf("  --height H       Window/framebuffer height (default: 600)\n");
     printf("  --frames N       Frames to run (headless default: 1)\n");
@@ -33,9 +33,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--headless") == 0) {
             headless = true;
-        } else if (strcmp(argv[i], "--split-v") == 0) {
+        } else if (strcmp(argv[i], "--split-right") == 0 || strcmp(argv[i], "--split-v") == 0) {
             split_side = true;
-        } else if (strcmp(argv[i], "--split-h") == 0) {
+        } else if (strcmp(argv[i], "--split-below") == 0 || strcmp(argv[i], "--split-h") == 0) {
             split_stack = true;
         } else if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
             file_path = argv[++i];
@@ -74,9 +74,9 @@ int main(int argc, char** argv) {
     if (file_path)
         bred_editor_open_file(&ed, file_path);
     if (split_side)
-        bred_editor_exec_command(&ed, "split-right");
+        bred_editor_exec_command(&ed, "split-window-right");
     if (split_stack)
-        bred_editor_exec_command(&ed, "split-below");
+        bred_editor_exec_command(&ed, "split-window-below");
     if (eval_expr) {
         char out[256] = {0};
         bred_editor_eval_cstr(&ed, eval_expr, out, sizeof(out));

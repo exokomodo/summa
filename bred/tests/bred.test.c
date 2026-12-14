@@ -261,11 +261,86 @@ static void test_delta_undo_redo_coalescing_and_dirty(void) {
     km_engine_free(&eng);
 }
 
+static void test_split_tree_and_per_pane_cursors(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    /* Split right -> 2 panes, then move to pane 1 and split below -> 3 panes */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "split-window-right"));
+    SUMMA_TEST_ASSERT_EQ(2u, ed.pane_count);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "other-window"));
+    SUMMA_TEST_ASSERT_EQ(1u, ed.active_pane);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "split-window-below"));
+    SUMMA_TEST_ASSERT_EQ(3u, ed.pane_count);
+
+    /* Independent cursors on the same buffer (*scratch*) */
+    ed.panes[0].cursor_line = 1;
+    ed.panes[0].cursor_col  = 3;
+    ed.panes[1].cursor_line = 6;
+    ed.panes[1].cursor_col  = 4;
+    ed.panes[2].cursor_line = 3;
+    ed.panes[2].cursor_col  = 2;
+    ed.active_pane          = 1;
+
+    /* Cycle other-window across all 3 leaf panes in tree order */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "other-window"));
+    SUMMA_TEST_ASSERT_EQ(2u, ed.active_pane);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "other-window"));
+    SUMMA_TEST_ASSERT_EQ(0u, ed.active_pane);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "other-window"));
+    SUMMA_TEST_ASSERT_EQ(1u, ed.active_pane);
+
+    /* Editing in pane 1 preserves pane 0 cursor and adjusts below-edit cursors */
+    BredBuffer* active_buf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT_EQ(6u, active_buf->cursor_line);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(3u, ed.panes[0].cursor_col);
+
+    km_engine_inject_key(&eng, KM_KEY_ENTER, true);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_key(&eng, KM_KEY_ENTER, false);
+    SUMMA_TEST_ASSERT_EQ(7u, ed.panes[1].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(3u, ed.panes[0].cursor_col);
+
+    /* Resize & balance */
+    float before_w = ed.panes[1].rect.w;
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "enlarge-window-horizontally"));
+    SUMMA_TEST_ASSERT(ed.panes[1].rect.w > before_w);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "balance-windows"));
+    SUMMA_TEST_ASSERT(ed.panes[0].rect.w > 0.0f && ed.panes[1].rect.w > 0.0f && ed.panes[2].rect.h > 0.0f);
+
+    /* Render multi-pane outline cursor on inactive panes */
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(eng.draw.count > 20u);
+
+    /* C-x 0 deletes active pane; C-x 1 keeps active pane even when active != 0 */
+    size_t keep_line = ed.panes[1].cursor_line;
+    ed.active_pane   = 2;
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "delete-window"));
+    SUMMA_TEST_ASSERT_EQ(2u, ed.pane_count);
+    ed.active_pane = 1;
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "delete-other-windows"));
+    SUMMA_TEST_ASSERT_EQ(1u, ed.pane_count);
+    SUMMA_TEST_ASSERT_EQ(keep_line, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT(!bred_editor_exec_command(&ed, "delete-window"));
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
     SUMMA_TEST_RUN(test_sexpr_extraction_and_editor_eval);
     SUMMA_TEST_RUN(test_scheme_programmable_commands_and_keybinds);
     SUMMA_TEST_RUN(test_delta_undo_redo_coalescing_and_dirty);
+    SUMMA_TEST_RUN(test_split_tree_and_per_pane_cursors);
     return summa_test_end();
 }

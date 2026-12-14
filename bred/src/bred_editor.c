@@ -60,18 +60,255 @@ static const char* BRED_INIT_SCM =
     "(bred/define-command! \"insert-banner\" \"(bred/insert-banner!)\")\n"
     "(bred/bind-cx! \"w\" \"word-count\")\n";
 
-static void bred_set_split(BredEditor* ed, BredSplitLayout layout);
+static void bred_clamp_pane_cursor(const BredBuffer* buf, BredPane* p) {
+    if (!buf || !p || buf->line_count == 0)
+        return;
+    if (p->cursor_line >= buf->line_count)
+        p->cursor_line = buf->line_count - 1u;
+    if (p->cursor_col > buf->lines[p->cursor_line].len)
+        p->cursor_col = buf->lines[p->cursor_line].len;
+    if (p->mark_active) {
+        if (p->mark_line >= buf->line_count)
+            p->mark_line = buf->line_count - 1u;
+        if (p->mark_col > buf->lines[p->mark_line].len)
+            p->mark_col = buf->lines[p->mark_line].len;
+    }
+}
+
+static void bred_sync_buf_from_active_pane(BredEditor* ed) {
+    BredPane* p = bred_editor_active_pane(ed);
+    if (!p || ed->buffer_count == 0)
+        return;
+    size_t      idx = p->buffer_idx < ed->buffer_count ? p->buffer_idx : 0;
+    BredBuffer* buf = &ed->buffers[idx];
+    if (idx == ed->synced_buf_idx &&
+        (buf->cursor_line != ed->synced_cursor_line || buf->cursor_col != ed->synced_cursor_col)) {
+        p->cursor_line = buf->cursor_line;
+        p->cursor_col  = buf->cursor_col;
+        p->goal_col    = buf->goal_col;
+    } else {
+        buf->cursor_line = p->cursor_line;
+        buf->cursor_col  = p->cursor_col;
+        buf->goal_col    = p->goal_col;
+    }
+    bred_clamp_pane_cursor(buf, p);
+    buf->cursor_line       = p->cursor_line;
+    buf->cursor_col        = p->cursor_col;
+    ed->synced_buf_idx     = idx;
+    ed->synced_cursor_line = buf->cursor_line;
+    ed->synced_cursor_col  = buf->cursor_col;
+}
+
+static void bred_sync_active_pane_from_buf(BredEditor* ed) {
+    BredPane* p = bred_editor_active_pane(ed);
+    if (!p || ed->buffer_count == 0)
+        return;
+    size_t      idx          = p->buffer_idx < ed->buffer_count ? p->buffer_idx : 0;
+    BredBuffer* buf          = &ed->buffers[idx];
+    p->cursor_line           = buf->cursor_line;
+    p->cursor_col            = buf->cursor_col;
+    p->goal_col              = buf->goal_col;
+    p->ensure_cursor_visible = true;
+    bred_clamp_pane_cursor(buf, p);
+    ed->synced_buf_idx     = idx;
+    ed->synced_cursor_line = p->cursor_line;
+    ed->synced_cursor_col  = p->cursor_col;
+}
+
+static void bred_load_pane_into_buf(BredEditor* ed) {
+    BredPane* p = bred_editor_active_pane(ed);
+    if (!p || ed->buffer_count == 0)
+        return;
+    size_t      idx = p->buffer_idx < ed->buffer_count ? p->buffer_idx : 0;
+    BredBuffer* buf = &ed->buffers[idx];
+    bred_clamp_pane_cursor(buf, p);
+    buf->cursor_line       = p->cursor_line;
+    buf->cursor_col        = p->cursor_col;
+    buf->goal_col          = p->goal_col;
+    ed->synced_buf_idx     = idx;
+    ed->synced_cursor_line = p->cursor_line;
+    ed->synced_cursor_col  = p->cursor_col;
+}
+
+static void bred_adjust_other_panes(BredEditor* ed,
+                                    size_t      buf_idx,
+                                    size_t      before_lines,
+                                    size_t      before_line,
+                                    size_t      before_col,
+                                    size_t      before_line_len) {
+    if (!ed || buf_idx >= ed->buffer_count)
+        return;
+    const BredBuffer* buf    = &ed->buffers[buf_idx];
+    const BredPane*   active = bred_editor_active_pane(ed);
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        BredPane* p = &ed->panes[i];
+        if (p == active || p->buffer_idx != buf_idx)
+            continue;
+        if (buf->line_count > before_lines) {
+            size_t dl = buf->line_count - before_lines;
+            if (p->cursor_line > before_line) {
+                p->cursor_line += dl;
+            } else if (p->cursor_line == before_line && p->cursor_col >= before_col) {
+                p->cursor_line += dl;
+                p->cursor_col = p->cursor_col - before_col + buf->cursor_col;
+            }
+        } else if (buf->line_count < before_lines) {
+            size_t dl = before_lines - buf->line_count;
+            if (p->cursor_line > before_line + dl) {
+                p->cursor_line -= dl;
+            } else if (p->cursor_line > before_line) {
+                p->cursor_line = buf->cursor_line;
+                p->cursor_col  = buf->cursor_col;
+            }
+        } else if (before_line < buf->line_count && p->cursor_line == before_line && p->cursor_col >= before_col) {
+            long dc = (long)buf->lines[before_line].len - (long)before_line_len;
+            long nc = (long)p->cursor_col + dc;
+            if (nc < 0)
+                nc = 0;
+            p->cursor_col = (size_t)nc;
+        }
+        bred_clamp_pane_cursor(buf, p);
+    }
+}
+
+static size_t bred_find_pane_index_by_id(const BredEditor* ed, size_t pane_id) {
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        if (ed->panes[i].id == pane_id)
+            return i;
+    }
+    return 0;
+}
+
+static bool bred_panes_ensure_cap(BredEditor* ed, size_t need) {
+    if (need <= ed->pane_cap)
+        return true;
+    size_t next = ed->pane_cap ? ed->pane_cap * 2u : 8u;
+    while (next < need)
+        next *= 2u;
+    BredPane* grown = realloc(ed->panes, next * sizeof(BredPane));
+    if (!grown)
+        return false;
+    ed->panes    = grown;
+    ed->pane_cap = next;
+    return true;
+}
+
+BredPane* bred_editor_active_pane(BredEditor* ed) {
+    if (!ed || ed->pane_count == 0)
+        return nullptr;
+    if (ed->active_pane >= ed->pane_count)
+        ed->active_pane = 0;
+    return &ed->panes[ed->active_pane];
+}
+
+void bred_editor_ensure_layout(BredEditor* ed) {
+    if (!ed || !ed->split_root)
+        return;
+    float       w      = ed->engine ? (float)ed->engine->width : 900.0f;
+    float       h      = ed->engine ? (float)ed->engine->height : 600.0f;
+    const float echo_h = 24.0f;
+    KmRect      work   = {0.0f, 0.0f, w, h > echo_h ? h - echo_h : h};
+    bred_split_layout(ed->split_root, work, ed->panes, ed->pane_count);
+}
+
+bool bred_editor_split_window(BredEditor* ed, BredSplitDir dir) {
+    if (!ed || dir == BRED_SPLIT_LEAF || ed->pane_count == 0)
+        return false;
+    bred_sync_buf_from_active_pane(ed);
+    if (!bred_panes_ensure_cap(ed, ed->pane_count + 1u))
+        return false;
+    BredPane src    = ed->panes[ed->active_pane];
+    size_t   new_id = ed->next_pane_id++;
+    if (!bred_split_leaf(ed->split_root, src.id, dir, new_id))
+        return false;
+    BredPane np                 = src;
+    np.id                       = new_id;
+    np.mark_active              = false;
+    ed->panes[ed->pane_count++] = np;
+    bred_editor_ensure_layout(ed);
+    return true;
+}
+
+bool bred_editor_delete_window(BredEditor* ed) {
+    if (!ed || ed->pane_count <= 1u) {
+        if (ed)
+            snprintf(ed->echo, sizeof(ed->echo), "Attempt to delete sole ordinary window");
+        return false;
+    }
+    bred_sync_buf_from_active_pane(ed);
+    size_t target_id   = ed->panes[ed->active_pane].id;
+    size_t fallback_id = 0;
+    if (!bred_split_delete_leaf(&ed->split_root, target_id, &fallback_id))
+        return false;
+    if (ed->active_pane + 1u < ed->pane_count) {
+        memmove(&ed->panes[ed->active_pane],
+                &ed->panes[ed->active_pane + 1u],
+                (ed->pane_count - ed->active_pane - 1u) * sizeof(BredPane));
+    }
+    ed->pane_count--;
+    ed->active_pane = bred_find_pane_index_by_id(ed, fallback_id);
+    bred_load_pane_into_buf(ed);
+    bred_editor_ensure_layout(ed);
+    return true;
+}
+
+bool bred_editor_delete_other_windows(BredEditor* ed) {
+    if (!ed || ed->pane_count == 0)
+        return false;
+    bred_sync_buf_from_active_pane(ed);
+    BredPane keep = ed->panes[ed->active_pane];
+    if (!bred_split_keep_only(&ed->split_root, keep.id))
+        return false;
+    ed->panes[0]    = keep;
+    ed->pane_count  = 1;
+    ed->active_pane = 0;
+    bred_load_pane_into_buf(ed);
+    bred_editor_ensure_layout(ed);
+    return true;
+}
+
+bool bred_editor_other_window(BredEditor* ed) {
+    if (!ed || ed->pane_count <= 1u || !ed->split_root)
+        return false;
+    bred_sync_buf_from_active_pane(ed);
+    size_t* order = malloc(ed->pane_count * sizeof(size_t));
+    if (!order)
+        return false;
+    size_t n      = bred_split_collect_order(ed->split_root, order, ed->pane_count);
+    size_t cur_id = ed->panes[ed->active_pane].id;
+    size_t pos    = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (order[i] == cur_id) {
+            pos = (i + 1u) % n;
+            break;
+        }
+    }
+    size_t next_id = n > 0 ? order[pos] : cur_id;
+    free(order);
+    ed->active_pane = bred_find_pane_index_by_id(ed, next_id);
+    bred_load_pane_into_buf(ed);
+    return true;
+}
 
 static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size_t out_cap, void* userdata) {
-    BredEditor* ed  = userdata;
-    BredBuffer* buf = bred_editor_active_buffer(ed);
+    BredEditor* ed = userdata;
     if (!ed || !cmd)
         return false;
+    bred_sync_buf_from_active_pane(ed);
+    BredBuffer* buf     = bred_editor_active_buffer(ed);
+    BredPane*   ap      = bred_editor_active_pane(ed);
+    size_t      buf_idx = ap ? ap->buffer_idx : 0;
 
     if (strcmp(cmd, "insert") == 0) {
         if (!buf)
             return false;
+        size_t blines = buf->line_count;
+        size_t bline  = buf->cursor_line;
+        size_t bcol   = buf->cursor_col;
+        size_t bllen  = buf->lines[bline].len;
         bred_buffer_insert_text(buf, arg, strlen(arg), true);
+        bred_sync_active_pane_from_buf(ed);
+        bred_adjust_other_panes(ed, buf_idx, blines, bline, bcol, bllen);
         snprintf(out, out_cap, "ok");
         return true;
     }
@@ -122,16 +359,18 @@ static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size
             target = buf->line_count - 1u;
         buf->cursor_line = target;
         buf->cursor_col  = 0;
+        buf->goal_col    = 0;
+        bred_sync_active_pane_from_buf(ed);
         snprintf(out, out_cap, "%zu", target + 1u);
         return true;
     }
     if (strcmp(cmd, "split") == 0) {
         if (strcmp(arg, "horizontal") == 0 || strcmp(arg, "right") == 0)
-            bred_set_split(ed, BRED_SPLIT_HORIZONTAL);
+            bred_editor_split_window(ed, BRED_SPLIT_RIGHT);
         else if (strcmp(arg, "vertical") == 0 || strcmp(arg, "below") == 0)
-            bred_set_split(ed, BRED_SPLIT_VERTICAL);
+            bred_editor_split_window(ed, BRED_SPLIT_BELOW);
         else
-            bred_set_split(ed, BRED_SPLIT_SINGLE);
+            bred_editor_delete_other_windows(ed);
         snprintf(out, out_cap, "ok");
         return true;
     }
@@ -195,8 +434,9 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
     if (!ed || !engine)
         return false;
     memset(ed, 0, sizeof(*ed));
-    ed->engine     = engine;
-    ed->dark_theme = true;
+    ed->engine       = engine;
+    ed->dark_theme   = true;
+    ed->next_pane_id = 1;
 
     if (!bred_buffer_init(&ed->buffers[0], "*scratch*"))
         return false;
@@ -211,10 +451,29 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
     bred_buffer_set_text(&ed->buffers[1], "; *messages* - live summa/scheme evaluation log");
     ed->buffer_count = 2;
 
-    ed->pane_count   = 1;
-    ed->active_pane  = 0;
-    ed->panes[0]     = (BredPane){.buffer_idx = 0, .scroll_line = 0};
-    ed->split_layout = BRED_SPLIT_SINGLE;
+    if (!bred_panes_ensure_cap(ed, 4u)) {
+        bred_editor_free(ed);
+        return false;
+    }
+    size_t root_id = ed->next_pane_id++;
+    ed->panes[0]   = (BredPane){
+        .id          = root_id,
+        .buffer_idx  = 0,
+        .cursor_line = ed->buffers[0].cursor_line,
+        .cursor_col  = ed->buffers[0].cursor_col,
+        .goal_col    = ed->buffers[0].cursor_col,
+    };
+    ed->pane_count  = 1;
+    ed->active_pane = 0;
+    ed->split_root  = bred_split_make_leaf(root_id);
+    if (!ed->split_root) {
+        bred_editor_free(ed);
+        return false;
+    }
+    ed->synced_buf_idx     = 0;
+    ed->synced_cursor_line = ed->panes[0].cursor_line;
+    ed->synced_cursor_col  = ed->panes[0].cursor_col;
+    bred_editor_ensure_layout(ed);
 
     ed->scheme = km_cartridge_create(engine);
     if (!ed->scheme) {
@@ -241,6 +500,8 @@ void bred_editor_free(BredEditor* ed) {
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         bred_buffer_free(&ed->buffers[i]);
     }
+    bred_split_free(ed->split_root);
+    free(ed->panes);
     free(ed->kill_ring);
     if (ed->scheme)
         km_cartridge_destroy(ed->scheme);
@@ -266,9 +527,19 @@ size_t bred_editor_find_or_create_buffer(BredEditor* ed, const char* name) {
 size_t bred_editor_open_file(BredEditor* ed, const char* path) {
     if (!ed || !path || !*path)
         return 0;
+    BredPane* ap = bred_editor_active_pane(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (strcmp(ed->buffers[i].path, path) == 0) {
-            ed->panes[ed->active_pane].buffer_idx = i;
+            if (ap) {
+                ap->buffer_idx  = i;
+                ap->cursor_line = ed->buffers[i].cursor_line;
+                ap->cursor_col  = ed->buffers[i].cursor_col;
+                ap->goal_col    = ed->buffers[i].goal_col;
+                ap->scroll_line = 0;
+                ap->scroll_col  = 0;
+                ap->mark_active = false;
+                bred_load_pane_into_buf(ed);
+            }
             return i;
         }
     }
@@ -281,22 +552,29 @@ size_t bred_editor_open_file(BredEditor* ed, const char* path) {
         return 0;
     ed->buffer_count++;
     if (!bred_buffer_load_file(&ed->buffers[idx], path)) {
-        snprintf(ed->buffers[idx].path, sizeof(ed->buffers[idx].path), "%s", path);
+        snprintf(ed->buffers[idx].path, sizeof(ed->buffers[idx].path), "%.511s", path);
         snprintf(ed->echo, sizeof(ed->echo), "(New file) %.200s", path);
     } else {
         snprintf(ed->echo, sizeof(ed->echo), "Opened %.200s", path);
     }
-    ed->panes[ed->active_pane].buffer_idx  = idx;
-    ed->panes[ed->active_pane].scroll_line = 0;
+    if (ap) {
+        ap->buffer_idx  = idx;
+        ap->cursor_line = 0;
+        ap->cursor_col  = 0;
+        ap->goal_col    = 0;
+        ap->scroll_line = 0;
+        ap->scroll_col  = 0;
+        ap->mark_active = false;
+        bred_load_pane_into_buf(ed);
+    }
     return idx;
 }
 
 BredBuffer* bred_editor_active_buffer(BredEditor* ed) {
     if (!ed || ed->buffer_count == 0)
         return nullptr;
-    size_t idx = ed->panes[ed->active_pane].buffer_idx;
-    if (idx >= ed->buffer_count)
-        idx = 0;
+    BredPane* ap  = bred_editor_active_pane(ed);
+    size_t    idx = (ap && ap->buffer_idx < ed->buffer_count) ? ap->buffer_idx : 0;
     return &ed->buffers[idx];
 }
 
@@ -335,6 +613,7 @@ bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size
 }
 
 bool bred_editor_eval_before_point(BredEditor* ed) {
+    bred_sync_buf_from_active_pane(ed);
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (!buf)
         return false;
@@ -362,22 +641,12 @@ bool bred_editor_eval_buffer(BredEditor* ed) {
     return ok;
 }
 
-static void bred_set_split(BredEditor* ed, BredSplitLayout layout) {
-    ed->split_layout = layout;
-    if (layout == BRED_SPLIT_SINGLE) {
-        ed->pane_count  = 1;
-        ed->active_pane = 0;
-        return;
-    }
-    ed->pane_count   = 2;
-    size_t cur_buf   = ed->panes[ed->active_pane].buffer_idx;
-    size_t other_buf = (cur_buf == 0 && ed->buffer_count > 1) ? 1 : 0;
-    ed->panes[1]     = (BredPane){.buffer_idx = other_buf, .scroll_line = 0};
-}
-
 bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     if (!ed || !cmd_name)
         return false;
+    bred_sync_buf_from_active_pane(ed);
+    BredPane* ap = bred_editor_active_pane(ed);
+
     if (strcmp(cmd_name, "eval-buffer") == 0) {
         return bred_editor_eval_buffer(ed);
     }
@@ -385,23 +654,57 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
         return bred_editor_eval_before_point(ed);
     }
     if (strcmp(cmd_name, "split-below") == 0 || strcmp(cmd_name, "split-window-below") == 0) {
-        bred_set_split(ed, BRED_SPLIT_VERTICAL);
-        snprintf(ed->echo, sizeof(ed->echo), "Split window vertically");
-        return true;
+        if (bred_editor_split_window(ed, BRED_SPLIT_BELOW)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Split window below");
+            return true;
+        }
+        return false;
     }
     if (strcmp(cmd_name, "split-right") == 0 || strcmp(cmd_name, "split-window-right") == 0) {
-        bred_set_split(ed, BRED_SPLIT_HORIZONTAL);
-        snprintf(ed->echo, sizeof(ed->echo), "Split window horizontally");
-        return true;
+        if (bred_editor_split_window(ed, BRED_SPLIT_RIGHT)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Split window right");
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(cmd_name, "delete-window") == 0) {
+        return bred_editor_delete_window(ed);
     }
     if (strcmp(cmd_name, "delete-other-windows") == 0) {
-        bred_set_split(ed, BRED_SPLIT_SINGLE);
-        snprintf(ed->echo, sizeof(ed->echo), "Single window");
-        return true;
+        if (bred_editor_delete_other_windows(ed)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Deleted other windows");
+            return true;
+        }
+        return false;
     }
     if (strcmp(cmd_name, "other-window") == 0) {
-        if (ed->pane_count > 1)
-            ed->active_pane = (ed->active_pane + 1u) % ed->pane_count;
+        return bred_editor_other_window(ed);
+    }
+    if (strcmp(cmd_name, "enlarge-window") == 0) {
+        if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_BELOW, 0.05f)) {
+            bred_editor_ensure_layout(ed);
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(cmd_name, "enlarge-window-horizontally") == 0) {
+        if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_RIGHT, 0.05f)) {
+            bred_editor_ensure_layout(ed);
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(cmd_name, "shrink-window-horizontally") == 0) {
+        if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_RIGHT, -0.05f)) {
+            bred_editor_ensure_layout(ed);
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(cmd_name, "balance-windows") == 0) {
+        bred_split_balance(ed->split_root);
+        bred_editor_ensure_layout(ed);
+        snprintf(ed->echo, sizeof(ed->echo), "Balanced windows");
         return true;
     }
     if (strcmp(cmd_name, "theme-toggle") == 0) {
@@ -412,6 +715,7 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     if (strcmp(cmd_name, "undo") == 0) {
         BredBuffer* buf = bred_editor_active_buffer(ed);
         if (buf && bred_buffer_undo(buf)) {
+            bred_sync_active_pane_from_buf(ed);
             snprintf(ed->echo, sizeof(ed->echo), "Undo!");
             return true;
         }
@@ -421,6 +725,7 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     if (strcmp(cmd_name, "redo") == 0) {
         BredBuffer* buf = bred_editor_active_buffer(ed);
         if (buf && bred_buffer_redo(buf)) {
+            bred_sync_active_pane_from_buf(ed);
             snprintf(ed->echo, sizeof(ed->echo), "Redo!");
             return true;
         }
@@ -479,9 +784,18 @@ static void bred_handle_minibuffer(BredEditor* ed, const KmInputState* input) {
         if (mode == BRED_MINI_MX) {
             bred_editor_exec_command(ed, arg);
         } else if (mode == BRED_MINI_SWITCH_BUFFER && arg[0]) {
-            size_t bi                              = bred_editor_find_or_create_buffer(ed, arg);
-            ed->panes[ed->active_pane].buffer_idx  = bi;
-            ed->panes[ed->active_pane].scroll_line = 0;
+            size_t    bi = bred_editor_find_or_create_buffer(ed, arg);
+            BredPane* ap = bred_editor_active_pane(ed);
+            if (ap) {
+                ap->buffer_idx  = bi;
+                ap->cursor_line = ed->buffers[bi].cursor_line;
+                ap->cursor_col  = ed->buffers[bi].cursor_col;
+                ap->goal_col    = ed->buffers[bi].goal_col;
+                ap->scroll_line = 0;
+                ap->scroll_col  = 0;
+                ap->mark_active = false;
+                bred_load_pane_into_buf(ed);
+            }
             snprintf(ed->echo, sizeof(ed->echo), "Buffer: %s", ed->buffers[bi].name);
         } else if (mode == BRED_MINI_FIND_FILE && arg[0]) {
             bred_editor_open_file(ed, arg);
@@ -509,12 +823,20 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
     }
 
-    BredBuffer* buf = bred_editor_active_buffer(ed);
+    bred_sync_buf_from_active_pane(ed);
+    BredBuffer* buf     = bred_editor_active_buffer(ed);
+    BredPane*   ap      = bred_editor_active_pane(ed);
+    size_t      buf_idx = ap ? ap->buffer_idx : 0;
     if (!buf)
         return;
     if (ed->engine) {
         bred_buffer_set_time_ms(buf, (uint64_t)(ed->engine->elapsed * 1000.0));
     }
+
+    size_t blines = buf->line_count;
+    size_t bline  = buf->cursor_line;
+    size_t bcol   = buf->cursor_col;
+    size_t bllen  = buf->lines[bline].len;
 
     if (ed->prefix_cx) {
         if (ctrl && input->keys_pressed['e']) {
@@ -544,14 +866,19 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             ed->mini_input[0] = '\0';
             return;
         }
+        if (input->keys_pressed['0']) {
+            ed->prefix_cx = false;
+            bred_editor_exec_command(ed, "delete-window");
+            return;
+        }
         if (input->keys_pressed['2']) {
             ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "split-below");
+            bred_editor_exec_command(ed, "split-window-below");
             return;
         }
         if (input->keys_pressed['3']) {
             ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "split-right");
+            bred_editor_exec_command(ed, "split-window-right");
             return;
         }
         if (input->keys_pressed['1']) {
@@ -562,6 +889,26 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         if (input->keys_pressed['o']) {
             ed->prefix_cx = false;
             bred_editor_exec_command(ed, "other-window");
+            return;
+        }
+        if (input->keys_pressed['^'] || (shift && input->keys_pressed['6'])) {
+            ed->prefix_cx = false;
+            bred_editor_exec_command(ed, "enlarge-window");
+            return;
+        }
+        if (input->keys_pressed['}'] || (shift && input->keys_pressed[']'])) {
+            ed->prefix_cx = false;
+            bred_editor_exec_command(ed, "enlarge-window-horizontally");
+            return;
+        }
+        if (input->keys_pressed['{'] || (shift && input->keys_pressed['['])) {
+            ed->prefix_cx = false;
+            bred_editor_exec_command(ed, "shrink-window-horizontally");
+            return;
+        }
+        if (input->keys_pressed['+'] || (shift && input->keys_pressed['='])) {
+            ed->prefix_cx = false;
+            bred_editor_exec_command(ed, "balance-windows");
             return;
         }
         for (size_t i = 0; i < ed->scheme_cx_count; ++i) {
@@ -617,6 +964,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         } else if (input->keys_pressed['/'] || input->keys_pressed['_'] || (shift && input->keys_pressed['-'])) {
             bred_editor_exec_command(ed, "undo");
         }
+        bred_sync_active_pane_from_buf(ed);
+        bred_adjust_other_panes(ed, buf_idx, blines, bline, bcol, bllen);
         return;
     }
 
@@ -666,6 +1015,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (input->text_len > 0) {
         (void)bred_cstr_dup_n;
     }
+    bred_sync_active_pane_from_buf(ed);
+    bred_adjust_other_panes(ed, buf_idx, blines, bline, bcol, bllen);
 }
 
 typedef struct {
@@ -724,25 +1075,27 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
     size_t            buf_idx = pane->buffer_idx < ed->buffer_count ? pane->buffer_idx : 0;
     const BredBuffer* buf     = &ed->buffers[buf_idx];
     bool              active  = (pane_idx == ed->active_pane);
+    bred_clamp_pane_cursor(buf, pane);
 
     const float scale      = 2.0f;
     const float char_w     = 6.0f * scale;
     const float line_h     = 9.0f * scale;
     const float modeline_h = 22.0f;
     const float gutter_w   = 50.0f;
-    KmRect      text_area  = {rect.x, rect.y, rect.w, rect.h - modeline_h};
+    pane->gutter_w         = gutter_w;
+    KmRect text_area       = {rect.x, rect.y, rect.w, rect.h - modeline_h};
     if (text_area.h < line_h)
         text_area.h = line_h;
 
     size_t visible_lines = (size_t)(text_area.h / line_h);
     if (visible_lines < 1)
         visible_lines = 1;
+    pane->visible_lines = visible_lines;
     if (active) {
-        if (buf->cursor_line < pane->scroll_line)
-            pane->scroll_line = buf->cursor_line;
-        if (buf->cursor_line >= pane->scroll_line + visible_lines) {
-            pane->scroll_line = buf->cursor_line - visible_lines + 1u;
-        }
+        if (pane->cursor_line < pane->scroll_line)
+            pane->scroll_line = pane->cursor_line;
+        if (pane->cursor_line >= pane->scroll_line + visible_lines)
+            pane->scroll_line = pane->cursor_line - visible_lines + 1u;
     }
 
     km_draw_rect(dl, text_area, active ? th->bg : th->bg_inactive);
@@ -766,12 +1119,16 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
             km_draw_text_n(dl, line->text, line->len, tx, ly, scale, lcol);
         }
 
-        if (active && line_idx == buf->cursor_line) {
-            float  cx       = tx + (float)buf->cursor_col * char_w;
+        if (line_idx == pane->cursor_line) {
+            float  cx       = tx + (float)pane->cursor_col * char_w;
             KmRect cursor_r = {cx, ly - 1.0f, char_w, 7.0f * scale + 2.0f};
-            km_draw_rect(dl, cursor_r, th->cursor_bg);
-            if (buf->cursor_col < line->len) {
-                km_draw_text_n(dl, line->text + buf->cursor_col, 1, cx, ly, scale, th->cursor_fg);
+            if (active) {
+                km_draw_rect(dl, cursor_r, th->cursor_bg);
+                if (pane->cursor_col < line->len) {
+                    km_draw_text_n(dl, line->text + pane->cursor_col, 1, cx, ly, scale, th->cursor_fg);
+                }
+            } else {
+                km_draw_rect_lines(dl, cursor_r, 1.5f, th->cursor_bg);
             }
         }
     }
@@ -785,8 +1142,8 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
              "-uu-%s- %s  L%zu C%zu  (Scheme)",
              buf->dirty ? "*" : "-",
              buf->name,
-             buf->cursor_line + 1u,
-             buf->cursor_col);
+             pane->cursor_line + 1u,
+             pane->cursor_col);
     km_draw_text(dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
 
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
@@ -795,6 +1152,8 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
 void bred_editor_render(BredEditor* ed, KmEngine* engine) {
     if (!ed || !engine)
         return;
+    bred_sync_buf_from_active_pane(ed);
+    bred_editor_ensure_layout(ed);
     BredTheme   th     = bred_get_theme(ed->dark_theme);
     float       w      = (float)engine->width;
     float       h      = (float)engine->height;
@@ -802,17 +1161,16 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
 
     km_clear(&engine->draw, th.bg);
 
-    KmRect work = {0.0f, 0.0f, w, h - echo_h};
-    if (ed->pane_count == 1 || ed->split_layout == BRED_SPLIT_SINGLE) {
-        bred_render_pane(ed, &engine->draw, &th, 0, work);
-    } else if (ed->split_layout == BRED_SPLIT_HORIZONTAL) {
-        float hw = work.w * 0.5f;
-        bred_render_pane(ed, &engine->draw, &th, 0, (KmRect){work.x, work.y, hw, work.h});
-        bred_render_pane(ed, &engine->draw, &th, 1, (KmRect){work.x + hw, work.y, work.w - hw, work.h});
-    } else {
-        float hh = work.h * 0.5f;
-        bred_render_pane(ed, &engine->draw, &th, 0, (KmRect){work.x, work.y, work.w, hh});
-        bred_render_pane(ed, &engine->draw, &th, 1, (KmRect){work.x, work.y + hh, work.w, work.h - hh});
+    if (ed->pane_count > 0 && ed->split_root) {
+        size_t* order = malloc(ed->pane_count * sizeof(size_t));
+        if (order) {
+            size_t n = bred_split_collect_order(ed->split_root, order, ed->pane_count);
+            for (size_t i = 0; i < n; ++i) {
+                size_t p_idx = bred_find_pane_index_by_id(ed, order[i]);
+                bred_render_pane(ed, &engine->draw, &th, p_idx, ed->panes[p_idx].rect);
+            }
+            free(order);
+        }
     }
 
     KmRect echo_r = {0.0f, h - echo_h, w, echo_h};
