@@ -271,6 +271,8 @@ static void bred_render_pane(
     int         digits     = bred_digit_count(buf->line_count);
     if (digits < 3)
         digits = 3;
+    if (digits > 20)
+        digits = 20;
     const float gutter_w = (float)(digits + 2) * char_w;
     pane->gutter_w       = gutter_w;
 

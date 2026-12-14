@@ -42,19 +42,19 @@ bazel test //bred/...
 
 ## Keybindings
 
-| Chord                                 | Command                        | Purpose                             |
-| ------------------------------------- | ------------------------------ | ----------------------------------- |
-| `C-h ?` / `F1`                        | `help-menu`                    | Open categorized help reference     |
-| `C-h b` / `k` / `f` / `a`             | `describe-*` / `apropos`       | Inspect bindings and commands       |
-| `C-x C-e`                             | `eval-last-sexp`               | Evaluate Scheme s-expr before point |
-| `M-x repl`                            | `repl`                         | Open interactive `*repl*` buffer    |
-| `M-x reload-init`                     | `reload-init`                  | Reload `bred/lisp/` and user init   |
-| `C-s` / `C-r`                         | `isearch-forward` / `backward` | Incremental search with highlights  |
-| `M-%`                                 | `query-replace`                | Interactive search & replace        |
-| `M-g g`                               | `goto-line`                    | Jump to 1-based line number         |
-| `C-x 2` / `3` / `0` / `1` / `o`       | Split tree windows             | Split, close, or cycle panes        |
-| `C-SPC` / `C-w` / `M-w` / `C-y` / `M-y` | Mark & kill ring             | Select, cut/copy, yank & cycle      |
-| `C-/` / `C-?`                         | `undo` / `redo`                | Delta undo and redo                 |
+| Chord                                   | Command                        | Purpose                             |
+| --------------------------------------- | ------------------------------ | ----------------------------------- |
+| `C-h ?` / `F1`                          | `help-menu`                    | Open categorized help reference     |
+| `C-h b` / `k` / `f` / `a`               | `describe-*` / `apropos`       | Inspect bindings and commands       |
+| `C-x C-e`                               | `eval-last-sexp`               | Evaluate Scheme s-expr before point |
+| `M-x repl`                              | `repl`                         | Open interactive `*repl*` buffer    |
+| `M-x reload-init`                       | `reload-init`                  | Reload `bred/lisp/` and user init   |
+| `C-s` / `C-r`                           | `isearch-forward` / `backward` | Incremental search with highlights  |
+| `M-%`                                   | `query-replace`                | Interactive search & replace        |
+| `M-g g`                                 | `goto-line`                    | Jump to 1-based line number         |
+| `C-x 2` / `3` / `0` / `1` / `o`         | Split tree windows             | Split, close, or cycle panes        |
+| `C-SPC` / `C-w` / `M-w` / `C-y` / `M-y` | Mark & kill ring               | Select, cut/copy, yank & cycle      |
+| `C-/` / `C-?`                           | `undo` / `redo`                | Delta undo and redo                 |
 
 ## Disk Scheme Runtime & Customization
 
