@@ -1,7 +1,31 @@
-; Bred Scheme init library loaded into *scratch* live environment
+; Bred init script — Scheme-driven commands, defcmd macro, and keymaps
 
+(define *bred-commands* '())
+(define *bred-keymap* '())
+
+(define (bred/assoc-get key alist)
+  (cond ((null? alist) #f)
+        ((string=? (car (car alist)) key) (car (cdr (car alist))))
+        (else (bred/assoc-get key (cdr alist)))))
+
+(define (bred/assoc-put key val alist)
+  (cond ((null? alist) (list (list key val)))
+        ((string=? (car (car alist)) key) (cons (list key val) (cdr alist)))
+        (else (cons (car alist) (bred/assoc-put key val (cdr alist))))))
+
+(define (bred/register-command-proc! name proc)
+  (set! *bred-commands* (bred/assoc-put name proc *bred-commands*))
+  name)
+
+(define-syntax defcmd
+  (syntax-rules ()
+    ((defcmd name body ...)
+     (bred/register-command-proc! name (lambda () body ...)))))
+
+; Core host primitives exposed cleanly to Scheme extensions
 (define (bred/insert! s) (km/host-call "insert" s))
 (define (bred/message! s) (km/host-call "message" s))
+(define (bred/log! s) (km/host-call "log" s))
 (define (bred/buffer-text) (km/host-call "buffer-text"))
 (define (bred/current-line) (km/host-call "current-line"))
 (define (bred/buffer-name) (km/host-call "buffer-name"))
@@ -11,39 +35,136 @@
 (define (bred/goto-line! n) (km/host-call "goto-line" (number->string n)))
 (define (bred/split! mode) (km/host-call "split" mode))
 (define (bred/theme-toggle!) (km/host-call "theme-toggle"))
+(define (bred/move! dl dc) (km/host-call "move" (string-append (number->string dl) "," (number->string dc))))
+
 (define (bred/define-command! name expr)
   (km/host-call "register-command" (string-append name ":" expr)))
+
+(define (bred/bind-key! spec cmd-name)
+  (set! *bred-keymap* (bred/assoc-put spec cmd-name *bred-keymap*))
+  spec)
+
 (define (bred/bind-cx! key cmd-name)
+  (bred/bind-key! (string-append "C-x " key) cmd-name)
   (km/host-call "bind-cx" (string-append key ":" cmd-name)))
 
-(define (bred/word-count!)
+(define (bred/run-command name)
+  (let ((proc (bred/assoc-get name *bred-commands*)))
+    (if proc
+        (if (string=? name "save-buffer")
+            (proc)
+            (begin (proc) #t))
+        #f)))
+
+(define (bred/handle-key spec)
+  (let ((cmd (bred/assoc-get spec *bred-keymap*)))
+    (if cmd
+        (bred/run-command cmd)
+        #f)))
+
+; Motion & editing commands
+(defcmd "forward-char" (bred/move! 0 1))
+(defcmd "backward-char" (bred/move! 0 -1))
+(defcmd "next-line" (bred/move! 1 0))
+(defcmd "previous-line" (bred/move! -1 0))
+(defcmd "beginning-of-line" (km/host-call "bol"))
+(defcmd "end-of-line" (km/host-call "eol"))
+(defcmd "beginning-of-buffer" (km/host-call "bob"))
+(defcmd "end-of-buffer" (km/host-call "eob"))
+(defcmd "backward-delete-char" (km/host-call "backspace"))
+(defcmd "delete-char" (km/host-call "delete-char"))
+(defcmd "kill-line" (km/host-call "kill-line"))
+(defcmd "yank" (km/host-call "yank"))
+(defcmd "undo" (km/host-call "undo"))
+(defcmd "indent-tab" (bred/insert! "  "))
+(defcmd "newline" (km/host-call "newline-char"))
+
+; Window, buffer, minibuffer & evaluation commands
+(defcmd "prefix-cx" (km/host-call "set-prefix-cx"))
+(defcmd "execute-extended-command" (km/host-call "minibuffer" "mx"))
+(defcmd "switch-to-buffer" (km/host-call "minibuffer" "switch-buffer"))
+(defcmd "find-file" (km/host-call "minibuffer" "find-file"))
+(defcmd "eval-last-sexp" (km/host-call "eval-last"))
+(defcmd "eval-buffer" (km/host-call "eval-buffer"))
+(defcmd "split-below" (bred/split! "vertical") (bred/message! "Split window vertically"))
+(defcmd "split-window-below" (bred/split! "vertical") (bred/message! "Split window vertically"))
+(defcmd "split-right" (bred/split! "horizontal") (bred/message! "Split window horizontally"))
+(defcmd "split-window-right" (bred/split! "horizontal") (bred/message! "Split window horizontally"))
+(defcmd "delete-other-windows" (bred/split! "single") (bred/message! "Single window"))
+(defcmd "other-window" (km/host-call "other-window"))
+(defcmd "theme-toggle" (bred/message! (string-append "Theme: " (bred/theme-toggle!))))
+(defcmd "save-buffer" (string=? (km/host-call "save") "ok"))
+(defcmd "kill-emacs" (km/host-call "quit"))
+
+; Showcase Lisp commands
+(defcmd "word-count"
   (let* ((txt (bred/buffer-text))
          (len (string-length txt)))
-    (define (loop i words lines in-word)
+    (define (loop i w l in-w)
       (if (>= i len)
           (bred/message!
-            (string-append "Words: " (number->string words)
-                           " Lines: " (number->string lines)
-                           " Chars: " (number->string len)))
+           (string-append "Words: " (number->string w) " Lines: " (number->string l) " Chars: " (number->string len)))
           (let* ((c (char->integer (string-ref txt i)))
                  (ws (or (= c 32) (= c 9) (= c 10) (= c 13)))
                  (nl (= c 10)))
             (loop (+ i 1)
-                  (if (and (not ws) (not in-word)) (+ words 1) words)
-                  (if nl (+ lines 1) lines)
+                  (if (and (not ws) (not in-w)) (+ w 1) w)
+                  (if nl (+ l 1) l)
                   (not ws)))))
     (loop 0 0 1 #f)))
 
-(define (bred/duplicate-line!)
+(defcmd "duplicate-line"
   (let ((line (bred/current-line)))
     (bred/insert! (string-append "\n" line))
     (bred/message! "Duplicated line")))
 
-(define (bred/insert-banner!)
+(defcmd "insert-banner"
   (bred/insert! "; === Bred x summa/scheme ===\n")
   (bred/message! "Inserted banner"))
 
-(bred/define-command! "word-count" "(bred/word-count!)")
-(bred/define-command! "duplicate-line" "(bred/duplicate-line!)")
-(bred/define-command! "insert-banner" "(bred/insert-banner!)")
-(bred/bind-cx! "w" "word-count")
+(defcmd "describe-bindings"
+  (define (walk xs n)
+    (if (null? xs)
+        n
+        (let ((entry (car xs)))
+          (bred/log! (string-append "  " (car entry) " -> " (car (cdr entry))))
+          (walk (cdr xs) (+ n 1)))))
+  (bred/log! "; === Bred Keybindings ===")
+  (let ((total (walk *bred-keymap* 0)))
+    (bred/message! (string-append "Logged " (number->string total) " bindings to *messages*"))))
+
+; Default Emacs-style keymap
+(bred/bind-key! "C-f" "forward-char")
+(bred/bind-key! "right" "forward-char")
+(bred/bind-key! "C-b" "backward-char")
+(bred/bind-key! "left" "backward-char")
+(bred/bind-key! "C-n" "next-line")
+(bred/bind-key! "down" "next-line")
+(bred/bind-key! "C-p" "previous-line")
+(bred/bind-key! "up" "previous-line")
+(bred/bind-key! "C-a" "beginning-of-line")
+(bred/bind-key! "home" "beginning-of-line")
+(bred/bind-key! "C-e" "end-of-line")
+(bred/bind-key! "end" "end-of-line")
+(bred/bind-key! "C-d" "delete-char")
+(bred/bind-key! "delete" "delete-char")
+(bred/bind-key! "backspace" "backward-delete-char")
+(bred/bind-key! "tab" "indent-tab")
+(bred/bind-key! "enter" "newline")
+(bred/bind-key! "C-k" "kill-line")
+(bred/bind-key! "C-y" "yank")
+(bred/bind-key! "C-/" "undo")
+(bred/bind-key! "C-_" "undo")
+(bred/bind-key! "C-x" "prefix-cx")
+(bred/bind-key! "M-x" "execute-extended-command")
+(bred/bind-key! "C-x C-e" "eval-last-sexp")
+(bred/bind-key! "C-x C-s" "save-buffer")
+(bred/bind-key! "C-x C-c" "kill-emacs")
+(bred/bind-key! "C-x C-f" "find-file")
+(bred/bind-key! "C-x b" "switch-to-buffer")
+(bred/bind-key! "C-x 2" "split-below")
+(bred/bind-key! "C-x 3" "split-right")
+(bred/bind-key! "C-x 1" "delete-other-windows")
+(bred/bind-key! "C-x o" "other-window")
+(bred/bind-key! "C-x w" "word-count")
+(bred/bind-key! "C-x h" "describe-bindings")

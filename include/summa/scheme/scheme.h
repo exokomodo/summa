@@ -2,6 +2,7 @@
 #define SUMMA_SCHEME_H
 
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -116,6 +117,7 @@ typedef enum {
     SummaSchemeProcedureType,
     SummaSchemeStringType,
     SummaSchemeSymbolType,
+    SummaSchemeSyntaxType,
     SummaSchemeVectorType,
 } SummaSchemeValueType;
 
@@ -288,6 +290,22 @@ typedef struct {
 #define summa_make_scheme_vector(val) \
     ((SummaSchemeValue){.type = SummaSchemeVectorType, .value.vector = {.value = (val)}})
 
+typedef struct {
+    SummaSchemeSymbolName name;
+    SummaSchemeSymbolList literals;
+    SummaList             patterns;
+    SummaList             templates;
+} SummaSchemeSyntax;
+
+#define summa_make_scheme_syntax(name_, literals_, patterns_, templates_) \
+    ((SummaSchemeValue){.type         = SummaSchemeSyntaxType,            \
+                        .value.syntax = {                                 \
+                            .name      = (name_),                         \
+                            .literals  = (literals_),                     \
+                            .patterns  = (patterns_),                     \
+                            .templates = (templates_),                    \
+                        }})
+
 typedef union {
     SummaSchemeBoolean   boolean;
     SummaSchemeCharacter character;
@@ -297,6 +315,7 @@ typedef union {
     SummaSchemeProcedure procedure;
     SummaSchemeString    string;
     SummaSchemeSymbol    symbol;
+    SummaSchemeSyntax    syntax;
     SummaSchemeValueType type;
     SummaSchemeVector    vector;
 } SummaSchemeValueUnion;
@@ -504,6 +523,12 @@ SummaSchemeError summa_scheme_eval_cstr(SummaSchemeEnvironment env, const char* 
 SummaSchemeError summa_scheme_print(const SummaSchemeValue value, FILE* out);
 SummaSchemeError summa_scheme_display(const SummaSchemeValue value, FILE* out);
 
+/* Redirects `display` and `newline` builtin output to `out` (`nullptr` restores stdout). */
+void summa_scheme_set_output(FILE* out);
+
+/* Maximum consecutive macro expansion steps before reporting a cycle. */
+#define SUMMA_SCHEME_MACRO_MAX_DEPTH 128
+
 /* The ceiling on *non-tail* recursion -- an error beats walking off the C
  * stack. Tail calls cost no depth at all: the trampoline in
  * `summa_scheme_evaluate_inner` loops instead of recursing, so a tail loop runs
@@ -571,8 +596,24 @@ static void summa_scheme_symbols_ensure(void);
 /* The two names the evaluator compares against outside of a table: `lambda`,
  * which every anonymous procedure is called, and `else`, which `cond` looks for
  * at the head of a clause. */
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LAMBDA = nullptr;
-static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELSE   = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LAMBDA       = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELSE         = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_SYNTAX_RULES = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELLIPSIS     = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_UNDERSCORE   = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_QUOTE        = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LET          = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LET_STAR     = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LETREC       = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LAMBDA_KW    = nullptr;
+static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_DEFINE_KW    = nullptr;
+
+static FILE*    SUMMA_SCHEME_OUTPUT         = nullptr;
+static uint64_t SUMMA_SCHEME_GENSYM_COUNTER = 0;
+
+void summa_scheme_set_output(FILE* out) {
+    SUMMA_SCHEME_OUTPUT = out;
+}
 
 /* Power of two, so the bucket index is a mask rather than a modulo. */
 static void summa_scheme_symbol_table_grow(void) {
@@ -1303,6 +1344,9 @@ static void summa_scheme_describe(const SummaSchemeValue* value, char* buffer, s
     case SummaSchemeSymbolType: {
         snprintf(buffer, size, "%s", value->value.symbol.value->value);
     } break;
+    case SummaSchemeSyntaxType: {
+        snprintf(buffer, size, "#<syntax %s>", value->value.syntax.name->value);
+    } break;
     case SummaSchemeVectorType: {
         snprintf(buffer, size, "a vector");
     } break;
@@ -1319,6 +1363,8 @@ static SummaSchemeError summa_scheme_wrong_type_to_apply(const SummaSchemeValue*
 }
 
 static size_t SUMMA_SCHEME_DEPTH = 0;
+
+static SummaSchemeError summa_scheme_macro_expand(SummaSchemeSyntax syntax, SummaList form, SummaSchemeValue* out);
 
 static SummaSchemeError
 summa_scheme_evaluate_inner(const SummaSchemeEnvironment env, const SummaSchemeValue in, SummaSchemeValue* out);
@@ -1391,6 +1437,20 @@ static SummaSchemeError summa_scheme_evaluate_step(const SummaSchemeEnvironment 
             if (lookup.had) {
                 return lookup;
             }
+            if (head.value.type == SummaSchemeSyntaxType) {
+                SummaSchemeValue       expanded = {};
+                const SummaSchemeError exp_err  = summa_scheme_macro_expand(head.value.value.syntax, form, &expanded);
+                if (exp_err.had) {
+                    return exp_err;
+                }
+                step->kind          = SummaSchemeStepTail;
+                step->expression    = nullptr;
+                step->environment   = summa_scheme_environment_acquire(env);
+                step->enters_body   = true;
+                step->body_owner    = nullptr;
+                step->body_operator = expanded;
+                return summa_success();
+            }
             if (head.value.type != SummaSchemeProcedureType) {
                 return summa_scheme_wrong_type_to_apply(&head.value);
             }
@@ -1454,6 +1514,9 @@ static SummaSchemeError summa_scheme_evaluate_step(const SummaSchemeEnvironment 
         /* A copy the caller owns; the binding's value stays the environment's. */
         return summa_scheme_value_copy(out, &binding.value);
     } break;
+    case SummaSchemeSyntaxType: {
+        return summa_scheme_value_copy(out, in);
+    } break;
     case SummaSchemeVectorType: {
         /* Self-evaluating, unlike a list. */
         return summa_scheme_value_copy(out, in);
@@ -1490,6 +1553,7 @@ summa_scheme_evaluate_inner(const SummaSchemeEnvironment env, const SummaSchemeV
     SummaSchemeEnvironment  body_owner  = nullptr;
     SummaSchemeValue        body_value  = {};
     SummaSchemeError        err         = summa_success();
+    size_t                  macro_steps = 0;
 
     for (;;) {
         SummaSchemeStep step = summa_scheme_step_value();
@@ -1510,7 +1574,17 @@ summa_scheme_evaluate_inner(const SummaSchemeEnvironment env, const SummaSchemeV
         }
         summa_scheme_environment_release(environment);
         environment = step.environment;
-        expression  = step.expression;
+        if (step.expression) {
+            macro_steps = 0;
+            expression  = step.expression;
+        } else {
+            macro_steps++;
+            if (macro_steps > SUMMA_SCHEME_MACRO_MAX_DEPTH) {
+                err = summa_make_error("define-syntax - macro expansion depth limit exceeded");
+                break;
+            }
+            expression = &body_value;
+        }
     }
 
     summa_scheme_environment_release(environment);
@@ -1620,6 +1694,9 @@ static SummaSchemeError summa_scheme_print_styled(const SummaSchemeValue value, 
     } break;
     case SummaSchemeSymbolType: {
         fprintf(out, "%s", value.value.symbol.value->value);
+    } break;
+    case SummaSchemeSyntaxType: {
+        fprintf(out, "#<syntax %s>", value.value.syntax.name->value);
     } break;
     case SummaSchemeVectorType: {
         SummaSchemeVector val = value.value.vector;
@@ -1872,6 +1949,12 @@ SummaSchemeError summa_scheme_value_copy(SummaSchemeValue* dest, const SummaSche
          * nothing for summa_scheme_value_free to give back. */
         dest->value.symbol.value = src->value.symbol.value;
     } break;
+    case SummaSchemeSyntaxType: {
+        dest->value.syntax.name      = src->value.syntax.name;
+        dest->value.syntax.literals  = summa_scheme_symbol_list_copy(src->value.syntax.literals);
+        dest->value.syntax.patterns  = summa_scheme_list_copy_deep(src->value.syntax.patterns);
+        dest->value.syntax.templates = summa_scheme_list_copy_deep(src->value.syntax.templates);
+    } break;
     case SummaSchemeVectorType: {
         dest->value.vector.value = SUMMA_SCHEME_LIST_SHARE(src->value.vector.value);
     } break;
@@ -1931,6 +2014,11 @@ void summa_scheme_value_free(SummaSchemeValue* value) {
     case SummaSchemeStringType: {
         SUMMA_SCHEME_FREE_HANDLE(value->value.string.value, summa_scheme_string_release);
     } break;
+    case SummaSchemeSyntaxType: {
+        SUMMA_SCHEME_FREE_HANDLE(value->value.syntax.literals, summa_symbol_list_free);
+        SUMMA_SCHEME_FREE_HANDLE(value->value.syntax.patterns, summa_scheme_list_free_deep);
+        SUMMA_SCHEME_FREE_HANDLE(value->value.syntax.templates, summa_scheme_list_free_deep);
+    } break;
     case SummaSchemeVectorType: {
         SUMMA_SCHEME_FREE_HANDLE(value->value.vector.value, summa_scheme_list_release);
     } break;
@@ -1989,6 +2077,11 @@ bool summa_scheme_value_equals(const SummaSchemeValue* left, const SummaSchemeVa
         /* Interning is what makes this a pointer compare. Two symbols are the
          * same symbol exactly when they name the same record. */
         return left->value.symbol.value == right->value.symbol.value;
+    }
+    case SummaSchemeSyntaxType: {
+        return left->value.syntax.name == right->value.syntax.name &&
+               left->value.syntax.patterns == right->value.syntax.patterns &&
+               left->value.syntax.templates == right->value.syntax.templates;
     }
     case SummaSchemeVectorType: {
         SummaList leftVector  = left->value.vector.value;
@@ -2090,6 +2183,10 @@ static void summa_scheme_value_for_each_environment_edge(SummaSchemeValue*      
     } break;
     case SummaSchemeVectorType: {
         summa_scheme_counted_list_for_each_environment_edge(value->value.vector.value, visit, context);
+    } break;
+    case SummaSchemeSyntaxType: {
+        summa_scheme_list_for_each_environment_edge(value->value.syntax.patterns, visit, context);
+        summa_scheme_list_for_each_environment_edge(value->value.syntax.templates, visit, context);
     } break;
     case SummaSchemeBooleanType:
     case SummaSchemeCharacterType:
@@ -2687,6 +2784,9 @@ static const char* summa_scheme_type_name(SummaSchemeValueType type) {
     case SummaSchemeSymbolType: {
         return "symbol";
     }
+    case SummaSchemeSyntaxType: {
+        return "syntax";
+    }
     case SummaSchemeVectorType: {
         return "vector";
     }
@@ -3190,17 +3290,487 @@ static SummaSchemeError summa_scheme_builtin_is_pair(const SummaList args, Summa
     return summa_success();
 }
 
+static SummaSchemeError summa_scheme_builtin_is_type(const char*          name,
+                                                     const SummaList      args,
+                                                     SummaSchemeValueType expected,
+                                                     SummaSchemeValue*    out) {
+    const SummaSchemeError err = summa_scheme_require_arity(name, args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(args->value[0].type == expected);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_boolean(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_is_type("boolean?", args, SummaSchemeBooleanType, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_is_char(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_is_type("char?", args, SummaSchemeCharacterType, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_is_integer(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_is_type("integer?", args, SummaSchemeIntegerType, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_is_string(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_is_type("string?", args, SummaSchemeStringType, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_is_symbol(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_is_type("symbol?", args, SummaSchemeSymbolType, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_is_vector(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_is_type("vector?", args, SummaSchemeVectorType, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_is_list(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_is_type("list?", args, SummaSchemeListType, out);
+}
+
+static SummaSchemeError
+summa_scheme_builtin_is_number_impl(const char* name, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity(name, args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(summa_scheme_is_number(&args->value[0]));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_number(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_is_number_impl("number?", args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_is_real(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_is_number_impl("real?", args, out);
+}
+
+static bool summa_scheme_value_eq(const SummaSchemeValue* left, const SummaSchemeValue* right) {
+    if (left == right) {
+        return true;
+    }
+    if (!left || !right || left->type != right->type) {
+        return false;
+    }
+    switch (left->type) {
+    case SummaSchemeBooleanType:
+        return left->value.boolean.value == right->value.boolean.value;
+    case SummaSchemeCharacterType:
+        return left->value.character.value == right->value.character.value;
+    case SummaSchemeIntegerType:
+        return left->value.integer.value == right->value.integer.value;
+    case SummaSchemeFloatingType:
+        return left->value.floating.value == right->value.floating.value;
+    case SummaSchemeSymbolType:
+        return left->value.symbol.value == right->value.symbol.value;
+    case SummaSchemeStringType:
+        return left->value.string.value == right->value.string.value;
+    case SummaSchemeVectorType:
+        return left->value.vector.value == right->value.vector.value;
+    case SummaSchemeListType:
+        return (summa_scheme_list_length(left) == 0 && summa_scheme_list_length(right) == 0) ||
+               (left->value.list.value == right->value.list.value);
+    case SummaSchemeProcedureType: {
+        const SummaSchemeProcedure* lp = &left->value.procedure;
+        const SummaSchemeProcedure* rp = &right->value.procedure;
+        if (lp->closure != rp->closure || lp->name != rp->name || lp->native != rp->native ||
+            lp->native_userdata != rp->native_userdata) {
+            return false;
+        }
+        if (lp->body == rp->body) {
+            return true;
+        }
+        if (!lp->body || !rp->body || lp->body->length != rp->body->length) {
+            return false;
+        }
+        for (size_t i = 0; i < lp->body->length; i++) {
+            if (!summa_scheme_value_equals(&lp->body->value[i], &rp->body->value[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case SummaSchemeSyntaxType:
+        return left->value.syntax.name == right->value.syntax.name &&
+               left->value.syntax.patterns == right->value.syntax.patterns &&
+               left->value.syntax.templates == right->value.syntax.templates;
+    }
+    return false;
+}
+
+static SummaSchemeError summa_scheme_builtin_eq_impl(const char* name, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity(name, args, 2);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(summa_scheme_value_eq(&args->value[0], &args->value[1]));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_eq(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_eq_impl("eq?", args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_eqv(const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_eq_impl("eqv?", args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_equal(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity("equal?", args, 2);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(summa_scheme_value_equals(&args->value[0], &args->value[1]));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_divide(const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_min_arity("/", args, 1);
+    if (err.had) {
+        return err;
+    }
+    err = summa_scheme_require_numbers("/", args);
+    if (err.had) {
+        return err;
+    }
+
+    if (args->length == 1) {
+        const SummaSchemeValue* v = &args->value[0];
+        if (v->type == SummaSchemeIntegerType) {
+            const int64_t iv = v->value.integer.value;
+            if (iv == 0) {
+                return summa_make_error("/ - division by zero");
+            }
+            if (iv == 1 || iv == -1) {
+                *out = summa_make_scheme_integer(iv);
+            } else {
+                *out = summa_make_scheme_floating(1.0 / (double)iv);
+            }
+            return summa_success();
+        }
+        const double dv = v->value.floating.value;
+        if (dv == 0.0) {
+            return summa_make_error("/ - division by zero");
+        }
+        *out = summa_make_scheme_floating(1.0 / dv);
+        return summa_success();
+    }
+
+    for (size_t i = 1; i < args->length; i++) {
+        const SummaSchemeValue* d = &args->value[i];
+        const bool              is_zero =
+            d->type == SummaSchemeIntegerType ? d->value.integer.value == 0 : d->value.floating.value == 0.0;
+        if (is_zero) {
+            return summa_make_error("/ - division by zero");
+        }
+    }
+
+    if (!summa_scheme_has_floating(args)) {
+        int64_t acc   = args->value[0].value.integer.value;
+        bool    exact = true;
+        for (size_t i = 1; i < args->length; i++) {
+            const int64_t d = args->value[i].value.integer.value;
+            if ((acc == INT64_MIN && d == -1) || (acc % d != 0)) {
+                exact = false;
+                break;
+            }
+            acc /= d;
+        }
+        if (exact) {
+            *out = summa_make_scheme_integer(acc);
+            return summa_success();
+        }
+    }
+
+    double acc = summa_scheme_number_to_double(&args->value[0]);
+    for (size_t i = 1; i < args->length; i++) {
+        acc /= summa_scheme_number_to_double(&args->value[i]);
+    }
+    *out = summa_make_scheme_floating(acc);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_display(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity("display", args, 1);
+    if (err.had) {
+        return err;
+    }
+    FILE*                  dest  = SUMMA_SCHEME_OUTPUT ? SUMMA_SCHEME_OUTPUT : stdout;
+    const SummaSchemeError p_err = summa_scheme_display(args->value[0], dest);
+    if (p_err.had) {
+        return p_err;
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_newline(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity("newline", args, 0);
+    if (err.had) {
+        return err;
+    }
+    FILE* dest = SUMMA_SCHEME_OUTPUT ? SUMMA_SCHEME_OUTPUT : stdout;
+    fputc('\n', dest);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_append(const SummaList args, SummaSchemeValue* out) {
+    size_t total = 0;
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaSchemeError err = summa_scheme_require_type("string-append", args, i, SummaSchemeStringType);
+        if (err.had) {
+            return err;
+        }
+        total += args->value[i].value.string.value->length;
+    }
+    char* buf = malloc(total + 1u);
+    assert(buf);
+    size_t off = 0;
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaString s = args->value[i].value.string.value;
+        if (s->length > 0) {
+            memcpy(buf + off, s->value, s->length);
+            off += s->length;
+        }
+    }
+    buf[off] = '\0';
+    *out     = summa_make_scheme_string(buf);
+    free(buf);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_substring(const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity("substring", args, 3);
+    if (err.had) {
+        return err;
+    }
+    if ((err = summa_scheme_require_type("substring", args, 0, SummaSchemeStringType)).had ||
+        (err = summa_scheme_require_type("substring", args, 1, SummaSchemeIntegerType)).had ||
+        (err = summa_scheme_require_type("substring", args, 2, SummaSchemeIntegerType)).had) {
+        return err;
+    }
+    const SummaString str   = args->value[0].value.string.value;
+    const int64_t     start = args->value[1].value.integer.value;
+    const int64_t     end   = args->value[2].value.integer.value;
+    if (start < 0 || end < start || (size_t)end > str->length) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "substring - invalid range [%" PRId64 ", %" PRId64 ") for a string of length %zu",
+                 start,
+                 end,
+                 str->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const size_t span = (size_t)(end - start);
+    char*        buf  = malloc(span + 1u);
+    assert(buf);
+    if (span > 0) {
+        memcpy(buf, str->value + start, span);
+    }
+    buf[span] = '\0';
+    *out      = summa_make_scheme_string(buf);
+    free(buf);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_equal(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_min_arity("string=?", args, 2);
+    if (err.had) {
+        return err;
+    }
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaSchemeError type_err = summa_scheme_require_type("string=?", args, i, SummaSchemeStringType);
+        if (type_err.had) {
+            return type_err;
+        }
+    }
+    for (size_t i = 1; i < args->length; i++) {
+        if (summa_string_cmp(args->value[i - 1].value.string.value, args->value[i].value.string.value) != 0) {
+            *out = summa_make_scheme_boolean(false);
+            return summa_success();
+        }
+    }
+    *out = summa_make_scheme_boolean(true);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_integer_to_char(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("integer->char", args, 1, SummaSchemeIntegerType);
+    if (err.had) {
+        return err;
+    }
+    const int64_t code = args->value[0].value.integer.value;
+    if (code < 0 || code > 127) {
+        snprintf(
+            ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "integer->char - code point %" PRId64 " is out of ASCII range", code);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    *out = summa_make_scheme_character((char)code);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_number_to_string(const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity("number->string", args, 1);
+    if (err.had) {
+        return err;
+    }
+    err = summa_scheme_require_numbers("number->string", args);
+    if (err.had) {
+        return err;
+    }
+    char buf[64];
+    if (args->value[0].type == SummaSchemeIntegerType) {
+        snprintf(buf, sizeof(buf), "%" PRId64, args->value[0].value.integer.value);
+    } else {
+        snprintf(buf, sizeof(buf), "%.15g", args->value[0].value.floating.value);
+    }
+    *out = summa_make_scheme_string(buf);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_to_number(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("string->number", args, 1, SummaSchemeStringType);
+    if (err.had) {
+        return err;
+    }
+    const char* s = args->value[0].value.string.value->value;
+    if (!s || !s[0] || isspace((unsigned char)s[0])) {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+    const char first = (s[0] == '+' || s[0] == '-') ? s[1] : s[0];
+    if (!isdigit((unsigned char)first) && first != '.') {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+    /* Reject hex-float prefixes ("0x...") per standard decimal Scheme parsing. */
+    if (first == '0' && ((s[0] == '+' || s[0] == '-') ? (s[2] == 'x' || s[2] == 'X') : (s[1] == 'x' || s[1] == 'X'))) {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+
+    const bool has_float_char = strchr(s, '.') != nullptr || strchr(s, 'e') != nullptr || strchr(s, 'E') != nullptr;
+    if (has_float_char) {
+        char* end  = nullptr;
+        errno      = 0;
+        double val = strtod(s, &end);
+        if (errno == 0 && end != s && *end == '\0') {
+            *out = summa_make_scheme_floating(val);
+            return summa_success();
+        }
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+
+    char* end        = nullptr;
+    errno            = 0;
+    const int64_t iv = strtoll(s, &end, 10);
+    if (errno == 0 && end != s && *end == '\0') {
+        *out = summa_make_scheme_integer(iv);
+    } else {
+        *out = summa_make_scheme_boolean(false);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_symbol_to_string(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("symbol->string", args, 1, SummaSchemeSymbolType);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_string(args->value[0].value.symbol.value->value);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_string_to_symbol(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("string->symbol", args, 1, SummaSchemeStringType);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_symbol(args->value[0].value.string.value->value);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_length(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("length", args, 1, SummaSchemeListType);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_integer((int64_t)summa_scheme_list_length(&args->value[0]));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_append(const SummaList args, SummaSchemeValue* out) {
+    size_t total = 0;
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaSchemeError err = summa_scheme_require_type("append", args, i, SummaSchemeListType);
+        if (err.had) {
+            return err;
+        }
+        total += summa_scheme_list_length(&args->value[i]);
+    }
+    const SummaList items = summa_scheme_list_make_with_capacity(total);
+    for (size_t i = 0; i < args->length; i++) {
+        const SummaList part = args->value[i].value.list.value;
+        for (size_t j = 0; part && j < part->length; j++) {
+            SummaSchemeValue el;
+            summa_scheme_value_copy(&el, &part->value[j]);
+            summa_list_push(items, &el);
+        }
+    }
+    *out = summa_make_scheme_list(items);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_list_ref(const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity("list-ref", args, 2);
+    if (err.had) {
+        return err;
+    }
+    if ((err = summa_scheme_require_type("list-ref", args, 0, SummaSchemeListType)).had ||
+        (err = summa_scheme_require_type("list-ref", args, 1, SummaSchemeIntegerType)).had) {
+        return err;
+    }
+    const size_t  len = summa_scheme_list_length(&args->value[0]);
+    const int64_t idx = args->value[1].value.integer.value;
+    if (idx < 0 || (size_t)idx >= len) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "list-ref - index %" PRId64 " is out of range for a list of length %zu",
+                 idx,
+                 len);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    return summa_scheme_value_copy(out, &args->value[0].value.list.value->value[idx]);
+}
+
+static SummaSchemeError summa_scheme_builtin_reverse(const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("reverse", args, 1, SummaSchemeListType);
+    if (err.had) {
+        return err;
+    }
+    const SummaList src   = args->value[0].value.list.value;
+    const size_t    len   = src ? src->length : 0;
+    const SummaList items = summa_scheme_list_make_with_capacity(len);
+    for (size_t i = len; i > 0; i--) {
+        SummaSchemeValue el;
+        summa_scheme_value_copy(&el, &src->value[i - 1]);
+        summa_list_push(items, &el);
+    }
+    *out = summa_make_scheme_list(items);
+    return summa_success();
+}
+
 /* The first of the type predicates. It is here rather than with the rest of
  * that family because environment lifetime needs it: a closure stored into the
  * frame it captured can only be checked from Scheme by asking what came back
  * out. */
 static SummaSchemeError summa_scheme_builtin_is_procedure(const SummaList args, SummaSchemeValue* out) {
-    const SummaSchemeError err = summa_scheme_require_arity("procedure?", args, 1);
-    if (err.had) {
-        return err;
-    }
-    *out = summa_make_scheme_boolean(args->value[0].type == SummaSchemeProcedureType);
-    return summa_success();
+    return summa_scheme_builtin_is_type("procedure?", args, SummaSchemeProcedureType, out);
 }
 
 /* One function plus one row: the global environment binds a procedure per row
@@ -3209,6 +3779,7 @@ static const SummaSchemeBuiltin SUMMA_SCHEME_BUILTINS[] = {
     {"+", summa_scheme_builtin_add},
     {"-", summa_scheme_builtin_subtract},
     {"*", summa_scheme_builtin_multiply},
+    {"/", summa_scheme_builtin_divide},
     {"=", summa_scheme_builtin_numeric_equal},
     {"<", summa_scheme_builtin_less},
     {">", summa_scheme_builtin_greater},
@@ -3219,13 +3790,39 @@ static const SummaSchemeBuiltin SUMMA_SCHEME_BUILTINS[] = {
     {"modulo", summa_scheme_builtin_modulo},
     {"zero?", summa_scheme_builtin_is_zero},
     {"not", summa_scheme_builtin_not},
+    {"boolean?", summa_scheme_builtin_is_boolean},
+    {"char?", summa_scheme_builtin_is_char},
+    {"number?", summa_scheme_builtin_is_number},
+    {"integer?", summa_scheme_builtin_is_integer},
+    {"real?", summa_scheme_builtin_is_real},
+    {"string?", summa_scheme_builtin_is_string},
+    {"symbol?", summa_scheme_builtin_is_symbol},
+    {"vector?", summa_scheme_builtin_is_vector},
+    {"list?", summa_scheme_builtin_is_list},
+    {"eq?", summa_scheme_builtin_eq},
+    {"eqv?", summa_scheme_builtin_eqv},
+    {"equal?", summa_scheme_builtin_equal},
+    {"display", summa_scheme_builtin_display},
+    {"newline", summa_scheme_builtin_newline},
     {"string-length", summa_scheme_builtin_string_length},
     {"string-ref", summa_scheme_builtin_string_ref},
+    {"string-append", summa_scheme_builtin_string_append},
+    {"substring", summa_scheme_builtin_substring},
+    {"string=?", summa_scheme_builtin_string_equal},
     {"char->integer", summa_scheme_builtin_char_to_integer},
+    {"integer->char", summa_scheme_builtin_integer_to_char},
+    {"number->string", summa_scheme_builtin_number_to_string},
+    {"string->number", summa_scheme_builtin_string_to_number},
+    {"symbol->string", summa_scheme_builtin_symbol_to_string},
+    {"string->symbol", summa_scheme_builtin_string_to_symbol},
     {"cons", summa_scheme_builtin_cons},
     {"car", summa_scheme_builtin_car},
     {"cdr", summa_scheme_builtin_cdr},
     {"list", summa_scheme_builtin_list},
+    {"length", summa_scheme_builtin_length},
+    {"append", summa_scheme_builtin_append},
+    {"list-ref", summa_scheme_builtin_list_ref},
+    {"reverse", summa_scheme_builtin_reverse},
     {"null?", summa_scheme_builtin_is_null},
     {"pair?", summa_scheme_builtin_is_pair},
     {"procedure?", summa_scheme_builtin_is_procedure},
@@ -3737,6 +4334,799 @@ static SummaSchemeError summa_scheme_special_unless(const SummaSchemeEnvironment
     return summa_scheme_when_unless("unless", false, env, form, out, step);
 }
 
+#pragma region Macros (define-syntax / syntax-rules)
+
+typedef struct SummaSchemeMacroVal {
+    const SummaSchemeValue*     leaf;
+    struct SummaSchemeMacroVal* items;
+    size_t                      count;
+    size_t                      depth;
+} SummaSchemeMacroVal;
+
+typedef struct {
+    SummaSchemeSymbolName name;
+    SummaSchemeMacroVal   val;
+} SummaSchemeMacroBinding;
+
+typedef struct {
+    SummaSchemeMacroBinding* items;
+    size_t                   len;
+    size_t                   cap;
+} SummaSchemeMacroEnv;
+
+typedef struct {
+    SummaSchemeSymbolName* items;
+    size_t                 len;
+    size_t                 cap;
+} SummaSchemeMacroSymSet;
+
+typedef struct {
+    SummaSchemeSymbolName orig;
+    SummaSchemeSymbolName renamed;
+} SummaSchemeMacroHygEntry;
+
+typedef struct {
+    SummaSchemeMacroHygEntry* items;
+    size_t                    len;
+    size_t                    cap;
+} SummaSchemeMacroHygMap;
+
+static void summa_scheme_macro_val_free(SummaSchemeMacroVal* val) {
+    if (!val) {
+        return;
+    }
+    for (size_t i = 0; i < val->count; i++) {
+        summa_scheme_macro_val_free(&val->items[i]);
+    }
+    free(val->items);
+    val->items = nullptr;
+    val->count = 0;
+    val->leaf  = nullptr;
+}
+
+static void summa_scheme_macro_env_free(SummaSchemeMacroEnv* env) {
+    if (!env) {
+        return;
+    }
+    for (size_t i = 0; i < env->len; i++) {
+        summa_scheme_macro_val_free(&env->items[i].val);
+    }
+    free(env->items);
+    env->items = nullptr;
+    env->len   = 0;
+    env->cap   = 0;
+}
+
+static const SummaSchemeMacroBinding* summa_scheme_macro_env_find(const SummaSchemeMacroEnv*  env,
+                                                                  const SummaSchemeSymbolName name) {
+    for (size_t i = 0; env && i < env->len; i++) {
+        if (env->items[i].name == name) {
+            return &env->items[i];
+        }
+    }
+    return nullptr;
+}
+
+static void
+summa_scheme_macro_env_push(SummaSchemeMacroEnv* env, const SummaSchemeSymbolName name, SummaSchemeMacroVal val) {
+    for (size_t i = 0; i < env->len; i++) {
+        if (env->items[i].name == name) {
+            summa_scheme_macro_val_free(&env->items[i].val);
+            env->items[i].val = val;
+            return;
+        }
+    }
+    if (env->len == env->cap) {
+        env->cap   = env->cap ? env->cap * 2 : 8;
+        env->items = realloc(env->items, env->cap * sizeof(SummaSchemeMacroBinding));
+        assert(env->items);
+    }
+    env->items[env->len++] = (SummaSchemeMacroBinding){.name = name, .val = val};
+}
+
+static bool summa_scheme_macro_is_literal(const SummaSchemeSymbolList literals, const SummaSchemeSymbolName sym) {
+    for (size_t i = 0; literals && i < literals->length; i++) {
+        if (literals->value[i].value == sym) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool summa_scheme_macro_is_patvar(const SummaSchemeSymbolList literals, const SummaSchemeSymbolName sym) {
+    return sym != SUMMA_SCHEME_SYMBOL_ELLIPSIS && sym != SUMMA_SCHEME_SYMBOL_UNDERSCORE &&
+           !summa_scheme_macro_is_literal(literals, sym);
+}
+
+static void summa_scheme_macro_symset_add(SummaSchemeMacroSymSet* set, const SummaSchemeSymbolName sym) {
+    for (size_t i = 0; i < set->len; i++) {
+        if (set->items[i] == sym) {
+            return;
+        }
+    }
+    if (set->len == set->cap) {
+        set->cap   = set->cap ? set->cap * 2 : 8;
+        set->items = realloc(set->items, set->cap * sizeof(SummaSchemeSymbolName));
+        assert(set->items);
+    }
+    set->items[set->len++] = sym;
+}
+
+static void summa_scheme_macro_collect_patvars(const SummaSchemeValue*     pat,
+                                               const SummaSchemeSymbolList literals,
+                                               SummaSchemeMacroSymSet*     out) {
+    if (pat->type == SummaSchemeSymbolType) {
+        const SummaSchemeSymbolName sym = pat->value.symbol.value;
+        if (summa_scheme_macro_is_patvar(literals, sym)) {
+            summa_scheme_macro_symset_add(out, sym);
+        }
+    } else if (pat->type == SummaSchemeListType && pat->value.list.value) {
+        const SummaList list = pat->value.list.value;
+        for (size_t i = 0; i < list->length; i++) {
+            summa_scheme_macro_collect_patvars(&list->value[i], literals, out);
+        }
+    }
+}
+
+static size_t summa_scheme_macro_var_depth_in_pat(const SummaSchemeValue*     pat,
+                                                  const SummaSchemeSymbolName target,
+                                                  const SummaSchemeSymbolList literals) {
+    if (pat->type == SummaSchemeSymbolType) {
+        return pat->value.symbol.value == target ? 0u : 0u;
+    }
+    if (pat->type == SummaSchemeListType && pat->value.list.value) {
+        const SummaList list = pat->value.list.value;
+        for (size_t i = 0; i < list->length; i++) {
+            const bool is_el = (i + 1 < list->length) && (list->value[i + 1].type == SummaSchemeSymbolType) &&
+                               (list->value[i + 1].value.symbol.value == SUMMA_SCHEME_SYMBOL_ELLIPSIS);
+            SummaSchemeMacroSymSet vars = {};
+            summa_scheme_macro_collect_patvars(&list->value[i], literals, &vars);
+            bool found = false;
+            for (size_t v = 0; v < vars.len; v++) {
+                if (vars.items[v] == target) {
+                    found = true;
+                    break;
+                }
+            }
+            free(vars.items);
+            if (found) {
+                return summa_scheme_macro_var_depth_in_pat(&list->value[i], target, literals) + (is_el ? 1u : 0u);
+            }
+            if (is_el) {
+                i++;
+            }
+        }
+    }
+    return 0u;
+}
+
+static bool summa_scheme_macro_match_node(const SummaSchemeValue*     pat,
+                                          const SummaSchemeValue*     input,
+                                          const SummaSchemeSymbolList literals,
+                                          SummaSchemeMacroEnv*        env,
+                                          bool                        is_top) {
+    if (pat->type == SummaSchemeSymbolType) {
+        const SummaSchemeSymbolName sym = pat->value.symbol.value;
+        if (sym == SUMMA_SCHEME_SYMBOL_UNDERSCORE) {
+            return true;
+        }
+        if (sym == SUMMA_SCHEME_SYMBOL_ELLIPSIS) {
+            return false;
+        }
+        if (summa_scheme_macro_is_literal(literals, sym)) {
+            return input->type == SummaSchemeSymbolType && input->value.symbol.value == sym;
+        }
+        summa_scheme_macro_env_push(
+            env, sym, (SummaSchemeMacroVal){.leaf = input, .items = nullptr, .count = 0, .depth = 0});
+        return true;
+    }
+
+    if (pat->type == SummaSchemeListType) {
+        if (input->type != SummaSchemeListType) {
+            return false;
+        }
+        const SummaList p_list = pat->value.list.value;
+        const SummaList f_list = input->value.list.value;
+        const size_t    p_len  = p_list ? p_list->length : 0u;
+        const size_t    f_len  = f_list ? f_list->length : 0u;
+        const size_t    start  = is_top ? 1u : 0u;
+        if (f_len < start || p_len < start) {
+            return false;
+        }
+
+        size_t ellipsis_pos = SIZE_MAX;
+        for (size_t i = start; i + 1 < p_len; i++) {
+            if (p_list->value[i + 1].type == SummaSchemeSymbolType &&
+                p_list->value[i + 1].value.symbol.value == SUMMA_SCHEME_SYMBOL_ELLIPSIS) {
+                ellipsis_pos = i;
+                break;
+            }
+        }
+
+        if (ellipsis_pos == SIZE_MAX) {
+            if (p_len != f_len) {
+                return false;
+            }
+            for (size_t i = start; i < p_len; i++) {
+                if (!summa_scheme_macro_match_node(&p_list->value[i], &f_list->value[i], literals, env, false)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        const size_t pre_len = ellipsis_pos - start;
+        const size_t suf_len = p_len - (ellipsis_pos + 2u);
+        const size_t avail   = f_len - start;
+        if (avail < pre_len + suf_len) {
+            return false;
+        }
+        const size_t rep_count = avail - pre_len - suf_len;
+
+        for (size_t i = 0; i < pre_len; i++) {
+            if (!summa_scheme_macro_match_node(
+                    &p_list->value[start + i], &f_list->value[start + i], literals, env, false)) {
+                return false;
+            }
+        }
+
+        const SummaSchemeValue* subpat  = &p_list->value[ellipsis_pos];
+        SummaSchemeMacroSymSet  subvars = {};
+        summa_scheme_macro_collect_patvars(subpat, literals, &subvars);
+
+        SummaSchemeMacroEnv* sub_envs = rep_count ? calloc(rep_count, sizeof(SummaSchemeMacroEnv)) : nullptr;
+        for (size_t r = 0; r < rep_count; r++) {
+            if (!summa_scheme_macro_match_node(
+                    subpat, &f_list->value[start + pre_len + r], literals, &sub_envs[r], false)) {
+                for (size_t j = 0; j < rep_count; j++) {
+                    summa_scheme_macro_env_free(&sub_envs[j]);
+                }
+                free(sub_envs);
+                free(subvars.items);
+                return false;
+            }
+        }
+
+        for (size_t v = 0; v < subvars.len; v++) {
+            const SummaSchemeSymbolName vname = subvars.items[v];
+            if (rep_count == 0) {
+                const size_t sub_d = summa_scheme_macro_var_depth_in_pat(subpat, vname, literals);
+                summa_scheme_macro_env_push(
+                    env,
+                    vname,
+                    (SummaSchemeMacroVal){.leaf = nullptr, .items = nullptr, .count = 0, .depth = sub_d + 1u});
+            } else {
+                SummaSchemeMacroVal* slices = calloc(rep_count, sizeof(SummaSchemeMacroVal));
+                assert(slices);
+                size_t sub_d = 0;
+                for (size_t r = 0; r < rep_count; r++) {
+                    for (size_t k = 0; k < sub_envs[r].len; k++) {
+                        if (sub_envs[r].items[k].name == vname) {
+                            slices[r]                = sub_envs[r].items[k].val;
+                            sub_d                    = slices[r].depth;
+                            sub_envs[r].items[k].val = (SummaSchemeMacroVal){};
+                            break;
+                        }
+                    }
+                }
+                summa_scheme_macro_env_push(
+                    env,
+                    vname,
+                    (SummaSchemeMacroVal){.leaf = nullptr, .items = slices, .count = rep_count, .depth = sub_d + 1u});
+            }
+        }
+        for (size_t j = 0; j < rep_count; j++) {
+            summa_scheme_macro_env_free(&sub_envs[j]);
+        }
+        free(sub_envs);
+        free(subvars.items);
+
+        for (size_t s = 0; s < suf_len; s++) {
+            if (!summa_scheme_macro_match_node(&p_list->value[ellipsis_pos + 2u + s],
+                                               &f_list->value[start + pre_len + rep_count + s],
+                                               literals,
+                                               env,
+                                               false)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    return summa_scheme_value_equals(pat, input);
+}
+
+static SummaSchemeError summa_scheme_macro_ellipsis_count(const SummaSchemeValue*    tmpl,
+                                                          const SummaSchemeMacroEnv* env,
+                                                          const size_t*              idx_stack,
+                                                          size_t                     idx_depth,
+                                                          bool*                      found_driving,
+                                                          size_t*                    out_count) {
+    if (tmpl->type == SummaSchemeSymbolType) {
+        const SummaSchemeSymbolName sym = tmpl->value.symbol.value;
+        if (sym == SUMMA_SCHEME_SYMBOL_ELLIPSIS) {
+            return summa_success();
+        }
+        const SummaSchemeMacroBinding* b = summa_scheme_macro_env_find(env, sym);
+        if (!b) {
+            return summa_success();
+        }
+        const SummaSchemeMacroVal* v = &b->val;
+        for (size_t d = 0; d < idx_depth && v->depth > 0; d++) {
+            if (idx_stack[d] >= v->count) {
+                return summa_make_error("syntax-rules - ellipsis index out of bounds");
+            }
+            v = &v->items[idx_stack[d]];
+        }
+        if (v->depth > 0) {
+            if (!*found_driving) {
+                *found_driving = true;
+                *out_count     = v->count;
+            } else if (*out_count != v->count) {
+                return summa_make_error("syntax-rules - incompatible ellipsis counts in template");
+            }
+        }
+        return summa_success();
+    }
+    if (tmpl->type == SummaSchemeListType && tmpl->value.list.value) {
+        const SummaList list = tmpl->value.list.value;
+        for (size_t i = 0; i < list->length; i++) {
+            const SummaSchemeError err = summa_scheme_macro_ellipsis_count(
+                &list->value[i], env, idx_stack, idx_depth, found_driving, out_count);
+            if (err.had) {
+                return err;
+            }
+        }
+    }
+    return summa_success();
+}
+
+static SummaSchemeSymbolName summa_scheme_macro_hyg_lookup(const SummaSchemeMacroHygMap* hyg,
+                                                           const SummaSchemeSymbolName   sym) {
+    for (size_t i = hyg->len; i > 0; i--) {
+        if (hyg->items[i - 1].orig == sym) {
+            return hyg->items[i - 1].renamed;
+        }
+    }
+    return sym;
+}
+
+static void summa_scheme_macro_hyg_push(SummaSchemeMacroHygMap*     hyg,
+                                        const SummaSchemeSymbolName orig,
+                                        const SummaSchemeSymbolName renamed) {
+    if (hyg->len == hyg->cap) {
+        hyg->cap   = hyg->cap ? hyg->cap * 2 : 16;
+        hyg->items = realloc(hyg->items, hyg->cap * sizeof(SummaSchemeMacroHygEntry));
+        assert(hyg->items);
+    }
+    hyg->items[hyg->len++] = (SummaSchemeMacroHygEntry){.orig = orig, .renamed = renamed};
+}
+
+static SummaSchemeSymbolName summa_scheme_macro_gensym(const SummaSchemeSymbolName orig) {
+    char buf[128];
+    SUMMA_SCHEME_GENSYM_COUNTER++;
+    snprintf(buf, sizeof(buf), "__summa_hyg_%" PRIu64 "_%s", SUMMA_SCHEME_GENSYM_COUNTER, orig->value);
+    return summa_scheme_symbol_intern(buf);
+}
+
+static bool summa_scheme_macro_is_tmpl_lit(const SummaSchemeValue*    node,
+                                           const SummaSchemeMacroEnv* env,
+                                           SummaSchemeSymbolName*     out_sym) {
+    if (node->type != SummaSchemeSymbolType) {
+        return false;
+    }
+    const SummaSchemeSymbolName sym = node->value.symbol.value;
+    if (sym == SUMMA_SCHEME_SYMBOL_ELLIPSIS || summa_scheme_macro_env_find(env, sym) != nullptr) {
+        return false;
+    }
+    if (out_sym) {
+        *out_sym = sym;
+    }
+    return true;
+}
+
+static SummaSchemeError summa_scheme_macro_expand_tmpl(const SummaSchemeValue*    tmpl,
+                                                       const SummaSchemeMacroEnv* env,
+                                                       size_t*                    idx_stack,
+                                                       size_t                     idx_depth,
+                                                       SummaSchemeMacroHygMap*    hyg,
+                                                       bool                       in_quote,
+                                                       bool                       in_local,
+                                                       SummaSchemeValue*          out);
+
+static SummaSchemeError summa_scheme_macro_collect_internal_defines(const SummaList            seq,
+                                                                    size_t                     start,
+                                                                    const SummaSchemeMacroEnv* env,
+                                                                    SummaSchemeMacroHygMap*    hyg) {
+    for (size_t i = start; i < seq->length; i++) {
+        if (seq->value[i].type != SummaSchemeListType || !seq->value[i].value.list.value) {
+            continue;
+        }
+        const SummaList       stmt     = seq->value[i].value.list.value;
+        SummaSchemeSymbolName head_sym = nullptr;
+        if (stmt->length >= 3 && summa_scheme_macro_is_tmpl_lit(&stmt->value[0], env, &head_sym) &&
+            head_sym == SUMMA_SCHEME_SYMBOL_DEFINE_KW) {
+            SummaSchemeSymbolName binder = nullptr;
+            if (summa_scheme_macro_is_tmpl_lit(&stmt->value[1], env, &binder)) {
+                summa_scheme_macro_hyg_push(hyg, binder, summa_scheme_macro_gensym(binder));
+            } else if (stmt->value[1].type == SummaSchemeListType && stmt->value[1].value.list.value &&
+                       stmt->value[1].value.list.value->length >= 1 &&
+                       summa_scheme_macro_is_tmpl_lit(&stmt->value[1].value.list.value->value[0], env, &binder)) {
+                summa_scheme_macro_hyg_push(hyg, binder, summa_scheme_macro_gensym(binder));
+            }
+        }
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_macro_expand_seq(const SummaList            seq,
+                                                      size_t                     start,
+                                                      const SummaSchemeMacroEnv* env,
+                                                      size_t*                    idx_stack,
+                                                      size_t                     idx_depth,
+                                                      SummaSchemeMacroHygMap*    hyg,
+                                                      bool                       in_quote,
+                                                      bool                       in_local,
+                                                      const SummaList            dest) {
+    for (size_t i = start; i < seq->length; i++) {
+        const bool is_el = (i + 1 < seq->length) && (seq->value[i + 1].type == SummaSchemeSymbolType) &&
+                           (seq->value[i + 1].value.symbol.value == SUMMA_SCHEME_SYMBOL_ELLIPSIS) &&
+                           !summa_scheme_macro_env_find(env, SUMMA_SCHEME_SYMBOL_ELLIPSIS);
+        if (is_el) {
+            bool             found = false;
+            size_t           count = 0;
+            SummaSchemeError err =
+                summa_scheme_macro_ellipsis_count(&seq->value[i], env, idx_stack, idx_depth, &found, &count);
+            if (err.had) {
+                return err;
+            }
+            if (!found) {
+                return summa_make_error("syntax-rules - too many ellipses in template");
+            }
+            if (idx_depth >= SUMMA_SCHEME_READ_MAX_DEPTH) {
+                return summa_make_error("syntax-rules - template ellipsis depth limit exceeded");
+            }
+            for (size_t k = 0; k < count; k++) {
+                idx_stack[idx_depth]  = k;
+                SummaSchemeValue item = {};
+                err                   = summa_scheme_macro_expand_tmpl(
+                    &seq->value[i], env, idx_stack, idx_depth + 1u, hyg, in_quote, in_local, &item);
+                if (err.had) {
+                    return err;
+                }
+                summa_list_push(dest, &item);
+            }
+            i++;
+        } else {
+            SummaSchemeValue       item = {};
+            const SummaSchemeError err  = summa_scheme_macro_expand_tmpl(
+                &seq->value[i], env, idx_stack, idx_depth, hyg, in_quote, in_local, &item);
+            if (err.had) {
+                return err;
+            }
+            summa_list_push(dest, &item);
+        }
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_macro_expand_tmpl(const SummaSchemeValue*    tmpl,
+                                                       const SummaSchemeMacroEnv* env,
+                                                       size_t*                    idx_stack,
+                                                       size_t                     idx_depth,
+                                                       SummaSchemeMacroHygMap*    hyg,
+                                                       bool                       in_quote,
+                                                       bool                       in_local,
+                                                       SummaSchemeValue*          out) {
+    if (tmpl->type == SummaSchemeSymbolType) {
+        const SummaSchemeSymbolName    sym = tmpl->value.symbol.value;
+        const SummaSchemeMacroBinding* b   = summa_scheme_macro_env_find(env, sym);
+        if (b) {
+            const SummaSchemeMacroVal* v = &b->val;
+            for (size_t d = 0; d < idx_depth && v->depth > 0; d++) {
+                if (idx_stack[d] >= v->count) {
+                    return summa_make_error("syntax-rules - ellipsis index out of bounds");
+                }
+                v = &v->items[idx_stack[d]];
+            }
+            if (v->depth > 0 || !v->leaf) {
+                return summa_make_error("syntax-rules - missing ellipsis in template");
+            }
+            return summa_scheme_value_copy(out, v->leaf);
+        }
+        const SummaSchemeSymbolName resolved = in_quote ? sym : summa_scheme_macro_hyg_lookup(hyg, sym);
+        *out                                 = summa_make_scheme_symbol_name(resolved);
+        return summa_success();
+    }
+
+    if (tmpl->type == SummaSchemeListType) {
+        const SummaList list = tmpl->value.list.value;
+        if (!list || list->length == 0) {
+            *out = summa_make_scheme_list(summa_scheme_list_make_empty());
+            return summa_success();
+        }
+
+        const SummaList       items    = summa_scheme_list_make_with_capacity(list->length);
+        SummaSchemeError      err      = summa_success();
+        SummaSchemeSymbolName head     = nullptr;
+        const bool            lit_head = !in_quote && summa_scheme_macro_is_tmpl_lit(&list->value[0], env, &head);
+
+        if (lit_head && head == SUMMA_SCHEME_SYMBOL_QUOTE) {
+            SummaSchemeValue qhead = summa_make_scheme_symbol_name(head);
+            summa_list_push(items, &qhead);
+            err = summa_scheme_macro_expand_seq(list, 1u, env, idx_stack, idx_depth, hyg, true, false, items);
+        } else if (lit_head && head == SUMMA_SCHEME_SYMBOL_LAMBDA_KW && list->length >= 3 &&
+                   list->value[1].type == SummaSchemeListType && list->value[1].value.list.value) {
+            const size_t    saved_hyg = hyg->len;
+            const SummaList params    = list->value[1].value.list.value;
+            for (size_t i = 0; i < params->length; i++) {
+                SummaSchemeSymbolName psym = nullptr;
+                if (summa_scheme_macro_is_tmpl_lit(&params->value[i], env, &psym)) {
+                    summa_scheme_macro_hyg_push(hyg, psym, summa_scheme_macro_gensym(psym));
+                }
+            }
+            SummaSchemeValue lhead = summa_make_scheme_symbol_name(head);
+            summa_list_push(items, &lhead);
+            SummaSchemeValue exp_params = {};
+            err                         = summa_scheme_macro_expand_tmpl(
+                &list->value[1], env, idx_stack, idx_depth, hyg, false, false, &exp_params);
+            if (!err.had) {
+                summa_list_push(items, &exp_params);
+                summa_scheme_macro_collect_internal_defines(list, 2u, env, hyg);
+                err = summa_scheme_macro_expand_seq(list, 2u, env, idx_stack, idx_depth, hyg, false, true, items);
+            }
+            hyg->len = saved_hyg;
+        } else if (lit_head &&
+                   (head == SUMMA_SCHEME_SYMBOL_LET || head == SUMMA_SCHEME_SYMBOL_LET_STAR ||
+                    head == SUMMA_SCHEME_SYMBOL_LETREC) &&
+                   list->length >= 3 && list->value[1].type == SummaSchemeListType &&
+                   list->value[1].value.list.value) {
+            const size_t    saved_hyg = hyg->len;
+            const SummaList binds     = list->value[1].value.list.value;
+            const bool      is_let    = (head == SUMMA_SCHEME_SYMBOL_LET);
+            const bool      is_star   = (head == SUMMA_SCHEME_SYMBOL_LET_STAR);
+
+            SummaSchemeValue lhead = summa_make_scheme_symbol_name(head);
+            summa_list_push(items, &lhead);
+
+            const SummaList exp_binds = summa_scheme_list_make_with_capacity(binds->length);
+            if (is_let || head == SUMMA_SCHEME_SYMBOL_LETREC) {
+                const size_t pre_init_hyg = hyg->len;
+                for (size_t i = 0; i < binds->length; i++) {
+                    if (binds->value[i].type == SummaSchemeListType && binds->value[i].value.list.value &&
+                        binds->value[i].value.list.value->length >= 1) {
+                        SummaSchemeSymbolName bsym = nullptr;
+                        if (summa_scheme_macro_is_tmpl_lit(&binds->value[i].value.list.value->value[0], env, &bsym)) {
+                            summa_scheme_macro_hyg_push(hyg, bsym, summa_scheme_macro_gensym(bsym));
+                        }
+                    }
+                }
+                const size_t full_bind_hyg = hyg->len;
+                for (size_t i = 0; i < binds->length && !err.had; i++) {
+                    const bool is_el = (i + 1 < binds->length) &&
+                                       (binds->value[i + 1].type == SummaSchemeSymbolType) &&
+                                       (binds->value[i + 1].value.symbol.value == SUMMA_SCHEME_SYMBOL_ELLIPSIS) &&
+                                       !summa_scheme_macro_env_find(env, SUMMA_SCHEME_SYMBOL_ELLIPSIS);
+                    if (is_el) {
+                        bool   found = false;
+                        size_t count = 0;
+                        err          = summa_scheme_macro_ellipsis_count(
+                            &binds->value[i], env, idx_stack, idx_depth, &found, &count);
+                        if (!err.had && !found) {
+                            err = summa_make_error("syntax-rules - too many ellipses in template");
+                        }
+                        for (size_t k = 0; k < count && !err.had; k++) {
+                            idx_stack[idx_depth]  = k;
+                            SummaSchemeValue pair = {};
+                            hyg->len              = is_let ? pre_init_hyg : full_bind_hyg;
+                            err                   = summa_scheme_macro_expand_tmpl(
+                                &binds->value[i], env, idx_stack, idx_depth + 1u, hyg, false, false, &pair);
+                            hyg->len = full_bind_hyg;
+                            if (!err.had) {
+                                summa_list_push(exp_binds, &pair);
+                            }
+                        }
+                        i++;
+                    } else if (binds->value[i].type == SummaSchemeListType && binds->value[i].value.list.value &&
+                               binds->value[i].value.list.value->length == 2) {
+                        const SummaList  bpair  = binds->value[i].value.list.value;
+                        SummaSchemeValue b_name = {};
+                        SummaSchemeValue b_init = {};
+                        err                     = summa_scheme_macro_expand_tmpl(
+                            &bpair->value[0], env, idx_stack, idx_depth, hyg, false, false, &b_name);
+                        if (!err.had) {
+                            hyg->len = is_let ? pre_init_hyg : full_bind_hyg;
+                            err      = summa_scheme_macro_expand_tmpl(
+                                &bpair->value[1], env, idx_stack, idx_depth, hyg, false, false, &b_init);
+                            hyg->len = full_bind_hyg;
+                        }
+                        if (!err.had) {
+                            const SummaList new_pair = summa_scheme_list_make_with_capacity(2u);
+                            summa_list_push(new_pair, &b_name);
+                            summa_list_push(new_pair, &b_init);
+                            SummaSchemeValue pv = summa_make_scheme_list(new_pair);
+                            summa_list_push(exp_binds, &pv);
+                        } else {
+                            summa_scheme_value_free(&b_name);
+                            summa_scheme_value_free(&b_init);
+                        }
+                    } else {
+                        SummaSchemeValue item = {};
+                        hyg->len              = is_let ? pre_init_hyg : full_bind_hyg;
+                        err                   = summa_scheme_macro_expand_tmpl(
+                            &binds->value[i], env, idx_stack, idx_depth, hyg, false, false, &item);
+                        hyg->len = full_bind_hyg;
+                        if (!err.had) {
+                            summa_list_push(exp_binds, &item);
+                        }
+                    }
+                }
+                hyg->len = full_bind_hyg;
+            } else if (is_star) {
+                for (size_t i = 0; i < binds->length && !err.had; i++) {
+                    if (binds->value[i].type == SummaSchemeListType && binds->value[i].value.list.value &&
+                        binds->value[i].value.list.value->length == 2) {
+                        const SummaList  bpair  = binds->value[i].value.list.value;
+                        SummaSchemeValue b_init = {};
+                        err                     = summa_scheme_macro_expand_tmpl(
+                            &bpair->value[1], env, idx_stack, idx_depth, hyg, false, false, &b_init);
+                        SummaSchemeSymbolName bsym = nullptr;
+                        if (!err.had && summa_scheme_macro_is_tmpl_lit(&bpair->value[0], env, &bsym)) {
+                            summa_scheme_macro_hyg_push(hyg, bsym, summa_scheme_macro_gensym(bsym));
+                        }
+                        SummaSchemeValue b_name = {};
+                        if (!err.had) {
+                            err = summa_scheme_macro_expand_tmpl(
+                                &bpair->value[0], env, idx_stack, idx_depth, hyg, false, false, &b_name);
+                        }
+                        if (!err.had) {
+                            const SummaList new_pair = summa_scheme_list_make_with_capacity(2u);
+                            summa_list_push(new_pair, &b_name);
+                            summa_list_push(new_pair, &b_init);
+                            SummaSchemeValue pv = summa_make_scheme_list(new_pair);
+                            summa_list_push(exp_binds, &pv);
+                        } else {
+                            summa_scheme_value_free(&b_name);
+                            summa_scheme_value_free(&b_init);
+                        }
+                    } else {
+                        SummaSchemeValue item = {};
+                        err                   = summa_scheme_macro_expand_tmpl(
+                            &binds->value[i], env, idx_stack, idx_depth, hyg, false, false, &item);
+                        if (!err.had) {
+                            summa_list_push(exp_binds, &item);
+                        }
+                    }
+                }
+            }
+            SummaSchemeValue binds_val = summa_make_scheme_list(exp_binds);
+            summa_list_push(items, &binds_val);
+            if (!err.had) {
+                summa_scheme_macro_collect_internal_defines(list, 2u, env, hyg);
+                err = summa_scheme_macro_expand_seq(list, 2u, env, idx_stack, idx_depth, hyg, false, true, items);
+            }
+            hyg->len = saved_hyg;
+        } else if (lit_head && head == SUMMA_SCHEME_SYMBOL_DEFINE_KW && in_local && list->length >= 3 &&
+                   list->value[1].type == SummaSchemeListType && list->value[1].value.list.value) {
+            const size_t    saved_hyg = hyg->len;
+            const SummaList sig       = list->value[1].value.list.value;
+            for (size_t i = 1; i < sig->length; i++) {
+                SummaSchemeSymbolName psym = nullptr;
+                if (summa_scheme_macro_is_tmpl_lit(&sig->value[i], env, &psym)) {
+                    summa_scheme_macro_hyg_push(hyg, psym, summa_scheme_macro_gensym(psym));
+                }
+            }
+            SummaSchemeValue dhead = summa_make_scheme_symbol_name(head);
+            summa_list_push(items, &dhead);
+            SummaSchemeValue exp_sig = {};
+            err                      = summa_scheme_macro_expand_tmpl(
+                &list->value[1], env, idx_stack, idx_depth, hyg, false, false, &exp_sig);
+            if (!err.had) {
+                summa_list_push(items, &exp_sig);
+                summa_scheme_macro_collect_internal_defines(list, 2u, env, hyg);
+                err = summa_scheme_macro_expand_seq(list, 2u, env, idx_stack, idx_depth, hyg, false, true, items);
+            }
+            hyg->len = saved_hyg;
+        } else {
+            err = summa_scheme_macro_expand_seq(list, 0u, env, idx_stack, idx_depth, hyg, in_quote, in_local, items);
+        }
+
+        if (err.had) {
+            summa_scheme_list_release(items);
+            return err;
+        }
+        *out = summa_make_scheme_list(items);
+        return summa_success();
+    }
+
+    return summa_scheme_value_copy(out, tmpl);
+}
+
+static SummaSchemeError
+summa_scheme_macro_expand(const SummaSchemeSyntax syntax, const SummaList form, SummaSchemeValue* out) {
+    SummaSchemeValue call_val = {.type = SummaSchemeListType, .value.list.value = form};
+    const size_t     rcount   = syntax.patterns ? syntax.patterns->length : 0u;
+    for (size_t i = 0; i < rcount; i++) {
+        SummaSchemeMacroEnv env = {};
+        if (summa_scheme_macro_match_node(&syntax.patterns->value[i], &call_val, syntax.literals, &env, true)) {
+            size_t                 idx_stack[SUMMA_SCHEME_READ_MAX_DEPTH] = {0};
+            SummaSchemeMacroHygMap hyg                                    = {};
+            const SummaSchemeError err                                    = summa_scheme_macro_expand_tmpl(
+                &syntax.templates->value[i], &env, idx_stack, 0u, &hyg, false, false, out);
+            free(hyg.items);
+            summa_scheme_macro_env_free(&env);
+            return err;
+        }
+        summa_scheme_macro_env_free(&env);
+    }
+    snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - no matching syntax-rules clause", syntax.name->value);
+    return summa_make_error(ERROR_MESSAGE);
+}
+
+static SummaSchemeError summa_scheme_special_define_syntax(const SummaSchemeEnvironment      env,
+                                                           const SummaList                   form,
+                                                           SummaSchemeValue*                 out,
+                                                           [[maybe_unused]] SummaSchemeStep* step) {
+    if (form->length != 3 || form->value[1].type != SummaSchemeSymbolType) {
+        return summa_make_error("define-syntax - expects (define-syntax name (syntax-rules (literals ...) rule ...))");
+    }
+    if (form->value[2].type != SummaSchemeListType || !form->value[2].value.list.value) {
+        return summa_make_error("define-syntax - transformer must be (syntax-rules ...)");
+    }
+    const SummaList sr = form->value[2].value.list.value;
+    if (sr->length < 3 || sr->value[0].type != SummaSchemeSymbolType ||
+        sr->value[0].value.symbol.value != SUMMA_SCHEME_SYMBOL_SYNTAX_RULES ||
+        sr->value[1].type != SummaSchemeListType || !sr->value[1].value.list.value) {
+        return summa_make_error("define-syntax - expects (syntax-rules (literals ...) (pattern template) ...)");
+    }
+
+    const SummaSchemeSymbolName macro_name = form->value[1].value.symbol.value;
+    const SummaList             lit_list   = sr->value[1].value.list.value;
+    SummaSchemeSymbolList       literals   = summa_symbol_list_make_empty();
+    for (size_t i = 0; i < lit_list->length; i++) {
+        if (lit_list->value[i].type != SummaSchemeSymbolType) {
+            summa_symbol_list_free(literals);
+            return summa_make_error("syntax-rules - literals must be symbols");
+        }
+        summa_symbol_list_push(literals, &lit_list->value[i].value.symbol);
+    }
+
+    const size_t rule_count = sr->length - 2u;
+    SummaList    patterns   = summa_list_make_with_capacity(rule_count);
+    SummaList    templates  = summa_list_make_with_capacity(rule_count);
+    for (size_t i = 2; i < sr->length; i++) {
+        if (sr->value[i].type != SummaSchemeListType || !sr->value[i].value.list.value ||
+            sr->value[i].value.list.value->length != 2) {
+            summa_symbol_list_free(literals);
+            summa_scheme_list_free_deep(patterns);
+            summa_scheme_list_free_deep(templates);
+            return summa_make_error("syntax-rules - each rule must be (pattern template)");
+        }
+        const SummaList rule = sr->value[i].value.list.value;
+        if (rule->value[0].type != SummaSchemeListType || !rule->value[0].value.list.value ||
+            rule->value[0].value.list.value->length == 0) {
+            summa_symbol_list_free(literals);
+            summa_scheme_list_free_deep(patterns);
+            summa_scheme_list_free_deep(templates);
+            return summa_make_error("syntax-rules - rule pattern must be a non-empty list");
+        }
+        SummaSchemeValue p = {};
+        SummaSchemeValue t = {};
+        summa_scheme_value_copy(&p, &rule->value[0]);
+        summa_scheme_value_copy(&t, &rule->value[1]);
+        summa_list_push(patterns, &p);
+        summa_list_push(templates, &t);
+    }
+
+    const SummaSchemeError err = summa_scheme_environment_set(
+        env,
+        summa_scheme_binding_make(macro_name, summa_make_scheme_syntax(macro_name, literals, patterns, templates)));
+    *out = summa_scheme_unspecified();
+    return err;
+}
+
+#pragma endregion Macros(define - syntax / syntax - rules)
+
 typedef struct {
     const char*              name;
     SummaSchemeSpecialFormFn fn;
@@ -3761,6 +5151,7 @@ static const SummaSchemeSpecialForm SUMMA_SCHEME_SPECIAL_FORMS[] = {
     {"or", summa_scheme_special_or},
     {"when", summa_scheme_special_when},
     {"unless", summa_scheme_special_unless},
+    {"define-syntax", summa_scheme_special_define_syntax},
 };
 
 #define SUMMA_SCHEME_SPECIAL_FORM_COUNT (sizeof(SUMMA_SCHEME_SPECIAL_FORMS) / sizeof(SUMMA_SCHEME_SPECIAL_FORMS[0]))
@@ -3789,8 +5180,17 @@ static void summa_scheme_symbols_ensure(void) {
     for (size_t i = 0; i < SUMMA_SCHEME_BUILTIN_COUNT; i++) {
         SUMMA_SCHEME_BUILTIN_SYMBOLS[i] = summa_scheme_symbol_intern(SUMMA_SCHEME_BUILTINS[i].name);
     }
-    SUMMA_SCHEME_SYMBOL_LAMBDA = summa_scheme_symbol_intern("lambda");
-    SUMMA_SCHEME_SYMBOL_ELSE   = summa_scheme_symbol_intern("else");
+    SUMMA_SCHEME_SYMBOL_LAMBDA       = summa_scheme_symbol_intern("lambda");
+    SUMMA_SCHEME_SYMBOL_ELSE         = summa_scheme_symbol_intern("else");
+    SUMMA_SCHEME_SYMBOL_SYNTAX_RULES = summa_scheme_symbol_intern("syntax-rules");
+    SUMMA_SCHEME_SYMBOL_ELLIPSIS     = summa_scheme_symbol_intern("...");
+    SUMMA_SCHEME_SYMBOL_UNDERSCORE   = summa_scheme_symbol_intern("_");
+    SUMMA_SCHEME_SYMBOL_QUOTE        = summa_scheme_symbol_intern("quote");
+    SUMMA_SCHEME_SYMBOL_LET          = summa_scheme_symbol_intern("let");
+    SUMMA_SCHEME_SYMBOL_LET_STAR     = summa_scheme_symbol_intern("let*");
+    SUMMA_SCHEME_SYMBOL_LETREC       = summa_scheme_symbol_intern("letrec");
+    SUMMA_SCHEME_SYMBOL_LAMBDA_KW    = summa_scheme_symbol_intern("lambda");
+    SUMMA_SCHEME_SYMBOL_DEFINE_KW    = summa_scheme_symbol_intern("define");
 }
 
 /* Fourteen pointer compares, where this was fourteen strcmps on the head of

@@ -69,10 +69,13 @@ typedef struct {
     size_t         scheme_cx_count;
 
     KmCartridge* scheme;
+    KmFontId     font_id;
+    float        font_size;
 } BredEditor;
 
 bool bred_editor_init(BredEditor* ed, KmEngine* engine);
 void bred_editor_free(BredEditor* ed);
+bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_path, float pixel_height);
 
 size_t      bred_editor_open_file(BredEditor* ed, const char* path);
 size_t      bred_editor_find_or_create_buffer(BredEditor* ed, const char* name);
