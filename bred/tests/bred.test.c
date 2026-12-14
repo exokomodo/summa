@@ -5,6 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <summa/test/test.h>
+#include <unistd.h>
+
+typedef char* BredOwnedStr;
+
+static void free_cstr_ptr(BredOwnedStr p) {
+    free(p);
+}
+
+#define SCOPED_CSTR(var, init) SUMMA_TEST_SCOPED_VALUE(BredOwnedStr, var, init, free_cstr_ptr)
 
 static void test_buffer_insert_kill_yank_and_undo(void) {
     BredBuffer buf = {0};
@@ -17,11 +26,11 @@ static void test_buffer_insert_kill_yank_and_undo(void) {
     bred_buffer_move(&buf, -1, 0);
     bred_buffer_move_bol(&buf);
     bred_buffer_move(&buf, 0, 5);
-    char* killed = bred_buffer_kill_line(&buf, true);
-    SUMMA_TEST_ASSERT(killed != nullptr);
-    SUMMA_TEST_ASSERT(strcmp(killed, " world") == 0);
-    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello") == 0);
-    free(killed);
+    SCOPED_CSTR(killed, bred_buffer_kill_line(&buf, true)) {
+        SUMMA_TEST_ASSERT(killed != nullptr);
+        SUMMA_TEST_ASSERT(strcmp(killed, " world") == 0);
+        SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello") == 0);
+    }
 
     SUMMA_TEST_ASSERT(bred_buffer_undo(&buf));
     SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello world") == 0);
@@ -121,10 +130,142 @@ static void test_scheme_programmable_commands_and_keybinds(void) {
     km_engine_free(&eng);
 }
 
+static void test_delta_undo_redo_coalescing_and_dirty(void) {
+    BredBuffer buf = {0};
+    SUMMA_TEST_ASSERT(bred_buffer_init(&buf, "*undo-test*"));
+
+    /* Word coalescing: "hello world" groups into 2 steps ("hello " and "world") */
+    const char* msg = "hello world";
+    for (size_t i = 0; msg[i]; ++i) {
+        bred_buffer_set_time_ms(&buf, (uint64_t)(i * 50u));
+        SUMMA_TEST_ASSERT(bred_buffer_insert_char(&buf, msg[i], true));
+    }
+    SUMMA_TEST_ASSERT_EQ(2u, buf.undo_len);
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello world") == 0);
+    SUMMA_TEST_ASSERT(bred_buffer_undo(&buf));
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello ") == 0);
+    SUMMA_TEST_ASSERT(bred_buffer_undo(&buf));
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "") == 0);
+    SUMMA_TEST_ASSERT(!bred_buffer_undo(&buf));
+
+    /* Redo restores both steps, then branching after undo discards redo tail */
+    SUMMA_TEST_ASSERT(bred_buffer_redo(&buf));
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello ") == 0);
+    SUMMA_TEST_ASSERT(bred_buffer_insert_char(&buf, 'X', true));
+    SUMMA_TEST_ASSERT(!bred_buffer_redo(&buf));
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello X") == 0);
+
+    /* Pause coalescing (> 750ms splits step) and backspace coalescing */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(&buf, ""));
+    bred_buffer_set_time_ms(&buf, 100);
+    SUMMA_TEST_ASSERT(bred_buffer_insert_char(&buf, 'a', true));
+    bred_buffer_set_time_ms(&buf, 200);
+    SUMMA_TEST_ASSERT(bred_buffer_insert_char(&buf, 'b', true));
+    bred_buffer_set_time_ms(&buf, 1100);
+    SUMMA_TEST_ASSERT(bred_buffer_insert_char(&buf, 'c', true));
+    SUMMA_TEST_ASSERT_EQ(2u, buf.undo_len);
+
+    bred_buffer_break_undo_coalesce(&buf);
+    bred_buffer_set_time_ms(&buf, 1200);
+    SUMMA_TEST_ASSERT(bred_buffer_backspace(&buf, true));
+    bred_buffer_set_time_ms(&buf, 1250);
+    SUMMA_TEST_ASSERT(bred_buffer_backspace(&buf, true));
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "a") == 0);
+    SUMMA_TEST_ASSERT_EQ(3u, buf.undo_len);
+    SUMMA_TEST_ASSERT(bred_buffer_undo(&buf));
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "abc") == 0);
+
+    /* Depth > 64: push 110 separated edits and undo all of them */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(&buf, ""));
+    for (int i = 0; i < 110; ++i) {
+        bred_buffer_break_undo_coalesce(&buf);
+        SUMMA_TEST_ASSERT(bred_buffer_insert_char(&buf, (char)('a' + (i % 26)), true));
+    }
+    SUMMA_TEST_ASSERT_EQ(110u, buf.undo_len);
+    for (int i = 0; i < 110; ++i) {
+        SUMMA_TEST_ASSERT(bred_buffer_undo(&buf));
+    }
+    SUMMA_TEST_ASSERT_EQ(0u, buf.lines[0].len);
+    for (int i = 0; i < 110; ++i) {
+        SUMMA_TEST_ASSERT(bred_buffer_redo(&buf));
+    }
+    SUMMA_TEST_ASSERT_EQ(110u, buf.lines[0].len);
+
+    /* Dirty tracking across save boundary, undo past save, redo, and branching */
+    char tmp_path[128];
+    snprintf(tmp_path, sizeof(tmp_path), "/tmp/bred_undo_test_%d.txt", (int)getpid());
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(&buf, ""));
+    SUMMA_TEST_ASSERT(bred_buffer_insert_text(&buf, "one", 3, true));
+    SUMMA_TEST_ASSERT(buf.dirty);
+    SUMMA_TEST_ASSERT(bred_buffer_save_file(&buf, tmp_path));
+    SUMMA_TEST_ASSERT(!buf.dirty);
+
+    SUMMA_TEST_ASSERT(bred_buffer_insert_text(&buf, " two", 4, true));
+    SUMMA_TEST_ASSERT(buf.dirty);
+    SUMMA_TEST_ASSERT(bred_buffer_undo(&buf));
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "one") == 0);
+    SUMMA_TEST_ASSERT(!buf.dirty);
+    SUMMA_TEST_ASSERT(bred_buffer_undo(&buf));
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "") == 0);
+    SUMMA_TEST_ASSERT(buf.dirty);
+    SUMMA_TEST_ASSERT(bred_buffer_redo(&buf));
+    SUMMA_TEST_ASSERT(!buf.dirty);
+    SUMMA_TEST_ASSERT(bred_buffer_undo(&buf));
+    SUMMA_TEST_ASSERT(bred_buffer_insert_text(&buf, "branch", 6, true));
+    SUMMA_TEST_ASSERT(buf.dirty);
+    remove(tmp_path);
+    bred_buffer_free(&buf);
+
+    /* Key handling: C-_ (Ctrl+Shift+-), M-_, and Cmd+Shift+Z */
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+    BredBuffer* scratch = bred_editor_active_buffer(&ed);
+    bred_buffer_insert_text(scratch, "X", 1, true);
+    size_t len_after = scratch->lines[scratch->cursor_line].len;
+
+    km_engine_inject_key(&eng, '-', true);
+    eng.input.mods = KM_MOD_CTRL | KM_MOD_SHIFT;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_key(&eng, '-', false);
+    SUMMA_TEST_ASSERT_EQ(len_after - 1u, scratch->lines[scratch->cursor_line].len);
+
+    km_engine_inject_key(&eng, '-', true);
+    eng.input.mods = KM_MOD_ALT | KM_MOD_SHIFT;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_key(&eng, '-', false);
+    SUMMA_TEST_ASSERT_EQ(len_after, scratch->lines[scratch->cursor_line].len);
+
+    km_engine_inject_key(&eng, 'z', true);
+    eng.input.mods = KM_MOD_GUI;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_key(&eng, 'z', false);
+    SUMMA_TEST_ASSERT_EQ(len_after - 1u, scratch->lines[scratch->cursor_line].len);
+
+    km_engine_inject_key(&eng, 'z', true);
+    eng.input.mods = KM_MOD_GUI | KM_MOD_SHIFT;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_key(&eng, 'z', false);
+    SUMMA_TEST_ASSERT_EQ(len_after, scratch->lines[scratch->cursor_line].len);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
     SUMMA_TEST_RUN(test_sexpr_extraction_and_editor_eval);
     SUMMA_TEST_RUN(test_scheme_programmable_commands_and_keybinds);
+    SUMMA_TEST_RUN(test_delta_undo_redo_coalescing_and_dirty);
     return summa_test_end();
 }

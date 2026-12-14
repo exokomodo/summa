@@ -195,6 +195,7 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
     if (!ed || !engine)
         return false;
     memset(ed, 0, sizeof(*ed));
+    ed->engine     = engine;
     ed->dark_theme = true;
 
     if (!bred_buffer_init(&ed->buffers[0], "*scratch*"))
@@ -302,11 +303,14 @@ BredBuffer* bred_editor_active_buffer(BredEditor* ed) {
 void bred_editor_log(BredEditor* ed, const char* msg) {
     if (!ed || !msg || ed->buffer_count < 2)
         return;
-    BredBuffer* m = &ed->buffers[1];
+    BredBuffer* m   = &ed->buffers[1];
+    bool        was = m->read_only;
+    m->read_only    = false;
     bred_buffer_move_eob(m);
     bred_buffer_insert_char(m, '\n', false);
     bred_buffer_insert_text(m, msg, strlen(msg), false);
-    m->dirty = false;
+    m->dirty     = false;
+    m->read_only = was;
 }
 
 bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap) {
@@ -405,6 +409,24 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
         snprintf(ed->echo, sizeof(ed->echo), "Theme: %s", ed->dark_theme ? "dark" : "light");
         return true;
     }
+    if (strcmp(cmd_name, "undo") == 0) {
+        BredBuffer* buf = bred_editor_active_buffer(ed);
+        if (buf && bred_buffer_undo(buf)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Undo!");
+            return true;
+        }
+        snprintf(ed->echo, sizeof(ed->echo), "No further undo information");
+        return false;
+    }
+    if (strcmp(cmd_name, "redo") == 0) {
+        BredBuffer* buf = bred_editor_active_buffer(ed);
+        if (buf && bred_buffer_redo(buf)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Redo!");
+            return true;
+        }
+        snprintf(ed->echo, sizeof(ed->echo), "No further redo information");
+        return false;
+    }
     if (strcmp(cmd_name, "save-buffer") == 0) {
         BredBuffer* buf = bred_editor_active_buffer(ed);
         if (buf && bred_buffer_save_file(buf, nullptr)) {
@@ -476,8 +498,10 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
     }
 
-    bool ctrl = (input->mods & KM_MOD_CTRL) != 0;
-    bool alt  = (input->mods & KM_MOD_ALT) != 0;
+    bool ctrl  = (input->mods & KM_MOD_CTRL) != 0;
+    bool alt   = (input->mods & KM_MOD_ALT) != 0;
+    bool shift = (input->mods & KM_MOD_SHIFT) != 0;
+    bool gui   = (input->mods & KM_MOD_GUI) != 0;
 
     if (ctrl && input->keys_pressed['g']) {
         ed->prefix_cx = false;
@@ -488,6 +512,9 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (!buf)
         return;
+    if (ed->engine) {
+        bred_buffer_set_time_ms(buf, (uint64_t)(ed->engine->elapsed * 1000.0));
+    }
 
     if (ed->prefix_cx) {
         if (ctrl && input->keys_pressed['e']) {
@@ -585,10 +612,21 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         if (input->keys_pressed['y'] && ed->kill_ring) {
             bred_buffer_insert_text(buf, ed->kill_ring, strlen(ed->kill_ring), true);
         }
-        if (input->keys_pressed['/'] || input->keys_pressed['_']) {
-            if (bred_buffer_undo(buf))
-                snprintf(ed->echo, sizeof(ed->echo), "Undo!");
+        if (input->keys_pressed['?'] || (shift && input->keys_pressed['/'])) {
+            bred_editor_exec_command(ed, "redo");
+        } else if (input->keys_pressed['/'] || input->keys_pressed['_'] || (shift && input->keys_pressed['-'])) {
+            bred_editor_exec_command(ed, "undo");
         }
+        return;
+    }
+
+    if (alt && (input->keys_pressed['_'] || (shift && input->keys_pressed['-']))) {
+        bred_editor_exec_command(ed, "redo");
+        return;
+    }
+
+    if (gui && input->keys_pressed['z']) {
+        bred_editor_exec_command(ed, shift ? "redo" : "undo");
         return;
     }
 

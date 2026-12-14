@@ -68,6 +68,7 @@ typedef struct {
     BredSchemeBind scheme_cx_binds[BRED_MAX_SCHEME_CMDS];
     size_t         scheme_cx_count;
 
+    KmEngine*    engine;
     KmCartridge* scheme;
 } BredEditor;
 
