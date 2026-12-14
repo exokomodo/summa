@@ -2,6 +2,7 @@
 #include <komodo/km_cartridge.h>
 #include <komodo/km_engine.h>
 #include <komodo/km_mcp.h>
+#include <komodo/km_raster.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,10 +161,123 @@ static void test_mcp_jsonrpc_roundtrip(void) {
     km_engine_free(&eng);
 }
 
+static void test_paint_continuous_brush_and_line_tool(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 480, 320, 99));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    char err[256] = {0};
+    char out[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_file(cart, "komodo/cartridges/paint/main.scm", err, sizeof(err)));
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(begin (set! strokes '()) (set! mirror-mode #f) (set! show-grid #f))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+
+    /* Continuous brush stroke across (240,160) -> (360,160): midpoint (300,160) must be painted! */
+    km_engine_inject_mouse(&eng, 240.0f, 160.0f, KM_MOUSE_LEFT, true);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, false, err, sizeof(err)));
+    km_engine_inject_mouse(&eng, 360.0f, 160.0f, KM_MOUSE_LEFT, true);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, true, err, sizeof(err)));
+    KmColor brush_mid = km_fb_get_pixel(&eng.fb, 300, 160);
+    SUMMA_TEST_ASSERT(brush_mid.r > 200);
+    km_engine_inject_mouse(&eng, 360.0f, 160.0f, KM_MOUSE_LEFT, false);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, false, err, sizeof(err)));
+
+    /* Switch to Line tool + green color, click-drag (240,100) -> (380,220), release -> midpoint painted! */
+    SUMMA_TEST_ASSERT(km_cartridge_eval(
+        cart,
+        "(begin (set! strokes '()) (set! tool 'line) (set! brush-r 6) (set! brush-g 214) (set! brush-b 160))",
+        out,
+        sizeof(out),
+        err,
+        sizeof(err)));
+    km_engine_inject_mouse(&eng, 240.0f, 100.0f, KM_MOUSE_LEFT, true);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, false, err, sizeof(err)));
+    km_engine_inject_mouse(&eng, 380.0f, 220.0f, KM_MOUSE_LEFT, true);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, false, err, sizeof(err)));
+    km_engine_inject_mouse(&eng, 380.0f, 220.0f, KM_MOUSE_LEFT, false);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, true, err, sizeof(err)));
+
+    const SummaDron* line_strokes = km_engine_get_state(&eng, "strokes");
+    SUMMA_TEST_ASSERT(line_strokes != nullptr);
+    SUMMA_TEST_ASSERT_EQ(1, line_strokes->as.integer);
+    KmColor line_mid = km_fb_get_pixel(&eng.fb, 310, 160);
+    SUMMA_TEST_ASSERT(line_mid.g > 150);
+    SUMMA_TEST_ASSERT(line_mid.r < 60);
+
+    /* Rect tool commits top edge at (300,80) */
+    SUMMA_TEST_ASSERT(
+        km_cartridge_eval(cart, "(begin (set! strokes '()) (set! tool 'rect))", out, sizeof(out), err, sizeof(err)));
+    km_engine_inject_mouse(&eng, 240.0f, 80.0f, KM_MOUSE_LEFT, true);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, false, err, sizeof(err)));
+    km_engine_inject_mouse(&eng, 360.0f, 200.0f, KM_MOUSE_LEFT, true);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, false, err, sizeof(err)));
+    km_engine_inject_mouse(&eng, 360.0f, 200.0f, KM_MOUSE_LEFT, false);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, true, err, sizeof(err)));
+    KmColor rect_edge = km_fb_get_pixel(&eng.fb, 300, 80);
+    SUMMA_TEST_ASSERT(rect_edge.g > 150);
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
+static void test_scheme_media_ffi(void) {
+    static const char* SRC = "(define tex 0)\n"
+                             "(define font 0)\n"
+                             "(define voice 0)\n"
+                             "(define (km-init)\n"
+                             "  (set! tex (km/create-texture 8 8 'nearest))\n"
+                             "  (km/texture-set-pixel! tex 2 2 10 250 120 255)\n"
+                             "  (set! font (km/load-font \"komodo/tests/data/test_mono.ttf\" 18.0))\n"
+                             "  (set! voice (km/play-tone 'sine 440.0 0.25 0.5 0.0))\n"
+                             "  (km/set-state! \"tex-w\" (km/texture-width tex))\n"
+                             "  (km/set-state! \"tex-h\" (km/texture-height tex))\n"
+                             "  (km/set-state! \"font-id\" font)\n"
+                             "  (km/set-state! \"voice-id\" voice)\n"
+                             "  (km/set-state! \"voices\" (km/audio-voices)))\n"
+                             "(define (km-draw)\n"
+                             "  (km/clear 10 12 18 255)\n"
+                             "  (km/sprite tex 2.0 2.0 1.0 1.0 20.0 20.0 40.0 40.0 0.0 #f #f)\n"
+                             "  (km/text-font font \"HI\" 20.0 80.0 255 255 255 255))\n";
+
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 200, 140, 5));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    char err[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_cstr(cart, SRC, err, sizeof(err)));
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, true, err, sizeof(err)));
+
+    SUMMA_TEST_ASSERT_EQ(8, km_engine_get_state(&eng, "tex-w")->as.integer);
+    SUMMA_TEST_ASSERT_EQ(8, km_engine_get_state(&eng, "tex-h")->as.integer);
+    SUMMA_TEST_ASSERT(km_engine_get_state(&eng, "font-id")->as.integer > 0);
+    SUMMA_TEST_ASSERT(km_engine_get_state(&eng, "voice-id")->as.integer > 0);
+    SUMMA_TEST_ASSERT(km_engine_get_state(&eng, "voices")->as.integer >= 1);
+
+    KmColor sp = km_fb_get_pixel(&eng.fb, 40, 40);
+    SUMMA_TEST_ASSERT(sp.g > 200);
+    SUMMA_TEST_ASSERT(sp.r < 30);
+
+    char out[128] = {0};
+    SUMMA_TEST_ASSERT(
+        km_cartridge_eval(cart, "(km/measure-text-font font \"ABC\")", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(out[0] == '(');
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_scheme", argc, argv);
     SUMMA_TEST_RUN(test_deterministic_seeded_replay);
     SUMMA_TEST_RUN(test_paint_cartridge_and_shader_ffi);
+    SUMMA_TEST_RUN(test_paint_continuous_brush_and_line_tool);
+    SUMMA_TEST_RUN(test_scheme_media_ffi);
     SUMMA_TEST_RUN(test_mcp_jsonrpc_roundtrip);
     return summa_test_end();
 }

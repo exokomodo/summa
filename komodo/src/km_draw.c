@@ -135,7 +135,7 @@ void km_draw_text_n(KmDrawList* dl, const char* text, size_t len, float x, float
     KmDrawCmd cmd = {
         .kind    = KM_CMD_TEXT,
         .color   = color,
-        .as.text = {.x = x, .y = y, .scale = scale, .offset = off, .len = stored_len},
+        .as.text = {.font = 0u, .x = x, .y = y, .scale = scale, .offset = off, .len = stored_len},
     };
     km_draw_push_cmd(dl, cmd);
 }
@@ -144,6 +144,52 @@ void km_draw_text(KmDrawList* dl, const char* text, float x, float y, float scal
     if (!text)
         return;
     km_draw_text_n(dl, text, strlen(text), x, y, scale, color);
+}
+
+void km_draw_text_font_n(
+    KmDrawList* dl, KmFontId font, const char* text, size_t len, float x, float y, KmColor color) {
+    if (!dl || !text || len == 0)
+        return;
+    size_t stored_len = 0;
+    size_t off        = km_draw_intern_text(dl, text, len, &stored_len);
+    if (stored_len == 0)
+        return;
+    KmDrawCmd cmd = {
+        .kind    = KM_CMD_TEXT,
+        .color   = color,
+        .as.text = {.font = font, .x = x, .y = y, .scale = 1.0f, .offset = off, .len = stored_len},
+    };
+    km_draw_push_cmd(dl, cmd);
+}
+
+void km_draw_text_font(KmDrawList* dl, KmFontId font, const char* text, float x, float y, KmColor color) {
+    if (!text)
+        return;
+    km_draw_text_font_n(dl, font, text, strlen(text), x, y, color);
+}
+
+void km_draw_texture_rect(KmDrawList* dl, KmTextureId tex, KmRect dst, KmColor tint) {
+    km_draw_sprite(dl, tex, (KmRect){0.0f, 0.0f, 0.0f, 0.0f}, dst, 0.0f, false, false, tint);
+}
+
+void km_draw_sprite(
+    KmDrawList* dl, KmTextureId tex, KmRect src, KmRect dst, float rotation, bool flip_x, bool flip_y, KmColor tint) {
+    if (!dl || tex == 0u || dst.w <= 0.0f || dst.h <= 0.0f)
+        return;
+    KmDrawCmd cmd = {
+        .kind  = KM_CMD_SPRITE,
+        .color = tint,
+        .as.sprite =
+            {
+                .texture  = tex,
+                .src      = src,
+                .dst      = dst,
+                .rotation = rotation,
+                .flip_x   = flip_x,
+                .flip_y   = flip_y,
+            },
+    };
+    km_draw_push_cmd(dl, cmd);
 }
 
 void km_draw_push_clip(KmDrawList* dl, KmRect rect) {

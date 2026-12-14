@@ -122,10 +122,56 @@ void test_spirv_errors_and_validator(void) {
     SUMMA_TEST_ASSERT(!summa_spirv_validate(short_words, 2u, nullptr));
 }
 
+void test_fragment_samplers_and_errors(void) {
+    const char* const tex_frag = "(shader :fragment\n"
+                                 "  (samplers (0 tex) (1 mask))\n"
+                                 "  (inputs   (0 :vec2 v-uv) (1 :vec4 v-color))\n"
+                                 "  (outputs  (0 :vec4 frag-color))\n"
+                                 "  (body\n"
+                                 "    (let ((c (sample tex v-uv))\n"
+                                 "          (m (sample mask v-uv)))\n"
+                                 "      (set! frag-color (* c (.r m) v-color)))))\n";
+
+    SCOPED_SPV(sp, summa_spirv_compile(tex_frag)) {
+        SUMMA_TEST_ASSERT_MSG(sp.ok, sp.error.message);
+        SummaSpirvError err = {};
+        SUMMA_TEST_ASSERT_MSG(summa_spirv_validate(sp.words, sp.word_count, &err), err.message);
+    }
+
+    SCOPED_MSL(ms, summa_spirv_compile_msl(tex_frag)) {
+        SUMMA_TEST_ASSERT_MSG(ms.ok, ms.error.message);
+        SUMMA_TEST_ASSERT(strstr(ms.source, "texture2d<float> tex [[texture(0)]]") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(ms.source, "sampler tex_smp [[sampler(0)]]") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(ms.source, "texture2d<float> mask [[texture(1)]]") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(ms.source, "tex.sample(tex_smp, in.v_uv)") != nullptr);
+    }
+
+    const char* const bad_sampler_cases[] = {
+        "(shader :vertex (samplers (0 tex)) (outputs (0 :vec4 c)) (body (set! c (vec4 1.0))))",
+        "(shader :fragment (samplers (0 tex) (0 mask)) (outputs (0 :vec4 c)) (body (set! c (vec4 1.0))))",
+        "(shader :fragment (samplers (0 tex) (1 tex)) (outputs (0 :vec4 c)) (body (set! c (vec4 1.0))))",
+        "(shader :fragment (samplers (0 tex)) (inputs (0 :vec2 uv)) (outputs (0 :vec4 c)) (body (set! c (sample "
+        "missing uv))))",
+        "(shader :fragment (samplers (0 tex)) (inputs (0 :vec4 col)) (outputs (0 :vec4 c)) (body (set! c (sample tex "
+        "col))))",
+        "(shader :vertex (inputs (0 :vec2 uv)) (outputs (0 :vec4 c)) (body (set! c (sample tex uv))))",
+    };
+
+    for (size_t i = 0u; i < sizeof(bad_sampler_cases) / sizeof(bad_sampler_cases[0]); i++) {
+        SCOPED_SPV(r, summa_spirv_compile(bad_sampler_cases[i])) {
+            SUMMA_TEST_ASSERT(!r.ok);
+        }
+        SCOPED_MSL(m, summa_spirv_compile_msl(bad_sampler_cases[i])) {
+            SUMMA_TEST_ASSERT(!m.ok);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("spirv", argc, argv);
     SUMMA_TEST_RUN(test_compile_vertex_and_fragment_spirv);
     SUMMA_TEST_RUN(test_compile_msl_and_math_builtins);
     SUMMA_TEST_RUN(test_spirv_errors_and_validator);
+    SUMMA_TEST_RUN(test_fragment_samplers_and_errors);
     return summa_test_end();
 }

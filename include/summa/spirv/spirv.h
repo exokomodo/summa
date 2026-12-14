@@ -88,6 +88,8 @@ bool summa_spirv_validate(const uint32_t* words, size_t word_count, SummaSpirvEr
 #define SUMMA_SPV_OP_TYPE_STRUCT 30u
 #define SUMMA_SPV_OP_TYPE_POINTER 32u
 #define SUMMA_SPV_OP_TYPE_FUNCTION 33u
+#define SUMMA_SPV_OP_TYPE_IMAGE 25u
+#define SUMMA_SPV_OP_TYPE_SAMPLED_IMAGE 27u
 #define SUMMA_SPV_OP_CONSTANT_TRUE 41u
 #define SUMMA_SPV_OP_CONSTANT_FALSE 42u
 #define SUMMA_SPV_OP_CONSTANT 43u
@@ -103,6 +105,7 @@ bool summa_spirv_validate(const uint32_t* words, size_t word_count, SummaSpirvEr
 #define SUMMA_SPV_OP_VECTOR_SHUFFLE 79u
 #define SUMMA_SPV_OP_COMPOSITE_CONSTRUCT 80u
 #define SUMMA_SPV_OP_COMPOSITE_EXTRACT 81u
+#define SUMMA_SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD 87u
 #define SUMMA_SPV_OP_SNegate 126u
 #define SUMMA_SPV_OP_FNegate 127u
 #define SUMMA_SPV_OP_IAdd 128u
@@ -150,6 +153,7 @@ bool summa_spirv_validate(const uint32_t* words, size_t word_count, SummaSpirvEr
 #define SUMMA_SPV_EXEC_FRAGMENT 4u
 #define SUMMA_SPV_EXECMODE_ORIGIN_UPPER_LEFT 7u
 
+#define SUMMA_SPV_SC_UNIFORM_CONSTANT 0u
 #define SUMMA_SPV_SC_INPUT 1u
 #define SUMMA_SPV_SC_UNIFORM 2u
 #define SUMMA_SPV_SC_OUTPUT 3u
@@ -576,6 +580,7 @@ typedef enum {
     SpvVarInput = 0,
     SpvVarOutput,
     SpvVarUniform,
+    SpvVarSampler,
     SpvVarLocal,
     SpvVarBuiltinPos,
 } SpvVarKind;
@@ -584,7 +589,7 @@ typedef struct {
     char*      name;
     SpvValType type;
     SpvVarKind kind;
-    uint32_t   location; /* or uniform member index */
+    uint32_t   location; /* or uniform member index / sampler slot */
     uint32_t   ubo_offset;
     uint32_t   var_id;
 } SpvVarDecl;
@@ -595,6 +600,7 @@ typedef struct {
     size_t      var_count;
     size_t      var_cap;
     size_t      uniform_count;
+    size_t      sampler_count;
     uint32_t    ubo_size;
     SpvSexp*    body; /* slice of SpvSexp statements borrowed from AST */
     size_t      body_len;
@@ -835,6 +841,38 @@ static bool summa_spv__parse_spec(const SpvSexp* const root, SpvShaderSpec* cons
                     }
                 }
             }
+        } else if (strcmp(sec_name, "samplers") == 0) {
+            if (spec->stage != SpvStageFragment) {
+                *err = summa_spv__err(
+                    SummaSpirvErrSyntax, sec->line, sec->col, "samplers section is only supported in :fragment stage");
+                return false;
+            }
+            for (size_t j = 1u; j < sec->as.list.len; j++) {
+                const SpvSexp* d = &sec->as.list.items[j];
+                if (d->kind != SpvSexpList || d->as.list.len != 2u || d->as.list.items[0].kind != SpvSexpInt ||
+                    d->as.list.items[0].as.i < 0 || d->as.list.items[1].kind != SpvSexpSymbol) {
+                    *err = summa_spv__err(SummaSpirvErrSyntax, d->line, d->col, "sampler must be (slot name)");
+                    return false;
+                }
+                const uint32_t slot  = (uint32_t)d->as.list.items[0].as.i;
+                const char*    vname = d->as.list.items[1].as.str;
+                if (summa_spv__find_var(spec, vname)) {
+                    *err =
+                        summa_spv__err(SummaSpirvErrSyntax, d->line, d->col, "duplicate shader variable '%s'", vname);
+                    return false;
+                }
+                for (size_t k = 0u; k < spec->var_count; k++) {
+                    if (spec->vars[k].kind == SpvVarSampler && spec->vars[k].location == slot) {
+                        *err = summa_spv__err(SummaSpirvErrSyntax, d->line, d->col, "duplicate sampler slot %u", slot);
+                        return false;
+                    }
+                }
+                if (!summa_spv__add_var(spec, vname, SpvValVec4, SpvVarSampler, slot, 0u)) {
+                    *err = summa_spv__err(SummaSpirvErrAlloc, d->line, d->col, "out of memory");
+                    return false;
+                }
+                spec->sampler_count++;
+            }
         } else {
             *err = summa_spv__err(SummaSpirvErrSyntax, sec->line, sec->col, "unknown shader section '%s'", sec_name);
             return false;
@@ -889,6 +927,9 @@ typedef struct {
     uint32_t ty_vec4;
     uint32_t ty_mat4;
     uint32_t ty_fn_void;
+    uint32_t ty_image_2d;
+    uint32_t ty_sampled_image;
+    uint32_t ty_ptr_sampled_image;
 
     uint32_t const_true;
     uint32_t const_false;
@@ -1495,6 +1536,10 @@ static bool summa_spv__compile_expr(SpvBuilder* const      b,
             *err = summa_spv__err(SummaSpirvErrType, e->line, e->col, "cannot read write-only output '%s'", v->name);
             return false;
         }
+        if (v->kind == SpvVarSampler) {
+            *err = summa_spv__err(SummaSpirvErrType, e->line, e->col, "cannot read sampler '%s' directly", v->name);
+            return false;
+        }
         uint32_t ptr_id = 0u;
         if (!summa_spv__compile_var_ref(b, v, &ptr_id, err)) {
             return false;
@@ -1532,6 +1577,46 @@ static bool summa_spv__compile_expr(SpvBuilder* const      b,
     }
     if (strcmp(op, "vec4") == 0) {
         return summa_spv__compile_vec_ctor(b, 4u, e, out, err);
+    }
+
+    /* (sample sampler-name vec2-uv) */
+    if (strcmp(op, "sample") == 0) {
+        if (b->spec->stage != SpvStageFragment) {
+            *err = summa_spv__err(SummaSpirvErrType, e->line, e->col, "'sample' is only valid in :fragment shaders");
+            return false;
+        }
+        if (e->as.list.len != 3u || e->as.list.items[1].kind != SpvSexpSymbol) {
+            *err = summa_spv__err(SummaSpirvErrSyntax, e->line, e->col, "sample expects (sample sampler uv)");
+            return false;
+        }
+        const char*       sname = e->as.list.items[1].as.str;
+        const SpvVarDecl* sv    = summa_spv__find_var(b->spec, sname);
+        if (!sv || sv->kind != SpvVarSampler) {
+            *err = summa_spv__err(SummaSpirvErrUndefined,
+                                  e->as.list.items[1].line,
+                                  e->as.list.items[1].col,
+                                  "unknown sampler '%s'",
+                                  sname);
+            return false;
+        }
+        SpvExprVal uv = {};
+        if (!summa_spv__compile_expr(b, &e->as.list.items[2], &uv, err)) {
+            return false;
+        }
+        if (uv.type != SpvValVec2) {
+            *err = summa_spv__err(
+                SummaSpirvErrType, e->as.list.items[2].line, e->as.list.items[2].col, "sample uv must be vec2");
+            return false;
+        }
+        const uint32_t loaded   = summa_spv__id(b);
+        const uint32_t l_args[] = {b->ty_sampled_image, loaded, sv->var_id};
+        summa_spv__emit_op(&b->fn_body_sec, SUMMA_SPV_OP_LOAD, 3u, l_args);
+        const uint32_t res_id   = summa_spv__id(b);
+        const uint32_t ty_v4    = summa_spv__type_id(b, SpvValVec4);
+        const uint32_t s_args[] = {ty_v4, res_id, loaded, uv.id};
+        summa_spv__emit_op(&b->fn_body_sec, SUMMA_SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD, 4u, s_args);
+        *out = (SpvExprVal){.id = res_id, .type = SpvValVec4};
+        return true;
     }
 
     /* (let ((x expr) ...) body...) */
@@ -1843,7 +1928,7 @@ static bool summa_spv__compile_stmt(SpvBuilder* const b, const SpvSexp* const s,
                                   s->as.list.items[1].as.str);
             return false;
         }
-        if (target->kind == SpvVarInput || target->kind == SpvVarUniform) {
+        if (target->kind == SpvVarInput || target->kind == SpvVarUniform || target->kind == SpvVarSampler) {
             *err = summa_spv__err(SummaSpirvErrType,
                                   s->as.list.items[1].line,
                                   s->as.list.items[1].col,
@@ -2063,6 +2148,35 @@ static SummaSpirvResult summa_spv__emit_module(SpvShaderSpec* const spec) {
         summa_spv__dec(&b, b.ubo_var_id, SUMMA_SPV_DEC_BINDING, 0u, true);
     }
 
+    /* Emit Sampler (OpTypeImage / OpTypeSampledImage) variables if samplers exist */
+    if (spec->sampler_count > 0u) {
+        const uint32_t tf    = summa_spv__type_id(&b, SpvValFloat);
+        b.ty_image_2d        = summa_spv__id(&b);
+        const uint32_t img[] = {b.ty_image_2d, tf, 1u, 0u, 0u, 0u, 1u, 0u};
+        summa_spv__emit_op(&b.type_sec, SUMMA_SPV_OP_TYPE_IMAGE, 8u, img);
+
+        b.ty_sampled_image  = summa_spv__id(&b);
+        const uint32_t si[] = {b.ty_sampled_image, b.ty_image_2d};
+        summa_spv__emit_op(&b.type_sec, SUMMA_SPV_OP_TYPE_SAMPLED_IMAGE, 2u, si);
+
+        b.ty_ptr_sampled_image = summa_spv__id(&b);
+        const uint32_t psi[]   = {b.ty_ptr_sampled_image, SUMMA_SPV_SC_UNIFORM_CONSTANT, b.ty_sampled_image};
+        summa_spv__emit_op(&b.type_sec, SUMMA_SPV_OP_TYPE_POINTER, 3u, psi);
+
+        const uint32_t desc_set = spec->stage == SpvStageVertex ? 0u : 2u;
+        for (size_t i = 0u; i < spec->var_count; i++) {
+            SpvVarDecl* v = &spec->vars[i];
+            if (v->kind == SpvVarSampler) {
+                v->var_id           = summa_spv__id(&b);
+                const uint32_t va[] = {b.ty_ptr_sampled_image, v->var_id, SUMMA_SPV_SC_UNIFORM_CONSTANT};
+                summa_spv__emit_op(&b.type_sec, SUMMA_SPV_OP_VARIABLE, 3u, va);
+                summa_spv__dec(&b, v->var_id, SUMMA_SPV_DEC_DESCRIPTOR_SET, desc_set, true);
+                summa_spv__dec(&b, v->var_id, SUMMA_SPV_DEC_BINDING, v->location, true);
+                summa_spv__op_name(&b, v->var_id, v->name);
+            }
+        }
+    }
+
     /* Emit Input and Output global variables and record EntryPoint interface list */
     SummaSpvWordBuf iface = {};
     if (spec->stage == SpvStageVertex) {
@@ -2222,6 +2336,9 @@ static bool summa_spv__msl_expr(SpvShaderSpec* const   spec,
             summa_spv__sprintf(out, "in.");
         } else if (v->kind == SpvVarUniform) {
             summa_spv__sprintf(out, "u.");
+        } else if (v->kind == SpvVarSampler) {
+            *err = summa_spv__err(SummaSpirvErrType, e->line, e->col, "cannot read sampler '%s' directly", v->name);
+            return false;
         } else if (v->kind != SpvVarLocal) {
             *err = summa_spv__err(SummaSpirvErrType, e->line, e->col, "cannot read output '%s'", v->name);
             return false;
@@ -2266,6 +2383,45 @@ static bool summa_spv__msl_expr(SpvShaderSpec* const   spec,
         }
         summa_spv__sprintf(out, ")");
         *out_type = summa_spv__vec_of_len(dim);
+        return true;
+    }
+
+    if (strcmp(op, "sample") == 0) {
+        if (spec->stage != SpvStageFragment) {
+            *err = summa_spv__err(SummaSpirvErrType, e->line, e->col, "'sample' is only valid in :fragment shaders");
+            return false;
+        }
+        if (e->as.list.len != 3u || e->as.list.items[1].kind != SpvSexpSymbol) {
+            *err = summa_spv__err(SummaSpirvErrSyntax, e->line, e->col, "sample expects (sample sampler uv)");
+            return false;
+        }
+        const SpvVarDecl* sv = summa_spv__find_var(spec, e->as.list.items[1].as.str);
+        if (!sv || sv->kind != SpvVarSampler) {
+            *err = summa_spv__err(SummaSpirvErrUndefined,
+                                  e->as.list.items[1].line,
+                                  e->as.list.items[1].col,
+                                  "unknown sampler '%s'",
+                                  e->as.list.items[1].as.str);
+            return false;
+        }
+        SummaSpvStrBuf uv_s = {};
+        SpvValType     uv_t = SpvValVoid;
+        if (!summa_spv__msl_expr(spec, &e->as.list.items[2], &uv_s, &uv_t, err)) {
+            free(uv_s.data);
+            return false;
+        }
+        if (uv_t != SpvValVec2) {
+            free(uv_s.data);
+            *err = summa_spv__err(
+                SummaSpirvErrType, e->as.list.items[2].line, e->as.list.items[2].col, "sample uv must be vec2");
+            return false;
+        }
+        summa_spv__msl_ident(out, sv->name);
+        summa_spv__sprintf(out, ".sample(");
+        summa_spv__msl_ident(out, sv->name);
+        summa_spv__sprintf(out, "_smp, %s)", uv_s.data);
+        free(uv_s.data);
+        *out_type = SpvValVec4;
         return true;
     }
 
@@ -2620,6 +2776,21 @@ static SummaSpirvTextResult summa_spv__emit_msl(SpvShaderSpec* const spec) {
             summa_spv__sprintf(&msl, ", ");
         }
         summa_spv__sprintf(&msl, "constant Uniforms& u [[buffer(0)]]");
+        first_param = false;
+    }
+    for (size_t i = 0u; i < spec->var_count; i++) {
+        const SpvVarDecl* v = &spec->vars[i];
+        if (v->kind == SpvVarSampler) {
+            if (!first_param) {
+                summa_spv__sprintf(&msl, ", ");
+            }
+            summa_spv__sprintf(&msl, "texture2d<float> ");
+            summa_spv__msl_ident(&msl, v->name);
+            summa_spv__sprintf(&msl, " [[texture(%u)]], sampler ", v->location);
+            summa_spv__msl_ident(&msl, v->name);
+            summa_spv__sprintf(&msl, "_smp [[sampler(%u)]]", v->location);
+            first_param = false;
+        }
     }
     summa_spv__sprintf(&msl, ") {\n    %s out = {};\n", out_struct);
 

@@ -5,6 +5,8 @@
  * komodo/km_draw.h — Love2D / Raylib-inspired immediate 2D draw command list.
  */
 
+#include <komodo/km_texture.h>
+#include <komodo/km_ttf.h>
 #include <komodo/km_types.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,6 +18,7 @@ typedef enum {
     KM_CMD_LINE,
     KM_CMD_CIRCLE,
     KM_CMD_TEXT,
+    KM_CMD_SPRITE,
     KM_CMD_CLIP,
 } KmDrawCmdKind;
 
@@ -43,12 +46,21 @@ typedef struct {
             float thickness;
         } circle;
         struct {
-            float  x;
-            float  y;
-            float  scale;
-            size_t offset;
-            size_t len;
+            KmFontId font;
+            float    x;
+            float    y;
+            float    scale;
+            size_t   offset;
+            size_t   len;
         } text;
+        struct {
+            KmTextureId texture;
+            KmRect      src;
+            KmRect      dst;
+            float       rotation;
+            bool        flip_x;
+            bool        flip_y;
+        } sprite;
         struct {
             KmRect rect;
             bool   enabled;
@@ -83,6 +95,11 @@ void km_draw_circle(KmDrawList* dl, float cx, float cy, float radius, KmColor co
 void km_draw_circle_lines(KmDrawList* dl, float cx, float cy, float radius, float thickness, KmColor color);
 void km_draw_text(KmDrawList* dl, const char* text, float x, float y, float scale, KmColor color);
 void km_draw_text_n(KmDrawList* dl, const char* text, size_t len, float x, float y, float scale, KmColor color);
+void km_draw_text_font(KmDrawList* dl, KmFontId font, const char* text, float x, float y, KmColor color);
+void km_draw_text_font_n(KmDrawList* dl, KmFontId font, const char* text, size_t len, float x, float y, KmColor color);
+void km_draw_texture_rect(KmDrawList* dl, KmTextureId tex, KmRect dst, KmColor tint);
+void km_draw_sprite(
+    KmDrawList* dl, KmTextureId tex, KmRect src, KmRect dst, float rotation, bool flip_x, bool flip_y, KmColor tint);
 
 void km_draw_push_clip(KmDrawList* dl, KmRect rect);
 void km_draw_pop_clip(KmDrawList* dl);

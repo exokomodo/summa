@@ -3,6 +3,10 @@
 
 test --test_output=errors
 
+# Treat external repository headers (@sdl3, @stb) as system headers so
+# first-party -Werror flags in defs.bzl stay strict.
+build --features=external_include_paths
+
 # Debug: -g plus AddressSanitizer + UndefinedBehaviorSanitizer (UB is fatal).
 # -O1, not -O0: ASan's redzones make -O0 frames big enough that the scheme
 # tests' SUMMA_SCHEME_MAX_DEPTH recursion overflows an 8 MB stack under clang.
