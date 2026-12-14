@@ -1,0 +1,5 @@
+? Prints hello world
+fun main () int do
+  (puts "Hello world from Daybreak on Summa")
+  0
+end

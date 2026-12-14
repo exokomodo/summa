@@ -1,0 +1,84 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+cc_library(
+    name = "runtime",
+    hdrs = ["include/daybreak/db_runtime.h"],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    linkopts = ["-lm"],
+    visibility = ["//visibility:public"],
+    deps = ["//:summa"],
+)
+
+cc_library(
+    name = "core",
+    srcs = [
+        "src/db_codegen.c",
+        "src/db_lexer.c",
+        "src/db_parser.c",
+    ],
+    hdrs = [
+        "include/daybreak/db_ast.h",
+        "include/daybreak/db_codegen.h",
+        "include/daybreak/db_lexer.h",
+        "include/daybreak/db_parser.h",
+    ],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)
+
+cc_binary(
+    name = "daybreak",
+    srcs = ["main.c"],
+    copts = SUMMA_COPTS,
+    visibility = ["//visibility:public"],
+    deps = [":core"],
+)
+
+cc_test(
+    name = "daybreak_test",
+    srcs = ["tests/daybreak.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob(["examples/**/*.day"]),
+    deps = [
+        ":core",
+        "//:summa",
+    ],
+)
+
+_DAYBREAK_PROGRAMS = {
+    "hello": "examples/hello.day",
+    "bindings": "examples/bindings.day",
+    "types": "examples/types.day",
+    "enum": "examples/enum.day",
+    "match": "examples/match.day",
+    "new_and_array": "examples/new_and_array.day",
+    "summa_stdlib": "examples/summa_stdlib.day",
+    "euler_001": "examples/euler/001.day",
+    "euler_002": "examples/euler/002.day",
+}
+
+[
+    [
+        genrule(
+            name = "gen_" + name,
+            srcs = glob(["examples/**/*.day"]),
+            outs = [name + "_generated.c"],
+            cmd = "$(location :daybreak) emit -I daybreak/examples $(location " + src + ") -o $@",
+            tools = [":daybreak"],
+        ),
+        cc_test(
+            name = "prog_" + name,
+            srcs = [name + "_generated.c"],
+            copts = SUMMA_COPTS,
+            linkopts = ["-lm"],
+            deps = [
+                ":runtime",
+                "//:summa",
+            ],
+        ),
+    ]
+    for name, src in _DAYBREAK_PROGRAMS.items()
+]
