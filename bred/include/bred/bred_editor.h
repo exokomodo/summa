@@ -66,6 +66,9 @@ typedef struct BredEditor {
     bool          quit_requested;
     bool          dark_theme;
     bool          show_paren_mode;
+    bool          soft_wrap;
+    float         font_scale;
+    uint8_t       recenter_cycle;
 
     BredMinibufferMode mini_mode;
     char               mini_input[BRED_PATH_CAP];

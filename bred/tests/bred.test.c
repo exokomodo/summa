@@ -702,6 +702,149 @@ static void test_syntax_highlighting_modes_and_parens(void) {
     km_engine_free(&eng);
 }
 
+static void test_navigation_scrolling_and_ergonomics(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    /* goal_col preservation across a short line */
+    size_t bi = bred_editor_find_or_create_buffer(&ed, "nav.scm");
+    SUMMA_TEST_ASSERT(bi != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(&ed, bi));
+    BredBuffer* buf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "abcdefghijklmnopqrst\nhi\n0123456789abcdefghij"));
+    bred_editor_sync_for_render(&ed);
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 15;
+    ed.panes[0].goal_col    = 15;
+    send_key_step(&eng, &ed, 'n', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, 'n', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(15u, ed.panes[0].cursor_col);
+
+    /* Word navigation and deletion (M-f, M-b, M-d, M-Backspace) */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "alpha beta gamma"));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    ed.panes[0].goal_col    = 0;
+    send_key_step(&eng, &ed, 'f', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT_EQ(5u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, 'd', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "alpha gamma") == 0);
+    send_key_step(&eng, &ed, 'f', KM_MOD_ALT);
+    send_key_step(&eng, &ed, 'b', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT_EQ(6u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, KM_KEY_BACKSPACE, KM_MOD_ALT);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "gamma") == 0);
+
+    /* S-expr navigation & kill (C-M-f, C-M-b, C-M-k) */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "(one (two 3)) tail"));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    ed.panes[0].goal_col    = 0;
+    send_key_step(&eng, &ed, 'f', KM_MOD_CTRL | KM_MOD_ALT);
+    SUMMA_TEST_ASSERT_EQ(13u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, 'b', KM_MOD_CTRL | KM_MOD_ALT);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, 'k', KM_MOD_CTRL | KM_MOD_ALT);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, " tail") == 0);
+
+    /* Auto-indent on Enter & C-o open-line */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "  (define (f x)"));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 15;
+    ed.panes[0].goal_col    = 15;
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(4u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, 'o', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(3u, buf->line_count);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(4u, ed.panes[0].cursor_col);
+
+    /* Multi-page buffer: PgDn/PgUp/C-v/M-v/M-</M->/C-l & dynamic gutter (>999 lines) */
+    char   big[16000];
+    size_t pos = 0;
+    for (int i = 0; i < 1200; ++i) {
+        int w = snprintf(big + pos, sizeof(big) - pos, "line %d\n", i);
+        if (w <= 0 || pos + (size_t)w >= sizeof(big))
+            break;
+        pos += (size_t)w;
+    }
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, big));
+    ed.panes[0].cursor_line           = 0;
+    ed.panes[0].cursor_col            = 0;
+    ed.panes[0].goal_col              = 0;
+    ed.panes[0].scroll_line           = 0;
+    ed.panes[0].ensure_cursor_visible = true;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, false);
+    /* 1201 lines -> 4 digits -> gutter_w = (4 + 2) * 12 = 72 */
+    SUMMA_TEST_ASSERT(ed.panes[0].gutter_w > 60.0f);
+
+    send_key_step(&eng, &ed, KM_KEY_PGDN, 0);
+    SUMMA_TEST_ASSERT(ed.panes[0].cursor_line > 10u);
+    size_t after_pgdn = ed.panes[0].cursor_line;
+    send_key_step(&eng, &ed, KM_KEY_PGUP, 0);
+    SUMMA_TEST_ASSERT(ed.panes[0].cursor_line < after_pgdn);
+
+    send_key_step(&eng, &ed, '.', KM_MOD_ALT | KM_MOD_SHIFT); /* M-> */
+    SUMMA_TEST_ASSERT_EQ(buf->line_count - 1u, ed.panes[0].cursor_line);
+    send_key_step(&eng, &ed, ',', KM_MOD_ALT | KM_MOD_SHIFT); /* M-< */
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_line);
+
+    /* C-l recenter cycle (center -> top -> bottom) */
+    ed.panes[0].cursor_line = 200;
+    send_key_step(&eng, &ed, 'l', KM_MOD_CTRL);
+    size_t center_scroll = ed.panes[0].scroll_line;
+    SUMMA_TEST_ASSERT(center_scroll < 200u);
+    send_key_step(&eng, &ed, 'l', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(200u, ed.panes[0].scroll_line);
+    send_key_step(&eng, &ed, 'l', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.panes[0].scroll_line < center_scroll);
+
+    /* Horizontal scroll clamping on 200-char line + soft_wrap toggle */
+    char long_line[220];
+    memset(long_line, 'x', 200);
+    long_line[200] = '\0';
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, long_line));
+    ed.panes[0].cursor_line           = 0;
+    ed.panes[0].cursor_col            = 190;
+    ed.panes[0].goal_col              = 190;
+    ed.panes[0].ensure_cursor_visible = true;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(ed.panes[0].scroll_col > 100u);
+
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "toggle-word-wrap"));
+    SUMMA_TEST_ASSERT(ed.soft_wrap);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].scroll_col);
+
+    /* Font zoom C-x C-+, C-x C--, C-x C-0 */
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '+', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.font_scale > 2.0f);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '-', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.font_scale > 1.9f && ed.font_scale < 2.1f);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '+', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '0', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.font_scale > 1.9f && ed.font_scale < 2.1f);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -712,5 +855,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_help_system_and_command_registry);
     SUMMA_TEST_RUN(test_minibuffer_completion_history_and_lifecycle);
     SUMMA_TEST_RUN(test_syntax_highlighting_modes_and_parens);
+    SUMMA_TEST_RUN(test_navigation_scrolling_and_ergonomics);
     return summa_test_end();
 }

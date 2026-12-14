@@ -100,10 +100,25 @@ bool  bred_buffer_delete_char(BredBuffer* buf, bool record_undo);
 char* bred_buffer_kill_line(BredBuffer* buf, bool record_undo);
 
 void bred_buffer_move(BredBuffer* buf, int dline, int dcol);
+void bred_buffer_move_vert(BredBuffer* buf, int dline);
 void bred_buffer_move_bol(BredBuffer* buf);
 void bred_buffer_move_eol(BredBuffer* buf);
 void bred_buffer_move_bob(BredBuffer* buf);
 void bred_buffer_move_eob(BredBuffer* buf);
+
+void  bred_buffer_move_word_forward(BredBuffer* buf);
+void  bred_buffer_move_word_backward(BredBuffer* buf);
+char* bred_buffer_kill_word_forward(BredBuffer* buf, bool record_undo);
+char* bred_buffer_kill_word_backward(BredBuffer* buf, bool record_undo);
+void  bred_buffer_word_bounds_at(
+    const BredBuffer* buf, size_t line, size_t col, size_t* out_start_col, size_t* out_end_col);
+
+void  bred_buffer_move_sexp_forward(BredBuffer* buf);
+void  bred_buffer_move_sexp_backward(BredBuffer* buf);
+char* bred_buffer_kill_sexp(BredBuffer* buf, bool record_undo);
+
+bool bred_buffer_newline_and_indent(BredBuffer* buf, bool record_undo);
+bool bred_buffer_open_line(BredBuffer* buf, bool record_undo);
 
 char* bred_buffer_extract_sexpr_before_point(const BredBuffer* buf);
 

@@ -1,4 +1,5 @@
 #include <bred/bred_buffer.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -969,6 +970,8 @@ void bred_buffer_move(BredBuffer* buf, int dline, int dcol) {
         if ((size_t)target >= buf->line_count)
             target = (long)(buf->line_count - 1u);
         buf->cursor_line = (size_t)target;
+        if (dcol == 0)
+            buf->cursor_col = buf->goal_col;
     }
     if (dcol > 0) {
         for (int i = 0; i < dcol; ++i) {
@@ -990,7 +993,12 @@ void bred_buffer_move(BredBuffer* buf, int dline, int dcol) {
         }
     }
     bred_clamp_cursor(buf);
-    buf->goal_col = buf->cursor_col;
+    if (dcol != 0 || dline == 0)
+        buf->goal_col = buf->cursor_col;
+}
+
+void bred_buffer_move_vert(BredBuffer* buf, int dline) {
+    bred_buffer_move(buf, dline, 0);
 }
 
 void bred_buffer_move_bol(BredBuffer* buf) {
@@ -1028,6 +1036,136 @@ void bred_buffer_move_eob(BredBuffer* buf) {
     buf->goal_col    = buf->cursor_col;
 }
 
+static bool bred_is_word_ch(char ch) {
+    unsigned char u = (unsigned char)ch;
+    return isalnum(u) || u == '_';
+}
+
+void bred_buffer_move_word_forward(BredBuffer* buf) {
+    if (!buf || buf->line_count == 0)
+        return;
+    bred_buffer_break_undo_coalesce(buf);
+    bred_clamp_cursor(buf);
+
+    for (;;) {
+        const BredLine* cur = &buf->lines[buf->cursor_line];
+        while (buf->cursor_col < cur->len && !bred_is_word_ch(cur->text[buf->cursor_col]))
+            buf->cursor_col++;
+        if (buf->cursor_col < cur->len) {
+            while (buf->cursor_col < cur->len && bred_is_word_ch(cur->text[buf->cursor_col]))
+                buf->cursor_col++;
+            break;
+        }
+        if (buf->cursor_line + 1u >= buf->line_count)
+            break;
+        buf->cursor_line++;
+        buf->cursor_col = 0;
+    }
+    buf->goal_col = buf->cursor_col;
+}
+
+void bred_buffer_move_word_backward(BredBuffer* buf) {
+    if (!buf || buf->line_count == 0)
+        return;
+    bred_buffer_break_undo_coalesce(buf);
+    bred_clamp_cursor(buf);
+
+    for (;;) {
+        const BredLine* cur = &buf->lines[buf->cursor_line];
+        while (buf->cursor_col > 0 && !bred_is_word_ch(cur->text[buf->cursor_col - 1u]))
+            buf->cursor_col--;
+        if (buf->cursor_col > 0) {
+            while (buf->cursor_col > 0 && bred_is_word_ch(cur->text[buf->cursor_col - 1u]))
+                buf->cursor_col--;
+            break;
+        }
+        if (buf->cursor_line == 0)
+            break;
+        buf->cursor_line--;
+        buf->cursor_col = buf->lines[buf->cursor_line].len;
+    }
+    buf->goal_col = buf->cursor_col;
+}
+
+char* bred_buffer_kill_word_forward(BredBuffer* buf, bool record_undo) {
+    if (!buf || buf->read_only || buf->line_count == 0)
+        return nullptr;
+    bred_clamp_cursor(buf);
+    size_t l0 = buf->cursor_line;
+    size_t c0 = buf->cursor_col;
+    bred_buffer_move_word_forward(buf);
+    size_t l1 = buf->cursor_line;
+    size_t c1 = buf->cursor_col;
+    if (l0 == l1 && c0 == c1)
+        return nullptr;
+    buf->cursor_line = l0;
+    buf->cursor_col  = c0;
+    char* killed     = bred_buffer_get_range(buf, l0, c0, l1, c1, nullptr);
+    if (!killed)
+        return nullptr;
+    if (!bred_buffer_delete_range(buf, l0, c0, l1, c1, record_undo)) {
+        free(killed);
+        return nullptr;
+    }
+    return killed;
+}
+
+char* bred_buffer_kill_word_backward(BredBuffer* buf, bool record_undo) {
+    if (!buf || buf->read_only || buf->line_count == 0)
+        return nullptr;
+    bred_clamp_cursor(buf);
+    size_t l1 = buf->cursor_line;
+    size_t c1 = buf->cursor_col;
+    bred_buffer_move_word_backward(buf);
+    size_t l0 = buf->cursor_line;
+    size_t c0 = buf->cursor_col;
+    if (l0 == l1 && c0 == c1)
+        return nullptr;
+    char* killed = bred_buffer_get_range(buf, l0, c0, l1, c1, nullptr);
+    if (!killed)
+        return nullptr;
+    buf->cursor_line = l1;
+    buf->cursor_col  = c1;
+    if (!bred_buffer_delete_range(buf, l0, c0, l1, c1, record_undo)) {
+        free(killed);
+        return nullptr;
+    }
+    return killed;
+}
+
+void bred_buffer_word_bounds_at(
+    const BredBuffer* buf, size_t line, size_t col, size_t* out_start_col, size_t* out_end_col) {
+    size_t s = 0, e = 0;
+    if (buf && line < buf->line_count) {
+        const BredLine* ln = &buf->lines[line];
+        if (ln->len > 0) {
+            size_t c = col < ln->len ? col : ln->len - 1u;
+            if (bred_is_word_ch(ln->text[c])) {
+                s = c;
+                e = c + 1u;
+                while (s > 0 && bred_is_word_ch(ln->text[s - 1u]))
+                    s--;
+                while (e < ln->len && bred_is_word_ch(ln->text[e]))
+                    e++;
+            } else if (ln->text[c] == ' ' || ln->text[c] == '\t') {
+                s = c;
+                e = c + 1u;
+                while (s > 0 && (ln->text[s - 1u] == ' ' || ln->text[s - 1u] == '\t'))
+                    s--;
+                while (e < ln->len && (ln->text[e] == ' ' || ln->text[e] == '\t'))
+                    e++;
+            } else {
+                s = c;
+                e = c + 1u;
+            }
+        }
+    }
+    if (out_start_col)
+        *out_start_col = s;
+    if (out_end_col)
+        *out_end_col = e;
+}
+
 static size_t bred_cursor_byte_offset(const BredBuffer* buf, const char* full) {
     (void)full;
     size_t off = 0;
@@ -1041,6 +1179,287 @@ static size_t bred_cursor_byte_offset(const BredBuffer* buf, const char* full) {
         off += c;
     }
     return off;
+}
+
+static void bred_offset_to_line_col(const BredBuffer* buf, size_t off, size_t* out_line, size_t* out_col) {
+    size_t rem = off;
+    for (size_t i = 0; i < buf->line_count; ++i) {
+        if (rem <= buf->lines[i].len) {
+            *out_line = i;
+            *out_col  = rem;
+            return;
+        }
+        rem -= (buf->lines[i].len + 1u);
+    }
+    *out_line = buf->line_count - 1u;
+    *out_col  = buf->lines[*out_line].len;
+}
+
+static bool bred_sexp_is_delim(char ch) {
+    return ch <= ' ' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' || ch == '"' ||
+           ch == ';';
+}
+
+void bred_buffer_move_sexp_forward(BredBuffer* buf) {
+    if (!buf || buf->line_count == 0)
+        return;
+    bred_buffer_break_undo_coalesce(buf);
+    bred_clamp_cursor(buf);
+    size_t total = 0;
+    char*  text  = bred_buffer_to_string(buf, &total);
+    if (!text)
+        return;
+    size_t p = bred_cursor_byte_offset(buf, text);
+    while (p < total) {
+        if (text[p] <= ' ') {
+            p++;
+        } else if (text[p] == ';') {
+            while (p < total && text[p] != '\n')
+                p++;
+        } else {
+            break;
+        }
+    }
+    while (p < total && (text[p] == '\'' || text[p] == '`' || text[p] == ',' || text[p] == '#')) {
+        if (p + 1u < total && text[p] == '#' && text[p + 1u] == '\\') {
+            p += 2u;
+            if (p < total) {
+                p++;
+                while (p < total && isalpha((unsigned char)text[p]))
+                    p++;
+            }
+            goto finish;
+        }
+        if (p + 1u < total && text[p] == '#' && text[p + 1u] == '(') {
+            p++;
+            break;
+        }
+        p++;
+        if (p < total && text[p - 1u] == ',' && text[p] == '@')
+            p++;
+    }
+    if (p < total) {
+        char ch = text[p];
+        if (ch == '(' || ch == '[' || ch == '{') {
+            int  depth  = 0;
+            bool in_str = false;
+            while (p < total) {
+                char c = text[p];
+                if (in_str) {
+                    if (c == '\\' && p + 1u < total)
+                        p += 2u;
+                    else {
+                        if (c == '"')
+                            in_str = false;
+                        p++;
+                    }
+                    continue;
+                }
+                if (c == '"') {
+                    in_str = true;
+                    p++;
+                    continue;
+                }
+                if (c == ';') {
+                    while (p < total && text[p] != '\n')
+                        p++;
+                    continue;
+                }
+                if (c == '(' || c == '[' || c == '{')
+                    depth++;
+                else if (c == ')' || c == ']' || c == '}') {
+                    depth--;
+                    p++;
+                    if (depth == 0)
+                        break;
+                    continue;
+                }
+                p++;
+            }
+        } else if (ch == '"') {
+            p++;
+            while (p < total) {
+                if (text[p] == '\\' && p + 1u < total)
+                    p += 2u;
+                else if (text[p] == '"') {
+                    p++;
+                    break;
+                } else
+                    p++;
+            }
+        } else {
+            while (p < total && !bred_sexp_is_delim(text[p]))
+                p++;
+        }
+    }
+finish:
+    bred_offset_to_line_col(buf, p, &buf->cursor_line, &buf->cursor_col);
+    buf->goal_col = buf->cursor_col;
+    free(text);
+}
+
+void bred_buffer_move_sexp_backward(BredBuffer* buf) {
+    if (!buf || buf->line_count == 0)
+        return;
+    bred_buffer_break_undo_coalesce(buf);
+    bred_clamp_cursor(buf);
+    size_t total = 0;
+    char*  text  = bred_buffer_to_string(buf, &total);
+    if (!text)
+        return;
+    size_t p = bred_cursor_byte_offset(buf, text);
+    while (p > 0 && text[p - 1u] <= ' ')
+        p--;
+    if (p > 0) {
+        char last = text[p - 1u];
+        if (last == ')' || last == ']' || last == '}') {
+            int  depth  = 0;
+            bool in_str = false;
+            while (p > 0) {
+                p--;
+                char c = text[p];
+                if (c == '"') {
+                    size_t bs = 0;
+                    size_t k  = p;
+                    while (k > 0 && text[k - 1u] == '\\') {
+                        bs++;
+                        k--;
+                    }
+                    if ((bs % 2u) == 0)
+                        in_str = !in_str;
+                    continue;
+                }
+                if (in_str)
+                    continue;
+                if (c == ')' || c == ']' || c == '}')
+                    depth++;
+                else if (c == '(' || c == '[' || c == '{') {
+                    depth--;
+                    if (depth == 0)
+                        break;
+                }
+            }
+        } else if (last == '"') {
+            p--;
+            while (p > 0) {
+                p--;
+                if (text[p] == '"') {
+                    size_t bs = 0;
+                    size_t k  = p;
+                    while (k > 0 && text[k - 1u] == '\\') {
+                        bs++;
+                        k--;
+                    }
+                    if ((bs % 2u) == 0)
+                        break;
+                }
+            }
+        } else {
+            while (p > 0 && !bred_sexp_is_delim(text[p - 1u]))
+                p--;
+        }
+        while (p > 0) {
+            char pr = text[p - 1u];
+            if (pr == '\'' || pr == '`' || pr == ',' || pr == '#') {
+                p--;
+            } else if (pr == '@' && p >= 2u && text[p - 2u] == ',') {
+                p -= 2u;
+            } else {
+                break;
+            }
+        }
+    }
+    bred_offset_to_line_col(buf, p, &buf->cursor_line, &buf->cursor_col);
+    buf->goal_col = buf->cursor_col;
+    free(text);
+}
+
+char* bred_buffer_kill_sexp(BredBuffer* buf, bool record_undo) {
+    if (!buf || buf->read_only || buf->line_count == 0)
+        return nullptr;
+    bred_clamp_cursor(buf);
+    size_t l0 = buf->cursor_line;
+    size_t c0 = buf->cursor_col;
+    bred_buffer_move_sexp_forward(buf);
+    size_t l1 = buf->cursor_line;
+    size_t c1 = buf->cursor_col;
+    if (l0 == l1 && c0 == c1)
+        return nullptr;
+    buf->cursor_line = l0;
+    buf->cursor_col  = c0;
+    char* killed     = bred_buffer_get_range(buf, l0, c0, l1, c1, nullptr);
+    if (!killed)
+        return nullptr;
+    if (!bred_buffer_delete_range(buf, l0, c0, l1, c1, record_undo)) {
+        free(killed);
+        return nullptr;
+    }
+    return killed;
+}
+
+bool bred_buffer_newline_and_indent(BredBuffer* buf, bool record_undo) {
+    if (!buf || buf->read_only || buf->line_count == 0)
+        return false;
+    bred_clamp_cursor(buf);
+    const BredLine* cur   = &buf->lines[buf->cursor_line];
+    size_t          limit = buf->cursor_col < cur->len ? buf->cursor_col : cur->len;
+
+    size_t base_indent = 0;
+    while (base_indent < limit && (cur->text[base_indent] == ' ' || cur->text[base_indent] == '\t'))
+        base_indent++;
+
+    int  net_open = 0;
+    bool in_str   = false;
+    for (size_t i = base_indent; i < limit; ++i) {
+        char ch = cur->text[i];
+        if (in_str) {
+            if (ch == '\\' && i + 1u < limit)
+                i++;
+            else if (ch == '"')
+                in_str = false;
+            continue;
+        }
+        if (ch == '"') {
+            in_str = true;
+            continue;
+        }
+        if (ch == ';')
+            break;
+        if (ch == '(' || ch == '[' || ch == '{')
+            net_open++;
+        else if ((ch == ')' || ch == ']' || ch == '}') && net_open > 0)
+            net_open--;
+    }
+
+    size_t extra = net_open > 0 ? 2u : 0u;
+    size_t total = 1u + base_indent + extra;
+    char*  ins   = malloc(total + 1u);
+    if (!ins)
+        return false;
+    ins[0] = '\n';
+    if (base_indent > 0)
+        memcpy(ins + 1u, cur->text, base_indent);
+    for (size_t i = 0; i < extra; ++i)
+        ins[1u + base_indent + i] = ' ';
+    ins[total] = '\0';
+
+    bool ok = bred_buffer_insert_text(buf, ins, total, record_undo);
+    free(ins);
+    return ok;
+}
+
+bool bred_buffer_open_line(BredBuffer* buf, bool record_undo) {
+    if (!buf || buf->read_only || buf->line_count == 0)
+        return false;
+    bred_clamp_cursor(buf);
+    size_t line = buf->cursor_line;
+    size_t col  = buf->cursor_col;
+    if (!bred_buffer_insert_char(buf, '\n', record_undo))
+        return false;
+    buf->cursor_line = line;
+    buf->cursor_col  = col;
+    buf->goal_col    = col;
+    return true;
 }
 
 char* bred_buffer_extract_sexpr_before_point(const BredBuffer* buf) {
