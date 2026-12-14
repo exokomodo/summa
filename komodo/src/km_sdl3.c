@@ -424,6 +424,30 @@ static int km_translate_sdl_key(SDL_Keycode sym) {
         return KM_KEY_PGUP;
     case SDLK_PAGEDOWN:
         return KM_KEY_PGDN;
+    case SDLK_F1:
+        return KM_KEY_F1;
+    case SDLK_F2:
+        return KM_KEY_F2;
+    case SDLK_F3:
+        return KM_KEY_F3;
+    case SDLK_F4:
+        return KM_KEY_F4;
+    case SDLK_F5:
+        return KM_KEY_F5;
+    case SDLK_F6:
+        return KM_KEY_F6;
+    case SDLK_F7:
+        return KM_KEY_F7;
+    case SDLK_F8:
+        return KM_KEY_F8;
+    case SDLK_F9:
+        return KM_KEY_F9;
+    case SDLK_F10:
+        return KM_KEY_F10;
+    case SDLK_F11:
+        return KM_KEY_F11;
+    case SDLK_F12:
+        return KM_KEY_F12;
     default:
         return -1;
     }

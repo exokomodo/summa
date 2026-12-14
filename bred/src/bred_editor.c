@@ -290,6 +290,400 @@ bool bred_editor_other_window(BredEditor* ed) {
     return true;
 }
 
+static bool bred_show_help_text(BredEditor* ed, char* owned_text) {
+    if (!ed || !owned_text)
+        return false;
+    size_t    hidx = bred_editor_find_or_create_buffer(ed, "*help*");
+    BredPane* ap   = bred_editor_active_pane(ed);
+    if (ap && ap->buffer_idx != hidx)
+        ed->help_prev_buffer_idx = ap->buffer_idx;
+
+    BredBuffer* hbuf = &ed->buffers[hidx];
+    hbuf->read_only  = false;
+    bred_buffer_set_text(hbuf, owned_text);
+    hbuf->read_only = true;
+    hbuf->dirty     = false;
+    free(owned_text);
+
+    if (ap) {
+        ap->buffer_idx  = hidx;
+        ap->cursor_line = 0;
+        ap->cursor_col  = 0;
+        ap->goal_col    = 0;
+        ap->scroll_line = 0;
+        ap->scroll_col  = 0;
+        ap->mark_active = false;
+        bred_load_pane_into_buf(ed);
+    }
+    return true;
+}
+
+/* ── Built-in Commands ─────────────────────────────────────────────────────── */
+
+static bool bred_cmd_forward_char(BredEditor* ed) {
+    bred_buffer_move(bred_editor_active_buffer(ed), 0, 1);
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_backward_char(BredEditor* ed) {
+    bred_buffer_move(bred_editor_active_buffer(ed), 0, -1);
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_next_line(BredEditor* ed) {
+    bred_buffer_move(bred_editor_active_buffer(ed), 1, 0);
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_previous_line(BredEditor* ed) {
+    bred_buffer_move(bred_editor_active_buffer(ed), -1, 0);
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_bol(BredEditor* ed) {
+    bred_buffer_move_bol(bred_editor_active_buffer(ed));
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_eol(BredEditor* ed) {
+    bred_buffer_move_eol(bred_editor_active_buffer(ed));
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_bob(BredEditor* ed) {
+    bred_buffer_move_bob(bred_editor_active_buffer(ed));
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_eob(BredEditor* ed) {
+    bred_buffer_move_eob(bred_editor_active_buffer(ed));
+    bred_sync_active_pane_from_buf(ed);
+    return true;
+}
+static bool bred_cmd_delete_char(BredEditor* ed) {
+    bool ok = bred_buffer_delete_char(bred_editor_active_buffer(ed), true);
+    bred_sync_active_pane_from_buf(ed);
+    return ok;
+}
+static bool bred_cmd_backspace(BredEditor* ed) {
+    bool ok = bred_buffer_backspace(bred_editor_active_buffer(ed), true);
+    bred_sync_active_pane_from_buf(ed);
+    return ok;
+}
+static bool bred_cmd_kill_line(BredEditor* ed) {
+    char* killed = bred_buffer_kill_line(bred_editor_active_buffer(ed), true);
+    if (killed) {
+        free(ed->kill_ring);
+        ed->kill_ring = killed;
+    }
+    bred_sync_active_pane_from_buf(ed);
+    return killed != nullptr;
+}
+static bool bred_cmd_yank(BredEditor* ed) {
+    if (!ed->kill_ring)
+        return false;
+    bool ok = bred_buffer_insert_text(bred_editor_active_buffer(ed), ed->kill_ring, strlen(ed->kill_ring), true);
+    bred_sync_active_pane_from_buf(ed);
+    return ok;
+}
+static bool bred_cmd_newline(BredEditor* ed) {
+    bool ok = bred_buffer_insert_char(bred_editor_active_buffer(ed), '\n', true);
+    bred_sync_active_pane_from_buf(ed);
+    return ok;
+}
+static bool bred_cmd_indent_tab(BredEditor* ed) {
+    bool ok = bred_buffer_insert_text(bred_editor_active_buffer(ed), "  ", 2, true);
+    bred_sync_active_pane_from_buf(ed);
+    return ok;
+}
+static bool bred_cmd_undo(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && bred_buffer_undo(buf)) {
+        bred_sync_active_pane_from_buf(ed);
+        snprintf(ed->echo, sizeof(ed->echo), "Undo!");
+        return true;
+    }
+    snprintf(ed->echo, sizeof(ed->echo), "No further undo information");
+    return false;
+}
+static bool bred_cmd_redo(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && bred_buffer_redo(buf)) {
+        bred_sync_active_pane_from_buf(ed);
+        snprintf(ed->echo, sizeof(ed->echo), "Redo!");
+        return true;
+    }
+    snprintf(ed->echo, sizeof(ed->echo), "No further redo information");
+    return false;
+}
+static bool bred_cmd_eval_buffer(BredEditor* ed) {
+    return bred_editor_eval_buffer(ed);
+}
+static bool bred_cmd_eval_last_sexp(BredEditor* ed) {
+    return bred_editor_eval_before_point(ed);
+}
+static bool bred_cmd_split_below(BredEditor* ed) {
+    if (bred_editor_split_window(ed, BRED_SPLIT_BELOW)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Split window below");
+        return true;
+    }
+    return false;
+}
+static bool bred_cmd_split_right(BredEditor* ed) {
+    if (bred_editor_split_window(ed, BRED_SPLIT_RIGHT)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Split window right");
+        return true;
+    }
+    return false;
+}
+static bool bred_cmd_delete_window(BredEditor* ed) {
+    return bred_editor_delete_window(ed);
+}
+static bool bred_cmd_delete_other_windows(BredEditor* ed) {
+    if (bred_editor_delete_other_windows(ed)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Deleted other windows");
+        return true;
+    }
+    return false;
+}
+static bool bred_cmd_other_window(BredEditor* ed) {
+    return bred_editor_other_window(ed);
+}
+static bool bred_cmd_enlarge_window(BredEditor* ed) {
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_BELOW, 0.05f)) {
+        bred_editor_ensure_layout(ed);
+        return true;
+    }
+    return false;
+}
+static bool bred_cmd_enlarge_window_h(BredEditor* ed) {
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_RIGHT, 0.05f)) {
+        bred_editor_ensure_layout(ed);
+        return true;
+    }
+    return false;
+}
+static bool bred_cmd_shrink_window_h(BredEditor* ed) {
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_RIGHT, -0.05f)) {
+        bred_editor_ensure_layout(ed);
+        return true;
+    }
+    return false;
+}
+static bool bred_cmd_balance_windows(BredEditor* ed) {
+    bred_split_balance(ed->split_root);
+    bred_editor_ensure_layout(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Balanced windows");
+    return true;
+}
+static bool bred_cmd_theme_toggle(BredEditor* ed) {
+    ed->dark_theme = !ed->dark_theme;
+    snprintf(ed->echo, sizeof(ed->echo), "Theme: %s", ed->dark_theme ? "dark" : "light");
+    return true;
+}
+static bool bred_cmd_save_buffer(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && bred_buffer_save_file(buf, nullptr)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
+        return true;
+    }
+    snprintf(ed->echo, sizeof(ed->echo), "No file path on buffer");
+    return false;
+}
+static bool bred_cmd_find_file(BredEditor* ed) {
+    ed->mini_mode     = BRED_MINI_FIND_FILE;
+    ed->mini_input[0] = '\0';
+    return true;
+}
+static bool bred_cmd_switch_buffer(BredEditor* ed) {
+    ed->mini_mode     = BRED_MINI_SWITCH_BUFFER;
+    ed->mini_input[0] = '\0';
+    return true;
+}
+static bool bred_cmd_mx(BredEditor* ed) {
+    ed->mini_mode     = BRED_MINI_MX;
+    ed->mini_input[0] = '\0';
+    return true;
+}
+static bool bred_cmd_quit_editor(BredEditor* ed) {
+    ed->quit_requested = true;
+    return true;
+}
+static bool bred_cmd_keyboard_quit(BredEditor* ed) {
+    ed->has_prefix    = false;
+    ed->prefix_cx     = false;
+    ed->mini_mode     = BRED_MINI_NONE;
+    ed->mini_input[0] = '\0';
+    snprintf(ed->echo, sizeof(ed->echo), "Quit");
+    return true;
+}
+static bool bred_cmd_quit_window(BredEditor* ed) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!ap || !buf || !buf->read_only)
+        return false;
+    size_t target = ed->help_prev_buffer_idx < ed->buffer_count ? ed->help_prev_buffer_idx : 0;
+    if (&ed->buffers[target] == buf)
+        target = 0;
+    ap->buffer_idx  = target;
+    ap->cursor_line = ed->buffers[target].cursor_line;
+    ap->cursor_col  = ed->buffers[target].cursor_col;
+    ap->goal_col    = ed->buffers[target].goal_col;
+    ap->scroll_line = 0;
+    ap->scroll_col  = 0;
+    ap->mark_active = false;
+    bred_load_pane_into_buf(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Buffer: %s", ed->buffers[target].name);
+    return true;
+}
+static bool bred_cmd_help_menu(BredEditor* ed) {
+    char* txt = bred_help_build_menu(ed->cmds, ed->cmd_count, ed->binds, ed->bind_count);
+    snprintf(ed->echo, sizeof(ed->echo), "Help menu (*help*) - press 'q' to close");
+    return bred_show_help_text(ed, txt);
+}
+static bool bred_cmd_describe_bindings(BredEditor* ed) {
+    char* txt = bred_help_build_bindings(ed->cmds, ed->cmd_count, ed->binds, ed->bind_count);
+    snprintf(ed->echo, sizeof(ed->echo), "Active keybindings (*help*)");
+    return bred_show_help_text(ed, txt);
+}
+static bool bred_cmd_describe_key(BredEditor* ed) {
+    ed->describe_key_mode       = true;
+    ed->describe_key_has_prefix = false;
+    snprintf(ed->echo, sizeof(ed->echo), "Describe key: ");
+    return true;
+}
+static bool bred_cmd_describe_command(BredEditor* ed) {
+    ed->mini_mode     = BRED_MINI_DESCRIBE_CMD;
+    ed->mini_input[0] = '\0';
+    return true;
+}
+static bool bred_cmd_apropos(BredEditor* ed) {
+    ed->mini_mode     = BRED_MINI_APROPOS;
+    ed->mini_input[0] = '\0';
+    return true;
+}
+
+static void bred_register_builtins(BredEditor* ed) {
+    struct Reg {
+        const char*   name;
+        const char*   cat;
+        const char*   doc;
+        BredCommandFn fn;
+    };
+    static const struct Reg REGS[] = {
+        {"forward-char", "Navigation", "Move cursor forward one character", bred_cmd_forward_char},
+        {"backward-char", "Navigation", "Move cursor backward one character", bred_cmd_backward_char},
+        {"next-line", "Navigation", "Move cursor down one line", bred_cmd_next_line},
+        {"previous-line", "Navigation", "Move cursor up one line", bred_cmd_previous_line},
+        {"move-beginning-of-line", "Navigation", "Move cursor to start of line", bred_cmd_bol},
+        {"move-end-of-line", "Navigation", "Move cursor to end of line", bred_cmd_eol},
+        {"beginning-of-buffer", "Navigation", "Move cursor to start of buffer", bred_cmd_bob},
+        {"end-of-buffer", "Navigation", "Move cursor to end of buffer", bred_cmd_eob},
+        {"delete-char", "Editing", "Delete character under cursor", bred_cmd_delete_char},
+        {"backward-delete-char", "Editing", "Delete character before cursor", bred_cmd_backspace},
+        {"kill-line", "Editing", "Kill rest of line to kill ring", bred_cmd_kill_line},
+        {"yank", "Editing", "Insert most recently killed text", bred_cmd_yank},
+        {"newline", "Editing", "Insert a newline at cursor", bred_cmd_newline},
+        {"indent-tab", "Editing", "Insert indentation spaces", bred_cmd_indent_tab},
+        {"undo", "Editing", "Undo the previous edit step", bred_cmd_undo},
+        {"redo", "Editing", "Redo the previously undone edit step", bred_cmd_redo},
+        {"split-window-below", "Windows", "Split active pane top and bottom", bred_cmd_split_below},
+        {"split-below", "Windows", "Alias for split-window-below", bred_cmd_split_below},
+        {"split-window-right", "Windows", "Split active pane side by side", bred_cmd_split_right},
+        {"split-right", "Windows", "Alias for split-window-right", bred_cmd_split_right},
+        {"delete-window", "Windows", "Delete the active window pane", bred_cmd_delete_window},
+        {"delete-other-windows", "Windows", "Make the active window fill the frame", bred_cmd_delete_other_windows},
+        {"other-window", "Windows", "Select the next window pane", bred_cmd_other_window},
+        {"enlarge-window", "Windows", "Grow active pane vertically", bred_cmd_enlarge_window},
+        {"enlarge-window-horizontally", "Windows", "Grow active pane horizontally", bred_cmd_enlarge_window_h},
+        {"shrink-window-horizontally", "Windows", "Shrink active pane horizontally", bred_cmd_shrink_window_h},
+        {"balance-windows", "Windows", "Rebalance split tree ratios evenly", bred_cmd_balance_windows},
+        {"find-file", "Buffers & Files", "Open a file into a buffer", bred_cmd_find_file},
+        {"switch-to-buffer", "Buffers & Files", "Switch to or create a named buffer", bred_cmd_switch_buffer},
+        {"save-buffer", "Buffers & Files", "Save active buffer to disk", bred_cmd_save_buffer},
+        {"save-buffers-kill-terminal", "Buffers & Files", "Exit Bred editor", bred_cmd_quit_editor},
+        {"quit-window", "Buffers & Files", "Close read-only help or list buffer", bred_cmd_quit_window},
+        {"eval-last-sexp", "Scheme", "Evaluate s-expression before point", bred_cmd_eval_last_sexp},
+        {"eval-buffer", "Scheme", "Evaluate entire active buffer as Scheme", bred_cmd_eval_buffer},
+        {"execute-extended-command", "Scheme", "Run a named command via minibuffer", bred_cmd_mx},
+        {"help-menu", "Help", "Open categorized Bred quick-reference help", bred_cmd_help_menu},
+        {"describe-bindings", "Help", "List all active keybindings and docstrings", bred_cmd_describe_bindings},
+        {"describe-key", "Help", "Inspect the command bound to next key chord", bred_cmd_describe_key},
+        {"describe-command", "Help", "Show docstring and bindings for a command", bred_cmd_describe_command},
+        {"apropos-command", "Help", "Search commands matching a substring", bred_cmd_apropos},
+        {"theme-toggle", "Help", "Toggle between dark and light UI themes", bred_cmd_theme_toggle},
+        {"keyboard-quit", "Help", "Cancel current prefix or minibuffer action", bred_cmd_keyboard_quit},
+    };
+    for (size_t i = 0; i < sizeof(REGS) / sizeof(REGS[0]); ++i) {
+        bred_cmd_register(&ed->cmds, &ed->cmd_count, &ed->cmd_cap, REGS[i].name, REGS[i].cat, REGS[i].doc, REGS[i].fn);
+    }
+}
+
+static void bred_register_default_bindings(BredEditor* ed) {
+    struct Bind {
+        const char* spec;
+        const char* cmd;
+    };
+    static const struct Bind BINDS[] = {
+        {"C-f", "forward-char"},
+        {"C-b", "backward-char"},
+        {"C-n", "next-line"},
+        {"C-p", "previous-line"},
+        {"C-a", "move-beginning-of-line"},
+        {"C-e", "move-end-of-line"},
+        {"M-<", "beginning-of-buffer"},
+        {"M->", "end-of-buffer"},
+        {"Right", "forward-char"},
+        {"Left", "backward-char"},
+        {"Down", "next-line"},
+        {"Up", "previous-line"},
+        {"Home", "move-beginning-of-line"},
+        {"End", "move-end-of-line"},
+        {"C-d", "delete-char"},
+        {"Delete", "delete-char"},
+        {"Backspace", "backward-delete-char"},
+        {"C-k", "kill-line"},
+        {"C-y", "yank"},
+        {"RET", "newline"},
+        {"TAB", "indent-tab"},
+        {"C-/", "undo"},
+        {"C-_", "undo"},
+        {"Cmd-z", "undo"},
+        {"C-?", "redo"},
+        {"M-_", "redo"},
+        {"Cmd-S-z", "redo"},
+        {"C-g", "keyboard-quit"},
+        {"M-x", "execute-extended-command"},
+        {"C-x C-e", "eval-last-sexp"},
+        {"C-x C-s", "save-buffer"},
+        {"C-x C-c", "save-buffers-kill-terminal"},
+        {"C-x C-f", "find-file"},
+        {"C-x b", "switch-to-buffer"},
+        {"C-x 0", "delete-window"},
+        {"C-x 1", "delete-other-windows"},
+        {"C-x 2", "split-window-below"},
+        {"C-x 3", "split-window-right"},
+        {"C-x o", "other-window"},
+        {"C-x ^", "enlarge-window"},
+        {"C-x }", "enlarge-window-horizontally"},
+        {"C-x {", "shrink-window-horizontally"},
+        {"C-x +", "balance-windows"},
+        {"C-h ?", "help-menu"},
+        {"C-h h", "help-menu"},
+        {"F1", "help-menu"},
+        {"C-h b", "describe-bindings"},
+        {"C-h k", "describe-key"},
+        {"C-h f", "describe-command"},
+        {"C-h a", "apropos-command"},
+    };
+    for (size_t i = 0; i < sizeof(BINDS) / sizeof(BINDS[0]); ++i) {
+        bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, BINDS[i].spec, BINDS[i].cmd);
+    }
+}
+
 static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size_t out_cap, void* userdata) {
     BredEditor* ed = userdata;
     if (!ed || !cmd)
@@ -386,20 +780,20 @@ static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size
             return false;
         }
         size_t nlen = (size_t)(sep - arg);
-        if (nlen >= sizeof(ed->scheme_cmds[0].name))
-            nlen = sizeof(ed->scheme_cmds[0].name) - 1u;
-        for (size_t i = 0; i < ed->scheme_cmd_count; ++i) {
-            if (strlen(ed->scheme_cmds[i].name) == nlen && memcmp(ed->scheme_cmds[i].name, arg, nlen) == 0) {
-                snprintf(ed->scheme_cmds[i].expr, sizeof(ed->scheme_cmds[i].expr), "%s", sep + 1);
-                snprintf(out, out_cap, "ok");
-                return true;
-            }
-        }
-        if (ed->scheme_cmd_count < BRED_MAX_SCHEME_CMDS) {
-            BredSchemeCmd* slot = &ed->scheme_cmds[ed->scheme_cmd_count++];
-            memcpy(slot->name, arg, nlen);
-            slot->name[nlen] = '\0';
-            snprintf(slot->expr, sizeof(slot->expr), "%s", sep + 1);
+        char   cname[64];
+        if (nlen >= sizeof(cname))
+            nlen = sizeof(cname) - 1u;
+        memcpy(cname, arg, nlen);
+        cname[nlen]      = '\0';
+        const char* rest = sep + 1;
+        const char* doc  = strchr(rest, '\x1f');
+        if (doc) {
+            char* expr_part = bred_cstr_dup_n(rest, (size_t)(doc - rest));
+            bred_cmd_register_scheme(
+                &ed->cmds, &ed->cmd_count, &ed->cmd_cap, cname, expr_part ? expr_part : "", doc + 1);
+            free(expr_part);
+        } else {
+            bred_cmd_register_scheme(&ed->cmds, &ed->cmd_count, &ed->cmd_cap, cname, rest, nullptr);
         }
         snprintf(out, out_cap, "ok");
         return true;
@@ -410,19 +804,9 @@ static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size
             snprintf(out, out_cap, "bind-cx expects key:command");
             return false;
         }
-        int key = (unsigned char)arg[0];
-        for (size_t i = 0; i < ed->scheme_cx_count; ++i) {
-            if (ed->scheme_cx_binds[i].key == key) {
-                snprintf(ed->scheme_cx_binds[i].cmd_name, sizeof(ed->scheme_cx_binds[i].cmd_name), "%s", sep + 1);
-                snprintf(out, out_cap, "ok");
-                return true;
-            }
-        }
-        if (ed->scheme_cx_count < BRED_MAX_SCHEME_CMDS) {
-            BredSchemeBind* slot = &ed->scheme_cx_binds[ed->scheme_cx_count++];
-            slot->key            = key;
-            snprintf(slot->cmd_name, sizeof(slot->cmd_name), "%s", sep + 1);
-        }
+        char spec[16];
+        snprintf(spec, sizeof(spec), "C-x %c", (unsigned char)arg[0]);
+        bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, spec, sep + 1);
         snprintf(out, out_cap, "ok");
         return true;
     }
@@ -475,6 +859,9 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
     ed->synced_cursor_col  = ed->panes[0].cursor_col;
     bred_editor_ensure_layout(ed);
 
+    bred_register_builtins(ed);
+    bred_register_default_bindings(ed);
+
     ed->scheme = km_cartridge_create(engine);
     if (!ed->scheme) {
         bred_editor_free(ed);
@@ -490,7 +877,7 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
     km_cartridge_eval(
         ed->scheme, "(define (fact n) (if (<= n 1) 1 (* n (fact (- n 1)))))", out, sizeof(out), err, sizeof(err));
 
-    snprintf(ed->echo, sizeof(ed->echo), "Bred ready | C-x C-e eval | C-x 2/3 split | M-x cmd | C-x w words");
+    snprintf(ed->echo, sizeof(ed->echo), "Bred ready | C-h ? help | C-x C-e eval | C-x 2/3 split | M-x cmd");
     return true;
 }
 
@@ -503,6 +890,8 @@ void bred_editor_free(BredEditor* ed) {
     bred_split_free(ed->split_root);
     free(ed->panes);
     free(ed->kill_ring);
+    bred_cmds_free(ed->cmds, ed->cmd_count);
+    free(ed->binds);
     if (ed->scheme)
         km_cartridge_destroy(ed->scheme);
     memset(ed, 0, sizeof(*ed));
@@ -645,115 +1034,21 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     if (!ed || !cmd_name)
         return false;
     bred_sync_buf_from_active_pane(ed);
-    BredPane* ap = bred_editor_active_pane(ed);
-
-    if (strcmp(cmd_name, "eval-buffer") == 0) {
-        return bred_editor_eval_buffer(ed);
-    }
-    if (strcmp(cmd_name, "eval-last-sexp") == 0) {
-        return bred_editor_eval_before_point(ed);
-    }
-    if (strcmp(cmd_name, "split-below") == 0 || strcmp(cmd_name, "split-window-below") == 0) {
-        if (bred_editor_split_window(ed, BRED_SPLIT_BELOW)) {
-            snprintf(ed->echo, sizeof(ed->echo), "Split window below");
-            return true;
-        }
+    const BredCommand* cmd = bred_cmd_find(ed->cmds, ed->cmd_count, cmd_name);
+    if (!cmd) {
+        snprintf(ed->echo, sizeof(ed->echo), "Unknown command: %.200s", cmd_name);
         return false;
     }
-    if (strcmp(cmd_name, "split-right") == 0 || strcmp(cmd_name, "split-window-right") == 0) {
-        if (bred_editor_split_window(ed, BRED_SPLIT_RIGHT)) {
-            snprintf(ed->echo, sizeof(ed->echo), "Split window right");
-            return true;
+    if (cmd->is_scheme) {
+        char out[512] = {0};
+        char err[256] = {0};
+        if (!km_cartridge_eval(ed->scheme, cmd->scheme_expr, out, sizeof(out), err, sizeof(err))) {
+            snprintf(ed->echo, sizeof(ed->echo), "Command error: %.200s", err);
+            return false;
         }
-        return false;
-    }
-    if (strcmp(cmd_name, "delete-window") == 0) {
-        return bred_editor_delete_window(ed);
-    }
-    if (strcmp(cmd_name, "delete-other-windows") == 0) {
-        if (bred_editor_delete_other_windows(ed)) {
-            snprintf(ed->echo, sizeof(ed->echo), "Deleted other windows");
-            return true;
-        }
-        return false;
-    }
-    if (strcmp(cmd_name, "other-window") == 0) {
-        return bred_editor_other_window(ed);
-    }
-    if (strcmp(cmd_name, "enlarge-window") == 0) {
-        if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_BELOW, 0.05f)) {
-            bred_editor_ensure_layout(ed);
-            return true;
-        }
-        return false;
-    }
-    if (strcmp(cmd_name, "enlarge-window-horizontally") == 0) {
-        if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_RIGHT, 0.05f)) {
-            bred_editor_ensure_layout(ed);
-            return true;
-        }
-        return false;
-    }
-    if (strcmp(cmd_name, "shrink-window-horizontally") == 0) {
-        if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_RIGHT, -0.05f)) {
-            bred_editor_ensure_layout(ed);
-            return true;
-        }
-        return false;
-    }
-    if (strcmp(cmd_name, "balance-windows") == 0) {
-        bred_split_balance(ed->split_root);
-        bred_editor_ensure_layout(ed);
-        snprintf(ed->echo, sizeof(ed->echo), "Balanced windows");
         return true;
     }
-    if (strcmp(cmd_name, "theme-toggle") == 0) {
-        ed->dark_theme = !ed->dark_theme;
-        snprintf(ed->echo, sizeof(ed->echo), "Theme: %s", ed->dark_theme ? "dark" : "light");
-        return true;
-    }
-    if (strcmp(cmd_name, "undo") == 0) {
-        BredBuffer* buf = bred_editor_active_buffer(ed);
-        if (buf && bred_buffer_undo(buf)) {
-            bred_sync_active_pane_from_buf(ed);
-            snprintf(ed->echo, sizeof(ed->echo), "Undo!");
-            return true;
-        }
-        snprintf(ed->echo, sizeof(ed->echo), "No further undo information");
-        return false;
-    }
-    if (strcmp(cmd_name, "redo") == 0) {
-        BredBuffer* buf = bred_editor_active_buffer(ed);
-        if (buf && bred_buffer_redo(buf)) {
-            bred_sync_active_pane_from_buf(ed);
-            snprintf(ed->echo, sizeof(ed->echo), "Redo!");
-            return true;
-        }
-        snprintf(ed->echo, sizeof(ed->echo), "No further redo information");
-        return false;
-    }
-    if (strcmp(cmd_name, "save-buffer") == 0) {
-        BredBuffer* buf = bred_editor_active_buffer(ed);
-        if (buf && bred_buffer_save_file(buf, nullptr)) {
-            snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
-            return true;
-        }
-        snprintf(ed->echo, sizeof(ed->echo), "No file path on buffer");
-        return false;
-    }
-    for (size_t i = 0; i < ed->scheme_cmd_count; ++i) {
-        if (strcmp(ed->scheme_cmds[i].name, cmd_name) == 0) {
-            char out[512] = {0};
-            char err[256] = {0};
-            if (!km_cartridge_eval(ed->scheme, ed->scheme_cmds[i].expr, out, sizeof(out), err, sizeof(err))) {
-                snprintf(ed->echo, sizeof(ed->echo), "Command error: %.200s", err);
-                return false;
-            }
-            return true;
-        }
-    }
-    snprintf(ed->echo, sizeof(ed->echo), "Unknown command: %.200s", cmd_name);
-    return false;
+    return cmd->fn ? cmd->fn(ed) : false;
 }
 
 static void bred_handle_minibuffer(BredEditor* ed, const KmInputState* input) {
@@ -799,33 +1094,107 @@ static void bred_handle_minibuffer(BredEditor* ed, const KmInputState* input) {
             snprintf(ed->echo, sizeof(ed->echo), "Buffer: %s", ed->buffers[bi].name);
         } else if (mode == BRED_MINI_FIND_FILE && arg[0]) {
             bred_editor_open_file(ed, arg);
+        } else if (mode == BRED_MINI_DESCRIBE_CMD && arg[0]) {
+            const BredCommand* cmd = bred_cmd_find(ed->cmds, ed->cmd_count, arg);
+            char*              txt = bred_help_build_command(cmd, ed->binds, ed->bind_count);
+            snprintf(ed->echo, sizeof(ed->echo), "Describe command: %.200s", arg);
+            bred_show_help_text(ed, txt);
+        } else if (mode == BRED_MINI_APROPOS) {
+            char* txt = bred_help_build_apropos(arg, ed->cmds, ed->cmd_count, ed->binds, ed->bind_count);
+            snprintf(ed->echo, sizeof(ed->echo), "Apropos: %.200s", arg);
+            bred_show_help_text(ed, txt);
         }
     }
+}
+
+static bool bred_handle_describe_key(BredEditor* ed, const KmInputState* input) {
+    int pressed_k = -1;
+    for (int k = 0; k < KM_KEY_COUNT; ++k) {
+        if (input->keys_pressed[k]) {
+            pressed_k = k;
+            break;
+        }
+    }
+    if (pressed_k < 0)
+        return false;
+
+    BredKeyStroke st = {.key = pressed_k, .mods = input->mods};
+    if (!ed->describe_key_has_prefix && bred_keymap_is_prefix(ed->binds, ed->bind_count, st)) {
+        ed->describe_key_prefix     = st;
+        ed->describe_key_has_prefix = true;
+        char pstr[48];
+        bred_key_format_stroke(st, pstr, sizeof(pstr));
+        snprintf(ed->echo, sizeof(ed->echo), "Describe key: %s-", pstr);
+        return true;
+    }
+
+    BredKeyChord chord = {0};
+    const char*  cname = nullptr;
+    if (ed->describe_key_has_prefix) {
+        chord.len        = 2;
+        chord.strokes[0] = ed->describe_key_prefix;
+        chord.strokes[1] = st;
+        cname = bred_keymap_lookup_prefix(ed->binds, ed->bind_count, ed->describe_key_prefix, pressed_k, input->mods);
+    } else {
+        chord.len        = 1;
+        chord.strokes[0] = st;
+        cname            = bred_keymap_lookup_single(ed->binds, ed->bind_count, pressed_k, input->mods);
+    }
+    ed->describe_key_mode       = false;
+    ed->describe_key_has_prefix = false;
+
+    const BredCommand* cmd = cname ? bred_cmd_find(ed->cmds, ed->cmd_count, cname) : nullptr;
+    char*              txt = bred_help_build_key(chord, cname, cmd, ed->binds, ed->bind_count);
+    char               cstr[64];
+    bred_key_format_chord(chord, cstr, sizeof(cstr));
+    snprintf(ed->echo, sizeof(ed->echo), "%s -> %s", cstr, cname ? cname : "(undefined)");
+    bred_show_help_text(ed, txt);
+    return true;
+}
+
+static void bred_finish_edit_step(BredEditor* ed,
+                                  size_t      before_pane_id,
+                                  size_t      before_buf_idx,
+                                  size_t      before_lines,
+                                  size_t      before_line,
+                                  size_t      before_col,
+                                  size_t      before_line_len) {
+    BredPane* cur_ap = bred_editor_active_pane(ed);
+    if (!cur_ap || cur_ap->id != before_pane_id || cur_ap->buffer_idx != before_buf_idx ||
+        before_buf_idx >= ed->buffer_count) {
+        return;
+    }
+    bred_sync_active_pane_from_buf(ed);
+    bred_adjust_other_panes(ed, before_buf_idx, before_lines, before_line, before_col, before_line_len);
 }
 
 void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (!ed || !input)
         return;
 
+    if (ed->describe_key_mode) {
+        bred_handle_describe_key(ed, input);
+        return;
+    }
+
     if (ed->mini_mode != BRED_MINI_NONE) {
         bred_handle_minibuffer(ed, input);
         return;
     }
 
-    bool ctrl  = (input->mods & KM_MOD_CTRL) != 0;
-    bool alt   = (input->mods & KM_MOD_ALT) != 0;
-    bool shift = (input->mods & KM_MOD_SHIFT) != 0;
-    bool gui   = (input->mods & KM_MOD_GUI) != 0;
+    bool ctrl = (input->mods & KM_MOD_CTRL) != 0;
+    bool alt  = (input->mods & KM_MOD_ALT) != 0;
+    bool gui  = (input->mods & KM_MOD_GUI) != 0;
 
     if (ctrl && input->keys_pressed['g']) {
-        ed->prefix_cx = false;
-        snprintf(ed->echo, sizeof(ed->echo), "Quit");
+        bred_cmd_keyboard_quit(ed);
         return;
     }
 
     bred_sync_buf_from_active_pane(ed);
     BredBuffer* buf     = bred_editor_active_buffer(ed);
     BredPane*   ap      = bred_editor_active_pane(ed);
+    size_t      pane_id = ap ? ap->id : 0;
     size_t      buf_idx = ap ? ap->buffer_idx : 0;
     if (!buf)
         return;
@@ -838,185 +1207,68 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     size_t bcol   = buf->cursor_col;
     size_t bllen  = buf->lines[bline].len;
 
-    if (ed->prefix_cx) {
-        if (ctrl && input->keys_pressed['e']) {
-            ed->prefix_cx = false;
-            bred_editor_eval_before_point(ed);
-            return;
-        }
-        if (ctrl && input->keys_pressed['s']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "save-buffer");
-            return;
-        }
-        if (ctrl && input->keys_pressed['c']) {
-            ed->prefix_cx      = false;
-            ed->quit_requested = true;
-            return;
-        }
-        if (ctrl && input->keys_pressed['f']) {
+    for (int k = 0; k < KM_KEY_COUNT; ++k) {
+        if (!input->keys_pressed[k])
+            continue;
+
+        if (ed->has_prefix) {
+            const char* cmd = bred_keymap_lookup_prefix(ed->binds, ed->bind_count, ed->pending_prefix, k, input->mods);
+            BredKeyStroke pfx = ed->pending_prefix;
+            ed->has_prefix    = false;
             ed->prefix_cx     = false;
-            ed->mini_mode     = BRED_MINI_FIND_FILE;
-            ed->mini_input[0] = '\0';
+            if (cmd) {
+                bred_editor_exec_command(ed, cmd);
+            } else {
+                char pstr[48], kstr[48];
+                bred_key_format_stroke(pfx, pstr, sizeof(pstr));
+                bred_key_format_stroke((BredKeyStroke){.key = k, .mods = input->mods}, kstr, sizeof(kstr));
+                snprintf(ed->echo, sizeof(ed->echo), "%.48s %.48s is undefined", pstr, kstr);
+            }
+            bred_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
             return;
         }
-        if (input->keys_pressed['b']) {
-            ed->prefix_cx     = false;
-            ed->mini_mode     = BRED_MINI_SWITCH_BUFFER;
-            ed->mini_input[0] = '\0';
+
+        bool has_mod    = (ctrl || alt || gui);
+        bool is_special = (k < 32 || k >= 127);
+
+        if (buf->read_only && !has_mod && k == 'q') {
+            bred_editor_exec_command(ed, "quit-window");
             return;
         }
-        if (input->keys_pressed['0']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "delete-window");
-            return;
-        }
-        if (input->keys_pressed['2']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "split-window-below");
-            return;
-        }
-        if (input->keys_pressed['3']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "split-window-right");
-            return;
-        }
-        if (input->keys_pressed['1']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "delete-other-windows");
-            return;
-        }
-        if (input->keys_pressed['o']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "other-window");
-            return;
-        }
-        if (input->keys_pressed['^'] || (shift && input->keys_pressed['6'])) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "enlarge-window");
-            return;
-        }
-        if (input->keys_pressed['}'] || (shift && input->keys_pressed[']'])) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "enlarge-window-horizontally");
-            return;
-        }
-        if (input->keys_pressed['{'] || (shift && input->keys_pressed['['])) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "shrink-window-horizontally");
-            return;
-        }
-        if (input->keys_pressed['+'] || (shift && input->keys_pressed['='])) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "balance-windows");
-            return;
-        }
-        for (size_t i = 0; i < ed->scheme_cx_count; ++i) {
-            int bind_k = ed->scheme_cx_binds[i].key;
-            if (bind_k >= 0 && bind_k < KM_KEY_COUNT && input->keys_pressed[bind_k]) {
-                ed->prefix_cx = false;
-                bred_editor_exec_command(ed, ed->scheme_cx_binds[i].cmd_name);
+
+        if (has_mod || is_special) {
+            BredKeyStroke st = {.key = k, .mods = input->mods};
+            if (bred_keymap_is_prefix(ed->binds, ed->bind_count, st)) {
+                ed->has_prefix     = true;
+                ed->pending_prefix = st;
+                ed->prefix_cx      = (k == 'x' && ctrl);
+                char pstr[48];
+                bred_key_format_stroke(st, pstr, sizeof(pstr));
+                snprintf(ed->echo, sizeof(ed->echo), "%s-", pstr);
+                return;
+            }
+            const char* cmd = bred_keymap_lookup_single(ed->binds, ed->bind_count, k, input->mods);
+            if (cmd) {
+                bred_editor_exec_command(ed, cmd);
+                bred_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
                 return;
             }
         }
-        for (int k = 0; k < KM_KEY_COUNT; ++k) {
-            if (input->keys_pressed[k]) {
-                ed->prefix_cx = false;
-                snprintf(ed->echo, sizeof(ed->echo), "C-x %c is undefined", (k >= 32 && k < 127) ? k : '?');
-                return;
+    }
+
+    if (!ctrl && !alt && !gui && !ed->has_prefix && input->text_len > 0) {
+        bool inserted = false;
+        for (size_t i = 0; i < input->text_len; ++i) {
+            unsigned char ch = (unsigned char)input->text_input[i];
+            if (ch >= 32 && ch < 127) {
+                if (bred_buffer_insert_char(buf, (char)ch, true))
+                    inserted = true;
             }
         }
-        return;
-    }
-
-    if (ctrl) {
-        if (input->keys_pressed['x']) {
-            ed->prefix_cx = true;
-            snprintf(ed->echo, sizeof(ed->echo), "C-x-");
-            return;
-        }
-        if (input->keys_pressed['f'])
-            bred_buffer_move(buf, 0, 1);
-        if (input->keys_pressed['b'])
-            bred_buffer_move(buf, 0, -1);
-        if (input->keys_pressed['n'])
-            bred_buffer_move(buf, 1, 0);
-        if (input->keys_pressed['p'])
-            bred_buffer_move(buf, -1, 0);
-        if (input->keys_pressed['a'])
-            bred_buffer_move_bol(buf);
-        if (input->keys_pressed['e'])
-            bred_buffer_move_eol(buf);
-        if (input->keys_pressed['d'])
-            bred_buffer_delete_char(buf, true);
-        if (input->keys_pressed['k']) {
-            char* killed = bred_buffer_kill_line(buf, true);
-            if (killed) {
-                free(ed->kill_ring);
-                ed->kill_ring = killed;
-            }
-        }
-        if (input->keys_pressed['y'] && ed->kill_ring) {
-            bred_buffer_insert_text(buf, ed->kill_ring, strlen(ed->kill_ring), true);
-        }
-        if (input->keys_pressed['?'] || (shift && input->keys_pressed['/'])) {
-            bred_editor_exec_command(ed, "redo");
-        } else if (input->keys_pressed['/'] || input->keys_pressed['_'] || (shift && input->keys_pressed['-'])) {
-            bred_editor_exec_command(ed, "undo");
-        }
-        bred_sync_active_pane_from_buf(ed);
-        bred_adjust_other_panes(ed, buf_idx, blines, bline, bcol, bllen);
-        return;
-    }
-
-    if (alt && (input->keys_pressed['_'] || (shift && input->keys_pressed['-']))) {
-        bred_editor_exec_command(ed, "redo");
-        return;
-    }
-
-    if (gui && input->keys_pressed['z']) {
-        bred_editor_exec_command(ed, shift ? "redo" : "undo");
-        return;
-    }
-
-    if (alt && input->keys_pressed['x']) {
-        ed->mini_mode     = BRED_MINI_MX;
-        ed->mini_input[0] = '\0';
-        return;
-    }
-
-    if (input->keys_pressed[KM_KEY_LEFT])
-        bred_buffer_move(buf, 0, -1);
-    if (input->keys_pressed[KM_KEY_RIGHT])
-        bred_buffer_move(buf, 0, 1);
-    if (input->keys_pressed[KM_KEY_UP])
-        bred_buffer_move(buf, -1, 0);
-    if (input->keys_pressed[KM_KEY_DOWN])
-        bred_buffer_move(buf, 1, 0);
-    if (input->keys_pressed[KM_KEY_HOME])
-        bred_buffer_move_bol(buf);
-    if (input->keys_pressed[KM_KEY_END])
-        bred_buffer_move_eol(buf);
-    if (input->keys_pressed[KM_KEY_BACKSPACE])
-        bred_buffer_backspace(buf, true);
-    if (input->keys_pressed[KM_KEY_DELETE])
-        bred_buffer_delete_char(buf, true);
-    if (input->keys_pressed[KM_KEY_TAB])
-        bred_buffer_insert_text(buf, "  ", 2, true);
-    if (input->keys_pressed[KM_KEY_ENTER])
-        bred_buffer_insert_char(buf, '\n', true);
-
-    for (size_t i = 0; i < input->text_len; ++i) {
-        unsigned char ch = (unsigned char)input->text_input[i];
-        if (ch >= 32 && ch < 127) {
-            bred_buffer_insert_char(buf, (char)ch, true);
+        if (inserted) {
+            bred_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
         }
     }
-    if (input->text_len > 0) {
-        (void)bred_cstr_dup_n;
-    }
-    bred_sync_active_pane_from_buf(ed);
-    bred_adjust_other_panes(ed, buf_idx, blines, bline, bcol, bllen);
 }
 
 typedef struct {
@@ -1140,7 +1392,7 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
     snprintf(status,
              sizeof(status),
              "-uu-%s- %s  L%zu C%zu  (Scheme)",
-             buf->dirty ? "*" : "-",
+             buf->read_only ? "%" : (buf->dirty ? "*" : "-"),
              buf->name,
              pane->cursor_line + 1u,
              pane->cursor_col);
@@ -1182,6 +1434,10 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         snprintf(line, sizeof(line), "Switch to buffer: %s_", ed->mini_input);
     } else if (ed->mini_mode == BRED_MINI_FIND_FILE) {
         snprintf(line, sizeof(line), "Find file: %s_", ed->mini_input);
+    } else if (ed->mini_mode == BRED_MINI_DESCRIBE_CMD) {
+        snprintf(line, sizeof(line), "Describe command: %s_", ed->mini_input);
+    } else if (ed->mini_mode == BRED_MINI_APROPOS) {
+        snprintf(line, sizeof(line), "Apropos: %s_", ed->mini_input);
     } else {
         snprintf(line, sizeof(line), "%s", ed->echo);
     }

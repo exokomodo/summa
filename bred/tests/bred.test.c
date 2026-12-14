@@ -335,6 +335,114 @@ static void test_split_tree_and_per_pane_cursors(void) {
     km_engine_free(&eng);
 }
 
+static void send_key_step(KmEngine* eng, BredEditor* ed, int key, uint32_t mods) {
+    km_engine_inject_key(eng, key, true);
+    eng->input.mods = mods;
+    km_engine_begin_step(eng, 0.016f);
+    bred_editor_update(ed, &eng->input);
+    km_engine_end_step(eng, false);
+    km_engine_inject_key(eng, key, false);
+    eng->input.mods = 0;
+}
+
+static void send_text_step(KmEngine* eng, BredEditor* ed, const char* s) {
+    km_engine_inject_text(eng, s);
+    km_engine_begin_step(eng, 0.016f);
+    bred_editor_update(ed, &eng->input);
+    km_engine_end_step(eng, false);
+}
+
+static void test_help_system_and_command_registry(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    /* Registry lookup & Scheme docstring */
+    const BredCommand* c_eval = bred_cmd_find(ed.cmds, ed.cmd_count, "eval-last-sexp");
+    SUMMA_TEST_ASSERT(c_eval != nullptr);
+    SUMMA_TEST_ASSERT(strstr(c_eval->doc, "Evaluate") != nullptr);
+
+    char out[128] = {0};
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(
+        &ed, "(km/host-call \"register-command\" \"my-doc-cmd:(+ 1 2)\x1fReturns three\")", out, sizeof(out)));
+    const BredCommand* c_doc = bred_cmd_find(ed.cmds, ed.cmd_count, "my-doc-cmd");
+    SUMMA_TEST_ASSERT(c_doc != nullptr);
+    SUMMA_TEST_ASSERT(strcmp(c_doc->doc, "Returns three") == 0);
+
+    /* F1 opens categorized *help* buffer (read-only) and 'q' returns to *scratch* */
+    send_key_step(&eng, &ed, KM_KEY_F1, 0);
+    BredBuffer* help = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(strcmp(help->name, "*help*") == 0);
+    SUMMA_TEST_ASSERT(help->read_only);
+    SCOPED_CSTR(help_txt, bred_buffer_to_string(help, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(help_txt, "## Navigation") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(help_txt, "## Windows") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(help_txt, "my-doc-cmd") != nullptr);
+    }
+    send_key_step(&eng, &ed, 'q', 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->name, "*scratch*") == 0);
+
+    /* C-h b lists active bindings */
+    send_key_step(&eng, &ed, 'h', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'b', 0);
+    help = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(strcmp(help->name, "*help*") == 0);
+    SCOPED_CSTR(b_txt, bred_buffer_to_string(help, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(b_txt, "C-x C-e") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(b_txt, "word-count") != nullptr);
+    }
+    send_key_step(&eng, &ed, 'q', 0);
+
+    /* C-h k describes both single chords (C-f) and prefix chords (C-x C-e) */
+    send_key_step(&eng, &ed, 'h', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'k', 0);
+    SUMMA_TEST_ASSERT(ed.describe_key_mode);
+    send_key_step(&eng, &ed, 'f', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(!ed.describe_key_mode);
+    help = bred_editor_active_buffer(&ed);
+    SCOPED_CSTR(k1_txt, bred_buffer_to_string(help, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(k1_txt, "forward-char") != nullptr);
+    }
+    send_key_step(&eng, &ed, 'q', 0);
+
+    send_key_step(&eng, &ed, 'h', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'k', 0);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.describe_key_mode && ed.describe_key_has_prefix);
+    send_key_step(&eng, &ed, 'e', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(!ed.describe_key_mode);
+    help = bred_editor_active_buffer(&ed);
+    SCOPED_CSTR(k2_txt, bred_buffer_to_string(help, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(k2_txt, "eval-last-sexp") != nullptr);
+    }
+    send_key_step(&eng, &ed, 'q', 0);
+
+    /* C-h f describe-command & C-h a apropos */
+    send_key_step(&eng, &ed, 'h', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'f', 0);
+    send_text_step(&eng, &ed, "split-window-right");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    help = bred_editor_active_buffer(&ed);
+    SCOPED_CSTR(f_txt, bred_buffer_to_string(help, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(f_txt, "C-x 3") != nullptr);
+    }
+    send_key_step(&eng, &ed, 'q', 0);
+
+    send_key_step(&eng, &ed, 'h', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'a', 0);
+    send_text_step(&eng, &ed, "window");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    help = bred_editor_active_buffer(&ed);
+    SCOPED_CSTR(a_txt, bred_buffer_to_string(help, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(a_txt, "other-window") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(a_txt, "delete-window") != nullptr);
+    }
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -342,5 +450,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_programmable_commands_and_keybinds);
     SUMMA_TEST_RUN(test_delta_undo_redo_coalescing_and_dirty);
     SUMMA_TEST_RUN(test_split_tree_and_per_pane_cursors);
+    SUMMA_TEST_RUN(test_help_system_and_command_registry);
     return summa_test_end();
 }

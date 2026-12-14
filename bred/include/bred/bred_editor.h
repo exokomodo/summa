@@ -6,6 +6,7 @@
  */
 
 #include <bred/bred_buffer.h>
+#include <bred/bred_keymap.h>
 #include <bred/bred_split.h>
 #include <komodo/km_cartridge.h>
 #include <komodo/km_engine.h>
@@ -13,29 +14,20 @@
 #include <stddef.h>
 
 enum {
-    BRED_MAX_BUFFERS     = 16,
-    BRED_ECHO_CAP        = 256,
-    BRED_MAX_SCHEME_CMDS = 32,
+    BRED_MAX_BUFFERS = 16,
+    BRED_ECHO_CAP    = 256,
 };
-
-typedef struct {
-    char name[64];
-    char expr[256];
-} BredSchemeCmd;
-
-typedef struct {
-    int  key;
-    char cmd_name[64];
-} BredSchemeBind;
 
 typedef enum {
     BRED_MINI_NONE = 0,
     BRED_MINI_MX,
     BRED_MINI_SWITCH_BUFFER,
     BRED_MINI_FIND_FILE,
+    BRED_MINI_DESCRIBE_CMD,
+    BRED_MINI_APROPOS,
 } BredMinibufferMode;
 
-typedef struct {
+typedef struct BredEditor {
     BredBuffer     buffers[BRED_MAX_BUFFERS];
     size_t         buffer_count;
     BredPane*      panes;
@@ -48,20 +40,28 @@ typedef struct {
     size_t synced_buf_idx;
     size_t synced_cursor_line;
     size_t synced_cursor_col;
+    size_t help_prev_buffer_idx;
 
-    bool prefix_cx;
-    bool quit_requested;
-    bool dark_theme;
+    bool          prefix_cx;
+    bool          has_prefix;
+    BredKeyStroke pending_prefix;
+    bool          describe_key_mode;
+    bool          describe_key_has_prefix;
+    BredKeyStroke describe_key_prefix;
+    bool          quit_requested;
+    bool          dark_theme;
 
     BredMinibufferMode mini_mode;
     char               mini_input[128];
     char               echo[BRED_ECHO_CAP];
     char*              kill_ring;
 
-    BredSchemeCmd  scheme_cmds[BRED_MAX_SCHEME_CMDS];
-    size_t         scheme_cmd_count;
-    BredSchemeBind scheme_cx_binds[BRED_MAX_SCHEME_CMDS];
-    size_t         scheme_cx_count;
+    BredCommand*    cmds;
+    size_t          cmd_count;
+    size_t          cmd_cap;
+    BredKeyBinding* binds;
+    size_t          bind_count;
+    size_t          bind_cap;
 
     KmEngine*    engine;
     KmCartridge* scheme;
