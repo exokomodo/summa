@@ -73,36 +73,36 @@ int main(int argc, char** argv) {
 
     struct timespec t0, t1;
 
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    timespec_get(&t0, TIME_UTC);
     for (size_t i = 0u; i < iterations; i++) {
         SummaDronResult r = summa_dron_parse_text((const char*)text_res.buffer.data, text_res.buffer.len);
         summa_dron_free(&r.value);
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    timespec_get(&t1, TIME_UTC);
     const double parse_ms = elapsed_ms(t0, t1) / (double)iterations;
 
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    timespec_get(&t0, TIME_UTC);
     for (size_t i = 0u; i < iterations; i++) {
         SummaDronBytesResult r = summa_dron_format_text(&scene, false);
         summa_dron_buffer_free(&r.buffer);
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    timespec_get(&t1, TIME_UTC);
     const double fmt_ms = elapsed_ms(t0, t1) / (double)iterations;
 
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    timespec_get(&t0, TIME_UTC);
     for (size_t i = 0u; i < iterations; i++) {
         SummaDronBytesResult r = summa_dron_encode_binary(&scene);
         summa_dron_buffer_free(&r.buffer);
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    timespec_get(&t1, TIME_UTC);
     const double enc_ms = elapsed_ms(t0, t1) / (double)iterations;
 
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    timespec_get(&t0, TIME_UTC);
     for (size_t i = 0u; i < iterations; i++) {
         SummaDronResult r = summa_dron_decode_binary(bin_res.buffer.data, bin_res.buffer.len);
         summa_dron_free(&r.value);
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    timespec_get(&t1, TIME_UTC);
     const double dec_ms = elapsed_ms(t0, t1) / (double)iterations;
 
     printf("dron/text_parse    bytes=%zu  ms/iter=%.3f\n", text_res.buffer.len, parse_ms);
