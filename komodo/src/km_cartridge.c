@@ -174,17 +174,32 @@ static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int 
     case SummaSchemeSymbolType:
         km_acc_append(acc, v->value.symbol.value ? v->value.symbol.value->value : "<sym>");
         break;
-    case SummaSchemeListType:
+    case SummaSchemeNullType:
+        km_acc_append(acc, "()");
+        break;
+    case SummaSchemePairType: {
         km_acc_append(acc, "(");
-        if (v->value.list.value) {
-            for (size_t i = 0; i < v->value.list.value->length; ++i) {
-                if (i > 0)
-                    km_acc_append(acc, " ");
-                km_format_scm_val_rec(&v->value.list.value->value[i], acc, depth + 1);
+        const SummaSchemeValue* cur   = v;
+        size_t                  steps = 0;
+        while (cur->type == SummaSchemePairType && cur->value.pair) {
+            if (steps > 0)
+                km_acc_append(acc, " ");
+            if (steps >= 1024) {
+                km_acc_append(acc, "...");
+                cur = nullptr;
+                break;
             }
+            km_format_scm_val_rec(&cur->value.pair->car, acc, depth + 1);
+            cur = &cur->value.pair->cdr;
+            steps++;
+        }
+        if (cur && cur->type != SummaSchemeNullType) {
+            km_acc_append(acc, " . ");
+            km_format_scm_val_rec(cur, acc, depth + 1);
         }
         km_acc_append(acc, ")");
         break;
+    }
     case SummaSchemeVectorType:
         km_acc_append(acc, "#(");
         if (v->value.vector.value) {
@@ -205,6 +220,9 @@ static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int 
         km_acc_append(acc, "#<syntax:");
         km_acc_append(acc, v->value.syntax.name ? v->value.syntax.name->value : "syntax-rules");
         km_acc_append(acc, ">");
+        break;
+    case SummaSchemeUnspecifiedType:
+        km_acc_append(acc, "#<unspecified>");
         break;
     }
 }
@@ -861,9 +879,32 @@ static KmHostValue km_scm_to_host_val(SummaSchemeValue v) {
         char ch[2] = {v.value.character.value, '\0'};
         return km_host_string_dup(ch);
     }
-    case SummaSchemeListType:
+    case SummaSchemeNullType:
+        return km_host_list_new(0);
+    case SummaSchemePairType: {
+        KmHostValue             lv           = km_host_list_new(0);
+        const SummaSchemeValue* cur          = &v;
+        const SummaSchemeValue* slow         = &v;
+        const SummaSchemeValue* fast         = &v;
+        bool                    advance_slow = false;
+        while (cur->type == SummaSchemePairType && cur->value.pair) {
+            km_host_list_push(&lv, km_scm_to_host_val(cur->value.pair->car));
+            cur = &cur->value.pair->cdr;
+            if (fast->type == SummaSchemePairType && fast->value.pair)
+                fast = &fast->value.pair->cdr;
+            if (advance_slow) {
+                if (slow->type == SummaSchemePairType && slow->value.pair)
+                    slow = &slow->value.pair->cdr;
+                if (fast->type == SummaSchemePairType && slow->type == SummaSchemePairType &&
+                    fast->value.pair == slow->value.pair)
+                    break;
+            }
+            advance_slow = !advance_slow;
+        }
+        return lv;
+    }
     case SummaSchemeVectorType: {
-        SummaList   sl  = (v.type == SummaSchemeListType) ? v.value.list.value : v.value.vector.value;
+        SummaList   sl  = v.value.vector.value;
         size_t      len = sl ? sl->length : 0;
         KmHostValue lv  = km_host_list_new(len);
         for (size_t i = 0; i < len; ++i) {
@@ -889,15 +930,13 @@ static SummaSchemeValue km_host_to_scm_val(const KmHostValue* hv) {
     case KM_HOST_STRING:
         return summa_make_scheme_string(hv->as.string ? hv->as.string : "");
     case KM_HOST_LIST: {
-        size_t n = hv->as.list.count;
-        if (n == 0)
-            return summa_make_scheme_list(summa_scheme_list_make_empty());
-        SummaList list = summa_scheme_list_make_with_capacity(n);
-        for (size_t i = 0; i < n; ++i) {
-            SummaSchemeValue elem = km_host_to_scm_val(&hv->as.list.items[i]);
-            summa_list_push(list, &elem);
+        size_t           n   = hv->as.list.count;
+        SummaSchemeValue acc = summa_make_scheme_null();
+        for (size_t i = n; i > 0; --i) {
+            SummaSchemeValue elem = km_host_to_scm_val(&hv->as.list.items[i - 1]);
+            acc                   = summa_scheme_pair_make(elem, acc);
         }
-        return summa_make_scheme_list(list);
+        return acc;
     }
     case KM_HOST_NIL:
     default:
@@ -1176,7 +1215,7 @@ km_ffi_measure_text_font(const SummaSchemeEnvironment env, const SummaList args,
         summa_make_scheme_floating((double)m.x),
         summa_make_scheme_floating((double)m.y),
     };
-    *out = summa_make_scheme_list(summa_scheme_list_make(v, 2u));
+    *out = summa_scheme_list_from_array(v, 2u);
     return summa_success();
 }
 

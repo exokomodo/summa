@@ -312,10 +312,7 @@ void test_scheme_read_empty_list() {
     SummaSchemeValue       out = {};
     const SummaSchemeError err = read_one("()", &out);
     SUMMA_TEST_ASSERT(!err.had);
-    SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, out.type);
-    if (out.type == SummaSchemeListType) {
-        SUMMA_TEST_ASSERT_EQ(0, out.value.list.value->length);
-    }
+    SUMMA_TEST_ASSERT_EQ(SummaSchemeNullType, out.type);
     summa_scheme_value_free(&out);
 }
 
@@ -323,15 +320,24 @@ void test_scheme_read_flat_list() {
     SummaSchemeValue       out = {};
     const SummaSchemeError err = read_one("(1 2 3)", &out);
     SUMMA_TEST_ASSERT(!err.had);
-    SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, out.type);
-    if (out.type == SummaSchemeListType && out.value.list.value->length == 3) {
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.value.list.value->value[0].type);
-        SUMMA_TEST_ASSERT_EQ(1, out.value.list.value->value[0].value.integer.value);
-        SUMMA_TEST_ASSERT_EQ(3, out.value.list.value->value[2].value.integer.value);
+    size_t len = 0;
+    SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, out.type);
+    if (out.type == SummaSchemePairType && summa_scheme_is_proper_list(&out, &len) && len == 3) {
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.value.pair->car.type);
+        SUMMA_TEST_ASSERT_EQ(1, out.value.pair->car.value.integer.value);
+        SUMMA_TEST_ASSERT_EQ(3, out.value.pair->cdr.value.pair->cdr.value.pair->car.value.integer.value);
     } else {
         SUMMA_TEST_ASSERT(false);
     }
     summa_scheme_value_free(&out);
+}
+
+void test_scheme_read_dotted_pairs() {
+    assert_reads_and_prints_as("(1 . 2)", "(1 . 2)");
+    assert_reads_and_prints_as("(1 2 . 3)", "(1 2 . 3)");
+    assert_read_fails("(. 1)");
+    assert_read_fails("(1 .)");
+    assert_read_fails("(1 . 2 3)");
 }
 
 void test_scheme_read_nested_list() {
@@ -498,7 +504,7 @@ void test_scheme_read_rest_may_be_null() {
         SummaSchemeValue       out = {};
         const SummaSchemeError err = summa_scheme_read(env, "(1 2) (3 4)", nullptr, &out);
         SUMMA_TEST_ASSERT(!err.had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, out.type);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, out.type);
         summa_scheme_value_free(&out);
     }
 }
@@ -626,7 +632,7 @@ void test_scheme_read_accepts_what_evaluation_rejects() {
         SUMMA_TEST_ASSERT(!err.had);
 
         if (!err.had) {
-            SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, form.type);
+            SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, form.type);
 
             SummaSchemeValue       result   = {};
             const SummaSchemeError eval_err = summa_scheme_evaluate(env, form, &result);
@@ -650,10 +656,10 @@ void test_scheme_read_quoted_list_evaluates_to_itself() {
             SummaSchemeValue       result   = {};
             const SummaSchemeError eval_err = summa_scheme_evaluate(env, form, &result);
             SUMMA_TEST_ASSERT(!eval_err.had);
-            SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, result.type);
-            if (result.type == SummaSchemeListType) {
-                SUMMA_TEST_ASSERT_EQ(3, result.value.list.value->length);
-            }
+            size_t len = 0;
+            SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, result.type);
+            SUMMA_TEST_ASSERT(summa_scheme_is_proper_list(&result, &len));
+            SUMMA_TEST_ASSERT_EQ(3u, len);
 
             summa_scheme_value_free(&result);
             summa_scheme_value_free(&form);
@@ -715,6 +721,7 @@ int main(int argc, char** argv) {
 
     SUMMA_TEST_RUN(test_scheme_read_empty_list);
     SUMMA_TEST_RUN(test_scheme_read_flat_list);
+    SUMMA_TEST_RUN(test_scheme_read_dotted_pairs);
     SUMMA_TEST_RUN(test_scheme_read_nested_list);
     SUMMA_TEST_RUN(test_scheme_read_list_of_mixed_types);
     SUMMA_TEST_RUN(test_scheme_read_vector);

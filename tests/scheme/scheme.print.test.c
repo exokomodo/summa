@@ -12,6 +12,7 @@
 #include <stdlib.h>
 
 #define SCOPED_LIST(var, init) SUMMA_TEST_SCOPED_VALUE(SummaList, var, init, summa_scheme_list_release)
+#define SCOPED_VALUE(var, init) SUMMA_TEST_SCOPED_VALUE(SummaSchemeValue, var, init, free_scheme_value)
 
 /* A procedure's body is the one list inside a value that is not counted, so it
  * is built and released the plain way -- and shallowly, because the values in
@@ -113,9 +114,7 @@ void test_scheme_print_character_inside_a_list() {
     };
     SUMMA_TEST_SCOPED_FILE(written)
     SUMMA_TEST_SCOPED_FILE(displayed)
-    SCOPED_LIST(list, summa_scheme_list_make(values, sizeof(values) / sizeof(values[0]))) {
-        const SummaSchemeValue value = summa_make_scheme_list(list);
-
+    SCOPED_VALUE(value, summa_scheme_list_from_array(values, sizeof(values) / sizeof(values[0]))) {
         SUMMA_TEST_ASSERT(!summa_scheme_print(value, written.file).had);
         SUMMA_TEST_ASSERT_FILE_EQ_STR(written, "(#\\a #\\space)");
 
@@ -164,15 +163,31 @@ void test_scheme_print_list() {
         summa_make_scheme_boolean(true),
         summa_make_scheme_integer(420),
         summa_make_scheme_floating(3.14),
-        summa_make_scheme_list(summa_scheme_list_make_empty()),
+        summa_make_scheme_null(),
         summa_make_scheme_boolean(false),
     };
     SUMMA_TEST_SCOPED_FILE(f)
-    SCOPED_LIST(list, summa_scheme_list_make(values, sizeof(values) / sizeof(values[0]))) {
-        SummaSchemeValue value = summa_make_scheme_list(list);
+    SCOPED_VALUE(value, summa_scheme_list_from_array(values, sizeof(values) / sizeof(values[0]))) {
         SummaSchemeError error = summa_scheme_print(value, f.file);
         SUMMA_TEST_ASSERT(!error.had);
         SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "(#t 420 3.140000 () #f)");
+    }
+}
+
+void test_scheme_print_dotted_and_cyclic_pairs() {
+    SUMMA_TEST_SCOPED_FILE(f_dot)
+    SCOPED_VALUE(dotted, summa_scheme_pair_make(summa_make_scheme_integer(1), summa_make_scheme_integer(2))) {
+        SUMMA_TEST_ASSERT(!summa_scheme_print(dotted, f_dot.file).had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_dot, "(1 . 2)");
+    }
+
+    SUMMA_TEST_SCOPED_FILE(f_cyc)
+    SCOPED_VALUE(cyclic, summa_scheme_pair_make(summa_make_scheme_symbol("a"), summa_make_scheme_null())) {
+        cyclic.value.pair->cdr = summa_make_scheme_pair(summa_scheme_pair_retain(cyclic.value.pair));
+        SUMMA_TEST_ASSERT(!summa_scheme_print(cyclic, f_cyc.file).had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_cyc, "#0=(a . #0#)");
+        cyclic.value.pair->cdr = summa_make_scheme_null();
+        summa_scheme_pair_release(cyclic.value.pair);
     }
 }
 
@@ -246,6 +261,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_print_floating);
     SUMMA_TEST_RUN(test_scheme_print_integer);
     SUMMA_TEST_RUN(test_scheme_print_list);
+    SUMMA_TEST_RUN(test_scheme_print_dotted_and_cyclic_pairs);
     SUMMA_TEST_RUN(test_scheme_print_procedure);
     SUMMA_TEST_RUN(test_scheme_print_string);
     SUMMA_TEST_RUN(test_scheme_print_symbol);

@@ -99,13 +99,14 @@ void test_symbols_reading_the_same_source_twice_interns_once() {
         SUMMA_TEST_ASSERT(!summa_scheme_read(env, source, nullptr, &second).had);
         SUMMA_TEST_ASSERT_EQ(after_first, summa_scheme_symbol_interned_count());
 
-        /* Two reads, two independent lists, and the same two records inside
+        /* Two reads, two independent pair spines, and the same two records inside
          * them. */
-        SUMMA_TEST_ASSERT_NEQ(first.value.list.value, second.value.list.value);
-        SUMMA_TEST_ASSERT_EQ(first.value.list.value->value[0].value.symbol.value,
-                             second.value.list.value->value[0].value.symbol.value);
-        SUMMA_TEST_ASSERT_EQ(first.value.list.value->value[1].value.symbol.value,
-                             second.value.list.value->value[1].value.symbol.value);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, first.type);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, second.type);
+        SUMMA_TEST_ASSERT_NEQ(first.value.pair, second.value.pair);
+        SUMMA_TEST_ASSERT_EQ(first.value.pair->car.value.symbol.value, second.value.pair->car.value.symbol.value);
+        SUMMA_TEST_ASSERT_EQ(first.value.pair->cdr.value.pair->car.value.symbol.value,
+                             second.value.pair->cdr.value.pair->car.value.symbol.value);
 
         summa_scheme_value_free(&first);
         summa_scheme_value_free(&second);

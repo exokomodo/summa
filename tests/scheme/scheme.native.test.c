@@ -59,11 +59,13 @@ void test_native_registration_and_eval(void) {
                                                       &out);
         SUMMA_TEST_ASSERT(!err.had);
         SCOPED_VAL(res, out) {
-            SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, res.type);
-            SUMMA_TEST_ASSERT_EQ(3u, res.value.list.value->length);
-            SUMMA_TEST_ASSERT(res.value.list.value->value[0].value.boolean.value);
-            SUMMA_TEST_ASSERT_EQ(20, res.value.list.value->value[1].value.integer.value);
-            SUMMA_TEST_ASSERT_EQ(26, res.value.list.value->value[2].value.integer.value);
+            size_t len = 0;
+            SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, res.type);
+            SUMMA_TEST_ASSERT(summa_scheme_is_proper_list(&res, &len));
+            SUMMA_TEST_ASSERT_EQ(3u, len);
+            SUMMA_TEST_ASSERT(res.value.pair->car.value.boolean.value);
+            SUMMA_TEST_ASSERT_EQ(20, res.value.pair->cdr.value.pair->car.value.integer.value);
+            SUMMA_TEST_ASSERT_EQ(26, res.value.pair->cdr.value.pair->cdr.value.pair->car.value.integer.value);
         }
         SUMMA_TEST_ASSERT_EQ(2, state.calls);
         SUMMA_TEST_ASSERT_EQ(26, state.accumulator);

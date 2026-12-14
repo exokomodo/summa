@@ -17,6 +17,7 @@
 #define HELLO_WORLD HELLO " " WORLD
 
 #define SCOPED_LIST(var, init) SUMMA_TEST_SCOPED_VALUE(SummaList, var, init, summa_scheme_list_release)
+#define SCOPED_VALUE(var, init) SUMMA_TEST_SCOPED_VALUE(SummaSchemeValue, var, init, free_scheme_value)
 
 /* One destructor for every value type now. A string value used to need its own,
  * reaching a level in to free the SummaString the make macro built; the string
@@ -103,26 +104,24 @@ void test_scheme_equals_list() {
         summa_make_scheme_boolean(true),
         summa_make_scheme_integer(420),
         summa_make_scheme_floating(3.14),
-        summa_make_scheme_list(summa_scheme_list_make_empty()),
+        summa_make_scheme_null(),
         summa_make_scheme_boolean(false),
     };
     SummaSchemeValue right_values[5] = {
         summa_make_scheme_boolean(true),
         summa_make_scheme_integer(420),
         summa_make_scheme_floating(3.14),
-        summa_make_scheme_list(summa_scheme_list_make_empty()),
+        summa_make_scheme_null(),
         summa_make_scheme_boolean(false),
     };
 
-    SCOPED_LIST(left_list, summa_scheme_list_make(left_values, sizeof(left_values) / sizeof(left_values[0])))
-    SCOPED_LIST(right_list, summa_scheme_list_make(right_values, sizeof(right_values) / sizeof(right_values[0]))) {
-        SummaSchemeValue* left  = &summa_make_scheme_list(left_list);
-        SummaSchemeValue* right = &summa_make_scheme_list(right_list);
+    SCOPED_VALUE(left, summa_scheme_list_from_array(left_values, sizeof(left_values) / sizeof(left_values[0])))
+    SCOPED_VALUE(right, summa_scheme_list_from_array(right_values, sizeof(right_values) / sizeof(right_values[0]))) {
+        SUMMA_TEST_ASSERT(summa_scheme_value_equals(&left, &right));
 
-        SUMMA_TEST_ASSERT(summa_scheme_value_equals(left, right));
-
-        right->value.list.value->value[4].value.boolean.value = !right->value.list.value->value[4].value.boolean.value;
-        SUMMA_TEST_ASSERT(!summa_scheme_value_equals(left, right));
+        SummaSchemePair tail = right.value.pair->cdr.value.pair->cdr.value.pair->cdr.value.pair->cdr.value.pair;
+        tail->car.value.boolean.value = !tail->car.value.boolean.value;
+        SUMMA_TEST_ASSERT(!summa_scheme_value_equals(&left, &right));
     }
 }
 

@@ -369,18 +369,20 @@ void test_scheme_lifetime_a_variable_reference_shares_the_list_it_names() {
 
         SummaSchemeBinding binding = {};
         SUMMA_TEST_ASSERT(!summa_scheme_environment_get_name(env, summa_scheme_symbol_intern("xs"), &binding).had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, binding.value.type);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, binding.value.type);
 
         SummaSchemeValue referenced = {};
         SUMMA_TEST_ASSERT(!summa_scheme_evaluate(env, summa_make_scheme_symbol("xs"), &referenced).had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, referenced.type);
-        SUMMA_TEST_ASSERT_EQ(binding.value.value.list.value, referenced.value.list.value);
-        SUMMA_TEST_ASSERT(summa_scheme_list_ref_count(referenced.value.list.value) > 1);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, referenced.type);
+        SUMMA_TEST_ASSERT_EQ(binding.value.value.pair, referenced.value.pair);
+        SUMMA_TEST_ASSERT(summa_scheme_pair_ref_count(referenced.value.pair) > 1);
 
         summa_scheme_value_free(&referenced);
-        /* The binding still holds the payload, so the release above was not the
+        /* The binding still holds the pair, so the release above was not the
          * last one and the list is still there to be read. */
-        SUMMA_TEST_ASSERT_EQ(3, binding.value.value.list.value->length);
+        size_t len = 0;
+        SUMMA_TEST_ASSERT(summa_scheme_is_proper_list(&binding.value, &len));
+        SUMMA_TEST_ASSERT_EQ(3u, len);
     }
 }
 
@@ -495,6 +497,58 @@ void test_scheme_lifetime_nested_lists_are_released_all_the_way_down() {
                   "1");
 }
 
+/* GitHub issue #44: redefining or mutating the active procedure while its
+ * operands or body still run must not drop its body/bindings prematurely. */
+void test_scheme_lifetime_self_set_during_body_and_operands_issue_44() {
+    assert_reclaims_every_environment("(define (f) (set! f 2) 7)"
+                                      "(f)",
+                                      "7");
+    assert_reclaims_every_environment("(define (g a b) (+ a b))"
+                                      "(g 1 (begin (set! g 99) 2))",
+                                      "3");
+}
+
+/* GitHub issue #45: cyclic graphs crossing pairs, vectors, and closures must
+ * reclaim both environments and GC nodes cleanly. */
+void test_scheme_lifetime_cyclic_pair_and_vector_collects_cleanly_issue_45() {
+    const size_t env_before = summa_scheme_environment_live_count();
+    const size_t gc_before  = summa_scheme_gc_live_count();
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue       result = {};
+        const SummaSchemeError err    = run_program(env,
+                                                    "(let ((p (list #f))) (set-car! p (lambda () p)) #t)"
+                                                    "(define (box n) (list (lambda () n)))"
+                                                    "(let ((one (box 10))) (let ((two one)) (set-car! two two) 42))",
+                                                    &result);
+        SUMMA_TEST_ASSERT_MSG(!err.had, err.message);
+        summa_scheme_value_free(&result);
+
+        /* Also cyclic vector payload referencing itself (`SUMMA_GC_LIST_PAYLOAD`). */
+        SummaList        vec_list = summa_scheme_list_make_with_capacity(1);
+        SummaSchemeValue vec      = summa_make_scheme_vector(vec_list);
+        SummaSchemeValue vec_copy = {};
+        summa_scheme_value_copy(&vec_copy, &vec);
+        summa_list_push(vec_list, &vec_copy);
+        summa_scheme_value_free(&vec);
+        summa_scheme_collect_cycles();
+    }
+    SUMMA_TEST_ASSERT_EQ(env_before, summa_scheme_environment_live_count());
+    SUMMA_TEST_ASSERT_EQ(gc_before, summa_scheme_gc_live_count());
+}
+
+void test_scheme_lifetime_long_pair_chain_destroys_iteratively() {
+    const size_t gc_before = summa_scheme_gc_live_count();
+    {
+        SummaSchemeValue list = summa_make_scheme_null();
+        for (size_t i = 0; i < 50000; i++) {
+            list = summa_scheme_pair_make(summa_make_scheme_integer((int64_t)i), list);
+        }
+        summa_scheme_value_free(&list);
+        summa_scheme_collect_cycles();
+    }
+    SUMMA_TEST_ASSERT_EQ(gc_before, summa_scheme_gc_live_count());
+}
+
 #pragma endregion Counted payloads
 
 int main(int argc, char** argv) {
@@ -534,6 +588,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_lifetime_a_cycle_through_a_list_is_collected);
     SUMMA_TEST_RUN(test_scheme_lifetime_a_shared_list_holding_a_closure_does_not_accumulate);
     SUMMA_TEST_RUN(test_scheme_lifetime_nested_lists_are_released_all_the_way_down);
+    SUMMA_TEST_RUN(test_scheme_lifetime_self_set_during_body_and_operands_issue_44);
+    SUMMA_TEST_RUN(test_scheme_lifetime_cyclic_pair_and_vector_collects_cleanly_issue_45);
+    SUMMA_TEST_RUN(test_scheme_lifetime_long_pair_chain_destroys_iteratively);
 
     return summa_test_end();
 }
