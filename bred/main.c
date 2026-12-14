@@ -11,6 +11,8 @@ static void print_usage(void) {
     printf("  --headless       Run without opening an SDL3 window\n");
     printf("  --file PATH      Open file into initial buffer\n");
     printf("  --eval EXPR      Evaluate Scheme expression at startup\n");
+    printf("  --font PATH      Optional TrueType (.ttf) font file\n");
+    printf("  --font-size F    TrueType font height in px (default: 16)\n");
     printf("  --split-v        Start in horizontal side-by-side split (C-x 3)\n");
     printf("  --split-h        Start in vertical stacked split (C-x 2)\n");
     printf("  --width W        Window/framebuffer width (default: 900)\n");
@@ -29,6 +31,8 @@ int main(int argc, char** argv) {
     const char* file_path    = nullptr;
     const char* eval_expr    = nullptr;
     const char* capture_path = nullptr;
+    const char* font_path    = nullptr;
+    float       font_size    = 16.0f;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--headless") == 0) {
@@ -41,6 +45,10 @@ int main(int argc, char** argv) {
             file_path = argv[++i];
         } else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) {
             eval_expr = argv[++i];
+        } else if (strcmp(argv[i], "--font") == 0 && i + 1 < argc) {
+            font_path = argv[++i];
+        } else if (strcmp(argv[i], "--font-size") == 0 && i + 1 < argc) {
+            font_size = strtof(argv[++i], nullptr);
         } else if (strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
             capture_path = argv[++i];
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
@@ -71,6 +79,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (font_path && !bred_editor_load_font(&ed, &engine, font_path, font_size)) {
+        fprintf(stderr, "Warning: failed to load TTF font: %s\n", font_path);
+    }
     if (file_path)
         bred_editor_open_file(&ed, file_path);
     if (split_side)

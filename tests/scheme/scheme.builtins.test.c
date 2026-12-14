@@ -536,6 +536,98 @@ void test_scheme_builtins_recurse_over_a_list() {
                   "(3 2 1)");
 }
 
+void test_scheme_builtins_type_predicates(void) {
+    assert_prints("(list (boolean? #t) (boolean? #f) (boolean? 0))", "(#t #t #f)");
+    assert_prints("(list (char? #\\a) (char? \"a\"))", "(#t #f)");
+    assert_prints("(list (number? 1) (number? 1.5) (number? \"1\"))", "(#t #t #f)");
+    assert_prints("(list (integer? 1) (integer? 1.5) (integer? #t))", "(#t #f #f)");
+    assert_prints("(list (real? 1) (real? 2.5) (real? 'x))", "(#t #t #f)");
+    assert_prints("(list (string? \"abc\") (string? 'abc))", "(#t #f)");
+    assert_prints("(list (symbol? 'abc) (symbol? \"abc\"))", "(#t #f)");
+    assert_prints("(list (vector? #(1 2)) (vector? '(1 2)))", "(#t #f)");
+    assert_prints("(list (list? '()) (list? '(1 2)) (list? #(1 2)))", "(#t #t #f)");
+    assert_fails_with("(boolean?)", "boolean? - expects 1 argument(s), got 0");
+    assert_fails_with("(number? 1 2)", "number? - expects 1 argument(s), got 2");
+}
+
+void test_scheme_builtins_equality_family(void) {
+    assert_prints("(eq? 'foo 'foo)", "#t");
+    assert_prints("(eq? 'foo 'bar)", "#f");
+    assert_prints("(eqv? '() '())", "#t");
+    assert_prints("(eqv? 42 42)", "#t");
+    assert_prints("(eqv? 42 42.0)", "#f");
+    assert_prints("(let ((xs '(1 2))) (eq? xs xs))", "#t");
+    assert_prints("(eq? (list 1 2) (list 1 2))", "#f");
+    assert_prints("(equal? (list 1 '(2 \"a\") #(3)) (list 1 '(2 \"a\") #(3)))", "#t");
+    assert_prints("(equal? '(1 2) '(1 3))", "#f");
+    assert_fails_with("(eq? 1)", "eq? - expects 2 argument(s), got 1");
+    assert_fails_with("(equal? 1)", "equal? - expects 2 argument(s), got 1");
+}
+
+void test_scheme_builtins_divide(void) {
+    assert_prints("(/ 10 2)", "5");
+    assert_prints("(/ 10 4)", "2.500000");
+    assert_prints("(/ 10 2.0)", "5.000000");
+    assert_prints("(/ 4)", "0.250000");
+    assert_prints("(/ -1)", "-1");
+    assert_prints("(/ 24 2 3)", "4");
+    assert_fails_with("(/)", "/ - expects at least 1 argument(s), got 0");
+    assert_fails_with("(/ 1 0)", "/ - division by zero");
+    assert_fails_with("(/ 0.0)", "/ - division by zero");
+    assert_fails_with("(/ 1 \"x\")", "/ - expects numeric arguments");
+}
+
+void test_scheme_builtins_display_and_newline(void) {
+    SCOPED_GLOBAL_ENV(env) {
+        SUMMA_TEST_SCOPED_FILE(f) {
+            summa_scheme_set_output(f.file);
+            SummaSchemeValue       res = {};
+            const SummaSchemeError err = summa_scheme_eval_cstr(env, "(display \"hi \") (display 42) (newline)", &res);
+            summa_scheme_set_output(nullptr);
+            SUMMA_TEST_ASSERT(!err.had);
+            summa_scheme_value_free(&res);
+            SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "hi 42\n");
+        }
+    }
+    assert_fails_with("(display)", "display - expects 1 argument(s), got 0");
+    assert_fails_with("(newline 1)", "newline - expects 0 argument(s), got 1");
+}
+
+void test_scheme_builtins_strings_chars_and_conversions(void) {
+    assert_prints("(string-append)", "\"\"");
+    assert_prints("(string-append \"he\" \"ll\" \"o\")", "\"hello\"");
+    assert_prints("(substring \"abcdef\" 1 4)", "\"bcd\"");
+    assert_prints("(substring \"abc\" 2 2)", "\"\"");
+    assert_prints("(string=? \"abc\" \"abc\" \"abc\")", "#t");
+    assert_prints("(string=? \"abc\" \"abd\")", "#f");
+    assert_prints("(integer->char 65)", "#\\A");
+    assert_prints("(list (number->string 42) (number->string -3.5))", "(\"42\" \"-3.5\")");
+    assert_prints("(list (string->number \"42\") (string->number \"-3.5\") (string->number \"bad\") "
+                  "(string->number \"\"))",
+                  "(42 -3.500000 #f #f)");
+    assert_prints("(symbol->string 'komodo)", "\"komodo\"");
+    assert_prints("(string->symbol \"komodo\")", "komodo");
+
+    assert_fails_with("(string-append \"a\" 1)", "string-append - argument 2 must be string, got integer");
+    assert_fails_with("(substring \"abc\" 2 1)", "substring - invalid range [2, 1) for a string of length 3");
+    assert_fails_with("(substring \"abc\" 0 5)", "substring - invalid range [0, 5) for a string of length 3");
+    assert_fails_with("(integer->char 200)", "integer->char - code point 200 is out of ASCII range");
+    assert_fails_with("(string=? \"a\")", "string=? - expects at least 2 argument(s), got 1");
+}
+
+void test_scheme_builtins_list_utilities(void) {
+    assert_prints("(list (length '()) (length '(10 20 30)))", "(0 3)");
+    assert_prints("(append)", "()");
+    assert_prints("(append '(1 2) '() '(3 4))", "(1 2 3 4)");
+    assert_prints("(list-ref '(a b c) 1)", "b");
+    assert_prints("(list (reverse '()) (reverse '(1 2 3)))", "(() (3 2 1))");
+
+    assert_fails_with("(length 1)", "length - argument 1 must be list, got integer");
+    assert_fails_with("(append '(1) 2)", "append - argument 2 must be list, got integer");
+    assert_fails_with("(list-ref '(a b) 2)", "list-ref - index 2 is out of range for a list of length 2");
+    assert_fails_with("(reverse \"abc\")", "reverse - argument 1 must be list, got string");
+}
+
 #pragma endregion composition
 
 int main(int argc, char** argv) {
@@ -602,6 +694,12 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_builtins_are_all_bound_in_the_global_environment);
     SUMMA_TEST_RUN(test_scheme_builtins_give_recursion_a_numeric_base_case);
     SUMMA_TEST_RUN(test_scheme_builtins_recurse_over_a_list);
+    SUMMA_TEST_RUN(test_scheme_builtins_type_predicates);
+    SUMMA_TEST_RUN(test_scheme_builtins_equality_family);
+    SUMMA_TEST_RUN(test_scheme_builtins_divide);
+    SUMMA_TEST_RUN(test_scheme_builtins_display_and_newline);
+    SUMMA_TEST_RUN(test_scheme_builtins_strings_chars_and_conversions);
+    SUMMA_TEST_RUN(test_scheme_builtins_list_utilities);
 
     return summa_test_end();
 }

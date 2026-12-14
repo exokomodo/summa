@@ -37,7 +37,10 @@ cc_test(
     name = "bred_test",
     srcs = ["tests/bred.test.c"],
     copts = SUMMA_COPTS,
-    data = ["lisp/init.scm"],
+    data = [
+        "lisp/init.scm",
+        "//komodo:tests/data/test_mono.ttf",
+    ],
     deps = [
         ":core",
         "//:summa",

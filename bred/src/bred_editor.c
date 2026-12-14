@@ -22,9 +22,27 @@ static const char* BRED_SCRATCH_WELCOME = "; *scratch* - Bred graphical Emacs x 
                                           "(fact 6)\n"
                                           "(+ 20 22)";
 
-static const char* BRED_INIT_SCM =
+static const char* BRED_INIT_SCM_CORE =
+    "(define *bred-commands* '())\n"
+    "(define *bred-keymap* '())\n"
+    "(define (bred/assoc-get key alist)\n"
+    "  (cond ((null? alist) #f)\n"
+    "        ((string=? (car (car alist)) key) (car (cdr (car alist))))\n"
+    "        (else (bred/assoc-get key (cdr alist)))))\n"
+    "(define (bred/assoc-put key val alist)\n"
+    "  (cond ((null? alist) (list (list key val)))\n"
+    "        ((string=? (car (car alist)) key) (cons (list key val) (cdr alist)))\n"
+    "        (else (cons (car alist) (bred/assoc-put key val (cdr alist))))))\n"
+    "(define (bred/register-command-proc! name proc)\n"
+    "  (set! *bred-commands* (bred/assoc-put name proc *bred-commands*))\n"
+    "  name)\n"
+    "(define-syntax defcmd\n"
+    "  (syntax-rules ()\n"
+    "    ((defcmd name body ...)\n"
+    "     (bred/register-command-proc! name (lambda () body ...)))))\n"
     "(define (bred/insert! s) (km/host-call \"insert\" s))\n"
     "(define (bred/message! s) (km/host-call \"message\" s))\n"
+    "(define (bred/log! s) (km/host-call \"log\" s))\n"
     "(define (bred/buffer-text) (km/host-call \"buffer-text\"))\n"
     "(define (bred/current-line) (km/host-call \"current-line\"))\n"
     "(define (bred/buffer-name) (km/host-call \"buffer-name\"))\n"
@@ -34,39 +52,123 @@ static const char* BRED_INIT_SCM =
     "(define (bred/goto-line! n) (km/host-call \"goto-line\" (number->string n)))\n"
     "(define (bred/split! mode) (km/host-call \"split\" mode))\n"
     "(define (bred/theme-toggle!) (km/host-call \"theme-toggle\"))\n"
+    "(define (bred/move! dl dc) (km/host-call \"move\" (string-append (number->string dl) \",\" (number->string "
+    "dc))))\n"
     "(define (bred/define-command! name expr) (km/host-call \"register-command\" (string-append name \":\" expr)))\n"
-    "(define (bred/bind-cx! key cmd) (km/host-call \"bind-cx\" (string-append key \":\" cmd)))\n"
-    "(define (bred/word-count!)\n"
+    "(define (bred/bind-key! spec cmd-name) (set! *bred-keymap* (bred/assoc-put spec cmd-name *bred-keymap*)) spec)\n"
+    "(define (bred/bind-cx! key cmd-name)\n"
+    "  (bred/bind-key! (string-append \"C-x \" key) cmd-name)\n"
+    "  (km/host-call \"bind-cx\" (string-append key \":\" cmd-name)))\n"
+    "(define (bred/run-command name)\n"
+    "  (let ((proc (bred/assoc-get name *bred-commands*)))\n"
+    "    (if proc (if (string=? name \"save-buffer\") (proc) (begin (proc) #t)) #f)))\n"
+    "(define (bred/handle-key spec)\n"
+    "  (let ((cmd (bred/assoc-get spec *bred-keymap*))) (if cmd (bred/run-command cmd) #f)))\n";
+
+static const char* BRED_INIT_SCM_CMDS =
+    "(defcmd \"forward-char\" (bred/move! 0 1))\n"
+    "(defcmd \"backward-char\" (bred/move! 0 -1))\n"
+    "(defcmd \"next-line\" (bred/move! 1 0))\n"
+    "(defcmd \"previous-line\" (bred/move! -1 0))\n"
+    "(defcmd \"beginning-of-line\" (km/host-call \"bol\"))\n"
+    "(defcmd \"end-of-line\" (km/host-call \"eol\"))\n"
+    "(defcmd \"beginning-of-buffer\" (km/host-call \"bob\"))\n"
+    "(defcmd \"end-of-buffer\" (km/host-call \"eob\"))\n"
+    "(defcmd \"backward-delete-char\" (km/host-call \"backspace\"))\n"
+    "(defcmd \"delete-char\" (km/host-call \"delete-char\"))\n"
+    "(defcmd \"kill-line\" (km/host-call \"kill-line\"))\n"
+    "(defcmd \"yank\" (km/host-call \"yank\"))\n"
+    "(defcmd \"undo\" (km/host-call \"undo\"))\n"
+    "(defcmd \"indent-tab\" (bred/insert! \"  \"))\n"
+    "(defcmd \"newline\" (km/host-call \"newline-char\"))\n"
+    "(defcmd \"prefix-cx\" (km/host-call \"set-prefix-cx\"))\n"
+    "(defcmd \"execute-extended-command\" (km/host-call \"minibuffer\" \"mx\"))\n"
+    "(defcmd \"switch-to-buffer\" (km/host-call \"minibuffer\" \"switch-buffer\"))\n"
+    "(defcmd \"find-file\" (km/host-call \"minibuffer\" \"find-file\"))\n"
+    "(defcmd \"eval-last-sexp\" (km/host-call \"eval-last\"))\n"
+    "(defcmd \"eval-buffer\" (km/host-call \"eval-buffer\"))\n"
+    "(defcmd \"split-below\" (bred/split! \"vertical\") (bred/message! \"Split window vertically\"))\n"
+    "(defcmd \"split-window-below\" (bred/split! \"vertical\") (bred/message! \"Split window vertically\"))\n"
+    "(defcmd \"split-right\" (bred/split! \"horizontal\") (bred/message! \"Split window horizontally\"))\n"
+    "(defcmd \"split-window-right\" (bred/split! \"horizontal\") (bred/message! \"Split window horizontally\"))\n"
+    "(defcmd \"delete-other-windows\" (bred/split! \"single\") (bred/message! \"Single window\"))\n"
+    "(defcmd \"other-window\" (km/host-call \"other-window\"))\n"
+    "(defcmd \"theme-toggle\" (bred/message! (string-append \"Theme: \" (bred/theme-toggle!))))\n"
+    "(defcmd \"save-buffer\" (string=? (km/host-call \"save\") \"ok\"))\n"
+    "(defcmd \"kill-emacs\" (km/host-call \"quit\"))\n"
+    "(defcmd \"word-count\"\n"
     "  (let* ((txt (bred/buffer-text)) (len (string-length txt)))\n"
     "    (define (loop i w l in-w)\n"
     "      (if (>= i len)\n"
     "          (bred/message! (string-append \"Words: \" (number->string w) \" Lines: \" (number->string l) \" Chars: "
-    "\" "
-    "(number->string len)))\n"
+    "\" (number->string len)))\n"
     "          (let* ((c (char->integer (string-ref txt i)))\n"
-    "                 (ws (or (= c 32) (= c 9) (= c 10) (= c 13)))\n"
-    "                 (nl (= c 10)))\n"
+    "                 (ws (or (= c 32) (= c 9) (= c 10) (= c 13))) (nl (= c 10)))\n"
     "            (loop (+ i 1) (if (and (not ws) (not in-w)) (+ w 1) w) (if nl (+ l 1) l) (not ws)))))\n"
     "    (loop 0 0 1 #f)))\n"
-    "(define (bred/duplicate-line!)\n"
+    "(defcmd \"duplicate-line\"\n"
     "  (let ((line (bred/current-line)))\n"
     "    (bred/insert! (string-append \"\\n\" line))\n"
     "    (bred/message! \"Duplicated line\")))\n"
-    "(define (bred/insert-banner!)\n"
+    "(defcmd \"insert-banner\"\n"
     "  (bred/insert! \"; === Bred x summa/scheme ===\\n\")\n"
     "  (bred/message! \"Inserted banner\"))\n"
-    "(bred/define-command! \"word-count\" \"(bred/word-count!)\")\n"
-    "(bred/define-command! \"duplicate-line\" \"(bred/duplicate-line!)\")\n"
-    "(bred/define-command! \"insert-banner\" \"(bred/insert-banner!)\")\n"
-    "(bred/bind-cx! \"w\" \"word-count\")\n";
+    "(defcmd \"describe-bindings\"\n"
+    "  (define (walk xs n)\n"
+    "    (if (null? xs) n\n"
+    "        (let ((entry (car xs)))\n"
+    "          (bred/log! (string-append \"  \" (car entry) \" -> \" (car (cdr entry))))\n"
+    "          (walk (cdr xs) (+ n 1)))))\n"
+    "  (bred/log! \"; === Bred Keybindings ===\")\n"
+    "  (let ((total (walk *bred-keymap* 0)))\n"
+    "    (bred/message! (string-append \"Logged \" (number->string total) \" bindings to *messages*\"))))\n";
+
+static const char* BRED_INIT_SCM_KEYS =
+    "(bred/bind-key! \"C-f\" \"forward-char\") (bred/bind-key! \"right\" \"forward-char\")\n"
+    "(bred/bind-key! \"C-b\" \"backward-char\") (bred/bind-key! \"left\" \"backward-char\")\n"
+    "(bred/bind-key! \"C-n\" \"next-line\") (bred/bind-key! \"down\" \"next-line\")\n"
+    "(bred/bind-key! \"C-p\" \"previous-line\") (bred/bind-key! \"up\" \"previous-line\")\n"
+    "(bred/bind-key! \"C-a\" \"beginning-of-line\") (bred/bind-key! \"home\" \"beginning-of-line\")\n"
+    "(bred/bind-key! \"C-e\" \"end-of-line\") (bred/bind-key! \"end\" \"end-of-line\")\n"
+    "(bred/bind-key! \"C-d\" \"delete-char\") (bred/bind-key! \"delete\" \"delete-char\")\n"
+    "(bred/bind-key! \"backspace\" \"backward-delete-char\") (bred/bind-key! \"tab\" \"indent-tab\")\n"
+    "(bred/bind-key! \"enter\" \"newline\") (bred/bind-key! \"C-k\" \"kill-line\") (bred/bind-key! \"C-y\" \"yank\")\n"
+    "(bred/bind-key! \"C-/\" \"undo\") (bred/bind-key! \"C-_\" \"undo\") (bred/bind-key! \"C-x\" \"prefix-cx\")\n"
+    "(bred/bind-key! \"M-x\" \"execute-extended-command\") (bred/bind-key! \"C-x C-e\" \"eval-last-sexp\")\n"
+    "(bred/bind-key! \"C-x C-s\" \"save-buffer\") (bred/bind-key! \"C-x C-c\" \"kill-emacs\")\n"
+    "(bred/bind-key! \"C-x C-f\" \"find-file\") (bred/bind-key! \"C-x b\" \"switch-to-buffer\")\n"
+    "(bred/bind-key! \"C-x 2\" \"split-below\") (bred/bind-key! \"C-x 3\" \"split-right\")\n"
+    "(bred/bind-key! \"C-x 1\" \"delete-other-windows\") (bred/bind-key! \"C-x o\" \"other-window\")\n"
+    "(bred/bind-key! \"C-x w\" \"word-count\") (bred/bind-key! \"C-x h\" \"describe-bindings\")\n";
 
 static void bred_set_split(BredEditor* ed, BredSplitLayout layout);
+
+static bool bred_scheme_call(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap) {
+    if (!ed || !ed->scheme || !expr)
+        return false;
+    char err[256] = {0};
+    return km_cartridge_eval(ed->scheme, expr, out_buf, out_cap, err, sizeof(err));
+}
+
+static void bred_escape_scm_str(const char* src, char* dst, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 2u < cap; ++i) {
+        if (src[i] == '"' || src[i] == '\\') {
+            dst[j++] = '\\';
+        }
+        dst[j++] = src[i];
+    }
+    if (cap > 0)
+        dst[j] = '\0';
+}
 
 static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size_t out_cap, void* userdata) {
     BredEditor* ed  = userdata;
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (!ed || !cmd)
         return false;
+    if (!arg)
+        arg = "";
 
     if (strcmp(cmd, "insert") == 0) {
         if (!buf)
@@ -79,6 +181,11 @@ static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size
         snprintf(ed->echo, sizeof(ed->echo), "%.240s", arg);
         bred_editor_log(ed, ed->echo);
         snprintf(out, out_cap, "%.240s", ed->echo);
+        return true;
+    }
+    if (strcmp(cmd, "log") == 0) {
+        bred_editor_log(ed, arg);
+        snprintf(out, out_cap, "ok");
         return true;
     }
     if (strcmp(cmd, "buffer-text") == 0) {
@@ -123,6 +230,130 @@ static bool bred_host_dispatch(const char* cmd, const char* arg, char* out, size
         buf->cursor_line = target;
         buf->cursor_col  = 0;
         snprintf(out, out_cap, "%zu", target + 1u);
+        return true;
+    }
+    if (strcmp(cmd, "move") == 0) {
+        int dl = 0, dc = 0;
+        if (buf && sscanf(arg, "%d,%d", &dl, &dc) == 2) {
+            bred_buffer_move(buf, dl, dc);
+        }
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "bol") == 0) {
+        if (buf)
+            bred_buffer_move_bol(buf);
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "eol") == 0) {
+        if (buf)
+            bred_buffer_move_eol(buf);
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "bob") == 0) {
+        if (buf)
+            bred_buffer_move_bob(buf);
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "eob") == 0) {
+        if (buf)
+            bred_buffer_move_eob(buf);
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "backspace") == 0) {
+        if (buf)
+            bred_buffer_backspace(buf, true);
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "delete-char") == 0) {
+        if (buf)
+            bred_buffer_delete_char(buf, true);
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "newline-char") == 0) {
+        if (buf)
+            bred_buffer_insert_char(buf, '\n', true);
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "kill-line") == 0) {
+        if (buf) {
+            char* killed = bred_buffer_kill_line(buf, true);
+            if (killed) {
+                free(ed->kill_ring);
+                ed->kill_ring = killed;
+            }
+        }
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "yank") == 0) {
+        if (buf && ed->kill_ring)
+            bred_buffer_insert_text(buf, ed->kill_ring, strlen(ed->kill_ring), true);
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "undo") == 0) {
+        if (buf && bred_buffer_undo(buf))
+            snprintf(ed->echo, sizeof(ed->echo), "Undo!");
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "save") == 0) {
+        if (buf && bred_buffer_save_file(buf, nullptr)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
+            snprintf(out, out_cap, "ok");
+        } else {
+            snprintf(ed->echo, sizeof(ed->echo), "No file path on buffer");
+            snprintf(out, out_cap, "none");
+        }
+        return true;
+    }
+    if (strcmp(cmd, "eval-last") == 0) {
+        snprintf(out, out_cap, "%s", bred_editor_eval_before_point(ed) ? "ok" : "err");
+        return true;
+    }
+    if (strcmp(cmd, "eval-buffer") == 0) {
+        snprintf(out, out_cap, "%s", bred_editor_eval_buffer(ed) ? "ok" : "err");
+        return true;
+    }
+    if (strcmp(cmd, "other-window") == 0) {
+        if (ed->pane_count > 1)
+            ed->active_pane = (ed->active_pane + 1u) % ed->pane_count;
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "quit") == 0) {
+        ed->quit_requested = true;
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "minibuffer") == 0) {
+        if (strcmp(arg, "mx") == 0)
+            ed->mini_mode = BRED_MINI_MX;
+        else if (strcmp(arg, "switch-buffer") == 0)
+            ed->mini_mode = BRED_MINI_SWITCH_BUFFER;
+        else if (strcmp(arg, "find-file") == 0)
+            ed->mini_mode = BRED_MINI_FIND_FILE;
+        ed->mini_input[0] = '\0';
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "set-prefix-cx") == 0) {
+        ed->prefix_cx = true;
+        snprintf(ed->echo, sizeof(ed->echo), "C-x-");
+        snprintf(out, out_cap, "ok");
+        return true;
+    }
+    if (strcmp(cmd, "clear-prefix") == 0) {
+        ed->prefix_cx = false;
+        snprintf(out, out_cap, "ok");
         return true;
     }
     if (strcmp(cmd, "split") == 0) {
@@ -225,12 +456,28 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
     char err[256] = {0};
     char out[256] = {0};
     if (!km_cartridge_load_file(ed->scheme, "bred/lisp/init.scm", err, sizeof(err))) {
-        km_cartridge_load_cstr(ed->scheme, BRED_INIT_SCM, err, sizeof(err));
+        km_cartridge_load_cstr(ed->scheme, BRED_INIT_SCM_CORE, err, sizeof(err));
+        km_cartridge_eval(ed->scheme, BRED_INIT_SCM_CMDS, out, sizeof(out), err, sizeof(err));
+        km_cartridge_eval(ed->scheme, BRED_INIT_SCM_KEYS, out, sizeof(out), err, sizeof(err));
     }
     km_cartridge_eval(
         ed->scheme, "(define (fact n) (if (<= n 1) 1 (* n (fact (- n 1)))))", out, sizeof(out), err, sizeof(err));
 
-    snprintf(ed->echo, sizeof(ed->echo), "Bred ready | C-x C-e eval | C-x 2/3 split | M-x cmd | C-x w words");
+    snprintf(ed->echo, sizeof(ed->echo), "Bred ready | C-x C-e eval | C-x 2/3 split | M-x cmd | C-x h help");
+    return true;
+}
+
+bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_path, float pixel_height) {
+    if (!ed || !engine || !ttf_path || pixel_height <= 1.0f)
+        return false;
+    KmFontId fid = km_font_load_ttf_file(&engine->fonts, &engine->textures, ttf_path, pixel_height);
+    if (fid == 0)
+        return false;
+    if (ed->font_id != 0) {
+        km_font_destroy(&engine->fonts, &engine->textures, ed->font_id);
+    }
+    ed->font_id   = fid;
+    ed->font_size = pixel_height;
     return true;
 }
 
@@ -241,8 +488,13 @@ void bred_editor_free(BredEditor* ed) {
         bred_buffer_free(&ed->buffers[i]);
     }
     free(ed->kill_ring);
-    if (ed->scheme)
+    if (ed->scheme) {
+        KmEngine* eng = km_cartridge_engine(ed->scheme);
+        if (ed->font_id != 0 && eng) {
+            km_font_destroy(&eng->fonts, &eng->textures, ed->font_id);
+        }
         km_cartridge_destroy(ed->scheme);
+    }
     memset(ed, 0, sizeof(*ed));
 }
 
@@ -374,46 +626,19 @@ static void bred_set_split(BredEditor* ed, BredSplitLayout layout) {
 bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     if (!ed || !cmd_name)
         return false;
-    if (strcmp(cmd_name, "eval-buffer") == 0) {
-        return bred_editor_eval_buffer(ed);
-    }
-    if (strcmp(cmd_name, "eval-last-sexp") == 0) {
-        return bred_editor_eval_before_point(ed);
-    }
-    if (strcmp(cmd_name, "split-below") == 0 || strcmp(cmd_name, "split-window-below") == 0) {
-        bred_set_split(ed, BRED_SPLIT_VERTICAL);
-        snprintf(ed->echo, sizeof(ed->echo), "Split window vertically");
-        return true;
-    }
-    if (strcmp(cmd_name, "split-right") == 0 || strcmp(cmd_name, "split-window-right") == 0) {
-        bred_set_split(ed, BRED_SPLIT_HORIZONTAL);
-        snprintf(ed->echo, sizeof(ed->echo), "Split window horizontally");
-        return true;
-    }
-    if (strcmp(cmd_name, "delete-other-windows") == 0) {
-        bred_set_split(ed, BRED_SPLIT_SINGLE);
-        snprintf(ed->echo, sizeof(ed->echo), "Single window");
-        return true;
-    }
-    if (strcmp(cmd_name, "other-window") == 0) {
-        if (ed->pane_count > 1)
-            ed->active_pane = (ed->active_pane + 1u) % ed->pane_count;
-        return true;
-    }
-    if (strcmp(cmd_name, "theme-toggle") == 0) {
-        ed->dark_theme = !ed->dark_theme;
-        snprintf(ed->echo, sizeof(ed->echo), "Theme: %s", ed->dark_theme ? "dark" : "light");
-        return true;
-    }
-    if (strcmp(cmd_name, "save-buffer") == 0) {
-        BredBuffer* buf = bred_editor_active_buffer(ed);
-        if (buf && bred_buffer_save_file(buf, nullptr)) {
-            snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
+
+    char esc[256]  = {0};
+    char call[320] = {0};
+    char res[128]  = {0};
+    bred_escape_scm_str(cmd_name, esc, sizeof(esc));
+    snprintf(call, sizeof(call), "(bred/run-command \"%s\")", esc);
+    if (bred_scheme_call(ed, call, res, sizeof(res))) {
+        if (strcmp(res, "#t") == 0)
             return true;
-        }
-        snprintf(ed->echo, sizeof(ed->echo), "No file path on buffer");
-        return false;
+        if (strcmp(cmd_name, "save-buffer") == 0 && strcmp(res, "#f") == 0)
+            return false;
     }
+
     for (size_t i = 0; i < ed->scheme_cmd_count; ++i) {
         if (strcmp(ed->scheme_cmds[i].name, cmd_name) == 0) {
             char out[512] = {0};
@@ -467,6 +692,71 @@ static void bred_handle_minibuffer(BredEditor* ed, const KmInputState* input) {
     }
 }
 
+static bool bred_format_key_spec(bool prefix_cx, bool ctrl, bool alt, int k, char* out, size_t cap) {
+    const char* name     = nullptr;
+    char        plain[2] = {0, 0};
+    switch (k) {
+    case KM_KEY_BACKSPACE:
+        name = "backspace";
+        break;
+    case KM_KEY_TAB:
+        name = "tab";
+        break;
+    case KM_KEY_ENTER:
+        name = "enter";
+        break;
+    case KM_KEY_ESCAPE:
+        name = "esc";
+        break;
+    case KM_KEY_DELETE:
+        name = "delete";
+        break;
+    case KM_KEY_LEFT:
+        name = "left";
+        break;
+    case KM_KEY_RIGHT:
+        name = "right";
+        break;
+    case KM_KEY_UP:
+        name = "up";
+        break;
+    case KM_KEY_DOWN:
+        name = "down";
+        break;
+    case KM_KEY_HOME:
+        name = "home";
+        break;
+    case KM_KEY_END:
+        name = "end";
+        break;
+    case KM_KEY_PGUP:
+        name = "pgup";
+        break;
+    case KM_KEY_PGDN:
+        name = "pgdn";
+        break;
+    default:
+        if ((ctrl || alt || prefix_cx) && k >= 32 && k < 127) {
+            plain[0] = (char)k;
+            name     = plain;
+        }
+        break;
+    }
+    if (!name)
+        return false;
+    snprintf(out, cap, "%s%s%s%s", prefix_cx ? "C-x " : "", ctrl ? "C-" : "", alt ? "M-" : "", name);
+    return true;
+}
+
+static bool bred_dispatch_scheme_key(BredEditor* ed, const char* spec) {
+    char esc[96]   = {0};
+    char call[160] = {0};
+    char res[32]   = {0};
+    bred_escape_scm_str(spec, esc, sizeof(esc));
+    snprintf(call, sizeof(call), "(bred/handle-key \"%s\")", esc);
+    return bred_scheme_call(ed, call, res, sizeof(res)) && strcmp(res, "#t") == 0;
+}
+
 void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (!ed || !input)
         return;
@@ -490,134 +780,61 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
 
     if (ed->prefix_cx) {
-        if (ctrl && input->keys_pressed['e']) {
-            ed->prefix_cx = false;
-            bred_editor_eval_before_point(ed);
-            return;
-        }
-        if (ctrl && input->keys_pressed['s']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "save-buffer");
-            return;
-        }
-        if (ctrl && input->keys_pressed['c']) {
-            ed->prefix_cx      = false;
-            ed->quit_requested = true;
-            return;
-        }
-        if (ctrl && input->keys_pressed['f']) {
-            ed->prefix_cx     = false;
-            ed->mini_mode     = BRED_MINI_FIND_FILE;
-            ed->mini_input[0] = '\0';
-            return;
-        }
-        if (input->keys_pressed['b']) {
-            ed->prefix_cx     = false;
-            ed->mini_mode     = BRED_MINI_SWITCH_BUFFER;
-            ed->mini_input[0] = '\0';
-            return;
-        }
-        if (input->keys_pressed['2']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "split-below");
-            return;
-        }
-        if (input->keys_pressed['3']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "split-right");
-            return;
-        }
-        if (input->keys_pressed['1']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "delete-other-windows");
-            return;
-        }
-        if (input->keys_pressed['o']) {
-            ed->prefix_cx = false;
-            bred_editor_exec_command(ed, "other-window");
-            return;
-        }
-        for (size_t i = 0; i < ed->scheme_cx_count; ++i) {
-            int bind_k = ed->scheme_cx_binds[i].key;
-            if (bind_k >= 0 && bind_k < KM_KEY_COUNT && input->keys_pressed[bind_k]) {
-                ed->prefix_cx = false;
-                bred_editor_exec_command(ed, ed->scheme_cx_binds[i].cmd_name);
-                return;
-            }
-        }
         for (int k = 0; k < KM_KEY_COUNT; ++k) {
-            if (input->keys_pressed[k]) {
-                ed->prefix_cx = false;
-                snprintf(ed->echo, sizeof(ed->echo), "C-x %c is undefined", (k >= 32 && k < 127) ? k : '?');
+            if (!input->keys_pressed[k])
+                continue;
+            char spec[64] = {0};
+            ed->prefix_cx = false;
+            if (bred_format_key_spec(true, ctrl, alt, k, spec, sizeof(spec)) && bred_dispatch_scheme_key(ed, spec)) {
                 return;
             }
-        }
-        return;
-    }
-
-    if (ctrl) {
-        if (input->keys_pressed['x']) {
-            ed->prefix_cx = true;
-            snprintf(ed->echo, sizeof(ed->echo), "C-x-");
+            if (!ctrl && !alt) {
+                for (size_t i = 0; i < ed->scheme_cx_count; ++i) {
+                    if (ed->scheme_cx_binds[i].key == k) {
+                        bred_editor_exec_command(ed, ed->scheme_cx_binds[i].cmd_name);
+                        return;
+                    }
+                }
+            }
+            snprintf(ed->echo, sizeof(ed->echo), "C-x %c is undefined", (k >= 32 && k < 127) ? k : '?');
             return;
         }
-        if (input->keys_pressed['f'])
-            bred_buffer_move(buf, 0, 1);
-        if (input->keys_pressed['b'])
-            bred_buffer_move(buf, 0, -1);
-        if (input->keys_pressed['n'])
-            bred_buffer_move(buf, 1, 0);
-        if (input->keys_pressed['p'])
-            bred_buffer_move(buf, -1, 0);
-        if (input->keys_pressed['a'])
-            bred_buffer_move_bol(buf);
-        if (input->keys_pressed['e'])
-            bred_buffer_move_eol(buf);
-        if (input->keys_pressed['d'])
-            bred_buffer_delete_char(buf, true);
-        if (input->keys_pressed['k']) {
-            char* killed = bred_buffer_kill_line(buf, true);
-            if (killed) {
-                free(ed->kill_ring);
-                ed->kill_ring = killed;
+        return;
+    }
+
+    if (ctrl || alt) {
+        for (int k = 0; k < KM_KEY_COUNT; ++k) {
+            if (!input->keys_pressed[k])
+                continue;
+            char spec[64] = {0};
+            if (bred_format_key_spec(false, ctrl, alt, k, spec, sizeof(spec))) {
+                bred_dispatch_scheme_key(ed, spec);
             }
         }
-        if (input->keys_pressed['y'] && ed->kill_ring) {
-            bred_buffer_insert_text(buf, ed->kill_ring, strlen(ed->kill_ring), true);
-        }
-        if (input->keys_pressed['/'] || input->keys_pressed['_']) {
-            if (bred_buffer_undo(buf))
-                snprintf(ed->echo, sizeof(ed->echo), "Undo!");
-        }
         return;
     }
 
-    if (alt && input->keys_pressed['x']) {
-        ed->mini_mode     = BRED_MINI_MX;
-        ed->mini_input[0] = '\0';
-        return;
+    static const int SPECIAL_KEYS[] = {KM_KEY_LEFT,
+                                       KM_KEY_RIGHT,
+                                       KM_KEY_UP,
+                                       KM_KEY_DOWN,
+                                       KM_KEY_HOME,
+                                       KM_KEY_END,
+                                       KM_KEY_PGUP,
+                                       KM_KEY_PGDN,
+                                       KM_KEY_TAB,
+                                       KM_KEY_BACKSPACE,
+                                       KM_KEY_DELETE,
+                                       KM_KEY_ENTER};
+    for (size_t i = 0; i < sizeof(SPECIAL_KEYS) / sizeof(SPECIAL_KEYS[0]); ++i) {
+        int k = SPECIAL_KEYS[i];
+        if (input->keys_pressed[k]) {
+            char spec[64] = {0};
+            if (bred_format_key_spec(false, false, false, k, spec, sizeof(spec))) {
+                bred_dispatch_scheme_key(ed, spec);
+            }
+        }
     }
-
-    if (input->keys_pressed[KM_KEY_LEFT])
-        bred_buffer_move(buf, 0, -1);
-    if (input->keys_pressed[KM_KEY_RIGHT])
-        bred_buffer_move(buf, 0, 1);
-    if (input->keys_pressed[KM_KEY_UP])
-        bred_buffer_move(buf, -1, 0);
-    if (input->keys_pressed[KM_KEY_DOWN])
-        bred_buffer_move(buf, 1, 0);
-    if (input->keys_pressed[KM_KEY_HOME])
-        bred_buffer_move_bol(buf);
-    if (input->keys_pressed[KM_KEY_END])
-        bred_buffer_move_eol(buf);
-    if (input->keys_pressed[KM_KEY_BACKSPACE])
-        bred_buffer_backspace(buf, true);
-    if (input->keys_pressed[KM_KEY_DELETE])
-        bred_buffer_delete_char(buf, true);
-    if (input->keys_pressed[KM_KEY_TAB])
-        bred_buffer_insert_text(buf, "  ", 2, true);
-    if (input->keys_pressed[KM_KEY_ENTER])
-        bred_buffer_insert_char(buf, '\n', true);
 
     for (size_t i = 0; i < input->text_len; ++i) {
         unsigned char ch = (unsigned char)input->text_input[i];
@@ -681,18 +898,50 @@ static BredTheme bred_get_theme(bool dark) {
     };
 }
 
-static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th, size_t pane_idx, KmRect rect) {
+static float bred_measure_n(const BredEditor* ed, const KmEngine* engine, const char* s, size_t n) {
+    if (n == 0 || !s)
+        return 0.0f;
+    if (ed->font_id == 0)
+        return (float)n * 12.0f;
+    char  stack[512];
+    char* tmp = n < sizeof(stack) ? stack : malloc(n + 1u);
+    if (!tmp)
+        return (float)n * 10.0f;
+    memcpy(tmp, s, n);
+    tmp[n]   = '\0';
+    float wx = km_font_measure_text(&engine->fonts, ed->font_id, tmp).x;
+    if (tmp != stack)
+        free(tmp);
+    return wx;
+}
+
+static void
+bred_draw_str_n(const BredEditor* ed, KmDrawList* dl, const char* s, size_t n, float x, float y, KmColor col) {
+    if (ed->font_id != 0)
+        km_draw_text_font_n(dl, ed->font_id, s, n, x, y, col);
+    else
+        km_draw_text_n(dl, s, n, x, y, 2.0f, col);
+}
+
+static void bred_draw_str(const BredEditor* ed, KmDrawList* dl, const char* s, float x, float y, KmColor col) {
+    if (!s)
+        return;
+    bred_draw_str_n(ed, dl, s, strlen(s), x, y, col);
+}
+
+static void bred_render_pane(BredEditor* ed, KmEngine* engine, const BredTheme* th, size_t pane_idx, KmRect rect) {
+    KmDrawList*       dl      = &engine->draw;
     BredPane*         pane    = &ed->panes[pane_idx];
     size_t            buf_idx = pane->buffer_idx < ed->buffer_count ? pane->buffer_idx : 0;
     const BredBuffer* buf     = &ed->buffers[buf_idx];
     bool              active  = (pane_idx == ed->active_pane);
 
-    const float scale      = 2.0f;
-    const float char_w     = 6.0f * scale;
-    const float line_h     = 9.0f * scale;
-    const float modeline_h = 22.0f;
-    const float gutter_w   = 50.0f;
-    KmRect      text_area  = {rect.x, rect.y, rect.w, rect.h - modeline_h};
+    const KmFont* ttf        = ed->font_id != 0 ? km_font_get(&engine->fonts, ed->font_id) : nullptr;
+    const float   line_h     = ttf ? (ttf->line_height > 4.0f ? ttf->line_height + 2.0f : 18.0f) : 18.0f;
+    const float   glyph_h    = ttf ? (ttf->pixel_height > 4.0f ? ttf->pixel_height : 14.0f) : 14.0f;
+    const float   modeline_h = line_h > 20.0f ? line_h + 4.0f : 22.0f;
+    const float   gutter_w   = 50.0f;
+    KmRect        text_area  = {rect.x, rect.y, rect.w, rect.h - modeline_h};
     if (text_area.h < line_h)
         text_area.h = line_h;
 
@@ -711,6 +960,10 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
     km_draw_rect(dl, (KmRect){text_area.x, text_area.y, gutter_w, text_area.h}, th->gutter_bg);
 
     km_draw_push_clip(dl, text_area);
+    float space_w = ed->font_id != 0 ? bred_measure_n(ed, engine, " ", 1u) : 12.0f;
+    if (space_w < 4.0f)
+        space_w = 8.0f;
+
     for (size_t row = 0; row < visible_lines; ++row) {
         size_t line_idx = pane->scroll_line + row;
         if (line_idx >= buf->line_count)
@@ -719,21 +972,25 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
 
         char lnum[32];
         snprintf(lnum, sizeof(lnum), "%3zu", line_idx + 1u);
-        km_draw_text(dl, lnum, text_area.x + 6.0f, ly, scale, th->gutter_fg);
+        bred_draw_str(ed, dl, lnum, text_area.x + 6.0f, ly, th->gutter_fg);
 
         const BredLine* line = &buf->lines[line_idx];
         float           tx   = text_area.x + gutter_w + 8.0f;
         KmColor         lcol = (line->len > 0 && line->text[0] == ';') ? th->comment_fg : th->fg;
         if (line->len > 0) {
-            km_draw_text_n(dl, line->text, line->len, tx, ly, scale, lcol);
+            bred_draw_str_n(ed, dl, line->text, line->len, tx, ly, lcol);
         }
 
         if (active && line_idx == buf->cursor_line) {
-            float  cx       = tx + (float)buf->cursor_col * char_w;
-            KmRect cursor_r = {cx, ly - 1.0f, char_w, 7.0f * scale + 2.0f};
+            float cx = tx + bred_measure_n(ed, engine, line->text, buf->cursor_col);
+            float cw =
+                buf->cursor_col < line->len ? bred_measure_n(ed, engine, line->text + buf->cursor_col, 1u) : space_w;
+            if (cw < 4.0f)
+                cw = space_w;
+            KmRect cursor_r = {cx, ly - 1.0f, cw, glyph_h + 2.0f};
             km_draw_rect(dl, cursor_r, th->cursor_bg);
             if (buf->cursor_col < line->len) {
-                km_draw_text_n(dl, line->text + buf->cursor_col, 1, cx, ly, scale, th->cursor_fg);
+                bred_draw_str_n(ed, dl, line->text + buf->cursor_col, 1u, cx, ly, th->cursor_fg);
             }
         }
     }
@@ -749,7 +1006,7 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
              buf->name,
              buf->cursor_line + 1u,
              buf->cursor_col);
-    km_draw_text(dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
+    bred_draw_str(ed, dl, status, ml.x + 8.0f, ml.y + 4.0f, th->modeline_fg);
 
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
 }
@@ -757,24 +1014,25 @@ static void bred_render_pane(BredEditor* ed, KmDrawList* dl, const BredTheme* th
 void bred_editor_render(BredEditor* ed, KmEngine* engine) {
     if (!ed || !engine)
         return;
-    BredTheme   th     = bred_get_theme(ed->dark_theme);
-    float       w      = (float)engine->width;
-    float       h      = (float)engine->height;
-    const float echo_h = 24.0f;
+    BredTheme     th     = bred_get_theme(ed->dark_theme);
+    float         w      = (float)engine->width;
+    float         h      = (float)engine->height;
+    const KmFont* ttf    = ed->font_id != 0 ? km_font_get(&engine->fonts, ed->font_id) : nullptr;
+    const float   echo_h = (ttf && ttf->line_height > 20.0f) ? ttf->line_height + 6.0f : 24.0f;
 
     km_clear(&engine->draw, th.bg);
 
     KmRect work = {0.0f, 0.0f, w, h - echo_h};
     if (ed->pane_count == 1 || ed->split_layout == BRED_SPLIT_SINGLE) {
-        bred_render_pane(ed, &engine->draw, &th, 0, work);
+        bred_render_pane(ed, engine, &th, 0, work);
     } else if (ed->split_layout == BRED_SPLIT_HORIZONTAL) {
         float hw = work.w * 0.5f;
-        bred_render_pane(ed, &engine->draw, &th, 0, (KmRect){work.x, work.y, hw, work.h});
-        bred_render_pane(ed, &engine->draw, &th, 1, (KmRect){work.x + hw, work.y, work.w - hw, work.h});
+        bred_render_pane(ed, engine, &th, 0, (KmRect){work.x, work.y, hw, work.h});
+        bred_render_pane(ed, engine, &th, 1, (KmRect){work.x + hw, work.y, work.w - hw, work.h});
     } else {
         float hh = work.h * 0.5f;
-        bred_render_pane(ed, &engine->draw, &th, 0, (KmRect){work.x, work.y, work.w, hh});
-        bred_render_pane(ed, &engine->draw, &th, 1, (KmRect){work.x, work.y + hh, work.w, work.h - hh});
+        bred_render_pane(ed, engine, &th, 0, (KmRect){work.x, work.y, work.w, hh});
+        bred_render_pane(ed, engine, &th, 1, (KmRect){work.x, work.y + hh, work.w, work.h - hh});
     }
 
     KmRect echo_r = {0.0f, h - echo_h, w, echo_h};
@@ -789,5 +1047,5 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
     } else {
         snprintf(line, sizeof(line), "%s", ed->echo);
     }
-    km_draw_text(&engine->draw, line, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
+    bred_draw_str(ed, &engine->draw, line, 8.0f, echo_r.y + 5.0f, th.fg);
 }

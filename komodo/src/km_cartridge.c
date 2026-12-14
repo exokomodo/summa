@@ -190,38 +190,15 @@ static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int 
         km_acc_append(acc, v->value.procedure.name ? v->value.procedure.name->value : "lambda");
         km_acc_append(acc, ">");
         break;
+    case SummaSchemeSyntaxType:
+        km_acc_append(acc, "#<syntax:");
+        km_acc_append(acc, v->value.syntax.name ? v->value.syntax.name->value : "syntax-rules");
+        km_acc_append(acc, ">");
+        break;
     }
 }
 
 /* ── Standard math / helper natives ─────────────────────────────────────── */
-
-static SummaSchemeError
-km_scm_div(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
-    (void)env;
-    (void)ud;
-    if (args->length == 0)
-        return summa_make_error("/ expects at least 1 argument");
-    double first = 0.0;
-    if (!km_scm_num(args->value[0], &first))
-        return summa_make_error("/ expects numbers");
-    if (args->length == 1) {
-        if (first == 0.0)
-            return summa_make_error("division by zero");
-        *out = summa_make_scheme_floating(1.0 / first);
-        return summa_success();
-    }
-    double acc = first;
-    for (size_t i = 1; i < args->length; ++i) {
-        double rhs = 0.0;
-        if (!km_scm_num(args->value[i], &rhs))
-            return summa_make_error("/ expects numbers");
-        if (rhs == 0.0)
-            return summa_make_error("division by zero");
-        acc /= rhs;
-    }
-    *out = summa_make_scheme_floating(acc);
-    return summa_success();
-}
 
 static SummaSchemeError
 km_scm_sin(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
@@ -324,85 +301,6 @@ km_scm_max(const SummaSchemeEnvironment env, const SummaList args, void* ud, Sum
     }
     *out = summa_make_scheme_floating(best);
     return summa_success();
-}
-
-static SummaSchemeError
-km_scm_num_to_str(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
-    (void)env;
-    (void)ud;
-    if (args->length != 1)
-        return summa_make_error("number->string expects 1 number");
-    char buf[64];
-    if (args->value[0].type == SummaSchemeIntegerType) {
-        snprintf(buf, sizeof(buf), "%" PRId64, args->value[0].value.integer.value);
-    } else if (args->value[0].type == SummaSchemeFloatingType) {
-        snprintf(buf, sizeof(buf), "%.4g", args->value[0].value.floating.value);
-    } else {
-        return summa_make_error("number->string expects a number");
-    }
-    *out = summa_make_scheme_string(buf);
-    return summa_success();
-}
-
-static SummaSchemeError
-km_scm_str_append(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
-    (void)env;
-    (void)ud;
-    size_t total = 0;
-    for (size_t i = 0; i < args->length; ++i) {
-        if (args->value[i].type != SummaSchemeStringType)
-            return summa_make_error("string-append expects strings");
-        total += strlen(args->value[i].value.string.value->value);
-    }
-    char* buf = malloc(total + 1u);
-    if (!buf)
-        return summa_make_error("string-append out of memory");
-    size_t pos = 0;
-    for (size_t i = 0; i < args->length; ++i) {
-        const char* s   = args->value[i].value.string.value->value;
-        size_t      len = strlen(s);
-        memcpy(buf + pos, s, len);
-        pos += len;
-    }
-    buf[pos] = '\0';
-    *out     = summa_make_scheme_string(buf);
-    free(buf);
-    return summa_success();
-}
-
-static SummaSchemeError
-km_scm_equal(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
-    (void)env;
-    (void)ud;
-    if (args->length != 2)
-        return summa_make_error("equal? expects 2 arguments");
-    *out = summa_make_scheme_boolean(summa_scheme_value_equals(&args->value[0], &args->value[1]));
-    return summa_success();
-}
-
-static SummaSchemeError
-km_scm_length(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
-    (void)env;
-    (void)ud;
-    if (args->length != 1 || args->value[0].type != SummaSchemeListType) {
-        return summa_make_error("length expects 1 list");
-    }
-    *out = summa_make_scheme_integer((int64_t)args->value[0].value.list.value->length);
-    return summa_success();
-}
-
-static SummaSchemeError
-km_scm_list_ref(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
-    (void)env;
-    (void)ud;
-    int64_t idx = 0;
-    if (args->length != 2 || args->value[0].type != SummaSchemeListType || !km_scm_int(args->value[1], &idx)) {
-        return summa_make_error("list-ref expects (list index)");
-    }
-    SummaList lst = args->value[0].value.list.value;
-    if (idx < 0 || (size_t)idx >= lst->length)
-        return summa_make_error("list-ref index out of range");
-    return summa_scheme_value_copy(out, &lst->value[idx]);
 }
 
 /* ── Komodo Host FFI ─────────────────────────────────────────────────────── */
@@ -1189,7 +1087,6 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
     cart->sym_draw   = summa_scheme_symbol_intern("km-draw");
 
     static const KmNativeReg NATIVES[] = {
-        {"/", km_scm_div},
         {"sin", km_scm_sin},
         {"cos", km_scm_cos},
         {"sqrt", km_scm_sqrt},
@@ -1197,11 +1094,6 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"floor", km_scm_floor},
         {"min", km_scm_min},
         {"max", km_scm_max},
-        {"number->string", km_scm_num_to_str},
-        {"string-append", km_scm_str_append},
-        {"equal?", km_scm_equal},
-        {"length", km_scm_length},
-        {"list-ref", km_scm_list_ref},
         {"km/width", km_ffi_width},
         {"km/height", km_ffi_height},
         {"km/frame", km_ffi_frame},
