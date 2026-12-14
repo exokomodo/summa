@@ -311,6 +311,27 @@ static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int 
         km_acc_append(acc, v->value.syntax.name ? v->value.syntax.name->value : "syntax-rules");
         km_acc_append(acc, ">");
         break;
+    case SummaSchemeContinuationType:
+        km_acc_append(acc, "#<continuation>");
+        break;
+    case SummaSchemeParameterType:
+        km_acc_append(acc, "#<parameter>");
+        break;
+    case SummaSchemePromiseType:
+        km_acc_append(acc, "#<promise>");
+        break;
+    case SummaSchemeErrorObjType:
+        km_acc_append(acc, "#<error-object>");
+        break;
+    case SummaSchemeRecordDescType:
+        km_acc_append(acc, "#<record-type>");
+        break;
+    case SummaSchemeRecordType:
+        km_acc_append(acc, "#<record>");
+        break;
+    case SummaSchemeValuesType:
+        km_acc_append(acc, "#<values>");
+        break;
     case SummaSchemeUnspecifiedType:
         km_acc_append(acc, "#<unspecified>");
         break;
