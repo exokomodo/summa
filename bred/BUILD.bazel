@@ -6,6 +6,7 @@ cc_library(
     srcs = [
         "src/bred_buffer.c",
         "src/bred_editor.c",
+        "src/bred_input.c",
         "src/bred_keymap.c",
         "src/bred_minibuffer.c",
         "src/bred_render.c",

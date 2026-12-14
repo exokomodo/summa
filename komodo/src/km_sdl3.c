@@ -491,8 +491,10 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
             int btn = (int)ev.button.button - 1;
             if (btn >= 0 && btn < KM_MOUSE_BUTTON_COUNT) {
                 bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
-                if (down && !eng->input.mouse_down[btn])
+                if (down && !eng->input.mouse_down[btn]) {
                     eng->input.mouse_pressed[btn] = true;
+                    eng->input.mouse_clicks[btn]  = ev.button.clicks;
+                }
                 if (!down && eng->input.mouse_down[btn])
                     eng->input.mouse_released[btn] = true;
                 eng->input.mouse_down[btn] = down;

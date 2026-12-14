@@ -100,6 +100,10 @@ static void bred_sync_buf_from_active_pane(BredEditor* ed) {
     ed->synced_cursor_col  = buf->cursor_col;
 }
 
+void bred_editor_sync_buf_from_pane(BredEditor* ed) {
+    bred_sync_buf_from_active_pane(ed);
+}
+
 void bred_editor_sync_for_render(BredEditor* ed) {
     bred_sync_buf_from_active_pane(ed);
 }
@@ -237,6 +241,8 @@ void bred_editor_ensure_layout(BredEditor* ed) {
 bool bred_editor_split_window(BredEditor* ed, BredSplitDir dir) {
     if (!ed || dir == BRED_SPLIT_LEAF || ed->pane_count == 0)
         return false;
+    ed->mouse_drag_divider  = nullptr;
+    ed->mouse_dragging_text = false;
     bred_sync_buf_from_active_pane(ed);
     if (!bred_panes_ensure_cap(ed, ed->pane_count + 1u))
         return false;
@@ -258,6 +264,8 @@ bool bred_editor_delete_window(BredEditor* ed) {
             snprintf(ed->echo, sizeof(ed->echo), "Attempt to delete sole ordinary window");
         return false;
     }
+    ed->mouse_drag_divider  = nullptr;
+    ed->mouse_dragging_text = false;
     bred_sync_buf_from_active_pane(ed);
     size_t target_id   = ed->panes[ed->active_pane].id;
     size_t fallback_id = 0;
@@ -278,6 +286,8 @@ bool bred_editor_delete_window(BredEditor* ed) {
 bool bred_editor_delete_other_windows(BredEditor* ed) {
     if (!ed || ed->pane_count == 0)
         return false;
+    ed->mouse_drag_divider  = nullptr;
+    ed->mouse_dragging_text = false;
     bred_sync_buf_from_active_pane(ed);
     BredPane keep = ed->panes[ed->active_pane];
     if (!bred_split_keep_only(&ed->split_root, keep.id))
@@ -1254,11 +1264,13 @@ static bool bred_cmd_quit_editor(BredEditor* ed) {
     return true;
 }
 static bool bred_cmd_keyboard_quit(BredEditor* ed) {
-    ed->has_prefix    = false;
-    ed->prefix_cx     = false;
-    ed->mini_mode     = BRED_MINI_NONE;
-    ed->mini_input[0] = '\0';
-    ed->mini_cursor   = 0;
+    ed->has_prefix          = false;
+    ed->prefix_cx           = false;
+    ed->mouse_dragging_text = false;
+    ed->mouse_drag_divider  = nullptr;
+    ed->mini_mode           = BRED_MINI_NONE;
+    ed->mini_input[0]       = '\0';
+    ed->mini_cursor         = 0;
     bred_minibuffer_clear_candidates(ed);
     BredPane* ap = bred_editor_active_pane(ed);
     if (ap) {
@@ -1938,52 +1950,7 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     return cmd->fn ? cmd->fn(ed) : false;
 }
 
-static bool bred_handle_describe_key(BredEditor* ed, const KmInputState* input) {
-    int pressed_k = -1;
-    for (int k = 0; k < KM_KEY_COUNT; ++k) {
-        if (input->keys_pressed[k]) {
-            pressed_k = k;
-            break;
-        }
-    }
-    if (pressed_k < 0)
-        return false;
-
-    BredKeyStroke st = {.key = pressed_k, .mods = input->mods};
-    if (!ed->describe_key_has_prefix && bred_keymap_is_prefix(ed->binds, ed->bind_count, st)) {
-        ed->describe_key_prefix     = st;
-        ed->describe_key_has_prefix = true;
-        char pstr[48];
-        bred_key_format_stroke(st, pstr, sizeof(pstr));
-        snprintf(ed->echo, sizeof(ed->echo), "Describe key: %s-", pstr);
-        return true;
-    }
-
-    BredKeyChord chord = {0};
-    const char*  cname = nullptr;
-    if (ed->describe_key_has_prefix) {
-        chord.len        = 2;
-        chord.strokes[0] = ed->describe_key_prefix;
-        chord.strokes[1] = st;
-        cname = bred_keymap_lookup_prefix(ed->binds, ed->bind_count, ed->describe_key_prefix, pressed_k, input->mods);
-    } else {
-        chord.len        = 1;
-        chord.strokes[0] = st;
-        cname            = bred_keymap_lookup_single(ed->binds, ed->bind_count, pressed_k, input->mods);
-    }
-    ed->describe_key_mode       = false;
-    ed->describe_key_has_prefix = false;
-
-    const BredCommand* cmd = cname ? bred_cmd_find(ed->cmds, ed->cmd_count, cname) : nullptr;
-    char*              txt = bred_help_build_key(chord, cname, cmd, ed->binds, ed->bind_count);
-    char               cstr[64];
-    bred_key_format_chord(chord, cstr, sizeof(cstr));
-    snprintf(ed->echo, sizeof(ed->echo), "%s -> %s", cstr, cname ? cname : "(undefined)");
-    bred_show_help_text(ed, txt);
-    return true;
-}
-
-static void bred_finish_edit_step(BredEditor* ed,
+void bred_editor_finish_edit_step(BredEditor* ed,
                                   size_t      before_pane_id,
                                   size_t      before_buf_idx,
                                   size_t      before_lines,
@@ -1997,113 +1964,4 @@ static void bred_finish_edit_step(BredEditor* ed,
     }
     bred_sync_active_pane_from_buf(ed);
     bred_adjust_other_panes(ed, before_buf_idx, before_lines, before_line, before_col, before_line_len);
-}
-
-void bred_editor_update(BredEditor* ed, const KmInputState* input) {
-    if (!ed || !input)
-        return;
-
-    if (ed->describe_key_mode) {
-        bred_handle_describe_key(ed, input);
-        return;
-    }
-
-    if (ed->mini_mode != BRED_MINI_NONE) {
-        bred_minibuffer_handle(ed, input);
-        return;
-    }
-
-    bool ctrl = (input->mods & KM_MOD_CTRL) != 0;
-    bool alt  = (input->mods & KM_MOD_ALT) != 0;
-    bool gui  = (input->mods & KM_MOD_GUI) != 0;
-
-    if (ctrl && input->keys_pressed['g']) {
-        bred_cmd_keyboard_quit(ed);
-        return;
-    }
-
-    bred_sync_buf_from_active_pane(ed);
-    BredBuffer* buf     = bred_editor_active_buffer(ed);
-    BredPane*   ap      = bred_editor_active_pane(ed);
-    size_t      pane_id = ap ? ap->id : 0;
-    size_t      buf_idx = ap ? ap->buffer_idx : 0;
-    if (!buf)
-        return;
-    if (ed->engine) {
-        bred_buffer_set_time_ms(buf, (uint64_t)(ed->engine->elapsed * 1000.0));
-    }
-
-    size_t blines = buf->line_count;
-    size_t bline  = buf->cursor_line;
-    size_t bcol   = buf->cursor_col;
-    size_t bllen  = buf->lines[bline].len;
-
-    for (int k = 0; k < KM_KEY_COUNT; ++k) {
-        if (!input->keys_pressed[k])
-            continue;
-
-        if (ed->has_prefix) {
-            const char* cmd = bred_keymap_lookup_prefix(ed->binds, ed->bind_count, ed->pending_prefix, k, input->mods);
-            BredKeyStroke pfx = ed->pending_prefix;
-            ed->has_prefix    = false;
-            ed->prefix_cx     = false;
-            if (cmd) {
-                bred_editor_exec_command(ed, cmd);
-            } else {
-                char pstr[48], kstr[48];
-                bred_key_format_stroke(pfx, pstr, sizeof(pstr));
-                bred_key_format_stroke((BredKeyStroke){.key = k, .mods = input->mods}, kstr, sizeof(kstr));
-                snprintf(ed->echo, sizeof(ed->echo), "%.48s %.48s is undefined", pstr, kstr);
-            }
-            bred_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
-            return;
-        }
-
-        bool has_mod    = (ctrl || alt || gui);
-        bool is_special = (k < 32 || k >= 127);
-
-        if (buf->read_only && !has_mod && k == 'q') {
-            bred_editor_exec_command(ed, "quit-window");
-            return;
-        }
-
-        if (has_mod || is_special) {
-            BredKeyStroke st = {.key = k, .mods = input->mods};
-            if (bred_keymap_is_prefix(ed->binds, ed->bind_count, st)) {
-                ed->has_prefix     = true;
-                ed->pending_prefix = st;
-                ed->prefix_cx      = (k == 'x' && ctrl);
-                char pstr[48];
-                bred_key_format_stroke(st, pstr, sizeof(pstr));
-                snprintf(ed->echo, sizeof(ed->echo), "%s-", pstr);
-                return;
-            }
-            const char* cmd = bred_keymap_lookup_single(ed->binds, ed->bind_count, k, input->mods);
-            if (cmd) {
-                bred_editor_exec_command(ed, cmd);
-                bred_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
-                return;
-            }
-        }
-    }
-
-    if (!ctrl && !alt && !gui && !ed->has_prefix && input->text_len > 0) {
-        if (buf->read_only) {
-            snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
-            return;
-        }
-        bool inserted = false;
-        for (size_t i = 0; i < input->text_len; ++i) {
-            unsigned char ch = (unsigned char)input->text_input[i];
-            if (ch >= 32 && ch < 127) {
-                if (bred_buffer_insert_char(buf, (char)ch, true))
-                    inserted = true;
-            }
-        }
-        if (inserted) {
-            ed->last_cmd_was_kill = false;
-            ed->last_cmd_was_yank = false;
-            bred_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
-        }
-    }
 }

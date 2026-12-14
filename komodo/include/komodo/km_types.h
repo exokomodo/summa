@@ -98,6 +98,7 @@ typedef struct {
     bool     mouse_down[KM_MOUSE_BUTTON_COUNT];
     bool     mouse_pressed[KM_MOUSE_BUTTON_COUNT];
     bool     mouse_released[KM_MOUSE_BUTTON_COUNT];
+    uint8_t  mouse_clicks[KM_MOUSE_BUTTON_COUNT];
     uint32_t mods;
     bool     keys_down[KM_KEY_COUNT];
     bool     keys_pressed[KM_KEY_COUNT];
@@ -182,6 +183,7 @@ inline static void km_input_begin_frame(KmInputState* in) {
     in->scroll_y = 0.0f;
     memset(in->mouse_pressed, 0, sizeof(in->mouse_pressed));
     memset(in->mouse_released, 0, sizeof(in->mouse_released));
+    memset(in->mouse_clicks, 0, sizeof(in->mouse_clicks));
     memset(in->keys_pressed, 0, sizeof(in->keys_pressed));
     memset(in->keys_released, 0, sizeof(in->keys_released));
     in->text_len      = 0;

@@ -121,6 +121,17 @@ typedef struct BredEditor {
     size_t yank_ring_offset;
     char*  last_clipboard_pushed;
 
+    bool           mouse_dragging_text;
+    size_t         mouse_drag_pane_id;
+    size_t         mouse_drag_anchor_line;
+    size_t         mouse_drag_anchor_col;
+    BredSplitNode* mouse_drag_divider;
+    uint64_t       update_tick;
+    uint64_t       last_click_tick;
+    float          last_click_x;
+    float          last_click_y;
+    uint8_t        click_streak;
+
     BredCommand*    cmds;
     size_t          cmd_count;
     size_t          cmd_cap;
@@ -145,7 +156,15 @@ BredPane*   bred_editor_active_pane(BredEditor* ed);
 
 void        bred_editor_ensure_layout(BredEditor* ed);
 void        bred_editor_sync_for_render(BredEditor* ed);
+void        bred_editor_sync_buf_from_pane(BredEditor* ed);
 void        bred_editor_load_pane_cursor(BredEditor* ed);
+void        bred_editor_finish_edit_step(BredEditor* ed,
+                                         size_t      before_pane_id,
+                                         size_t      before_buf_idx,
+                                         size_t      before_lines,
+                                         size_t      before_line,
+                                         size_t      before_col,
+                                         size_t      before_line_len);
 void        bred_pane_clamp_cursor(const BredBuffer* buf, BredPane* p);
 bool        bred_pane_ordered_region(const BredPane* p, size_t* l0, size_t* c0, size_t* l1, size_t* c1);
 size_t      bred_editor_pane_index_by_id(const BredEditor* ed, size_t pane_id);

@@ -1123,6 +1123,159 @@ static void test_isearch_query_replace_and_goto_line(void) {
     km_engine_free(&eng);
 }
 
+static void test_mouse_focus_cursor_selection_scroll_and_divider(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    BredBuffer* buf = bred_editor_active_buffer(&ed);
+    char        big[4096];
+    size_t      pos = 0;
+    pos += (size_t)snprintf(
+        big + pos, sizeof(big) - pos, "hello world test\nsecond beta word\n0123456789abcdef0123\nalpha omega line\n");
+    for (int i = 4; i < 100; ++i) {
+        int w = snprintf(big + pos, sizeof(big) - pos, "line %03d extra content\n", i);
+        if (w <= 0 || pos + (size_t)w >= sizeof(big))
+            break;
+        pos += (size_t)w;
+    }
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, big));
+
+    /* Split side by side and render once so layout and gutter metrics populate */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "split-window-right"));
+    SUMMA_TEST_ASSERT_EQ(2u, ed.pane_count);
+    ed.active_pane = 0;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, false);
+
+    /* 1. Click inside inactive pane 1 with non-zero scroll_line and scroll_col */
+    ed.panes[1].scroll_line = 1;
+    ed.panes[1].scroll_col  = 2;
+    float p1_text_x         = ed.panes[1].rect.x + ed.panes[1].gutter_w + 8.0f;
+    float click_x           = p1_text_x + 3.0f * 12.0f;
+    float click_y           = ed.panes[1].rect.y + 4.0f + 1.0f * 18.0f + 6.0f;
+    km_engine_inject_mouse(&eng, click_x, click_y, KM_MOUSE_LEFT, true);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_mouse(&eng, click_x, click_y, KM_MOUSE_LEFT, false);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+
+    SUMMA_TEST_ASSERT_EQ(1u, ed.active_pane);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[1].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(5u, ed.panes[1].cursor_col);
+    SUMMA_TEST_ASSERT(!ed.panes[1].mark_active);
+
+    /* 2. Double-click word ("beta" on line 1) & triple-click line in pane 0 */
+    ed.panes[0].scroll_line = 0;
+    ed.panes[0].scroll_col  = 0;
+    float p0_text_x         = ed.panes[0].rect.x + ed.panes[0].gutter_w + 8.0f;
+    float bx                = p0_text_x + 8.0f * 12.0f;
+    float by                = ed.panes[0].rect.y + 4.0f + 1.0f * 18.0f + 6.0f;
+
+    for (int c = 0; c < 2; ++c) {
+        km_engine_inject_mouse(&eng, bx, by, KM_MOUSE_LEFT, true);
+        km_engine_begin_step(&eng, 0.016f);
+        bred_editor_update(&ed, &eng.input);
+        km_engine_end_step(&eng, false);
+        km_engine_inject_mouse(&eng, bx, by, KM_MOUSE_LEFT, false);
+        km_engine_begin_step(&eng, 0.016f);
+        bred_editor_update(&ed, &eng.input);
+        km_engine_end_step(&eng, false);
+    }
+    SUMMA_TEST_ASSERT_EQ(0u, ed.active_pane);
+    SUMMA_TEST_ASSERT(ed.panes[0].mark_active);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].mark_line);
+    SUMMA_TEST_ASSERT_EQ(7u, ed.panes[0].mark_col);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(11u, ed.panes[0].cursor_col);
+
+    /* Third click selects the entire line 1 */
+    km_engine_inject_mouse(&eng, bx, by, KM_MOUSE_LEFT, true);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_mouse(&eng, bx, by, KM_MOUSE_LEFT, false);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(ed.panes[0].mark_active);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].mark_line);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].mark_col);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_col);
+
+    /* 3. Click-and-drag region selection across characters on line 0 */
+    float dx0 = p0_text_x + 1.0f * 12.0f;
+    float dx1 = p0_text_x + 7.0f * 12.0f;
+    float dy0 = ed.panes[0].rect.y + 4.0f + 5.0f;
+    km_engine_inject_mouse(&eng, dx0, dy0, KM_MOUSE_LEFT, true);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    /* Wait 30 ticks? Not needed; move away far enough (> 6 px) while held down */
+    km_engine_inject_mouse(&eng, dx1, dy0, KM_MOUSE_LEFT, true);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(ed.mouse_dragging_text);
+    SUMMA_TEST_ASSERT(ed.panes[0].mark_active);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].mark_col);
+    SUMMA_TEST_ASSERT_EQ(7u, ed.panes[0].cursor_col);
+    km_engine_inject_mouse(&eng, dx1, dy0, KM_MOUSE_LEFT, false);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(!ed.mouse_dragging_text);
+
+    /* 4. Wheel scroll hovered inactive pane 1 without changing active_pane */
+    ed.panes[1].scroll_line = 0;
+    float hover_x           = ed.panes[1].rect.x + 120.0f;
+    float hover_y           = 120.0f;
+    km_engine_inject_mouse(&eng, hover_x, hover_y, KM_MOUSE_LEFT, false);
+    eng.input.scroll_y = -2.0f;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.active_pane);
+    SUMMA_TEST_ASSERT_EQ(6u, ed.panes[1].scroll_line);
+
+    /* Wheel scroll past bottom clamps at max_scroll */
+    eng.input.scroll_y = -1000.0f;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    size_t max_scroll = buf->line_count - ed.panes[1].visible_lines;
+    SUMMA_TEST_ASSERT_EQ(max_scroll, ed.panes[1].scroll_line);
+
+    /* 5. Split divider drag resize */
+    km_engine_inject_mouse(&eng, 450.0f, 200.0f, KM_MOUSE_LEFT, true);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(ed.mouse_drag_divider != nullptr);
+
+    km_engine_inject_mouse(&eng, 630.0f, 200.0f, KM_MOUSE_LEFT, true);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(ed.split_root->ratio > 0.68f && ed.split_root->ratio < 0.72f);
+    SUMMA_TEST_ASSERT(ed.panes[0].rect.w > 620.0f && ed.panes[0].rect.w < 640.0f);
+
+    km_engine_inject_mouse(&eng, 630.0f, 200.0f, KM_MOUSE_LEFT, false);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(ed.mouse_drag_divider == nullptr);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -1136,5 +1289,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_navigation_scrolling_and_ergonomics);
     SUMMA_TEST_RUN(test_mark_region_kill_ring_and_clipboard);
     SUMMA_TEST_RUN(test_isearch_query_replace_and_goto_line);
+    SUMMA_TEST_RUN(test_mouse_focus_cursor_selection_scroll_and_divider);
     return summa_test_end();
 }
