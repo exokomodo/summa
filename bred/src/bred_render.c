@@ -88,6 +88,54 @@ static int bred_digit_count(size_t n) {
     return d;
 }
 
+static float bred_measure_n(const BredEditor* ed, const char* s, size_t n, float char_w) {
+    if (n == 0 || !s)
+        return 0.0f;
+    if (!ed || ed->font_id == 0 || !ed->engine)
+        return (float)n * char_w;
+    char  stack[512];
+    char* tmp = n < sizeof(stack) ? stack : malloc(n + 1u);
+    if (!tmp)
+        return (float)n * char_w;
+    memcpy(tmp, s, n);
+    tmp[n]   = '\0';
+    float wx = km_font_measure_text(&ed->engine->fonts, ed->font_id, tmp).x;
+    if (tmp != stack)
+        free(tmp);
+    return wx;
+}
+
+static void bred_draw_str_n(
+    const BredEditor* ed, KmDrawList* dl, const char* s, size_t len, float x, float y, float scale, KmColor col) {
+    if (!s || len == 0)
+        return;
+    if (ed && ed->font_id != 0)
+        km_draw_text_font_n(dl, ed->font_id, s, len, x, y, col);
+    else
+        km_draw_text_n(dl, s, len, x, y, scale, col);
+}
+
+static void
+bred_draw_str(const BredEditor* ed, KmDrawList* dl, const char* s, float x, float y, float scale, KmColor col) {
+    if (!s)
+        return;
+    bred_draw_str_n(ed, dl, s, strlen(s), x, y, scale, col);
+}
+
+static float bred_col_x(
+    const BredEditor* ed, const BredLine* line, size_t col_start, size_t target_col, float text_x, float char_w) {
+    if (target_col <= col_start)
+        return text_x;
+    size_t span_len = target_col - col_start;
+    if (!ed || ed->font_id == 0 || !ed->engine || col_start >= line->len)
+        return text_x + (float)span_len * char_w;
+    size_t clamped = target_col <= line->len ? (target_col - col_start) : (line->len - col_start);
+    float  px      = bred_measure_n(ed, line->text + col_start, clamped, char_w);
+    if (target_col > line->len)
+        px += (float)(target_col - line->len) * char_w;
+    return text_x + px;
+}
+
 static void bred_draw_line_slice(const BredEditor*   ed,
                                  KmDrawList*         dl,
                                  const BredTheme*    th,
@@ -99,6 +147,7 @@ static void bred_draw_line_slice(const BredEditor*   ed,
                                  float               ly,
                                  float               scale,
                                  float               char_w,
+                                 float               glyph_h,
                                  bool                has_region,
                                  size_t              rl0,
                                  size_t              rc0,
@@ -122,12 +171,9 @@ static void bred_draw_line_slice(const BredEditor*   ed,
         if (sel_e > col_end)
             sel_e = col_end;
         if (sel_e > sel_s) {
-            km_draw_rect(dl,
-                         (KmRect){text_x + (float)(sel_s - col_start) * char_w,
-                                  ly - 1.0f,
-                                  (float)(sel_e - sel_s) * char_w,
-                                  7.0f * scale + 2.0f},
-                         th->region_bg);
+            float x0 = bred_col_x(ed, line, col_start, sel_s, text_x, char_w);
+            float x1 = bred_col_x(ed, line, col_start, sel_e, text_x, char_w);
+            km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, th->region_bg);
         }
     }
     if (active && (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD ||
@@ -148,12 +194,9 @@ static void bred_draw_line_slice(const BredEditor*   ed,
                     bool is_cur =
                         (ed->isearch_found && line_idx == ed->isearch_match_line && mc == ed->isearch_match_col);
                     KmColor mbg = is_cur ? th->search_cur_bg : th->search_match_bg;
-                    km_draw_rect(dl,
-                                 (KmRect){text_x + (float)(ms - col_start) * char_w,
-                                          ly - 1.0f,
-                                          (float)(me - ms) * char_w,
-                                          7.0f * scale + 2.0f},
-                                 mbg);
+                    float   x0  = bred_col_x(ed, line, col_start, ms, text_x, char_w);
+                    float   x1  = bred_col_x(ed, line, col_start, me, text_x, char_w);
+                    km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, mbg);
                 }
                 pos = mc + qlen;
             }
@@ -162,16 +205,14 @@ static void bred_draw_line_slice(const BredEditor*   ed,
     if (has_paren) {
         KmColor pbg = p_mismatch ? th->paren_mismatch_bg : th->paren_match_bg;
         if (line_idx == p_src_line && p_src_col >= col_start && p_src_col < col_end) {
-            km_draw_rect(
-                dl,
-                (KmRect){text_x + (float)(p_src_col - col_start) * char_w, ly - 1.0f, char_w, 7.0f * scale + 2.0f},
-                pbg);
+            float x0 = bred_col_x(ed, line, col_start, p_src_col, text_x, char_w);
+            float x1 = bred_col_x(ed, line, col_start, p_src_col + 1u, text_x, char_w);
+            km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, pbg);
         }
         if (!p_mismatch && line_idx == p_dst_line && p_dst_col >= col_start && p_dst_col < col_end) {
-            km_draw_rect(
-                dl,
-                (KmRect){text_x + (float)(p_dst_col - col_start) * char_w, ly - 1.0f, char_w, 7.0f * scale + 2.0f},
-                pbg);
+            float x0 = bred_col_x(ed, line, col_start, p_dst_col, text_x, char_w);
+            float x1 = bred_col_x(ed, line, col_start, p_dst_col + 1u, text_x, char_w);
+            km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, pbg);
         }
     }
 
@@ -185,19 +226,24 @@ static void bred_draw_line_slice(const BredEditor*   ed,
         size_t vs = sp.start > col_start ? sp.start : col_start;
         size_t ve = sp_end < col_end ? sp_end : col_end;
         if (ve > vs) {
-            float   sx  = text_x + (float)(vs - col_start) * char_w;
+            float   sx  = bred_col_x(ed, line, col_start, vs, text_x, char_w);
             KmColor col = bred_theme_tok_color(th, sp.kind);
-            km_draw_text_n(dl, line->text + vs, ve - vs, sx, ly, scale, col);
+            bred_draw_str_n(ed, dl, line->text + vs, ve - vs, sx, ly, scale, col);
         }
     }
 
     if (draw_cursor) {
-        float  cx       = text_x + (float)(cursor_col - col_start) * char_w;
-        KmRect cursor_r = {cx, ly - 1.0f, char_w, 7.0f * scale + 2.0f};
+        float cx = bred_col_x(ed, line, col_start, cursor_col, text_x, char_w);
+        float cw = (ed->font_id != 0 && cursor_col < line->len)
+                       ? bred_measure_n(ed, line->text + cursor_col, 1u, char_w)
+                       : char_w;
+        if (cw < 4.0f)
+            cw = char_w;
+        KmRect cursor_r = {cx, ly - 1.0f, cw, glyph_h + 2.0f};
         if (active) {
             km_draw_rect(dl, cursor_r, th->cursor_bg);
             if (cursor_col < line->len) {
-                km_draw_text_n(dl, line->text + cursor_col, 1, cx, ly, scale, th->cursor_fg);
+                bred_draw_str_n(ed, dl, line->text + cursor_col, 1u, cx, ly, scale, th->cursor_fg);
             }
         } else {
             km_draw_rect_lines(dl, cursor_r, 1.5f, th->cursor_bg);
@@ -213,10 +259,14 @@ static void bred_render_pane(
     bool              active  = (pane_idx == ed->active_pane);
     bred_pane_clamp_cursor(buf, pane);
 
-    const float scale      = ed->font_scale > 0.5f ? ed->font_scale : 2.0f;
-    const float char_w     = 6.0f * scale;
-    const float line_h     = 9.0f * scale;
-    const float modeline_h = 22.0f;
+    const float   scale  = ed->font_scale > 0.5f ? ed->font_scale : 2.0f;
+    const KmFont* ttf    = (ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
+    float         char_w = ttf ? bred_measure_n(ed, " ", 1u, 10.0f) : (6.0f * scale);
+    if (char_w < 4.0f)
+        char_w = 8.0f;
+    const float line_h     = ttf ? (ttf->line_height > 4.0f ? ttf->line_height + 2.0f : 18.0f) : (9.0f * scale);
+    const float glyph_h    = ttf ? (ttf->pixel_height > 4.0f ? ttf->pixel_height : 14.0f) : (7.0f * scale);
+    const float modeline_h = line_h > 20.0f ? line_h + 4.0f : 22.0f;
     const float sb_w       = 6.0f;
     int         digits     = bred_digit_count(buf->line_count);
     if (digits < 3)
@@ -290,7 +340,7 @@ static void bred_render_pane(
             }
             char lnum[32];
             snprintf(lnum, sizeof(lnum), "%*zu", digits, line_idx + 1u);
-            km_draw_text(dl, lnum, text_area.x + char_w * 0.5f, ly, scale, th->gutter_fg);
+            bred_draw_str(ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, th->gutter_fg);
 
             size_t col_start   = pane->scroll_col;
             size_t col_end     = col_start + visible_cols + 1u;
@@ -307,6 +357,7 @@ static void bred_render_pane(
                                  ly,
                                  scale,
                                  char_w,
+                                 glyph_h,
                                  has_region,
                                  rl0,
                                  rc0,
@@ -339,7 +390,7 @@ static void bred_render_pane(
                 if (ch == 0) {
                     char lnum[32];
                     snprintf(lnum, sizeof(lnum), "%*zu", digits, line_idx + 1u);
-                    km_draw_text(dl, lnum, text_area.x + char_w * 0.5f, ly, scale, th->gutter_fg);
+                    bred_draw_str(ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, th->gutter_fg);
                 }
                 size_t col_start   = ch * visible_cols;
                 size_t col_end     = col_start + visible_cols;
@@ -357,6 +408,7 @@ static void bred_render_pane(
                                      ly,
                                      scale,
                                      char_w,
+                                     glyph_h,
                                      has_region,
                                      rl0,
                                      rc0,
@@ -406,7 +458,7 @@ static void bred_render_pane(
              pane->cursor_line + 1u,
              pane->cursor_col,
              bred_mode_name(buf->mode));
-    km_draw_text(dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
+    bred_draw_str(ed, dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
 
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
 }
@@ -416,11 +468,12 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         return;
     bred_editor_sync_for_render(ed);
     bred_editor_ensure_layout(ed);
-    BredTheme   th     = ed->has_custom_theme ? (ed->dark_theme ? ed->custom_dark : ed->custom_light)
-                                              : bred_theme_default(ed->dark_theme);
-    float       w      = (float)engine->width;
-    float       h      = (float)engine->height;
-    const float echo_h = 24.0f;
+    BredTheme     th     = ed->has_custom_theme ? (ed->dark_theme ? ed->custom_dark : ed->custom_light)
+                                                : bred_theme_default(ed->dark_theme);
+    float         w      = (float)engine->width;
+    float         h      = (float)engine->height;
+    const KmFont* ttf    = ed->font_id != 0 ? km_font_get(&engine->fonts, ed->font_id) : nullptr;
+    const float   echo_h = (ttf && ttf->line_height > 20.0f) ? ttf->line_height + 6.0f : 24.0f;
 
     km_clear(&engine->draw, th.bg);
 
@@ -458,7 +511,7 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
                 break;
             pos += (size_t)cw;
         }
-        km_draw_text(&engine->draw, cbar, 8.0f, cand_r.y + 4.0f, 2.0f, th.fg);
+        bred_draw_str(ed, &engine->draw, cbar, 8.0f, cand_r.y + 4.0f, 2.0f, th.fg);
     }
 
     KmRect echo_r = {0.0f, h - echo_h, w, echo_h};
@@ -473,12 +526,15 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         } else {
             snprintf(line, sizeof(line), "%.127s%.511s", prompt, ed->mini_input);
         }
-        km_draw_text(&engine->draw, line, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
+        bred_draw_str(ed, &engine->draw, line, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
         if (show_cursor) {
-            float cx = 8.0f + (float)(strlen(prompt) + ed->mini_cursor) * 12.0f;
+            float plen_px = (ed->font_id != 0) ? bred_measure_n(ed, prompt, strlen(prompt), 12.0f) +
+                                                     bred_measure_n(ed, ed->mini_input, ed->mini_cursor, 12.0f)
+                                               : (float)(strlen(prompt) + ed->mini_cursor) * 12.0f;
+            float cx      = 8.0f + plen_px;
             km_draw_rect(&engine->draw, (KmRect){cx, echo_r.y + 4.0f, 3.0f, 16.0f}, th.cursor_bg);
         }
     } else {
-        km_draw_text(&engine->draw, ed->echo, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
+        bred_draw_str(ed, &engine->draw, ed->echo, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
     }
 }

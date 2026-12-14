@@ -138,6 +138,99 @@ static void km_raster_line(
     }
 }
 
+static KmColor km_sample_tex_nearest(const KmTexture* tex, int x, int y) {
+    int    cx  = km_clamp_int(x, 0, (int)tex->width - 1);
+    int    cy  = km_clamp_int(y, 0, (int)tex->height - 1);
+    size_t idx = ((size_t)cy * (size_t)tex->width + (size_t)cx) * 4u;
+    return (KmColor){tex->pixels[idx + 0], tex->pixels[idx + 1], tex->pixels[idx + 2], tex->pixels[idx + 3]};
+}
+
+static KmColor km_sample_tex(const KmTexture* tex, float tx, float ty) {
+    if (tex->filter == KM_FILTER_NEAREST) {
+        return km_sample_tex_nearest(tex, (int)floorf(tx), (int)floorf(ty));
+    }
+    float   fx  = tx - 0.5f;
+    float   fy  = ty - 0.5f;
+    int     x0  = (int)floorf(fx);
+    int     y0  = (int)floorf(fy);
+    float   wx  = fx - (float)x0;
+    float   wy  = fy - (float)y0;
+    KmColor c00 = km_sample_tex_nearest(tex, x0, y0);
+    KmColor c10 = km_sample_tex_nearest(tex, x0 + 1, y0);
+    KmColor c01 = km_sample_tex_nearest(tex, x0, y0 + 1);
+    KmColor c11 = km_sample_tex_nearest(tex, x0 + 1, y0 + 1);
+    float   w00 = (1.0f - wx) * (1.0f - wy);
+    float   w10 = wx * (1.0f - wy);
+    float   w01 = (1.0f - wx) * wy;
+    float   w11 = wx * wy;
+    return (KmColor){
+        km_clamp_u8_float((float)c00.r * w00 + (float)c10.r * w10 + (float)c01.r * w01 + (float)c11.r * w11),
+        km_clamp_u8_float((float)c00.g * w00 + (float)c10.g * w10 + (float)c01.g * w01 + (float)c11.g * w11),
+        km_clamp_u8_float((float)c00.b * w00 + (float)c10.b * w10 + (float)c01.b * w01 + (float)c11.b * w11),
+        km_clamp_u8_float((float)c00.a * w00 + (float)c10.a * w10 + (float)c01.a * w01 + (float)c11.a * w11),
+    };
+}
+
+static KmColor km_modulate_color(KmColor a, KmColor b) {
+    return (KmColor){
+        (uint8_t)(((uint32_t)a.r * (uint32_t)b.r + 127u) / 255u),
+        (uint8_t)(((uint32_t)a.g * (uint32_t)b.g + 127u) / 255u),
+        (uint8_t)(((uint32_t)a.b * (uint32_t)b.b + 127u) / 255u),
+        (uint8_t)(((uint32_t)a.a * (uint32_t)b.a + 127u) / 255u),
+    };
+}
+
+static void km_raster_sprite(KmFramebuffer*   fb,
+                             KmClipBox        clip,
+                             const KmTexture* tex,
+                             KmRect           src,
+                             KmRect           dst,
+                             float            rotation,
+                             bool             flip_x,
+                             bool             flip_y,
+                             KmColor          tint) {
+    if (!tex || !tex->pixels || tex->width == 0u || tex->height == 0u || dst.w <= 0.0f || dst.h <= 0.0f)
+        return;
+    if (src.w <= 0.0f || src.h <= 0.0f) {
+        src = (KmRect){0.0f, 0.0f, (float)tex->width, (float)tex->height};
+    }
+
+    float cx    = dst.x + dst.w * 0.5f;
+    float cy    = dst.y + dst.h * 0.5f;
+    float cos_r = cosf(rotation);
+    float sin_r = sinf(rotation);
+    float hw    = dst.w * 0.5f;
+    float hh    = dst.h * 0.5f;
+    float r_ext = fabsf(hw * cos_r) + fabsf(hh * sin_r);
+    float b_ext = fabsf(hw * sin_r) + fabsf(hh * cos_r);
+
+    int x0 = km_clamp_int((int)floorf(cx - r_ext - 1.0f), clip.x0, clip.x1);
+    int y0 = km_clamp_int((int)floorf(cy - b_ext - 1.0f), clip.y0, clip.y1);
+    int x1 = km_clamp_int((int)ceilf(cx + r_ext + 1.0f), clip.x0, clip.x1);
+    int y1 = km_clamp_int((int)ceilf(cy + b_ext + 1.0f), clip.y0, clip.y1);
+
+    for (int y = y0; y < y1; ++y) {
+        float dy = ((float)y + 0.5f) - cy;
+        for (int x = x0; x < x1; ++x) {
+            float dx = ((float)x + 0.5f) - cx;
+            float lx = dx * cos_r + dy * sin_r;
+            float ly = -dx * sin_r + dy * cos_r;
+            float u  = (lx + hw) / dst.w;
+            float v  = (ly + hh) / dst.h;
+            if (u < 0.0f || u >= 1.0f || v < 0.0f || v >= 1.0f)
+                continue;
+            if (flip_x)
+                u = 1.0f - u;
+            if (flip_y)
+                v = 1.0f - v;
+            float   tx  = src.x + u * src.w;
+            float   ty  = src.y + v * src.h;
+            KmColor smp = km_sample_tex(tex, tx, ty);
+            km_blend_pixel(fb, x, y, km_modulate_color(smp, tint));
+        }
+    }
+}
+
 static void km_raster_text(KmFramebuffer* fb,
                            KmClipBox      clip,
                            const char*    text,
@@ -169,6 +262,42 @@ static void km_raster_text(KmFramebuffer* fb,
             }
         }
         cx += 6.0f * scale;
+    }
+}
+
+static void km_raster_text_ttf(KmFramebuffer*        fb,
+                               KmClipBox             clip,
+                               const KmFontStore*    fonts,
+                               const KmTextureStore* textures,
+                               KmFontId              font_id,
+                               const char*           text,
+                               size_t                len,
+                               float                 start_x,
+                               float                 start_y,
+                               KmColor               color) {
+    const KmFont*    f     = km_font_get(fonts, font_id);
+    const KmTexture* atlas = f ? km_texture_get(textures, f->atlas_tex) : nullptr;
+    if (!f || !atlas)
+        return;
+    float pen_x      = start_x;
+    float baseline_y = start_y + f->ascent;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char uc = (unsigned char)text[i];
+        if (uc == '\n') {
+            pen_x = start_x;
+            baseline_y += f->line_height;
+            continue;
+        }
+        int            gi = (uc >= 32u && uc <= 126u) ? (int)(uc - 32u) : 95;
+        const KmGlyph* g  = &f->glyphs[gi];
+        float          gw = g->x1 - g->x0;
+        float          gh = g->y1 - g->y0;
+        if (gw > 0.0f && gh > 0.0f) {
+            KmRect src = {g->x0, g->y0, gw, gh};
+            KmRect dst = {pen_x + g->xoff, baseline_y + g->yoff, gw, gh};
+            km_raster_sprite(fb, clip, atlas, src, dst, 0.0f, false, false, color);
+        }
+        pen_x += g->xadvance;
     }
 }
 
@@ -229,7 +358,10 @@ uint64_t km_fb_checksum(const KmFramebuffer* fb) {
     return h;
 }
 
-void km_raster_draw_list(KmFramebuffer* fb, const KmDrawList* dl) {
+void km_raster_draw_list_ex(KmFramebuffer*        fb,
+                            const KmDrawList*     dl,
+                            const KmTextureStore* textures,
+                            const KmFontStore*    fonts) {
     if (!fb || !fb->pixels || !dl)
         return;
     bool      has_clip  = false;
@@ -281,14 +413,44 @@ void km_raster_draw_list(KmFramebuffer* fb, const KmDrawList* dl) {
                              cmd->as.circle.thickness,
                              cmd->color);
             break;
+        case KM_CMD_SPRITE: {
+            const KmTexture* tex = km_texture_get(textures, cmd->as.sprite.texture);
+            km_raster_sprite(fb,
+                             clip,
+                             tex,
+                             cmd->as.sprite.src,
+                             cmd->as.sprite.dst,
+                             cmd->as.sprite.rotation,
+                             cmd->as.sprite.flip_x,
+                             cmd->as.sprite.flip_y,
+                             cmd->color);
+            break;
+        }
         case KM_CMD_TEXT: {
             const char* s = km_draw_cmd_text_ptr(dl, cmd);
-            km_raster_text(
-                fb, clip, s, cmd->as.text.len, cmd->as.text.x, cmd->as.text.y, cmd->as.text.scale, cmd->color);
+            if (cmd->as.text.font != 0u) {
+                km_raster_text_ttf(fb,
+                                   clip,
+                                   fonts,
+                                   textures,
+                                   cmd->as.text.font,
+                                   s,
+                                   cmd->as.text.len,
+                                   cmd->as.text.x,
+                                   cmd->as.text.y,
+                                   cmd->color);
+            } else {
+                km_raster_text(
+                    fb, clip, s, cmd->as.text.len, cmd->as.text.x, cmd->as.text.y, cmd->as.text.scale, cmd->color);
+            }
             break;
         }
         }
     }
+}
+
+void km_raster_draw_list(KmFramebuffer* fb, const KmDrawList* dl) {
+    km_raster_draw_list_ex(fb, dl, nullptr, nullptr);
 }
 
 static void km_write_be32(uint8_t* p, uint32_t v) {

@@ -17,18 +17,21 @@ the `summa_scheme_environment_get` lookup.
 Dispatched from `summa_scheme_evaluate` through `SUMMA_SCHEME_SPECIAL_FORMS`,
 ahead of the binding lookup. None of them reach `procedure_dispatch`.
 
-| Form     | Why it can't be a procedure          |
-| -------- | ------------------------------------ |
-| `quote`  | must not evaluate its operand        |
-| `if`     | must evaluate exactly one branch     |
-| `define` | binds a name; operand 1 unevaluated  |
-| `lambda` | body unevaluated until called        |
-| `set!`   | target unevaluated                   |
-| `begin`  | sequencing; matters once `set!` does |
+| Form            | Why it can't be a procedure          |
+| --------------- | ------------------------------------ |
+| `quote`         | must not evaluate its operand        |
+| `if`            | must evaluate exactly one branch     |
+| `define`        | binds a name; operand 1 unevaluated  |
+| `lambda`        | body unevaluated until called        |
+| `set!`          | target unevaluated                   |
+| `begin`         | sequencing; matters once `set!` does |
+| `define-syntax` | macro transformer (`syntax-rules`)   |
 
-`lambda` + `if` + `define` alone is Turing-complete. The rest are
-Church-encodable in principle and present because nobody wants to write Church
-numerals.
+`lambda` + `if` + `define` alone is Turing-complete. `define-syntax` /
+`syntax-rules` supports literal matching, `_` wildcards, `...` ellipses, and
+hygienic alpha-renaming of macro-introduced binders (`lambda`, `let`, `let*`,
+`letrec`, and internal `define`). The derived convenience forms below stay in
+the special-forms table for direct zero-expansion execution:
 
 ### Derivable
 
@@ -61,7 +64,7 @@ checking.
 Unbounded data structure — what makes the language usable rather than merely
 complete.
 
-`cons` · `car` · `cdr` · `list` · `null?` · `pair?`
+`cons` · `car` · `cdr` · `list` · `length` · `append` · `list-ref` · `reverse` · `null?` · `pair?`
 
 All four constructors copy: `summa_scheme_apply` releases the argument list the
 instant dispatch returns, so anything handed back still pointing into it is
@@ -94,27 +97,23 @@ as a segfault.
 
 `set-car!` and `set-cdr!` are **not** on this list. See the gotcha below.
 
-### Equality — still to write
+### Equality — implemented
 
 `eq?` · `eqv?` · `equal?`
 
-`summa_scheme_value_equals` already backs `equal?`.
+`eq?` and `eqv?` compare value/pointer identity (keeping exact `integer` and
+inexact `floating` distinct per R7RS), while `equal?` compares structural
+equality via `summa_scheme_value_equals`.
 
-### Type predicates — one written, the rest still to write
+### Type predicates — implemented
 
-One per arm of `SummaSchemeValueType`.
+One per arm of `SummaSchemeValueType`, plus numeric predicates:
 
-`procedure?` is implemented. It came in ahead of its family because environment
-lifetime needed it: a closure stored into the frame it captured can only be
-checked from Scheme by asking what came back out.
-
-Still to write: `boolean?` · `char?` · `number?` · `integer?` · `real?` ·
-`string?` · `symbol?` · `vector?`
+`boolean?` · `char?` · `number?` · `integer?` · `real?` · `string?` · `symbol?` · `vector?` · `list?` · `procedure?`
 
 ### Arithmetic — implemented
 
-`+` · `-` · `*` · `=` · `<` · `>` · `<=` · `>=` · `quotient` · `remainder` ·
-`modulo` · `zero?`
+`+` · `-` · `*` · `/` · `=` · `<` · `>` · `<=` · `>=` · `quotient` · `remainder` · `modulo` · `zero?`
 
 `+`, `-` and `*` are variadic and split on `summa_scheme_has_floating`: one
 inexact operand makes the result inexact. `(-)` is an error — there is no
@@ -133,30 +132,29 @@ integral — rejecting is the honest answer until there is a tower to consult.
 the divisor's. A zero divisor is an error, and so is `INT64_MIN / -1`, whose
 answer is not representable and which C leaves undefined rather than wrapping.
 
-`/` is deliberately absent. See the gotcha below.
+`/` promotes exact integer divisions that have a remainder or inexact operand to
+`floating` while keeping evenly divided integer arguments as `integer`.
 
 ### Booleans — implemented
 
 `not`
 
-### Strings and characters — implemented
+### Strings, characters & conversions — implemented
 
-`string-length` · `string-ref` · `char->integer`
+`string-length` · `string-ref` · `string-append` · `substring` · `string=?` · `char->integer` · `integer->char` ·
+`number->string` · `string->number` · `symbol->string` · `string->symbol`
 
-The three euler problem 8 needs to read a digit out of a string. `string-ref`
-names both the index and the length when the index is out of range, and
-`char->integer` goes through `unsigned char` so a byte past 127 does not come
-back negative. The rest of the string library — `substring`, `string-append`,
-`string->list` — is unwritten.
+`string-ref` names both the index and the length when the index is out of range,
+and `char->integer` goes through `unsigned char` so a byte past 127 does not
+come back negative.
 
-### I/O — still to write
-
-Not required for completeness; required to tell whether any of the rest works.
+### I/O — implemented
 
 `display` · `newline`
 
-`summa_scheme_display` exists and is the one to call — `summa_scheme_print`
-quotes strings, which is `write`, not `display`.
+Both write to the stream installed with `summa_scheme_set_output(FILE*)`
+(defaulting to `stdout` when null). `summa_scheme_display` renders strings raw
+and characters as glyphs.
 
 ---
 

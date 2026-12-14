@@ -1641,6 +1641,20 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
     return bred_editor_init_with_options(ed, engine, nullptr);
 }
 
+bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_path, float pixel_height) {
+    if (!ed || !engine || !ttf_path || pixel_height <= 1.0f)
+        return false;
+    KmFontId fid = km_font_load_ttf_file(&engine->fonts, &engine->textures, ttf_path, pixel_height);
+    if (fid == 0)
+        return false;
+    if (ed->font_id != 0) {
+        km_font_destroy(&engine->fonts, &engine->textures, ed->font_id);
+    }
+    ed->font_id   = fid;
+    ed->font_size = pixel_height;
+    return true;
+}
+
 void bred_editor_free(BredEditor* ed) {
     if (!ed)
         return;
@@ -1658,6 +1672,9 @@ void bred_editor_free(BredEditor* ed) {
     free(ed->binds);
     bred_minibuffer_free(ed);
     bred_scheme_free(ed);
+    if (ed->font_id != 0 && ed->engine) {
+        km_font_destroy(&ed->engine->fonts, &ed->engine->textures, ed->font_id);
+    }
     if (ed->scheme)
         km_cartridge_destroy(ed->scheme);
     memset(ed, 0, sizeof(*ed));

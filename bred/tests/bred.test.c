@@ -1457,6 +1457,54 @@ static void test_disk_scheme_runtime_typed_api_and_hooks(void) {
     km_engine_free(&eng);
 }
 
+static void test_scheme_defcmd_describe_bindings_and_ttf(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    /* Define a command dynamically using defcmd macro & rebind key in Scheme */
+    char out[128] = {0};
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(
+        &ed,
+        "(begin (defcmd \"hello-macro\" (bred/insert! \" ;; macro\") (bred/message! \"Hello Macro!\")) "
+        "(bred/bind-key! \"C-x !\" \"hello-macro\"))",
+        out,
+        sizeof(out)));
+
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.prefix_cx);
+    send_key_step(&eng, &ed, '!', KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(!ed.prefix_cx);
+    SUMMA_TEST_ASSERT(strcmp(ed.echo, "Hello Macro!") == 0);
+    BredBuffer* scratch = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(strstr(scratch->lines[scratch->cursor_line].text, ";; macro") != nullptr);
+
+    /* describe-bindings opens *help* containing C-x ! -> hello-macro */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "describe-bindings"));
+    BredBuffer* help = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(strcmp(help->name, "*help*") == 0);
+    SCOPED_CSTR(htxt, bred_buffer_to_string(help, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(htxt, "hello-macro") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(htxt, "C-x !") != nullptr);
+    }
+
+    /* Optional TrueType font loading and headless PNG render */
+    SUMMA_TEST_ASSERT(bred_editor_load_font(&ed, &eng, "komodo/tests/data/test_mono.ttf", 18.0f));
+    SUMMA_TEST_ASSERT(ed.font_id != 0);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, true);
+    uint8_t* png     = nullptr;
+    size_t   png_len = 0;
+    SUMMA_TEST_ASSERT(km_png_encode(eng.fb.width, eng.fb.height, eng.fb.pixels, &png, &png_len));
+    SUMMA_TEST_ASSERT(png_len > 1024u);
+    free(png);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -1473,5 +1521,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_mouse_focus_cursor_selection_scroll_and_divider);
     SUMMA_TEST_RUN(test_sexpr_scanner_edge_cases);
     SUMMA_TEST_RUN(test_disk_scheme_runtime_typed_api_and_hooks);
+    SUMMA_TEST_RUN(test_scheme_defcmd_describe_bindings_and_ttf);
     return summa_test_end();
 }

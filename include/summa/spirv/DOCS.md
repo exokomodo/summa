@@ -22,19 +22,26 @@ Define `SUMMA_SPIRV_IMPLEMENTATION` in one translation unit before including the
   (body
     (set! gl-position (* mvp (vec4 pos 0.0 1.0)))
     (set! v-color (* color tint))))
+
+(shader :fragment
+  (samplers (0 tex))
+  (inputs   (0 :vec2 v-uv) (1 :vec4 v-color))
+  (outputs  (0 :vec4 frag-color))
+  (body
+    (set! frag-color (* (sample tex v-uv) v-color))))
 ```
 
-| Feature  | Supported                                                               |
-| -------- | ----------------------------------------------------------------------- |
-| Stages   | `:vertex`, `:fragment`                                                  |
-| Types    | `:bool`, `:int`, `:float`, `:vec2`, `:vec3`, `:vec4`, `:mat4`           |
-| Ops      | `+`, `-`, `*`, `/`, `<`, `<=`, `>`, `>=`, `=`, `and`, `or`, `not`       |
-| Builtins | `vec2/3/4`, swizzles (`.xy`, `.rgb`), `GLSL.std.450` math, `dot`        |
-| Forms    | `let`, `if`, `begin`, `set!` (including `gl-position` output in vertex) |
+| Feature  | Supported                                                                  |
+| -------- | -------------------------------------------------------------------------- |
+| Stages   | `:vertex`, `:fragment`                                                     |
+| Types    | `:bool`, `:int`, `:float`, `:vec2`, `:vec3`, `:vec4`, `:mat4`              |
+| Ops      | `+`, `-`, `*`, `/`, `<`, `<=`, `>`, `>=`, `=`, `and`, `or`, `not`          |
+| Builtins | `vec2/3/4`, swizzles (`.xy`, `.rgb`), `GLSL.std.450` math, `dot`, `sample` |
+| Forms    | `let`, `if`, `begin`, `set!` (including `gl-position` output in vertex)    |
 
 ## Binding Conventions (SDL3 GPU Compatible)
 
-- **SPIR-V:** Vertex uniforms bind to `DescriptorSet 1, Binding 0`; Fragment uniforms bind to
-  `DescriptorSet 3, Binding 0`.
+- **SPIR-V:** Vertex uniforms bind to `DescriptorSet 1, Binding 0`; Fragment samplers bind to
+  `DescriptorSet 2, Binding N`; Fragment uniforms bind to `DescriptorSet 3, Binding 0`.
 - **MSL:** Entry point `main0`, `[[stage_in]]` attributes/user varyings (`[[user(locnN)]]`),
-  and `constant Uniforms& u [[buffer(0)]]`.
+  `constant Uniforms& u [[buffer(0)]]`, and `texture2d<float> name [[texture(N)]], sampler name_smp [[sampler(N)]]`.

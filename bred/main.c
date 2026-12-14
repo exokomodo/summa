@@ -15,6 +15,8 @@ static void print_usage(void) {
     printf("  --headless       Run without opening an SDL3 window\n");
     printf("  --file PATH      Open file into initial buffer (or pass positional file args)\n");
     printf("  --eval EXPR      Evaluate Scheme expression at startup\n");
+    printf("  --font PATH      Optional TrueType (.ttf) font file\n");
+    printf("  --font-size F    TrueType font height in px (default: 16)\n");
     printf("  --split-right    Start split side-by-side (C-x 3; alias: --split-v)\n");
     printf("  --split-below    Start split stacked top/bottom (C-x 2; alias: --split-h)\n");
     printf("  --width W        Window/framebuffer width (default: 900)\n");
@@ -32,6 +34,8 @@ int main(int argc, char** argv) {
     int64_t         frames       = -1;
     const char*     eval_expr    = nullptr;
     const char*     capture_path = nullptr;
+    const char*     font_path    = nullptr;
+    float           font_size    = 16.0f;
     BredInitOptions init_opts    = {0};
 
     const char** files      = argc > 1 ? calloc((size_t)argc, sizeof(const char*)) : nullptr;
@@ -62,6 +66,10 @@ int main(int argc, char** argv) {
                 files[file_count++] = argv[++i];
         } else if (!end_opts && strcmp(argv[i], "--eval") == 0 && i + 1 < argc) {
             eval_expr = argv[++i];
+        } else if (!end_opts && strcmp(argv[i], "--font") == 0 && i + 1 < argc) {
+            font_path = argv[++i];
+        } else if (!end_opts && strcmp(argv[i], "--font-size") == 0 && i + 1 < argc) {
+            font_size = strtof(argv[++i], nullptr);
         } else if (!end_opts && strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
             capture_path = argv[++i];
         } else if (!end_opts && strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
@@ -93,6 +101,10 @@ int main(int argc, char** argv) {
         km_engine_free(&engine);
         fprintf(stderr, "Failed to initialize Bred editor\n");
         return 1;
+    }
+
+    if (font_path && !bred_editor_load_font(&ed, &engine, font_path, font_size)) {
+        fprintf(stderr, "Warning: failed to load TTF font: %s\n", font_path);
     }
 
     size_t first_idx = BRED_INVALID_IDX;

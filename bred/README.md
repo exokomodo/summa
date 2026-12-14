@@ -17,7 +17,10 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
   OS clipboard), and mouse support (click, double/triple click, drag select, wheel hover scroll,
   split divider drag).
 - Interactive `*repl*` buffer (`M-x repl`) and live Scheme customization loaded from disk
-  (`bred/lisp/*.scm`, `~/.config/bred/init.scm`, `~/.bred.scm`, `--init`, `-q`, `M-x reload-init`).
+  (`bred/lisp/*.scm`, `~/.config/bred/init.scm`, `~/.bred.scm`, `--init`, `-q`, `M-x reload-init`,
+  and hygienic `defcmd` macros).
+- Built-in bitmap font with zoom scaling (`C-x C-+/C--/C-0`) or optional TrueType font atlas via
+  `--font PATH --font-size N`.
 
 ## Quick Start
 
@@ -26,8 +29,11 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
 bazel run //bred:bred
 bazel run //bred:bred -- file.scm other.c
 
+# Launch with custom TrueType font
+bazel run //bred:bred -- --font /System/Library/Fonts/Supplemental/Andale\ Mono.ttf --font-size 18
+
 # Skip user init or load a custom init file
-bazel run //bred:bred -- -q --headless --eval "(fact 6)" --capture /tmp/bred.png
+bazel run //bred:bred -- -q --headless --split-right --eval "(fact 6)" --capture /tmp/bred.png
 bazel run //bred:bred -- --init ~/.config/bred/init.scm file.scm
 
 # Run tests
@@ -57,7 +63,7 @@ workspace root) and loads `init.scm`, which modularly loads `helpers.scm`, `them
 `commands.scm`, `keybindings.scm`, and `scratch.scm` via `(bred/load-file ...)`. User configuration
 is loaded automatically from `~/.config/bred/init.scm` or `~/.bred.scm` unless `-q` is passed.
 
-Typed Scheme primitives include `bred/point-line`, `bred/point-col`, `bred/line-count`,
+Typed Scheme primitives include `defcmd`, `bred/point-line`, `bred/point-col`, `bred/line-count`,
 `bred/buffer-list`, `bred/region-active?`, `bred/region-text`, `bred/replace-region!`,
 `bred/bind-key!`, `bred/define-command!`, `bred/set-theme-color!`, `bred/load-file`,
 `bred/reload-init!`, and hooks (`after-save-hook`, `find-file-hook`, `mode-hook`) via

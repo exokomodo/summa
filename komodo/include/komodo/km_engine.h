@@ -5,8 +5,11 @@
  * komodo/km_engine.h — OpenWomb-inspired deterministic engine core & DRON state.
  */
 
+#include <komodo/km_audio.h>
 #include <komodo/km_draw.h>
 #include <komodo/km_raster.h>
+#include <komodo/km_texture.h>
+#include <komodo/km_ttf.h>
 #include <komodo/km_types.h>
 #include <komodo/km_ui.h>
 #include <summa/dron/dron.h>
@@ -21,20 +24,23 @@ typedef char* (*KmClipboardGetFn)(void* userdata);
 typedef bool (*KmClipboardSetFn)(const char* text, void* userdata);
 
 struct KmEngine {
-    uint32_t      width;
-    uint32_t      height;
-    uint64_t      seed;
-    uint64_t      frame;
-    double        elapsed;
-    float         dt;
-    bool          paused;
-    bool          quit_requested;
-    KmRng         rng;
-    KmInputState  input;
-    KmDrawList    draw;
-    KmUiContext   ui;
-    KmFramebuffer fb;
-    SummaDron     world_state;
+    uint32_t       width;
+    uint32_t       height;
+    uint64_t       seed;
+    uint64_t       frame;
+    double         elapsed;
+    float          dt;
+    bool           paused;
+    bool           quit_requested;
+    KmRng          rng;
+    KmInputState   input;
+    KmDrawList     draw;
+    KmUiContext    ui;
+    KmFramebuffer  fb;
+    KmTextureStore textures;
+    KmFontStore    fonts;
+    KmAudioMixer   audio;
+    SummaDron      world_state;
 
     KmEngineCallback on_update;
     KmEngineCallback on_draw;
