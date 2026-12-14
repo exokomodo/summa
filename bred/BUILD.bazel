@@ -1,0 +1,44 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+cc_library(
+    name = "core",
+    srcs = [
+        "src/bred_buffer.c",
+        "src/bred_editor.c",
+    ],
+    hdrs = [
+        "include/bred/bred_buffer.h",
+        "include/bred/bred_editor.h",
+    ],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//komodo:core",
+        "//komodo:scheme",
+    ],
+)
+
+cc_binary(
+    name = "bred",
+    srcs = ["main.c"],
+    copts = SUMMA_COPTS,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":core",
+        "//komodo:core",
+        "//komodo:sdl3",
+    ],
+)
+
+cc_test(
+    name = "bred_test",
+    srcs = ["tests/bred.test.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)

@@ -1,0 +1,87 @@
+#define SUMMA_TEST_IMPLEMENTATION
+#include <bred/bred_buffer.h>
+#include <bred/bred_editor.h>
+#include <komodo/km_raster.h>
+#include <stdlib.h>
+#include <string.h>
+#include <summa/test/test.h>
+
+static void test_buffer_insert_kill_yank_and_undo(void) {
+    BredBuffer buf = {0};
+    SUMMA_TEST_ASSERT(bred_buffer_init(&buf, "*test*"));
+    SUMMA_TEST_ASSERT(bred_buffer_insert_text(&buf, "hello world\nsecond line", 23, true));
+    SUMMA_TEST_ASSERT_EQ(2u, buf.line_count);
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello world") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[1].text, "second line") == 0);
+
+    bred_buffer_move(&buf, -1, 0);
+    bred_buffer_move_bol(&buf);
+    bred_buffer_move(&buf, 0, 5);
+    char* killed = bred_buffer_kill_line(&buf, true);
+    SUMMA_TEST_ASSERT(killed != nullptr);
+    SUMMA_TEST_ASSERT(strcmp(killed, " world") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello") == 0);
+    free(killed);
+
+    SUMMA_TEST_ASSERT(bred_buffer_undo(&buf));
+    SUMMA_TEST_ASSERT(strcmp(buf.lines[0].text, "hello world") == 0);
+
+    bred_buffer_free(&buf);
+}
+
+static void test_sexpr_extraction_and_editor_eval(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    /* *scratch* cursor starts at end of `(fact 6)` */
+    SUMMA_TEST_ASSERT(bred_editor_eval_before_point(&ed));
+    SUMMA_TEST_ASSERT(strcmp(ed.echo, "=> 720") == 0);
+    SUMMA_TEST_ASSERT(ed.buffers[1].line_count >= 2u);
+
+    /* Move down to (+ 20 22) and evaluate via synthetic C-x C-e key chord */
+    BredBuffer* scratch = bred_editor_active_buffer(&ed);
+    bred_buffer_move(scratch, 1, 0);
+    bred_buffer_move_eol(scratch);
+
+    km_engine_inject_key(&eng, 'x', true);
+    eng.input.mods = KM_MOD_CTRL;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(ed.prefix_cx);
+
+    km_engine_inject_key(&eng, 'e', true);
+    eng.input.mods = KM_MOD_CTRL;
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_update(&ed, &eng.input);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(!ed.prefix_cx);
+    SUMMA_TEST_ASSERT(strcmp(ed.echo, "=> 42") == 0);
+
+    /* Split windows + M-x eval-buffer + headless render */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "split-right"));
+    SUMMA_TEST_ASSERT_EQ(2u, ed.pane_count);
+
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, true);
+    SUMMA_TEST_ASSERT(eng.draw.count > 20u);
+
+    uint8_t* png     = nullptr;
+    size_t   png_len = 0;
+    SUMMA_TEST_ASSERT(km_png_encode(eng.fb.width, eng.fb.height, eng.fb.pixels, &png, &png_len));
+    SUMMA_TEST_ASSERT(png_len > 1024u);
+    free(png);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
+int main(int argc, char** argv) {
+    summa_test_begin("bred_test", argc, argv);
+    SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
+    SUMMA_TEST_RUN(test_sexpr_extraction_and_editor_eval);
+    return summa_test_end();
+}
