@@ -1103,12 +1103,77 @@ bool bred_parse_diagnostic_line(const char* line, char* out_file, size_t file_ca
     return true;
 }
 
+static bool bred_proj_strstr_ci(const char* hay, const char* needle) {
+    if (!hay || !needle || !*needle)
+        return false;
+    size_t nlen = strlen(needle);
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nlen)
+            return true;
+    }
+    return false;
+}
+
+static void
+bred_parse_diagnostic_meta(const char* raw_line, BredDiagSeverity* out_sev, char* out_msg, size_t msg_cap) {
+    if (out_sev)
+        *out_sev = BRED_DIAG_INFO;
+    if (out_msg && msg_cap > 0)
+        out_msg[0] = '\0';
+    if (!raw_line)
+        return;
+
+    const char* p = raw_line;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    const char* c1 = strchr(p, ':');
+    if (!c1)
+        return;
+    const char* lp = c1 + 1;
+    while (isdigit((unsigned char)*lp))
+        lp++;
+    if (*lp != ':')
+        return;
+    const char* mp = lp + 1;
+    const char* cp = mp;
+    if (isdigit((unsigned char)*cp)) {
+        while (isdigit((unsigned char)*cp))
+            cp++;
+        if (*cp == ':')
+            mp = cp + 1;
+    }
+    while (*mp == ' ' || *mp == '\t')
+        mp++;
+    if (out_msg && msg_cap > 0)
+        bred_proj_copy(out_msg, msg_cap, *mp ? mp : raw_line);
+
+    if (out_sev) {
+        if (bred_proj_strstr_ci(mp, "error:") || bred_proj_strstr_ci(mp, "fatal error:") ||
+            bred_proj_strstr_ci(mp, "error ")) {
+            *out_sev = BRED_DIAG_ERROR;
+        } else if (bred_proj_strstr_ci(mp, "warning:") || bred_proj_strstr_ci(mp, "warning ")) {
+            *out_sev = BRED_DIAG_WARNING;
+        } else {
+            *out_sev = BRED_DIAG_INFO;
+        }
+    }
+}
+
 static void bred_error_locs_clear(BredEditor* ed) {
     ed->error_loc_count = 0;
     ed->error_loc_next  = 0;
 }
 
-static bool bred_error_locs_push(BredEditor* ed, const char* file, size_t line, size_t col, size_t result_line) {
+static bool bred_error_locs_push(BredEditor*      ed,
+                                 const char*      file,
+                                 size_t           line,
+                                 size_t           col,
+                                 size_t           result_line,
+                                 BredDiagSeverity severity,
+                                 const char*      message) {
     if (!ed || !file || !*file || line == 0)
         return false;
     if (ed->error_loc_count == ed->error_loc_cap) {
@@ -1124,9 +1189,23 @@ static bool bred_error_locs_push(BredEditor* ed, const char* file, size_t line, 
     BredErrorLoc* slot = &ed->error_locs[ed->error_loc_count++];
     memset(slot, 0, sizeof(*slot));
     bred_proj_copy(slot->file, sizeof(slot->file), file);
+    if (file[0] == '/') {
+        if (!bred_project_normalize_path(file, slot->abs_path, sizeof(slot->abs_path)))
+            bred_proj_copy(slot->abs_path, sizeof(slot->abs_path), file);
+    } else {
+        const char* base                  = ed->error_base_dir[0] ? ed->error_base_dir : ".";
+        char        joined[BRED_PATH_CAP] = {};
+        if (!bred_project_path_join(base, file, joined, sizeof(joined)) ||
+            !bred_project_normalize_path(joined, slot->abs_path, sizeof(slot->abs_path))) {
+            bred_proj_copy(slot->abs_path, sizeof(slot->abs_path), file);
+        }
+    }
     slot->line        = line;
     slot->col         = col;
     slot->result_line = result_line;
+    slot->severity    = severity;
+    if (message && *message)
+        bred_proj_copy(slot->message, sizeof(slot->message), message);
     return true;
 }
 
@@ -1172,7 +1251,8 @@ static bool bred_jump_to_loc(BredEditor* ed, const char* base_dir, const char* f
         ap->ensure_cursor_visible = true;
         bred_editor_load_pane_cursor(ed);
     }
-    snprintf(ed->echo, sizeof(ed->echo), "Jumped to %.180s:%zu", file, line);
+    if (!bred_project_echo_diagnostic_at_point(ed))
+        snprintf(ed->echo, sizeof(ed->echo), "Jumped to %.180s:%zu", file, line);
     return true;
 }
 
@@ -1256,10 +1336,14 @@ bool bred_project_grep(struct BredEditor* ed, const char* query, const char* roo
             size_t mcol = 0;
             if (bred_search_find_on_line(p, llen, query, 0u, &mcol)) {
                 size_t snippet_len = llen > 512u ? 512u : llen;
+                char   msg[256]    = {};
+                size_t mlen        = llen < sizeof(msg) ? llen : sizeof(msg) - 1u;
+                memcpy(msg, p, mlen);
+                msg[mlen] = '\0';
                 bred_tb_appendf(&tb, "%.255s:%zu:", files[fi], line_no);
                 bred_tb_append_n(&tb, p, snippet_len);
                 bred_tb_append_n(&tb, "\n", 1u);
-                bred_error_locs_push(ed, files[fi], line_no, mcol + 1u, cur_line);
+                bred_error_locs_push(ed, files[fi], line_no, mcol + 1u, cur_line, BRED_DIAG_INFO, msg);
                 cur_line++;
                 match_count++;
             }
@@ -1401,7 +1485,10 @@ bool bred_project_compile(struct BredEditor* ed, const char* command, const char
                 size_t dline                = 0;
                 size_t dcol                 = 0;
                 if (bred_parse_diagnostic_line(line_copy, dfile, sizeof(dfile), &dline, &dcol)) {
-                    bred_error_locs_push(ed, dfile, dline, dcol, cur_line);
+                    BredDiagSeverity sev      = BRED_DIAG_INFO;
+                    char             msg[256] = {};
+                    bred_parse_diagnostic_meta(line_copy, &sev, msg, sizeof(msg));
+                    bred_error_locs_push(ed, dfile, dline, dcol, cur_line, sev, msg);
                 }
                 free(line_copy);
             }
@@ -1489,6 +1576,192 @@ bool bred_project_jump_at_point(struct BredEditor* ed) {
         return false;
     }
     return bred_jump_to_loc(ed, base, file, line, col);
+}
+
+static const char* bred_diag_sev_tag(BredDiagSeverity sev) {
+    switch (sev) {
+    case BRED_DIAG_ERROR:
+        return "error";
+    case BRED_DIAG_WARNING:
+        return "warning";
+    default:
+        return "diag";
+    }
+}
+
+const BredErrorLoc* bred_diagnostic_at_line(const struct BredEditor* ed, const BredBuffer* buf, size_t line_0based) {
+    if (!ed || !buf || buf->kind != BRED_BUF_NORMAL || !buf->path[0] || ed->error_loc_count == 0)
+        return nullptr;
+    char norm[BRED_PATH_CAP] = {};
+    if (!bred_project_normalize_path(buf->path, norm, sizeof(norm)))
+        bred_proj_copy(norm, sizeof(norm), buf->path);
+
+    size_t              want_line = line_0based + 1u;
+    const BredErrorLoc* best      = nullptr;
+    for (size_t i = 0; i < ed->error_loc_count; ++i) {
+        const BredErrorLoc* loc = &ed->error_locs[i];
+        if (loc->line != want_line)
+            continue;
+        if (strcmp(loc->abs_path, norm) != 0)
+            continue;
+        if (!best || loc->severity > best->severity)
+            best = loc;
+    }
+    return best;
+}
+
+bool bred_project_echo_diagnostic_at_point(struct BredEditor* ed) {
+    if (!ed)
+        return false;
+    const BredBuffer* buf = bred_editor_active_buffer(ed);
+    const BredPane*   ap  = bred_editor_active_pane(ed);
+    if (!buf || !ap)
+        return false;
+    const BredErrorLoc* loc = bred_diagnostic_at_line(ed, buf, ap->cursor_line);
+    if (!loc)
+        return false;
+    if (loc->message[0]) {
+        snprintf(ed->echo,
+                 sizeof(ed->echo),
+                 "[%s] L%zu: %.180s",
+                 bred_diag_sev_tag(loc->severity),
+                 loc->line,
+                 loc->message);
+    } else {
+        snprintf(
+            ed->echo, sizeof(ed->echo), "[%s] %.180s:%zu", bred_diag_sev_tag(loc->severity), loc->file, loc->line);
+    }
+    return true;
+}
+
+static const struct BredEditor* g_diag_sort_ed = nullptr;
+
+static int bred_diag_idx_cmp(const void* a, const void* b) {
+    size_t              ia = *(const size_t*)a;
+    size_t              ib = *(const size_t*)b;
+    const BredErrorLoc* la = &g_diag_sort_ed->error_locs[ia];
+    const BredErrorLoc* lb = &g_diag_sort_ed->error_locs[ib];
+    if (la->line != lb->line)
+        return la->line < lb->line ? -1 : 1;
+    if (la->col != lb->col)
+        return la->col < lb->col ? -1 : 1;
+    return ia < ib ? -1 : (ia > ib ? 1 : 0);
+}
+
+static bool bred_project_step_diagnostic(struct BredEditor* ed, int dir) {
+    if (!ed)
+        return false;
+    if (ed->error_loc_count == 0) {
+        snprintf(ed->echo, sizeof(ed->echo), "No diagnostics");
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    bred_editor_sync_buf_from_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    BredPane*   ap  = bred_editor_active_pane(ed);
+
+    if (buf && ap && buf->kind == BRED_BUF_NORMAL && buf->path[0]) {
+        char norm[BRED_PATH_CAP] = {};
+        if (!bred_project_normalize_path(buf->path, norm, sizeof(norm)))
+            bred_proj_copy(norm, sizeof(norm), buf->path);
+
+        size_t* matches = malloc(ed->error_loc_count * sizeof(size_t));
+        size_t  mcount  = 0;
+        if (matches) {
+            for (size_t i = 0; i < ed->error_loc_count; ++i) {
+                if (strcmp(ed->error_locs[i].abs_path, norm) == 0)
+                    matches[mcount++] = i;
+            }
+            if (mcount > 0) {
+                if (mcount > 1u) {
+                    g_diag_sort_ed = ed;
+                    qsort(matches, mcount, sizeof(size_t), bred_diag_idx_cmp);
+                }
+                size_t cur_l1 = ap->cursor_line + 1u;
+                size_t cur_c1 = ap->cursor_col + 1u;
+                size_t pick   = 0;
+                if (dir >= 0) {
+                    bool found = false;
+                    for (size_t i = 0; i < mcount; ++i) {
+                        const BredErrorLoc* loc = &ed->error_locs[matches[i]];
+                        size_t              lc  = loc->col > 0 ? loc->col : 1u;
+                        if (loc->line > cur_l1 || (loc->line == cur_l1 && lc > cur_c1)) {
+                            pick  = i;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                        pick = 0;
+                } else {
+                    bool found = false;
+                    for (size_t i = mcount; i > 0; --i) {
+                        const BredErrorLoc* loc = &ed->error_locs[matches[i - 1u]];
+                        size_t              lc  = loc->col > 0 ? loc->col : 1u;
+                        if (loc->line < cur_l1 || (loc->line == cur_l1 && lc < cur_c1)) {
+                            pick  = i - 1u;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                        pick = mcount - 1u;
+                }
+
+                size_t              loc_idx = matches[pick];
+                const BredErrorLoc* loc     = &ed->error_locs[loc_idx];
+                free(matches);
+                ed->error_loc_next = loc_idx + 1u;
+
+                size_t l = loc->line > 0 ? loc->line - 1u : 0u;
+                if (l >= buf->line_count)
+                    l = buf->line_count - 1u;
+                size_t c = loc->col > 0 ? loc->col - 1u : 0u;
+                if (c > buf->lines[l].len)
+                    c = buf->lines[l].len;
+                buf->cursor_line          = l;
+                buf->cursor_col           = c;
+                buf->goal_col             = c;
+                ap->cursor_line           = l;
+                ap->cursor_col            = c;
+                ap->goal_col              = c;
+                ap->ensure_cursor_visible = true;
+                bred_editor_load_pane_cursor(ed);
+                snprintf(ed->echo,
+                         sizeof(ed->echo),
+                         "[%zu/%zu] [%s] L%zu: %.160s",
+                         pick + 1u,
+                         mcount,
+                         bred_diag_sev_tag(loc->severity),
+                         loc->line,
+                         loc->message[0] ? loc->message : loc->file);
+                return true;
+            }
+            free(matches);
+        }
+    }
+
+    size_t idx = 0;
+    if (dir >= 0) {
+        idx                = (ed->error_loc_next < ed->error_loc_count) ? ed->error_loc_next : 0u;
+        ed->error_loc_next = idx + 1u;
+    } else {
+        size_t cur =
+            (ed->error_loc_next > 0 && ed->error_loc_next <= ed->error_loc_count) ? (ed->error_loc_next - 1u) : 0u;
+        idx                = (cur == 0) ? (ed->error_loc_count - 1u) : (cur - 1u);
+        ed->error_loc_next = idx + 1u;
+    }
+    const BredErrorLoc loc = ed->error_locs[idx];
+    return bred_jump_to_loc(ed, ed->error_base_dir, loc.file, loc.line, loc.col);
+}
+
+bool bred_project_next_error_in_file(struct BredEditor* ed) {
+    return bred_project_step_diagnostic(ed, 1);
+}
+
+bool bred_project_previous_error(struct BredEditor* ed) {
+    return bred_project_step_diagnostic(ed, -1);
 }
 
 /* ── Special Buffer Key Dispatch & Cleanup ─────────────────────────────────── */
@@ -1588,6 +1861,26 @@ bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* 
         return false;
     }
 
+    if (buf->kind == BRED_BUF_OCCUR) {
+        if (plain_no_mod && input->keys_pressed[KM_KEY_ENTER]) {
+            bred_occur_jump_at_point(ed);
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'n')) {
+            bred_editor_exec_command(ed, "next-line");
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'p')) {
+            bred_editor_exec_command(ed, "previous-line");
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'q')) {
+            bred_editor_exec_command(ed, "quit-window");
+            return true;
+        }
+        return false;
+    }
+
     if (buf->kind == BRED_BUF_GREP || buf->kind == BRED_BUF_COMPILE) {
         if (plain_no_mod && input->keys_pressed[KM_KEY_ENTER]) {
             bred_project_jump_at_point(ed);
@@ -1615,6 +1908,26 @@ bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* 
                 bred_proj_copy(d, sizeof(d), ed->last_compile_dir[0] ? ed->last_compile_dir : buf->path);
                 bred_project_compile(ed, c, d[0] ? d : nullptr);
             }
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'q')) {
+            bred_editor_exec_command(ed, "quit-window");
+            return true;
+        }
+        return false;
+    }
+
+    if (buf->kind == BRED_BUF_OCCUR) {
+        if (plain_no_mod && input->keys_pressed[KM_KEY_ENTER]) {
+            bred_occur_jump_at_point(ed);
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'n')) {
+            bred_editor_exec_command(ed, "next-line");
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'p')) {
+            bred_editor_exec_command(ed, "previous-line");
             return true;
         }
         if (bred_special_lower_hit(input, 'q')) {

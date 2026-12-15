@@ -230,6 +230,7 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
                 p->ensure_cursor_visible = true;
             }
             bred_editor_load_pane_cursor(ed);
+            bred_project_echo_diagnostic_at_point(ed);
             return true;
         }
     }
@@ -545,8 +546,10 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         }
         if (inserted) {
             bred_uarg_reset(ed);
-            ed->last_cmd_was_kill = false;
-            ed->last_cmd_was_yank = false;
+            ed->last_cmd_was_kill    = false;
+            ed->last_cmd_was_yank    = false;
+            ed->last_cmd_was_dabbrev = false;
+            bred_dabbrev_reset(ed);
             bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
         }
     }
