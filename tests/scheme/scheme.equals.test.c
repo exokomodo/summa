@@ -129,14 +129,15 @@ void test_scheme_equals_list() {
  * pointer compare: the two `equal-check`s below are separate `intern` calls and
  * still the same record. */
 void test_scheme_equals_procedure() {
-    SummaSchemeValue* left = &summa_make_scheme_procedure(summa_scheme_symbol_intern("equal-check"), nullptr, nullptr);
-    SummaSchemeValue* right =
-        &summa_make_scheme_procedure(summa_scheme_symbol_intern("equal-check"), nullptr, nullptr);
-    SUMMA_TEST_ASSERT(summa_scheme_value_equals(left, right));
+    SCOPED_VALUE(left1, summa_make_scheme_procedure(summa_scheme_symbol_intern("equal-check"), nullptr, nullptr))
+    SCOPED_VALUE(right1, summa_make_scheme_procedure(summa_scheme_symbol_intern("equal-check"), nullptr, nullptr)) {
+        SUMMA_TEST_ASSERT(summa_scheme_value_equals(&left1, &right1));
+    }
 
-    left  = &summa_make_scheme_procedure(summa_scheme_symbol_intern("equal-check"), nullptr, nullptr);
-    right = &summa_make_scheme_procedure(summa_scheme_symbol_intern("notequal-check"), nullptr, nullptr);
-    SUMMA_TEST_ASSERT(!summa_scheme_value_equals(left, right));
+    SCOPED_VALUE(left2, summa_make_scheme_procedure(summa_scheme_symbol_intern("equal-check"), nullptr, nullptr))
+    SCOPED_VALUE(right2, summa_make_scheme_procedure(summa_scheme_symbol_intern("notequal-check"), nullptr, nullptr)) {
+        SUMMA_TEST_ASSERT(!summa_scheme_value_equals(&left2, &right2));
+    }
 }
 
 void test_scheme_equals_string() {

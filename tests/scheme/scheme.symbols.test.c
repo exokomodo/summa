@@ -160,10 +160,10 @@ void test_symbols_a_bound_parameter_shares_its_name_with_the_procedure() {
         SUMMA_TEST_ASSERT(
             !summa_scheme_environment_get_name(env, summa_scheme_symbol_intern("identity"), &binding).had);
         SUMMA_TEST_ASSERT_EQ(SummaSchemeProcedureType, binding.value.type);
-        SUMMA_TEST_ASSERT_EQ(summa_scheme_symbol_intern("identity"), binding.value.value.procedure.name);
-        SUMMA_TEST_ASSERT_EQ(1u, binding.value.value.procedure.bindings->length);
+        SUMMA_TEST_ASSERT_EQ(summa_scheme_symbol_intern("identity"), binding.value.value.procedure->name);
+        SUMMA_TEST_ASSERT_EQ(1u, binding.value.value.procedure->bindings->length);
         SUMMA_TEST_ASSERT_EQ(summa_scheme_symbol_intern("parameter-name"),
-                             binding.value.value.procedure.bindings->value[0].value);
+                             binding.value.value.procedure->bindings->value[0].value);
     }
 }
 

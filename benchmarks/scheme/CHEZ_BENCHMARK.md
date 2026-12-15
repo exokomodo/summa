@@ -319,3 +319,81 @@ churn on tight loops (`14.00 -> 0.00` allocs/call in `call/tail-loop` and `macro
 
 All 23 cases remain verified equal in return values against Chez Scheme `10.4.1` (`-O2` and `-O3`), with
 `net_allocs == 0` across every run and zero leaks under Darwin `leaks --atExit` and ASan/UBSan.
+
+---
+
+## 6. Optimization Results: Tier 2 Compact Values & Fast Paths (#147)
+
+Implementing Tier 2 compact representations and evaluator fast paths inside [`include/summa/scheme/scheme.h`](../../include/summa/scheme/scheme.h)
+cut steady-state runtime by another **~1.52x over Tier 1** (**~6.04x cumulative speedup over Baseline** across all 23
+cases), eliminated all per-call allocations in non-tail recursion (`macro/fib` `1.00 -> 0.00`, `macro/tak`
+`0.75 -> 0.00`, `call/nullary` `0.50 -> 0.00`, `call/ternary` `0.50 -> 0.00`) and 8-binding frames (`symbols/wide-frame`
+`5.00 -> 0.00` allocs/call, `2,388.8 -> 0.3` B/call), and reduced in-process cold startup to **0.0029 ms** (**5.17x**
+vs. Baseline):
+
+- **Compact 16-byte `SummaSchemeValue` & 32-byte `SummaSchemeGCNode`**: Moved `SummaSchemeProcedure_t` and
+  `SummaSchemeSyntax_t` onto refcounted, cycle-GC-traced structs (`SUMMA_GC_PROC`, `SUMMA_GC_SYNTAX`), removed unused
+  runtime `.mark` from `SummaSchemeSymbol` (`SummaSchemeMarkedSymbol` retained for symbol lists), enforced
+  `static_assert(sizeof(SummaSchemeValue) == 16)` (down from 96 B) and `static_assert(sizeof(SummaSchemeGCNode) == 32)`
+  (down from 48 B), and converted the 295 builtins and 43 syntax keywords into zero-cost immortal static singletons.
+- **1-branch inline copy/free & fast lexical lookup**: Ordered immediate value types below
+  `SUMMA_SCHEME_FIRST_HEAP_TYPE` for 1-branch `summa_scheme_value_copy_fast` / `summa_scheme_value_free_fast`, added a
+  tight `summa_scheme_env_lookup_sym_fast` path for un-marked symbols, and inlined `summa_scheme_gc_collect_if_due()`.
+- **Per-evaluator `Environment` pool & expanded inline buffers**: Added a stack-local `env_pool[32]` in
+  `summa_scheme_eval_cek` alongside `frame_pool[32]`, `inline_bindings[8]`, and `inline_list0/inline_list1[8]`.
+- **Inline hot builtins & direct pair AST paths**: Inlined 18 hot primitives (`+`, `-`, `*`, `=`, `<`, `>`, `<=`,
+  `>=`, `car`, `cdr`, `null?`, `pair?`, `not`, `eq?`, `zero?`, `cons`, `vector-ref`, `vector-set!`) with safe C23
+  overflow/numeric-tower fallback, fast-pathed `quote`, `if`, and small `let`/`let*` (`<= 8` bindings, 1-expr body)
+  directly over pairs, and precomputed `body_is_simple` (epoch-guarded) and `params_unique` on closures.
+
+### Aggregate Baseline -> Tier 1 -> Tier 2
+
+| Metric                           | Baseline  |    Tier 1 |    Tier 2 | vs. Base | vs. Tier 1 |
+| :------------------------------- | --------: | --------: | --------: | -------: | ---------: |
+| In-process embed cold start      | 0.0150 ms | 0.0041 ms | 0.0029 ms |    5.17x |      1.41x |
+| Micro suite (13) geomean vs. -O2 |    938.2x |    239.0x |    157.7x |    5.95x |      1.52x |
+| Micro suite (13) geomean vs. -O3 |   1016.1x |    258.7x |    170.1x |    5.97x |      1.52x |
+| Macro suite (10) geomean vs. -O2 |    897.1x |    224.1x |    145.8x |    6.15x |      1.54x |
+| Macro suite (10) geomean vs. -O3 |    945.0x |    235.1x |    154.9x |    6.10x |      1.52x |
+| All 23 cases geomean vs. -O2     |    920.1x |    232.4x |    152.4x |    6.04x |      1.52x |
+| All 23 cases geomean vs. -O3     |    984.6x |    248.2x |    163.3x |    6.03x |      1.52x |
+
+CLI cold start (`(+ 1 2)` -> `3`): Summa `3.267 ms` min (`3.351 ms` median) vs. Chez `10.4.1` `36.183 ms` (`-O2`) and
+`36.260 ms` (`-O3`).
+
+### Micro-Benchmark Baseline -> Tier 1 -> Tier 2 (13 cases)
+
+| Case                 | Base (ms) |   T1 (ms) |  T2 (ms) | vs. Base | vs. T1 | T2 -O2 | T2 -O3 | Allocs/call (Base -> T1 -> T2) | Bytes/call |
+| :------------------- | --------: | --------: | -------: | -------: | -----: | -----: | -----: | -----------------------------: | ---------: |
+| call/tail-loop       |  212.1260 |   53.7081 |  34.0550 |    6.23x |  1.58x | 130.9x | 131.0x |         14.00 -> 0.00 ->  0.00 |        0.2 |
+| call/nullary         |  301.1999 |   78.9540 |  50.4401 |    5.97x |  1.57x | 121.5x | 121.5x |          9.00 -> 0.50 ->  0.00 |        0.1 |
+| call/ternary         |  327.3041 |   87.9741 |  51.2991 |    6.38x |  1.71x | 122.1x | 122.4x |         10.00 -> 0.50 ->  0.00 |        0.1 |
+| args/list-thread-1   |  150.7280 |   38.4779 |  25.7828 |    5.85x |  1.49x | 179.4x | 198.6x |         20.01 -> 0.00 ->  0.00 |        0.5 |
+| args/list-thread-16  |  151.5741 |   37.9131 |  25.7690 |    5.88x |  1.47x | 179.3x | 199.3x |         20.01 -> 0.00 ->  0.00 |        0.5 |
+| args/list-thread-128 |  153.1050 |   38.6410 |  25.9919 |    5.89x |  1.49x | 180.8x | 200.6x |         20.01 -> 0.00 ->  0.00 |        0.6 |
+| args/list-walk-32    |  234.1380 |   43.3371 |  30.5409 |    7.67x |  1.42x | 191.5x | 250.3x |         19.36 -> 0.03 ->  0.00 |        0.4 |
+| args/list-walk-256   |  225.7900 |   41.3191 |  29.4268 |    7.67x |  1.40x | 191.4x | 239.0x |         19.92 -> 0.01 ->  0.00 |        0.7 |
+| lookup/chain-1       |   84.4080 |   29.1660 |  18.8320 |    4.48x |  1.55x | 180.3x | 179.8x |         14.01 -> 0.00 ->  0.00 |        0.2 |
+| lookup/chain-32      |  122.5750 |   52.1741 |  42.8400 |    2.86x |  1.22x | 410.5x | 410.7x |         14.01 -> 0.01 ->  0.00 |        0.7 |
+| lookup/globals-8     |  120.4240 |   27.0090 |  17.0920 |    7.05x |  1.58x | 119.0x | 131.9x |         14.01 -> 0.00 ->  0.00 |        0.5 |
+| lookup/globals-256   |  141.5880 |   27.0679 |  17.1621 |    8.25x |  1.58x | 119.5x | 132.9x |         14.02 -> 0.02 ->  0.02 |        2.8 |
+| symbols/wide-frame   |  289.8080 |  127.5918 |  57.7662 |    5.02x |  2.21x |  85.5x |  83.7x |         21.00 -> 5.00 ->  0.00 |        0.3 |
+
+### Macro-Benchmark Baseline -> Tier 1 -> Tier 2 (10 cases)
+
+| Case              | Base (ms) |  T1 (ms) | T2 (ms) | vs. Base | vs. T1 | T2 -O2 | T2 -O3 | Allocs/call (Base -> T1 -> T2) | Bytes/call |
+| :---------------- | --------: | -------: | ------: | -------: | -----: | -----: | -----: | -----------------------------: | ---------: |
+| macro/tail-sum    |  216.4679 |  53.9820 | 35.0070 |    6.18x |  1.54x | 134.1x | 134.7x |          14.00 -> 0.00 -> 0.00 |        0.2 |
+| macro/fib         |  397.5360 | 115.5200 | 68.0361 |    5.84x |  1.70x |  99.0x |  99.2x |          14.00 -> 1.00 -> 0.00 |        0.2 |
+| macro/tak         |  379.0781 | 111.9978 | 74.8460 |    5.06x |  1.50x | 152.7x | 152.9x |          16.25 -> 0.75 -> 0.00 |        0.2 |
+| macro/ack         |  212.9431 |  67.1759 | 42.3849 |    5.02x |  1.58x | 182.5x | 183.0x |          16.00 -> 0.96 -> 0.83 |      373.6 |
+| macro/deriv       |   55.7249 |  11.7009 |  7.3879 |    7.54x |  1.58x | 145.2x | 147.5x |          17.41 -> 1.48 -> 0.42 |       33.4 |
+| macro/diviter     |   23.6580 |   4.3111 |  2.9850 |    7.93x |  1.44x | 147.5x | 153.0x |          26.86 -> 1.03 -> 1.01 |       85.9 |
+| macro/divrec      |   22.8958 |   5.0640 |  3.1981 |    7.16x |  1.58x | 124.3x | 128.0x |          27.08 -> 2.87 -> 2.40 |      707.0 |
+| macro/nqueens     |  163.2509 |  52.9811 | 31.3730 |    5.20x |  1.69x | 201.4x | 211.4x |          34.08 -> 6.30 -> 1.35 |      112.1 |
+| macro/sieve       |    8.1499 |   2.1150 |  1.4350 |    5.68x |  1.47x | 156.6x | 215.3x |          16.61 -> 0.07 -> 0.06 |       19.0 |
+| macro/closure-map |   45.0830 |  12.2049 |  7.8809 |    5.72x |  1.55x | 139.4x | 161.9x |          13.86 -> 1.27 -> 0.70 |      215.0 |
+
+All 23 cases remain verified equal in return values against Chez Scheme `10.4.1` (`-O2` and `-O3`), with
+`net_allocs == 0` across every case, zero leaks under Darwin `leaks --atExit`, and `66/66` tests passing under both
+ASan/UBSan and Release configurations.
