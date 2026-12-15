@@ -31,6 +31,13 @@ struct SpitballSchemeContext {
     size_t             cap_2d;
 };
 
+static void* sb_checked_calloc(size_t count, size_t elem_size) {
+    if (count == 0u || elem_size == 0u || count > ((size_t)PTRDIFF_MAX) / elem_size) {
+        return nullptr;
+    }
+    return calloc(count, elem_size);
+}
+
 static void* sb_checked_realloc(void* ptr, size_t count, size_t elem_size) {
     if (elem_size == 0u || count > ((size_t)PTRDIFF_MAX) / elem_size) {
         return nullptr;
@@ -1687,10 +1694,7 @@ sb3_raw_raycast_all(size_t argc, const KmHostValue* argv, KmHostValue* out, char
     SummaSpitballRaycastHit* hits            = stack_hits;
     size_t                   hit_cap         = 256u;
     if (w->body_count > 256u) {
-        if (w->body_count > ((size_t)PTRDIFF_MAX) / sizeof(*hits)) {
-            return hv_set_err(err, cap, "spitball-raycast-all: body count overflow");
-        }
-        hits = calloc(w->body_count, sizeof(*hits));
+        hits = sb_checked_calloc((size_t)w->body_count, sizeof(*hits));
         if (!hits) {
             return hv_set_err(err, cap, "spitball-raycast-all: out of memory");
         }
@@ -1748,10 +1752,7 @@ static bool sb3_collect_body_query(const SummaSpitballWorld* w,
     SummaSpitballBodyId* ids            = stack_ids;
     size_t               id_cap         = 256u;
     if (w->body_count > 256u) {
-        if (w->body_count > ((size_t)PTRDIFF_MAX) / sizeof(*ids)) {
-            return hv_set_err(err, cap, "query: body count overflow");
-        }
-        ids = calloc(w->body_count, sizeof(*ids));
+        ids = sb_checked_calloc((size_t)w->body_count, sizeof(*ids));
         if (!ids) {
             return hv_set_err(err, cap, "query: out of memory");
         }
@@ -3023,10 +3024,7 @@ sb2_raw_raycast_all(size_t argc, const KmHostValue* argv, KmHostValue* out, char
     SummaSpitflatRaycastHit* hits            = stack_hits;
     uint32_t                 hit_cap         = 256u;
     if (w->body_count > 256u) {
-        if ((size_t)w->body_count > ((size_t)PTRDIFF_MAX) / sizeof(*hits)) {
-            return hv_set_err(err, cap, "spitflat-raycast-all: body count overflow");
-        }
-        hits = calloc(w->body_count, sizeof(*hits));
+        hits = sb_checked_calloc((size_t)w->body_count, sizeof(*hits));
         if (!hits) {
             return hv_set_err(err, cap, "spitflat-raycast-all: out of memory");
         }
@@ -3060,10 +3058,7 @@ static bool sb2_collect_body_query(const SummaSpitflatWorld* w,
     SummaSpitflatBodyId* ids            = stack_ids;
     uint32_t             id_cap         = 256u;
     if (w->body_count > 256u) {
-        if ((size_t)w->body_count > ((size_t)PTRDIFF_MAX) / sizeof(*ids)) {
-            return hv_set_err(err, cap, "query: body count overflow");
-        }
-        ids = calloc(w->body_count, sizeof(*ids));
+        ids = sb_checked_calloc((size_t)w->body_count, sizeof(*ids));
         if (!ids) {
             return hv_set_err(err, cap, "query: out of memory");
         }
