@@ -366,8 +366,9 @@ static void km_raster_text_ttf(KmFramebuffer*        fb,
         float          gw = g->x1 - g->x0;
         float          gh = g->y1 - g->y0;
         if (gw > 0.0f && gh > 0.0f) {
+            float  inv = (f->raster_scale > 0.0f && f->raster_scale != 1.0f) ? (1.0f / f->raster_scale) : 1.0f;
             KmRect src = {g->x0, g->y0, gw, gh};
-            KmRect dst = {pen_x + g->xoff, baseline_y + g->yoff, gw, gh};
+            KmRect dst = {pen_x + g->xoff, baseline_y + g->yoff, gw * inv, gh * inv};
             km_raster_sprite(fb, clip, atlas, src, dst, 0.0f, false, false, color);
         }
         pen_x += g->xadvance;

@@ -1,4 +1,6 @@
 #include <komodo/km_draw.h>
+#include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -231,6 +233,54 @@ void km_draw_pop_clip(KmDrawList* dl) {
             },
     };
     km_draw_push_cmd(dl, cmd);
+}
+
+bool km_scale_scissor_rect(
+    KmRect logical_clip, float scale_x, float scale_y, uint32_t swap_w, uint32_t swap_h, KmIntRect* out_scissor) {
+    if (!out_scissor)
+        return false;
+    *out_scissor = (KmIntRect){0, 0, 0, 0};
+    if (swap_w == 0u || swap_h == 0u || !(scale_x > 0.0f) || !(scale_y > 0.0f) || !isfinite(scale_x) ||
+        !isfinite(scale_y) || !(logical_clip.w > 0.0f) || !(logical_clip.h > 0.0f) || !isfinite(logical_clip.x) ||
+        !isfinite(logical_clip.y) || !isfinite(logical_clip.w) || !isfinite(logical_clip.h)) {
+        return false;
+    }
+
+    int   max_w = swap_w > (uint32_t)INT_MAX ? INT_MAX : (int)swap_w;
+    int   max_h = swap_h > (uint32_t)INT_MAX ? INT_MAX : (int)swap_h;
+    float fx0   = floorf(logical_clip.x * scale_x);
+    float fy0   = floorf(logical_clip.y * scale_y);
+    float fx1   = ceilf((logical_clip.x + logical_clip.w) * scale_x);
+    float fy1   = ceilf((logical_clip.y + logical_clip.h) * scale_y);
+
+    if (fx0 < 0.0f)
+        fx0 = 0.0f;
+    if (fy0 < 0.0f)
+        fy0 = 0.0f;
+    if (fx1 > (float)max_w)
+        fx1 = (float)max_w;
+    if (fy1 > (float)max_h)
+        fy1 = (float)max_h;
+    if (!(fx1 > fx0 && fy1 > fy0))
+        return false;
+
+    int x0 = (int)fx0;
+    int y0 = (int)fy0;
+    int x1 = (int)fx1;
+    int y1 = (int)fy1;
+    if (x0 < 0)
+        x0 = 0;
+    if (y0 < 0)
+        y0 = 0;
+    if (x1 > max_w)
+        x1 = max_w;
+    if (y1 > max_h)
+        y1 = max_h;
+    if (x1 <= x0 || y1 <= y0)
+        return false;
+
+    *out_scissor = (KmIntRect){x0, y0, x1 - x0, y1 - y0};
+    return true;
 }
 
 KmVec2 km_measure_text(const char* text, float scale) {

@@ -107,6 +107,7 @@ cc_test(
     name = "komodo_core",
     srcs = ["tests/komodo_core.test.c"],
     copts = SUMMA_COPTS,
+    data = ["tests/data/test_mono.ttf"],
     deps = [
         ":core",
         "//:summa",

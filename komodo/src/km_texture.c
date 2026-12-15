@@ -45,7 +45,7 @@ KmTextureId km_texture_create_rgba(
                 .height  = height,
                 .pixels  = px,
                 .filter  = filter,
-                .version = 1u,
+                .version = store->slots[i].version + 1u,
                 .in_use  = true,
             };
             return i + 1u;
@@ -117,8 +117,10 @@ void km_texture_destroy(KmTextureStore* store, KmTextureId id) {
     KmTexture* t = km_texture_get_mut(store, id);
     if (!t)
         return;
+    uint64_t prev_version = t->version;
     free(t->pixels);
     memset(t, 0, sizeof(*t));
+    t->version = prev_version;
 }
 
 const KmTexture* km_texture_get(const KmTextureStore* store, KmTextureId id) {

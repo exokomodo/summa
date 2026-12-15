@@ -37,6 +37,13 @@ typedef struct {
 } KmRect;
 
 typedef struct {
+    int x;
+    int y;
+    int w;
+    int h;
+} KmIntRect;
+
+typedef struct {
     uint8_t r;
     uint8_t g;
     uint8_t b;

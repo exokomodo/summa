@@ -8,11 +8,12 @@ bool km_engine_init(KmEngine* eng, uint32_t width, uint32_t height, uint64_t see
     if (!eng || width == 0 || height == 0)
         return false;
     memset(eng, 0, sizeof(*eng));
-    eng->width  = width;
-    eng->height = height;
-    eng->seed   = seed;
-    eng->dt     = 1.0f / 60.0f;
-    eng->rng    = km_rng_seed(seed);
+    eng->width       = width;
+    eng->height      = height;
+    eng->pixel_scale = 1.0f;
+    eng->seed        = seed;
+    eng->dt          = 1.0f / 60.0f;
+    eng->rng         = km_rng_seed(seed);
     km_draw_init(&eng->draw);
     km_ui_init(&eng->ui);
     km_texture_store_init(&eng->textures);

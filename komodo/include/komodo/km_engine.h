@@ -26,6 +26,7 @@ typedef bool (*KmClipboardSetFn)(const char* text, void* userdata);
 struct KmEngine {
     uint32_t       width;
     uint32_t       height;
+    float          pixel_scale;
     uint64_t       seed;
     uint64_t       frame;
     double         elapsed;

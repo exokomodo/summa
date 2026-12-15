@@ -114,6 +114,9 @@ void km_draw_sprite(
 void km_draw_push_clip(KmDrawList* dl, KmRect rect);
 void km_draw_pop_clip(KmDrawList* dl);
 
+bool km_scale_scissor_rect(
+    KmRect logical_clip, float scale_x, float scale_y, uint32_t swap_w, uint32_t swap_h, KmIntRect* out_scissor);
+
 KmVec2 km_measure_text(const char* text, float scale);
 
 inline static const char* km_draw_cmd_text_ptr(const KmDrawList* dl, const KmDrawCmd* cmd) {

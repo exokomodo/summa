@@ -26,11 +26,14 @@ typedef struct {
 typedef struct {
     KmTextureId atlas_tex;
     float       pixel_height;
+    float       raster_scale;
     float       ascent;
     float       descent;
     float       line_gap;
     float       line_height;
     KmGlyph     glyphs[96]; /* ASCII 32..126 + fallback */
+    uint8_t*    ttf_bytes;
+    size_t      ttf_len;
     bool        in_use;
 } KmFont;
 
@@ -40,6 +43,7 @@ enum {
 
 typedef struct {
     KmFont slots[KM_MAX_FONTS];
+    float  pixel_scale;
 } KmFontStore;
 
 void km_font_store_init(KmFontStore* fonts);
@@ -51,5 +55,16 @@ KmFontId km_font_load_ttf_file(KmFontStore* fonts, KmTextureStore* textures, con
 void     km_font_destroy(KmFontStore* fonts, KmTextureStore* textures, KmFontId id);
 const KmFont* km_font_get(const KmFontStore* fonts, KmFontId id);
 KmVec2        km_font_measure_text(const KmFontStore* fonts, KmFontId font_id, const char* text);
+bool          km_font_store_set_pixel_scale(KmFontStore* fonts, KmTextureStore* textures, float pixel_scale);
+bool          km_ttf_bake_ascii_rgba(const uint8_t* ttf_bytes,
+                                     size_t         ttf_len,
+                                     float          pixel_height,
+                                     uint8_t**      out_rgba,
+                                     uint32_t*      out_w,
+                                     uint32_t*      out_h,
+                                     float*         out_ascent,
+                                     float*         out_descent,
+                                     float*         out_line_gap,
+                                     KmGlyph        out_glyphs[96]);
 
 #endif /* KOMODO_KM_TTF_H */
