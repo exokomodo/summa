@@ -589,8 +589,9 @@ void test_scheme_builtins_display_and_newline(void) {
             SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "hi 42\n");
         }
     }
-    assert_fails_with("(display)", "display - expects 1 argument(s), got 0");
-    assert_fails_with("(newline 1)", "newline - expects 0 argument(s), got 1");
+    assert_fails_with("(display)", "display - expects 1 to 2 argument(s), got 0");
+    assert_fails_with("(newline 1)", "newline - argument 1 must be port, got integer");
+    assert_fails_with("(newline 1 2)", "newline - expects 0 to 1 argument(s), got 2");
 }
 
 void test_scheme_builtins_strings_chars_and_conversions(void) {

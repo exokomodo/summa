@@ -317,8 +317,17 @@ static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int 
     case SummaSchemeContinuationType:
         km_acc_append(acc, "#<continuation>");
         break;
+    case SummaSchemeEnvType:
+        km_acc_append(acc, "#<environment>");
+        break;
+    case SummaSchemeEofType:
+        km_acc_append(acc, "#<eof>");
+        break;
     case SummaSchemeParameterType:
         km_acc_append(acc, "#<parameter>");
+        break;
+    case SummaSchemePortType:
+        km_acc_append(acc, "#<port>");
         break;
     case SummaSchemePromiseType:
         km_acc_append(acc, "#<promise>");

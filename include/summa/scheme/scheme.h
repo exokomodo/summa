@@ -8,6 +8,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -30,6 +31,12 @@ typedef struct {
     bool        had;
     const char* message;
 } SummaSchemeError;
+
+typedef enum {
+    SUMMA_ERR_GENERAL = 0,
+    SUMMA_ERR_READ,
+    SUMMA_ERR_FILE,
+} SummaSchemeErrorKind;
 
 #define summa_success() ((SummaSchemeError){.had = false})
 
@@ -55,6 +62,9 @@ typedef struct SummaSchemeParameter_t*    SummaSchemeParameter;
 typedef struct SummaSchemePromise_t*      SummaSchemePromise;
 typedef struct SummaSchemeRecordDesc_t*   SummaSchemeRecordDesc;
 typedef struct SummaSchemeRecord_t*       SummaSchemeRecord;
+typedef struct SummaSchemePort_t*         SummaSchemePort;
+typedef struct SummaSchemeEnvSpec_t*      SummaSchemeEnvSpec;
+typedef struct SummaSchemeLibRegistry_t*  SummaSchemeLibRegistry;
 
 SUMMA_ARRAY_GENERATE_TYPE_DEF(SummaList, list, SummaSchemeValue)
 
@@ -75,6 +85,9 @@ typedef enum {
     SUMMA_GC_RECORD_DESC,
     SUMMA_GC_RECORD,
     SUMMA_GC_SYN_ID,
+    SUMMA_GC_PORT,
+    SUMMA_GC_ENV_SPEC,
+    SUMMA_GC_LIB_REGISTRY,
 } SummaSchemeGCNodeKind;
 
 typedef struct SummaSchemeGCNode {
@@ -140,12 +153,15 @@ typedef enum {
     SummaSchemeCharacterType,
     SummaSchemeComplexType,
     SummaSchemeContinuationType,
+    SummaSchemeEnvType,
+    SummaSchemeEofType,
     SummaSchemeErrorObjType,
     SummaSchemeFloatingType,
     SummaSchemeIntegerType,
     SummaSchemeNullType,
     SummaSchemePairType,
     SummaSchemeParameterType,
+    SummaSchemePortType,
     SummaSchemeProcedureType,
     SummaSchemePromiseType,
     SummaSchemeRationalType,
@@ -406,6 +422,11 @@ typedef enum {
     SUMMA_SYNTAX_ARROW,
     SUMMA_SYNTAX_UNDERSCORE,
     SUMMA_SYNTAX_ELLIPSIS,
+    SUMMA_SYNTAX_COND_EXPAND,
+    SUMMA_SYNTAX_INCLUDE,
+    SUMMA_SYNTAX_INCLUDE_CI,
+    SUMMA_SYNTAX_DEFINE_LIBRARY,
+    SUMMA_SYNTAX_IMPORT,
 } SummaSchemeBuiltinFormId;
 
 typedef struct {
@@ -448,11 +469,13 @@ typedef union {
     SummaSchemeCharacter    character;
     SummaSchemeComplex      complex_value;
     SummaSchemeContinuation continuation;
+    SummaSchemeEnvSpec      env_spec;
     SummaSchemeErrorObj     error_obj;
     SummaSchemeFloating     floating;
     SummaSchemeInteger      integer;
     SummaSchemePair         pair;
     SummaSchemeParameter    parameter;
+    SummaSchemePort         port;
     SummaSchemeProcedure    procedure;
     SummaSchemePromise      promise;
     SummaSchemeRational     rational;
@@ -465,6 +488,10 @@ typedef union {
     SummaList               values_list;
     SummaSchemeVector       vector;
 } SummaSchemeValueUnion;
+
+#define summa_make_scheme_eof() ((SummaSchemeValue){.type = SummaSchemeEofType})
+#define summa_make_scheme_port(port_) ((SummaSchemeValue){.type = SummaSchemePortType, .value.port = (port_)})
+#define summa_make_scheme_env_spec(spec_) ((SummaSchemeValue){.type = SummaSchemeEnvType, .value.env_spec = (spec_)})
 
 struct SummaSchemeValue {
     SummaSchemeValueType  type;
@@ -506,6 +533,8 @@ struct SummaSchemeEnvironment_t {
     SummaSchemeGCNode        gc;
     SummaSchemeBindingList_t bindings;
     SummaSchemeEnvironment   parent;
+    SummaSchemeLibRegistry   lib_registry;
+    bool                     immutable;
 };
 
 SummaSchemeEnvironment summa_scheme_environment_make(SummaSchemeEnvironment parent);
@@ -574,6 +603,10 @@ SummaSchemeError summa_scheme_print(const SummaSchemeValue value, FILE* out);
 SummaSchemeError summa_scheme_display(const SummaSchemeValue value, FILE* out);
 
 void summa_scheme_set_output(FILE* out);
+void summa_scheme_set_command_line(int argc, const char* const* argv);
+void summa_scheme_set_env_vars(const char* const* envp);
+bool summa_scheme_did_exit(int* out_code);
+void summa_scheme_clear_exit(void);
 
 #define SUMMA_SCHEME_MACRO_MAX_DEPTH 128
 #define SUMMA_SCHEME_MAX_DEPTH 2000
@@ -606,12 +639,49 @@ static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LAMBDA     = nullptr;
 static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELLIPSIS   = nullptr;
 static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_UNDERSCORE = nullptr;
 
-static FILE*    SUMMA_SCHEME_OUTPUT           = nullptr;
-static uint64_t SUMMA_SCHEME_HYG_MARK_COUNTER = 0;
-static uint64_t SUMMA_SCHEME_PROC_ID_COUNTER  = 0;
+static FILE*                SUMMA_SCHEME_OUTPUT           = nullptr;
+static uint64_t             SUMMA_SCHEME_HYG_MARK_COUNTER = 0;
+static uint64_t             SUMMA_SCHEME_PROC_ID_COUNTER  = 0;
+static int                  SUMMA_SCHEME_CMD_ARGC         = 0;
+static const char* const*   SUMMA_SCHEME_CMD_ARGV         = nullptr;
+static const char* const*   SUMMA_SCHEME_ENVP             = nullptr;
+static bool                 SUMMA_SCHEME_EXITED           = false;
+static int                  SUMMA_SCHEME_EXIT_CODE        = 0;
+static SummaSchemeErrorKind SUMMA_SCHEME_LAST_ERR_KIND    = SUMMA_ERR_GENERAL;
 
 void summa_scheme_set_output(FILE* out) {
     SUMMA_SCHEME_OUTPUT = out;
+}
+
+void summa_scheme_set_command_line(int argc, const char* const* argv) {
+    SUMMA_SCHEME_CMD_ARGC = argc;
+    SUMMA_SCHEME_CMD_ARGV = argv;
+}
+
+void summa_scheme_set_env_vars(const char* const* envp) {
+    SUMMA_SCHEME_ENVP = envp;
+}
+
+bool summa_scheme_did_exit(int* out_code) {
+    if (out_code) {
+        *out_code = SUMMA_SCHEME_EXIT_CODE;
+    }
+    return SUMMA_SCHEME_EXITED;
+}
+
+void summa_scheme_clear_exit(void) {
+    SUMMA_SCHEME_EXITED    = false;
+    SUMMA_SCHEME_EXIT_CODE = 0;
+}
+
+static SummaSchemeError summa_make_read_error(const char* msg) {
+    SUMMA_SCHEME_LAST_ERR_KIND = SUMMA_ERR_READ;
+    return summa_make_error(msg);
+}
+
+static SummaSchemeError summa_make_file_error(const char* msg) {
+    SUMMA_SCHEME_LAST_ERR_KIND = SUMMA_ERR_FILE;
+    return summa_make_error(msg);
 }
 
 static void summa_scheme_symbol_table_grow(void) {
@@ -3323,6 +3393,8 @@ typedef enum {
     SUMMA_CONT_MAP,
     SUMMA_CONT_SEARCH,
     SUMMA_CONT_QQ,
+    SUMMA_CONT_CALL_WITH_PORT,
+    SUMMA_CONT_EXIT_UNWIND,
 } SummaSchemeContKind;
 
 typedef struct SummaSchemeContFrame_t*   SummaSchemeContFrame;
@@ -3410,17 +3482,61 @@ struct SummaSchemeParameter_t {
     SummaSchemeValue  converter;
 };
 
-typedef enum {
-    SUMMA_ERR_GENERAL = 0,
-    SUMMA_ERR_READ,
-    SUMMA_ERR_FILE,
-} SummaSchemeErrorKind;
-
 struct SummaSchemeErrorObj_t {
     SummaSchemeGCNode    gc;
     SummaSchemeErrorKind kind;
     SummaString          message;
     SummaSchemeValue     irritants;
+};
+
+typedef enum {
+    SUMMA_PORT_STD_IN = 0,
+    SUMMA_PORT_STD_OUT,
+    SUMMA_PORT_STD_ERR,
+    SUMMA_PORT_FILE,
+    SUMMA_PORT_MEMORY,
+} SummaSchemePortKind;
+
+struct SummaSchemePort_t {
+    SummaSchemeGCNode   gc;
+    SummaSchemePortKind kind;
+    bool                is_input;
+    bool                is_output;
+    bool                is_textual;
+    bool                is_binary;
+    bool                input_closed;
+    bool                output_closed;
+    bool                owns_file;
+    bool                fold_case;
+    FILE*               fp;
+    uint8_t*            buf;
+    size_t              len;
+    size_t              cap;
+    size_t              pos;
+    uint8_t             peek_buf[4];
+    size_t              peek_len;
+};
+
+struct SummaSchemeEnvSpec_t {
+    SummaSchemeGCNode      gc;
+    SummaSchemeEnvironment env;
+    bool                   immutable;
+};
+
+typedef struct {
+    SummaSchemeValue       name;
+    SummaSchemeEnvironment exports_env;
+    SummaSchemeEnvironment body_env;
+} SummaSchemeLibEntry;
+
+struct SummaSchemeLibRegistry_t {
+    SummaSchemeGCNode    gc;
+    SummaSchemeParameter std_in_param;
+    SummaSchemeParameter std_out_param;
+    SummaSchemeParameter std_err_param;
+    SummaSchemeLibEntry* entries;
+    size_t               length;
+    size_t               capacity;
 };
 
 struct SummaSchemeRecordDesc_t {
@@ -3465,6 +3581,12 @@ static void summa_scheme_describe(const SummaSchemeValue* value, char* buffer, s
     case SummaSchemeContinuationType: {
         snprintf(buffer, size, "#<continuation>");
     } break;
+    case SummaSchemeEnvType: {
+        snprintf(buffer, size, "#<environment>");
+    } break;
+    case SummaSchemeEofType: {
+        snprintf(buffer, size, "#<eof>");
+    } break;
     case SummaSchemeErrorObjType: {
         const char* msg =
             (value->value.error_obj && value->value.error_obj->message) ? value->value.error_obj->message->value : "";
@@ -3478,6 +3600,9 @@ static void summa_scheme_describe(const SummaSchemeValue* value, char* buffer, s
     } break;
     case SummaSchemeParameterType: {
         snprintf(buffer, size, "#<parameter>");
+    } break;
+    case SummaSchemePortType: {
+        snprintf(buffer, size, "#<port>");
     } break;
     case SummaSchemeProcedureType: {
         snprintf(buffer, size, "#<procedure %s>", value->value.procedure.name->value);
@@ -3684,31 +3809,127 @@ static bool summa_scheme_symbol_needs_pipe(const char* s, size_t len) {
     return false;
 }
 
-static SummaSchemeError summa_scheme_print_node(
-    const SummaSchemeValue value, FILE* out, SummaSchemePrintMode mode, SummaSchemePrintGraph* g, size_t depth) {
-    if (!out) {
+typedef struct {
+    FILE*           fp;
+    SummaSchemePort port;
+} SummaSchemeOutSink;
+
+static FILE* summa_scheme_port_resolved_fp(const SummaSchemePort p) {
+    if (!p) {
+        return nullptr;
+    }
+    switch (p->kind) {
+    case SUMMA_PORT_STD_IN:
+        return stdin;
+    case SUMMA_PORT_STD_OUT:
+        return SUMMA_SCHEME_OUTPUT ? SUMMA_SCHEME_OUTPUT : stdout;
+    case SUMMA_PORT_STD_ERR:
+        return stderr;
+    case SUMMA_PORT_FILE:
+        return p->fp;
+    case SUMMA_PORT_MEMORY:
+        return nullptr;
+    }
+    return nullptr;
+}
+
+static void summa_scheme_port_ensure_mem_cap(SummaSchemePort p, size_t extra) {
+    const size_t need = p->len + extra + 1u;
+    if (need <= p->cap) {
+        return;
+    }
+    size_t ncap = p->cap ? p->cap * 2u : 64u;
+    while (ncap < need) {
+        ncap *= 2u;
+    }
+    uint8_t* nb = realloc(p->buf, ncap);
+    assert(nb);
+    p->buf = nb;
+    p->cap = ncap;
+}
+
+static void summa_scheme_sink_write(SummaSchemeOutSink* sink, const void* data, size_t n) {
+    if (n == 0) {
+        return;
+    }
+    if (sink->fp) {
+        fwrite(data, 1, n, sink->fp);
+        return;
+    }
+    SummaSchemePort p = sink->port;
+    if (!p) {
+        return;
+    }
+    FILE* fp = summa_scheme_port_resolved_fp(p);
+    if (fp) {
+        fwrite(data, 1, n, fp);
+        return;
+    }
+    summa_scheme_port_ensure_mem_cap(p, n);
+    memcpy(p->buf + p->len, data, n);
+    p->len += n;
+    p->buf[p->len] = '\0';
+}
+
+static void summa_scheme_sink_putc(SummaSchemeOutSink* sink, int ch) {
+    const uint8_t b = (uint8_t)ch;
+    summa_scheme_sink_write(sink, &b, 1u);
+}
+
+static void summa_scheme_sink_puts(SummaSchemeOutSink* sink, const char* s) {
+    if (s) {
+        summa_scheme_sink_write(sink, s, strlen(s));
+    }
+}
+
+static void summa_scheme_sink_printf(SummaSchemeOutSink* sink, const char* fmt, ...) {
+    char    stack_buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    const int needed = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+    va_end(ap);
+    if (needed >= 0 && (size_t)needed < sizeof(stack_buf)) {
+        summa_scheme_sink_write(sink, stack_buf, (size_t)needed);
+    } else if (needed >= (int)sizeof(stack_buf)) {
+        char* dyn = malloc((size_t)needed + 1u);
+        assert(dyn);
+        vsnprintf(dyn, (size_t)needed + 1u, fmt, ap2);
+        summa_scheme_sink_write(sink, dyn, (size_t)needed);
+        free(dyn);
+    }
+    va_end(ap2);
+}
+
+static SummaSchemeError summa_scheme_print_node(const SummaSchemeValue value,
+                                                SummaSchemeOutSink*    out,
+                                                SummaSchemePrintMode   mode,
+                                                SummaSchemePrintGraph* g,
+                                                size_t                 depth) {
+    if (!out || (!out->fp && !out->port)) {
         return summa_make_error("summa_scheme_print - Out file was null");
     }
     if (mode == SUMMA_PRINT_WRITE_SIMPLE && depth > SUMMA_SCHEME_READ_MAX_DEPTH * 4u) {
-        fprintf(out, "...");
+        summa_scheme_sink_puts(out, "...");
         return summa_success();
     }
     const bool readable = (mode != SUMMA_PRINT_DISPLAY);
 
     switch (value.type) {
     case SummaSchemeBooleanType: {
-        fprintf(out, "%s", value.value.boolean.value ? SUMMA_SCHEME_TRUE : SUMMA_SCHEME_FALSE);
+        summa_scheme_sink_puts(out, value.value.boolean.value ? SUMMA_SCHEME_TRUE : SUMMA_SCHEME_FALSE);
     } break;
     case SummaSchemeBytevectorType: {
         const SummaSchemeBytevectorData bv = value.value.bytevector.value;
-        fprintf(out, "#u8(");
+        summa_scheme_sink_puts(out, "#u8(");
         for (size_t i = 0; bv && i < bv->length; i++) {
             if (i > 0) {
-                fputc(' ', out);
+                summa_scheme_sink_putc(out, ' ');
             }
-            fprintf(out, "%u", (unsigned)bv->data[i]);
+            summa_scheme_sink_printf(out, "%u", (unsigned)bv->data[i]);
         }
-        fputc(')', out);
+        summa_scheme_sink_putc(out, ')');
     } break;
     case SummaSchemeCharacterType: {
         const uint32_t cp = value.value.character.value;
@@ -3716,20 +3937,20 @@ static SummaSchemeError summa_scheme_print_node(
         const size_t   ulen = summa_scheme_utf8_encode(cp, utf8);
         if (!readable) {
             if (ulen > 0) {
-                fwrite(utf8, 1, ulen, out);
+                summa_scheme_sink_write(out, utf8, ulen);
             }
             break;
         }
         const char* name = summa_scheme_char_name(cp);
         if (name) {
-            fprintf(out, "#\\%s", name);
+            summa_scheme_sink_printf(out, "#\\%s", name);
         } else if (cp < 0x20u || cp == 0x7Fu) {
-            fprintf(out, "#\\x%" PRIx32, cp);
+            summa_scheme_sink_printf(out, "#\\x%" PRIx32, cp);
         } else if (ulen > 0) {
-            fprintf(out, "#\\");
-            fwrite(utf8, 1, ulen, out);
+            summa_scheme_sink_puts(out, "#\\");
+            summa_scheme_sink_write(out, utf8, ulen);
         } else {
-            fprintf(out, "#\\x%" PRIx32, cp);
+            summa_scheme_sink_printf(out, "#\\x%" PRIx32, cp);
         }
     } break;
     case SummaSchemeComplexType:
@@ -3738,26 +3959,26 @@ static SummaSchemeError summa_scheme_print_node(
     case SummaSchemeRationalType: {
         char nbuf[360];
         summa_scheme_format_number_value(&value, 10, nbuf, sizeof(nbuf));
-        fputs(nbuf, out);
+        summa_scheme_sink_puts(out, nbuf);
     } break;
     case SummaSchemeNullType: {
-        fprintf(out, "()");
+        summa_scheme_sink_puts(out, "()");
     } break;
     case SummaSchemePairType: {
         SummaSchemePair        pair  = value.value.pair;
         SummaSchemePrintEntry* entry = nullptr;
         if (summa_scheme_print_needs_label(g, mode, pair, &entry)) {
             if (entry->emitted) {
-                fprintf(out, "#%d#", entry->label);
+                summa_scheme_sink_printf(out, "#%d#", entry->label);
                 break;
             }
             if (entry->label < 0) {
                 entry->label = g->next_label++;
             }
             entry->emitted = true;
-            fprintf(out, "#%d=", entry->label);
+            summa_scheme_sink_printf(out, "#%d=", entry->label);
         }
-        fprintf(out, "(");
+        summa_scheme_sink_putc(out, '(');
         SummaSchemeError err = summa_scheme_print_node(pair->car, out, mode, g, depth + 1);
         if (err.had) {
             return err;
@@ -3768,7 +3989,7 @@ static SummaSchemeError summa_scheme_print_node(
             if (summa_scheme_print_needs_label(g, mode, cur.value.pair, &next_entry)) {
                 break;
             }
-            fprintf(out, " ");
+            summa_scheme_sink_putc(out, ' ');
             err = summa_scheme_print_node(cur.value.pair->car, out, mode, g, depth + 1);
             if (err.had) {
                 return err;
@@ -3776,154 +3997,163 @@ static SummaSchemeError summa_scheme_print_node(
             cur = cur.value.pair->cdr;
         }
         if (cur.type != SummaSchemeNullType) {
-            fprintf(out, " . ");
+            summa_scheme_sink_puts(out, " . ");
             err = summa_scheme_print_node(cur, out, mode, g, depth + 1);
             if (err.had) {
                 return err;
             }
         }
-        fprintf(out, ")");
+        summa_scheme_sink_putc(out, ')');
     } break;
     case SummaSchemeProcedureType: {
-        fprintf(out, "#<procedure %s (", value.value.procedure.name->value);
+        summa_scheme_sink_printf(out, "#<procedure %s (", value.value.procedure.name->value);
         SummaSchemeSymbolList bindings = value.value.procedure.bindings;
         if (bindings) {
             for (size_t i = 0; i < bindings->length; i++) {
                 SummaSchemeSymbol binding = bindings->value[i];
                 if (i != 0) {
-                    fprintf(out, " %s", binding.value->value);
+                    summa_scheme_sink_printf(out, " %s", binding.value->value);
                 } else {
-                    fprintf(out, "%s", binding.value->value);
+                    summa_scheme_sink_puts(out, binding.value->value);
                 }
             }
             if (value.value.procedure.rest_param) {
                 if (bindings->length > 0) {
-                    fprintf(out, " . %s", value.value.procedure.rest_param->value);
+                    summa_scheme_sink_printf(out, " . %s", value.value.procedure.rest_param->value);
                 } else {
-                    fprintf(out, "%s", value.value.procedure.rest_param->value);
+                    summa_scheme_sink_puts(out, value.value.procedure.rest_param->value);
                 }
             }
         } else if (value.value.procedure.rest_param) {
-            fprintf(out, "%s", value.value.procedure.rest_param->value);
+            summa_scheme_sink_puts(out, value.value.procedure.rest_param->value);
         } else if (value.value.procedure.native) {
-            fprintf(out, "native");
+            summa_scheme_sink_puts(out, "native");
         }
-        fprintf(out, ")>");
+        summa_scheme_sink_puts(out, ")>");
     } break;
     case SummaSchemeStringType: {
         const SummaString str = value.value.string.value;
         if (!readable) {
             if (str && str->length > 0) {
-                fwrite(str->value, 1, str->length, out);
+                summa_scheme_sink_write(out, str->value, str->length);
             }
             break;
         }
-        fputc('"', out);
+        summa_scheme_sink_putc(out, '"');
         for (size_t i = 0; str && i < str->length; i++) {
             const unsigned char ch = (unsigned char)str->value[i];
             switch (ch) {
             case '\a':
-                fputs("\\a", out);
+                summa_scheme_sink_puts(out, "\\a");
                 break;
             case '\b':
-                fputs("\\b", out);
+                summa_scheme_sink_puts(out, "\\b");
                 break;
             case '\t':
-                fputs("\\t", out);
+                summa_scheme_sink_puts(out, "\\t");
                 break;
             case '\n':
-                fputs("\\n", out);
+                summa_scheme_sink_puts(out, "\\n");
                 break;
             case '\r':
-                fputs("\\r", out);
+                summa_scheme_sink_puts(out, "\\r");
                 break;
             case '"':
-                fputs("\\\"", out);
+                summa_scheme_sink_puts(out, "\\\"");
                 break;
             case '\\':
-                fputs("\\\\", out);
+                summa_scheme_sink_puts(out, "\\\\");
                 break;
             default:
                 if (ch < 0x20u || ch == 0x7Fu) {
-                    fprintf(out, "\\x%x;", (unsigned)ch);
+                    summa_scheme_sink_printf(out, "\\x%x;", (unsigned)ch);
                 } else {
-                    fputc((int)ch, out);
+                    summa_scheme_sink_putc(out, (int)ch);
                 }
                 break;
             }
         }
-        fputc('"', out);
+        summa_scheme_sink_putc(out, '"');
     } break;
     case SummaSchemeSymbolType: {
         const SummaSchemeSymbolName sym = value.value.symbol.value;
         if (!readable || !summa_scheme_symbol_needs_pipe(sym->value, sym->length)) {
             if (sym->length > 0) {
-                fwrite(sym->value, 1, sym->length, out);
+                summa_scheme_sink_write(out, sym->value, sym->length);
             }
             break;
         }
-        fputc('|', out);
+        summa_scheme_sink_putc(out, '|');
         for (size_t i = 0; i < sym->length; i++) {
             const unsigned char ch = (unsigned char)sym->value[i];
             if (ch == '|') {
-                fputs("\\|", out);
+                summa_scheme_sink_puts(out, "\\|");
             } else if (ch == '\\') {
-                fputs("\\\\", out);
+                summa_scheme_sink_puts(out, "\\\\");
             } else if (ch == '\a') {
-                fputs("\\a", out);
+                summa_scheme_sink_puts(out, "\\a");
             } else if (ch == '\b') {
-                fputs("\\b", out);
+                summa_scheme_sink_puts(out, "\\b");
             } else if (ch == '\t') {
-                fputs("\\t", out);
+                summa_scheme_sink_puts(out, "\\t");
             } else if (ch == '\n') {
-                fputs("\\n", out);
+                summa_scheme_sink_puts(out, "\\n");
             } else if (ch == '\r') {
-                fputs("\\r", out);
+                summa_scheme_sink_puts(out, "\\r");
             } else if (ch < 0x20u || ch == 0x7Fu) {
-                fprintf(out, "\\x%x;", (unsigned)ch);
+                summa_scheme_sink_printf(out, "\\x%x;", (unsigned)ch);
             } else {
-                fputc((int)ch, out);
+                summa_scheme_sink_putc(out, (int)ch);
             }
         }
-        fputc('|', out);
+        summa_scheme_sink_putc(out, '|');
     } break;
     case SummaSchemeSyntaxType: {
-        fprintf(out, "#<syntax %s>", value.value.syntax.name->value);
+        summa_scheme_sink_printf(out, "#<syntax %s>", value.value.syntax.name->value);
     } break;
     case SummaSchemeSynIdType: {
         const char* sn = (value.value.syn_id && value.value.syn_id->sym) ? value.value.syn_id->sym->value : "";
-        fputs(sn, out);
+        summa_scheme_sink_puts(out, sn);
     } break;
     case SummaSchemeContinuationType: {
-        fputs("#<continuation>", out);
+        summa_scheme_sink_puts(out, "#<continuation>");
+    } break;
+    case SummaSchemeEnvType: {
+        summa_scheme_sink_puts(out, "#<environment>");
+    } break;
+    case SummaSchemeEofType: {
+        summa_scheme_sink_puts(out, "#<eof>");
     } break;
     case SummaSchemeErrorObjType: {
         const char* msg =
             (value.value.error_obj && value.value.error_obj->message) ? value.value.error_obj->message->value : "";
-        fprintf(out, "#<error-object \"%s\">", msg);
+        summa_scheme_sink_printf(out, "#<error-object \"%s\">", msg);
     } break;
     case SummaSchemeParameterType: {
-        fputs("#<parameter>", out);
+        summa_scheme_sink_puts(out, "#<parameter>");
+    } break;
+    case SummaSchemePortType: {
+        summa_scheme_sink_puts(out, "#<port>");
     } break;
     case SummaSchemePromiseType: {
-        fputs("#<promise>", out);
+        summa_scheme_sink_puts(out, "#<promise>");
     } break;
     case SummaSchemeRecordDescType: {
         const char* rname =
             (value.value.record_desc && value.value.record_desc->name) ? value.value.record_desc->name->value : "";
-        fprintf(out, "#<record-type %s>", rname);
+        summa_scheme_sink_printf(out, "#<record-type %s>", rname);
     } break;
     case SummaSchemeRecordType: {
         const char* rname = (value.value.record && value.value.record->desc && value.value.record->desc->name)
                                 ? value.value.record->desc->name->value
                                 : "";
-        fprintf(out, "#<record %s>", rname);
+        summa_scheme_sink_printf(out, "#<record %s>", rname);
     } break;
     case SummaSchemeValuesType: {
         const SummaList vs = value.value.values_list;
         for (size_t i = 0; vs && i < vs->length; i++) {
             if (i > 0) {
-                fputc('\n', out);
+                summa_scheme_sink_putc(out, '\n');
             }
             const SummaSchemeError err = summa_scheme_print_node(vs->value[i], out, mode, g, depth + 1);
             if (err.had) {
@@ -3932,33 +4162,33 @@ static SummaSchemeError summa_scheme_print_node(
         }
     } break;
     case SummaSchemeUnspecifiedType: {
-        fprintf(out, "#<unspecified>");
+        summa_scheme_sink_puts(out, "#<unspecified>");
     } break;
     case SummaSchemeVectorType: {
         SummaList              vec   = value.value.vector.value;
         SummaSchemePrintEntry* entry = nullptr;
         if (summa_scheme_print_needs_label(g, mode, vec, &entry)) {
             if (entry->emitted) {
-                fprintf(out, "#%d#", entry->label);
+                summa_scheme_sink_printf(out, "#%d#", entry->label);
                 break;
             }
             if (entry->label < 0) {
                 entry->label = g->next_label++;
             }
             entry->emitted = true;
-            fprintf(out, "#%d=", entry->label);
+            summa_scheme_sink_printf(out, "#%d=", entry->label);
         }
-        fprintf(out, "#(");
+        summa_scheme_sink_puts(out, "#(");
         for (size_t i = 0; vec && i < vec->length; i++) {
             if (i != 0) {
-                fprintf(out, " ");
+                summa_scheme_sink_putc(out, ' ');
             }
             SummaSchemeError err = summa_scheme_print_node(vec->value[i], out, mode, g, depth + 1);
             if (err.had) {
                 return err;
             }
         }
-        fprintf(out, ")");
+        summa_scheme_sink_putc(out, ')');
     } break;
     default: {
         return summa_make_error("summa_scheme_print - Invalid value type");
@@ -3969,18 +4199,33 @@ static SummaSchemeError summa_scheme_print_node(
 }
 
 static SummaSchemeError
-summa_scheme_print_with_mode(const SummaSchemeValue value, FILE* out, SummaSchemePrintMode mode) {
-    if (!out) {
-        return summa_make_error("summa_scheme_print - Out file was null");
-    }
+summa_scheme_print_to_sink(const SummaSchemeValue value, SummaSchemeOutSink* sink, SummaSchemePrintMode mode) {
     SummaSchemePrintGraph g = {
         .items = nullptr, .len = 0, .cap = 0, .next_label = 0, .shared_labels = (mode == SUMMA_PRINT_WRITE_SHARED)};
     if (mode != SUMMA_PRINT_WRITE_SIMPLE) {
         summa_scheme_print_graph_prescan(&g, &value);
     }
-    const SummaSchemeError err = summa_scheme_print_node(value, out, mode, &g, 0);
+    const SummaSchemeError err = summa_scheme_print_node(value, sink, mode, &g, 0);
     free(g.items);
     return err;
+}
+
+static SummaSchemeError
+summa_scheme_print_with_mode(const SummaSchemeValue value, FILE* out, SummaSchemePrintMode mode) {
+    if (!out) {
+        return summa_make_error("summa_scheme_print - Out file was null");
+    }
+    SummaSchemeOutSink sink = {.fp = out, .port = nullptr};
+    return summa_scheme_print_to_sink(value, &sink, mode);
+}
+
+static SummaSchemeError
+summa_scheme_port_print_with_mode(const SummaSchemeValue value, SummaSchemePort port, SummaSchemePrintMode mode) {
+    if (!port || !port->is_output || port->output_closed || !port->is_textual) {
+        return summa_make_error("write - port must be an open textual output port");
+    }
+    SummaSchemeOutSink sink = {.fp = nullptr, .port = port};
+    return summa_scheme_print_to_sink(value, &sink, mode);
 }
 
 SummaSchemeError summa_scheme_print(const SummaSchemeValue value, FILE* out) {
@@ -4415,6 +4660,7 @@ SummaSchemeError summa_scheme_value_copy(SummaSchemeValue* dest, const SummaSche
     case SummaSchemeBooleanType:
     case SummaSchemeCharacterType:
     case SummaSchemeComplexType:
+    case SummaSchemeEofType:
     case SummaSchemeFloatingType:
     case SummaSchemeIntegerType:
     case SummaSchemeNullType:
@@ -4428,6 +4674,9 @@ SummaSchemeError summa_scheme_value_copy(SummaSchemeValue* dest, const SummaSche
     case SummaSchemeContinuationType: {
         dest->value.continuation = summa_scheme_rc_retain(src->value.continuation);
     } break;
+    case SummaSchemeEnvType: {
+        dest->value.env_spec = summa_scheme_rc_retain(src->value.env_spec);
+    } break;
     case SummaSchemeErrorObjType: {
         dest->value.error_obj = summa_scheme_rc_retain(src->value.error_obj);
     } break;
@@ -4436,6 +4685,9 @@ SummaSchemeError summa_scheme_value_copy(SummaSchemeValue* dest, const SummaSche
     } break;
     case SummaSchemeParameterType: {
         dest->value.parameter = summa_scheme_rc_retain(src->value.parameter);
+    } break;
+    case SummaSchemePortType: {
+        dest->value.port = summa_scheme_rc_retain(src->value.port);
     } break;
     case SummaSchemeProcedureType: {
         dest->value.procedure.name            = src->value.procedure.name;
@@ -4531,6 +4783,7 @@ void summa_scheme_value_free(SummaSchemeValue* value) {
     case SummaSchemeBooleanType:
     case SummaSchemeCharacterType:
     case SummaSchemeComplexType:
+    case SummaSchemeEofType:
     case SummaSchemeFloatingType:
     case SummaSchemeIntegerType:
     case SummaSchemeNullType:
@@ -4544,6 +4797,9 @@ void summa_scheme_value_free(SummaSchemeValue* value) {
     case SummaSchemeContinuationType: {
         SUMMA_SCHEME_FREE_HANDLE(value->value.continuation, summa_scheme_rc_release);
     } break;
+    case SummaSchemeEnvType: {
+        SUMMA_SCHEME_FREE_HANDLE(value->value.env_spec, summa_scheme_rc_release);
+    } break;
     case SummaSchemeErrorObjType: {
         SUMMA_SCHEME_FREE_HANDLE(value->value.error_obj, summa_scheme_rc_release);
     } break;
@@ -4552,6 +4808,9 @@ void summa_scheme_value_free(SummaSchemeValue* value) {
     } break;
     case SummaSchemeParameterType: {
         SUMMA_SCHEME_FREE_HANDLE(value->value.parameter, summa_scheme_rc_release);
+    } break;
+    case SummaSchemePortType: {
+        SUMMA_SCHEME_FREE_HANDLE(value->value.port, summa_scheme_rc_release);
     } break;
     case SummaSchemeProcedureType: {
         SUMMA_SCHEME_FREE_HANDLE(value->value.procedure.closure, summa_scheme_environment_release);
@@ -4742,10 +5001,16 @@ summa_scheme_value_equals_rec(const SummaSchemeValue* left, const SummaSchemeVal
     }
     case SummaSchemeContinuationType:
         return left->value.continuation == right->value.continuation;
+    case SummaSchemeEnvType:
+        return left->value.env_spec == right->value.env_spec;
+    case SummaSchemeEofType:
+        return true;
     case SummaSchemeErrorObjType:
         return left->value.error_obj == right->value.error_obj;
     case SummaSchemeParameterType:
         return left->value.parameter == right->value.parameter;
+    case SummaSchemePortType:
+        return left->value.port == right->value.port;
     case SummaSchemePromiseType:
         return left->value.promise == right->value.promise;
     case SummaSchemeRecordDescType:
@@ -4870,6 +5135,9 @@ static void summa_scheme_gc_visit_value(SummaSchemeValue* val, SummaSchemeGCOp o
         summa_scheme_gc_visit_val_handle(
             val, val->value.continuation ? &val->value.continuation->gc : nullptr, op, worklist);
     } break;
+    case SummaSchemeEnvType: {
+        summa_scheme_gc_visit_val_handle(val, val->value.env_spec ? &val->value.env_spec->gc : nullptr, op, worklist);
+    } break;
     case SummaSchemeErrorObjType: {
         summa_scheme_gc_visit_val_handle(
             val, val->value.error_obj ? &val->value.error_obj->gc : nullptr, op, worklist);
@@ -4877,6 +5145,9 @@ static void summa_scheme_gc_visit_value(SummaSchemeValue* val, SummaSchemeGCOp o
     case SummaSchemeParameterType: {
         summa_scheme_gc_visit_val_handle(
             val, val->value.parameter ? &val->value.parameter->gc : nullptr, op, worklist);
+    } break;
+    case SummaSchemePortType: {
+        summa_scheme_gc_visit_val_handle(val, val->value.port ? &val->value.port->gc : nullptr, op, worklist);
     } break;
     case SummaSchemePromiseType: {
         summa_scheme_gc_visit_val_handle(val, val->value.promise ? &val->value.promise->gc : nullptr, op, worklist);
@@ -4945,6 +5216,7 @@ static void summa_scheme_gc_visit_value(SummaSchemeValue* val, SummaSchemeGCOp o
     case SummaSchemeBytevectorType:
     case SummaSchemeCharacterType:
     case SummaSchemeComplexType:
+    case SummaSchemeEofType:
     case SummaSchemeFloatingType:
     case SummaSchemeIntegerType:
     case SummaSchemeNullType:
@@ -4961,6 +5233,7 @@ static void summa_scheme_gc_visit_node(SummaSchemeGCNode* node, SummaSchemeGCOp 
     case SUMMA_GC_ENV: {
         const SummaSchemeEnvironment env = (SummaSchemeEnvironment)node->payload_base;
         SUMMA_SCHEME_GC_VISIT_PTR(env->parent, &env->parent->gc, op, worklist);
+        SUMMA_SCHEME_GC_VISIT_PTR(env->lib_registry, &env->lib_registry->gc, op, worklist);
         for (size_t i = 0; i < env->bindings.length; i++) {
             summa_scheme_gc_visit_value(&env->bindings.value[i].value, op, worklist);
         }
@@ -5046,6 +5319,23 @@ static void summa_scheme_gc_visit_node(SummaSchemeGCNode* node, SummaSchemeGCOp 
         const SummaSchemeSynId id = (SummaSchemeSynId)node->payload_base;
         SUMMA_SCHEME_GC_VISIT_PTR(id->def_env, &id->def_env->gc, op, worklist);
         SUMMA_SCHEME_GC_VISIT_PTR(id->fallback_id, &id->fallback_id->gc, op, worklist);
+    } break;
+    case SUMMA_GC_PORT: {
+    } break;
+    case SUMMA_GC_ENV_SPEC: {
+        const SummaSchemeEnvSpec es = (SummaSchemeEnvSpec)node->payload_base;
+        SUMMA_SCHEME_GC_VISIT_PTR(es->env, &es->env->gc, op, worklist);
+    } break;
+    case SUMMA_GC_LIB_REGISTRY: {
+        const SummaSchemeLibRegistry r = (SummaSchemeLibRegistry)node->payload_base;
+        SUMMA_SCHEME_GC_VISIT_PTR(r->std_in_param, &r->std_in_param->gc, op, worklist);
+        SUMMA_SCHEME_GC_VISIT_PTR(r->std_out_param, &r->std_out_param->gc, op, worklist);
+        SUMMA_SCHEME_GC_VISIT_PTR(r->std_err_param, &r->std_err_param->gc, op, worklist);
+        for (size_t i = 0; i < r->length; i++) {
+            summa_scheme_gc_visit_value(&r->entries[i].name, op, worklist);
+            SUMMA_SCHEME_GC_VISIT_PTR(r->entries[i].exports_env, &r->entries[i].exports_env->gc, op, worklist);
+            SUMMA_SCHEME_GC_VISIT_PTR(r->entries[i].body_env, &r->entries[i].body_env->gc, op, worklist);
+        }
     } break;
     }
 }
@@ -5218,6 +5508,166 @@ static void summa_scheme_error_obj_destroy(void* payload) {
     summa_scheme_gc_unregister(&e->gc);
     SUMMA_SCHEME_FREE_HANDLE(e->message, summa_scheme_string_release);
     summa_scheme_value_free(&e->irritants);
+}
+
+static SummaSchemeParameter
+summa_scheme_parameter_make(SummaSchemeValue moved_root, bool has_converter, SummaSchemeValue moved_converter);
+
+static void summa_scheme_port_close(SummaSchemePort p, bool close_in, bool close_out) {
+    if (!p) {
+        return;
+    }
+    if (close_in && p->is_input) {
+        p->input_closed = true;
+    }
+    if (close_out && p->is_output) {
+        if (!p->output_closed) {
+            FILE* fp = summa_scheme_port_resolved_fp(p);
+            if (fp) {
+                fflush(fp);
+            }
+        }
+        p->output_closed = true;
+    }
+    const bool in_done  = !p->is_input || p->input_closed;
+    const bool out_done = !p->is_output || p->output_closed;
+    if (p->owns_file && p->fp && in_done && out_done) {
+        fclose(p->fp);
+        p->fp = nullptr;
+    }
+}
+
+static void summa_scheme_port_destroy(void* payload) {
+    SummaSchemePort p = (SummaSchemePort)payload;
+    summa_scheme_gc_unregister(&p->gc);
+    if (p->owns_file && p->fp) {
+        fclose(p->fp);
+        p->fp = nullptr;
+    }
+    free(p->buf);
+    p->buf = nullptr;
+}
+
+static SummaSchemePort summa_scheme_port_alloc_init(const struct SummaSchemePort_t* spec) {
+    summa_scheme_gc_collect_if_due();
+    const RefCount ref = ref_count_make_with_destructor(struct SummaSchemePort_t, summa_scheme_port_destroy);
+    assert(ref);
+    const SummaSchemePort p = ref_count_as(ref, SummaSchemePort);
+    *p                      = *spec;
+    summa_scheme_gc_register(&p->gc, SUMMA_GC_PORT, p);
+    return p;
+}
+
+static SummaSchemePort summa_scheme_port_make_std(SummaSchemePortKind kind, bool is_in, bool is_out) {
+    return summa_scheme_port_alloc_init(
+        &(struct SummaSchemePort_t){.kind = kind, .is_input = is_in, .is_output = is_out, .is_textual = true});
+}
+
+static SummaSchemePort summa_scheme_port_make_file(FILE* fp, bool is_in, bool is_out, bool is_textual) {
+    return summa_scheme_port_alloc_init(&(struct SummaSchemePort_t){
+        .kind       = SUMMA_PORT_FILE,
+        .is_input   = is_in,
+        .is_output  = is_out,
+        .is_textual = is_textual,
+        .is_binary  = !is_textual,
+        .owns_file  = true,
+        .fp         = fp,
+    });
+}
+
+static SummaSchemePort
+summa_scheme_port_make_mem(bool is_in, bool is_out, bool is_textual, const uint8_t* init_data, size_t init_len) {
+    const size_t cap = init_len + 1u;
+    uint8_t*     buf = malloc(cap);
+    assert(buf);
+    if (init_len > 0 && init_data) {
+        memcpy(buf, init_data, init_len);
+    }
+    buf[init_len] = '\0';
+    return summa_scheme_port_alloc_init(&(struct SummaSchemePort_t){
+        .kind       = SUMMA_PORT_MEMORY,
+        .is_input   = is_in,
+        .is_output  = is_out,
+        .is_textual = is_textual,
+        .is_binary  = !is_textual,
+        .buf        = buf,
+        .len        = init_len,
+        .cap        = cap,
+        .pos        = 0,
+    });
+}
+
+static void summa_scheme_env_spec_destroy(void* payload) {
+    SummaSchemeEnvSpec es = (SummaSchemeEnvSpec)payload;
+    summa_scheme_gc_unregister(&es->gc);
+    SUMMA_SCHEME_FREE_HANDLE(es->env, summa_scheme_environment_release);
+}
+
+static SummaSchemeEnvSpec summa_scheme_env_spec_make(SummaSchemeEnvironment env, bool immutable) {
+    summa_scheme_gc_collect_if_due();
+    const RefCount ref = ref_count_make_with_destructor(struct SummaSchemeEnvSpec_t, summa_scheme_env_spec_destroy);
+    assert(ref);
+    const SummaSchemeEnvSpec es = ref_count_as(ref, SummaSchemeEnvSpec);
+    *es                         = (struct SummaSchemeEnvSpec_t){
+        .env       = summa_scheme_environment_acquire(env),
+        .immutable = immutable,
+    };
+    summa_scheme_gc_register(&es->gc, SUMMA_GC_ENV_SPEC, es);
+    return es;
+}
+
+static void summa_scheme_lib_registry_destroy(void* payload) {
+    SummaSchemeLibRegistry r = (SummaSchemeLibRegistry)payload;
+    summa_scheme_gc_unregister(&r->gc);
+    SUMMA_SCHEME_FREE_HANDLE(r->std_in_param, summa_scheme_rc_release);
+    SUMMA_SCHEME_FREE_HANDLE(r->std_out_param, summa_scheme_rc_release);
+    SUMMA_SCHEME_FREE_HANDLE(r->std_err_param, summa_scheme_rc_release);
+    for (size_t i = 0; i < r->length; i++) {
+        summa_scheme_value_free(&r->entries[i].name);
+        SUMMA_SCHEME_FREE_HANDLE(r->entries[i].exports_env, summa_scheme_environment_release);
+        SUMMA_SCHEME_FREE_HANDLE(r->entries[i].body_env, summa_scheme_environment_release);
+    }
+    free(r->entries);
+    r->entries  = nullptr;
+    r->length   = 0;
+    r->capacity = 0;
+}
+
+static SummaSchemeLibRegistry summa_scheme_lib_registry_create_default(void) {
+    const RefCount ref =
+        ref_count_make_with_destructor(struct SummaSchemeLibRegistry_t, summa_scheme_lib_registry_destroy);
+    assert(ref);
+    const SummaSchemeLibRegistry r     = ref_count_as(ref, SummaSchemeLibRegistry);
+    const SummaSchemePort        in_p  = summa_scheme_port_make_std(SUMMA_PORT_STD_IN, true, false);
+    const SummaSchemePort        out_p = summa_scheme_port_make_std(SUMMA_PORT_STD_OUT, false, true);
+    const SummaSchemePort        err_p = summa_scheme_port_make_std(SUMMA_PORT_STD_ERR, false, true);
+    *r                                 = (struct SummaSchemeLibRegistry_t){
+        .std_in_param =
+            summa_scheme_parameter_make(summa_make_scheme_port(in_p), false, summa_make_scheme_unspecified()),
+        .std_out_param =
+            summa_scheme_parameter_make(summa_make_scheme_port(out_p), false, summa_make_scheme_unspecified()),
+        .std_err_param =
+            summa_scheme_parameter_make(summa_make_scheme_port(err_p), false, summa_make_scheme_unspecified()),
+        .entries  = nullptr,
+        .length   = 0,
+        .capacity = 0,
+    };
+    summa_scheme_gc_register(&r->gc, SUMMA_GC_LIB_REGISTRY, r);
+    return r;
+}
+
+static SummaSchemeLibRegistry summa_scheme_env_get_registry(SummaSchemeEnvironment env) {
+    if (!env) {
+        return nullptr;
+    }
+    SummaSchemeEnvironment root = env;
+    while (root->parent) {
+        root = root->parent;
+    }
+    if (!root->lib_registry) {
+        root->lib_registry = summa_scheme_lib_registry_create_default();
+    }
+    return root->lib_registry;
 }
 
 static void summa_scheme_record_desc_destroy(void* payload) {
@@ -5412,9 +5862,14 @@ void summa_scheme_environment_release(const SummaSchemeEnvironment env) {
 static void summa_scheme_environment_destroy(void* payload) {
     const SummaSchemeEnvironment env    = (SummaSchemeEnvironment)payload;
     SummaSchemeEnvironment       parent = env->parent;
+    const SummaSchemeLibRegistry reg    = env->lib_registry;
     env->parent                         = nullptr;
+    env->lib_registry                   = nullptr;
     summa_scheme_gc_unregister(&env->gc);
 
+    if (reg) {
+        summa_scheme_rc_release(reg);
+    }
     for (size_t i = 0; i < env->bindings.length; i++) {
         summa_scheme_value_free(&env->bindings.value[i].value);
     }
@@ -5426,11 +5881,16 @@ static void summa_scheme_environment_destroy(void* payload) {
             ref_count_release(pref);
             return;
         }
-        pref->count                 = 0;
-        SummaSchemeEnvironment next = parent->parent;
-        parent->parent              = nullptr;
+        pref->count                       = 0;
+        SummaSchemeEnvironment       next = parent->parent;
+        const SummaSchemeLibRegistry preg = parent->lib_registry;
+        parent->parent                    = nullptr;
+        parent->lib_registry              = nullptr;
         summa_scheme_gc_unregister(&parent->gc);
 
+        if (preg) {
+            summa_scheme_rc_release(preg);
+        }
         for (size_t i = 0; i < parent->bindings.length; i++) {
             summa_scheme_value_free(&parent->bindings.value[i].value);
         }
@@ -5453,7 +5913,9 @@ SummaSchemeEnvironment summa_scheme_environment_make_with_capacity(SummaSchemeEn
     const SummaSchemeEnvironment env = ref_count_as(ref, SummaSchemeEnvironment);
 
     summa_binding_list_init_with_capacity(&env->bindings, count);
-    env->parent = summa_scheme_environment_acquire(parent);
+    env->parent       = summa_scheme_environment_acquire(parent);
+    env->lib_registry = nullptr;
+    env->immutable    = false;
     summa_scheme_gc_register(&env->gc, SUMMA_GC_ENV, env);
     (void)summa_scheme_environment_ref_to_env;
     return env;
@@ -5540,8 +6002,9 @@ void summa_scheme_environment_init_global(SummaSchemeEnvironment env) {
     summa_scheme_symbols_ensure();
     const size_t nbuiltins = summa_scheme_builtin_count();
     const size_t nsyntax   = summa_scheme_syntax_keyword_count();
-    summa_scheme_environment_reserve(env, nbuiltins + nsyntax);
+    summa_scheme_environment_reserve(env, nbuiltins + nsyntax + 3u);
 
+    const SummaSchemeLibRegistry reg      = summa_scheme_env_get_registry(env);
     const SummaSchemeBindingList bindings = &env->bindings;
     for (size_t i = 0; i < nbuiltins; i++) {
         const SummaSchemeSymbolName name = summa_scheme_builtin_symbol(i);
@@ -5555,6 +6018,18 @@ void summa_scheme_environment_init_global(SummaSchemeEnvironment env) {
         summa_binding_list_push(bindings,
                                 &summa_scheme_binding_make(name, summa_make_scheme_builtin_syntax(name, fid)));
     }
+    const SummaSchemeSymbolName in_sym  = summa_scheme_symbol_intern("current-input-port");
+    const SummaSchemeSymbolName out_sym = summa_scheme_symbol_intern("current-output-port");
+    const SummaSchemeSymbolName err_sym = summa_scheme_symbol_intern("current-error-port");
+    const SummaSchemeValue      in_pv   = {.type            = SummaSchemeParameterType,
+                                           .value.parameter = summa_scheme_rc_retain(reg->std_in_param)};
+    const SummaSchemeValue      out_pv  = {.type            = SummaSchemeParameterType,
+                                           .value.parameter = summa_scheme_rc_retain(reg->std_out_param)};
+    const SummaSchemeValue      err_pv  = {.type            = SummaSchemeParameterType,
+                                           .value.parameter = summa_scheme_rc_retain(reg->std_err_param)};
+    summa_binding_list_push(bindings, &summa_scheme_binding_make(in_sym, in_pv));
+    summa_binding_list_push(bindings, &summa_scheme_binding_make(out_sym, out_pv));
+    summa_binding_list_push(bindings, &summa_scheme_binding_make(err_sym, err_pv));
 }
 
 SummaSchemeError summa_scheme_environment_set(const SummaSchemeEnvironment env, SummaSchemeBinding newBinding) {
@@ -5608,6 +6083,13 @@ SummaSchemeError summa_scheme_environment_assign(const SummaSchemeEnvironment en
         for (size_t i = 0; i < scope->bindings.length; i++) {
             SummaSchemeBinding* binding = &scope->bindings.value[i];
             if (binding->name == name && binding->mark == 0u) {
+                if (scope->immutable) {
+                    snprintf(ERROR_MESSAGE,
+                             ERROR_MESSAGE_LENGTH,
+                             "set! - cannot mutate immutable binding: %.900s",
+                             name->value);
+                    return summa_make_error(ERROR_MESSAGE);
+                }
                 summa_scheme_value_free(&binding->value);
                 binding->value = value;
                 return summa_success();
@@ -5690,6 +6172,13 @@ static SummaSchemeError summa_scheme_environment_assign_id(const SummaSchemeEnvi
             for (size_t i = 0; i < s->bindings.length; i++) {
                 SummaSchemeBinding* binding = &s->bindings.value[i];
                 if (binding->name == name && binding->mark == cur_mark) {
+                    if (s->immutable) {
+                        snprintf(ERROR_MESSAGE,
+                                 ERROR_MESSAGE_LENGTH,
+                                 "set! - cannot mutate immutable binding: %.900s",
+                                 name ? name->value : "");
+                        return summa_make_error(ERROR_MESSAGE);
+                    }
                     summa_scheme_value_free(&binding->value);
                     binding->value = value;
                     return summa_success();
@@ -5913,6 +6402,21 @@ static SummaSchemeError summa_scheme_require_min_arity(const char* name, const S
     return summa_success();
 }
 
+static SummaSchemeError
+summa_scheme_require_arity_range(const char* name, const SummaList args, size_t min_a, size_t max_a) {
+    if (args->length < min_a || args->length > max_a) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "%s - expects %zu to %zu argument(s), got %zu",
+                 name,
+                 min_a,
+                 max_a,
+                 args->length);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    return summa_success();
+}
+
 static const char* summa_scheme_type_name(SummaSchemeValueType type) {
     switch (type) {
     case SummaSchemeBooleanType:
@@ -5925,6 +6429,10 @@ static const char* summa_scheme_type_name(SummaSchemeValueType type) {
         return "complex";
     case SummaSchemeContinuationType:
         return "continuation";
+    case SummaSchemeEnvType:
+        return "environment";
+    case SummaSchemeEofType:
+        return "eof-object";
     case SummaSchemeErrorObjType:
         return "error-object";
     case SummaSchemeFloatingType:
@@ -5937,6 +6445,8 @@ static const char* summa_scheme_type_name(SummaSchemeValueType type) {
         return "pair";
     case SummaSchemeParameterType:
         return "parameter";
+    case SummaSchemePortType:
+        return "port";
     case SummaSchemeProcedureType:
         return "procedure";
     case SummaSchemePromiseType:
@@ -7280,10 +7790,16 @@ static bool summa_scheme_value_eq(const SummaSchemeValue* left, const SummaSchem
                left->value.syntax.templates == right->value.syntax.templates;
     case SummaSchemeContinuationType:
         return left->value.continuation == right->value.continuation;
+    case SummaSchemeEnvType:
+        return left->value.env_spec == right->value.env_spec;
+    case SummaSchemeEofType:
+        return true;
     case SummaSchemeErrorObjType:
         return left->value.error_obj == right->value.error_obj;
     case SummaSchemeParameterType:
         return left->value.parameter == right->value.parameter;
+    case SummaSchemePortType:
+        return left->value.port == right->value.port;
     case SummaSchemePromiseType:
         return left->value.promise == right->value.promise;
     case SummaSchemeRecordDescType:
@@ -8637,16 +9153,96 @@ static SummaSchemeError summa_scheme_builtin_atan([[maybe_unused]] const SummaSc
     return summa_success();
 }
 
-static SummaSchemeError summa_scheme_builtin_print_mode_helper(const char*          name,
-                                                               SummaSchemePrintMode mode,
-                                                               const SummaList      args,
-                                                               SummaSchemeValue*    out) {
-    const SummaSchemeError err = summa_scheme_require_arity(name, args, 1);
+static SummaSchemeParamFrame SUMMA_SCHEME_ACTIVE_PARAMS = nullptr;
+
+static SummaSchemePort summa_scheme_default_port(SummaSchemeEnvironment env, int which) {
+    const SummaSchemeLibRegistry reg = summa_scheme_env_get_registry(env);
+    if (!reg) {
+        return nullptr;
+    }
+    const SummaSchemeParameter pm =
+        (which == 0) ? reg->std_in_param : ((which == 1) ? reg->std_out_param : reg->std_err_param);
+    if (!pm) {
+        return nullptr;
+    }
+    for (SummaSchemeParamFrame pf = SUMMA_SCHEME_ACTIVE_PARAMS; pf; pf = pf->parent) {
+        for (size_t i = 0; i < pf->length; i++) {
+            if (pf->cells[i].param == pm) {
+                return (pf->cells[i].value.type == SummaSchemePortType) ? pf->cells[i].value.value.port : nullptr;
+            }
+        }
+    }
+    return (pm->root_value.type == SummaSchemePortType) ? pm->root_value.value.port : nullptr;
+}
+
+static SummaSchemeError summa_scheme_require_open_port(
+    const char* name, SummaSchemePort p, bool need_in, bool need_out, bool need_text, bool need_bin) {
+    if (!p) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - expected port", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (need_in && (!p->is_input || p->input_closed)) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - port is not an open input port", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (need_out && (!p->is_output || p->output_closed)) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - port is not an open output port", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (need_text && !p->is_textual) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - port must be a textual port", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (need_bin && !p->is_binary) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - port must be a binary port", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_port_arg(const char*            name,
+                                              SummaSchemeEnvironment env,
+                                              const SummaList        args,
+                                              size_t                 idx,
+                                              int                    default_which,
+                                              bool                   need_in,
+                                              bool                   need_out,
+                                              bool                   need_text,
+                                              bool                   need_bin,
+                                              SummaSchemePort*       out_port) {
+    SummaSchemePort p = nullptr;
+    if (args && idx < args->length) {
+        const SummaSchemeError err = summa_scheme_require_type(name, args, idx, SummaSchemePortType);
+        if (err.had) {
+            return err;
+        }
+        p = args->value[idx].value.port;
+    } else {
+        p = summa_scheme_default_port(env, default_which);
+    }
+    const SummaSchemeError oerr = summa_scheme_require_open_port(name, p, need_in, need_out, need_text, need_bin);
+    if (oerr.had) {
+        return oerr;
+    }
+    *out_port = p;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_print_mode_helper(const SummaSchemeEnvironment env,
+                                                               const char*                  name,
+                                                               SummaSchemePrintMode         mode,
+                                                               const SummaList              args,
+                                                               SummaSchemeValue*            out) {
+    const SummaSchemeError err = summa_scheme_require_arity_range(name, args, 1, 2);
     if (err.had) {
         return err;
     }
-    FILE*                  dest  = SUMMA_SCHEME_OUTPUT ? SUMMA_SCHEME_OUTPUT : stdout;
-    const SummaSchemeError p_err = summa_scheme_print_with_mode(args->value[0], dest, mode);
+    SummaSchemePort        port = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg(name, env, args, 1, 1, false, true, true, false, &port);
+    if (perr.had) {
+        return perr;
+    }
+    const SummaSchemeError p_err = summa_scheme_port_print_with_mode(args->value[0], port, mode);
     if (p_err.had) {
         return p_err;
     }
@@ -8654,39 +9250,39 @@ static SummaSchemeError summa_scheme_builtin_print_mode_helper(const char*      
     return summa_success();
 }
 
-static SummaSchemeError summa_scheme_builtin_display([[maybe_unused]] const SummaSchemeEnvironment env,
-                                                     const SummaList                               args,
-                                                     SummaSchemeValue*                             out) {
-    return summa_scheme_builtin_print_mode_helper("display", SUMMA_PRINT_DISPLAY, args, out);
+static SummaSchemeError
+summa_scheme_builtin_display(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_print_mode_helper(env, "display", SUMMA_PRINT_DISPLAY, args, out);
 }
 
-static SummaSchemeError summa_scheme_builtin_write([[maybe_unused]] const SummaSchemeEnvironment env,
-                                                   const SummaList                               args,
-                                                   SummaSchemeValue*                             out) {
-    return summa_scheme_builtin_print_mode_helper("write", SUMMA_PRINT_WRITE, args, out);
+static SummaSchemeError
+summa_scheme_builtin_write(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_print_mode_helper(env, "write", SUMMA_PRINT_WRITE, args, out);
 }
 
-static SummaSchemeError summa_scheme_builtin_write_shared([[maybe_unused]] const SummaSchemeEnvironment env,
-                                                          const SummaList                               args,
-                                                          SummaSchemeValue*                             out) {
-    return summa_scheme_builtin_print_mode_helper("write-shared", SUMMA_PRINT_WRITE_SHARED, args, out);
+static SummaSchemeError
+summa_scheme_builtin_write_shared(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_print_mode_helper(env, "write-shared", SUMMA_PRINT_WRITE_SHARED, args, out);
 }
 
-static SummaSchemeError summa_scheme_builtin_write_simple([[maybe_unused]] const SummaSchemeEnvironment env,
-                                                          const SummaList                               args,
-                                                          SummaSchemeValue*                             out) {
-    return summa_scheme_builtin_print_mode_helper("write-simple", SUMMA_PRINT_WRITE_SIMPLE, args, out);
+static SummaSchemeError
+summa_scheme_builtin_write_simple(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_print_mode_helper(env, "write-simple", SUMMA_PRINT_WRITE_SIMPLE, args, out);
 }
 
-static SummaSchemeError summa_scheme_builtin_newline([[maybe_unused]] const SummaSchemeEnvironment env,
-                                                     const SummaList                               args,
-                                                     SummaSchemeValue*                             out) {
-    const SummaSchemeError err = summa_scheme_require_arity("newline", args, 0);
+static SummaSchemeError
+summa_scheme_builtin_newline(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_range("newline", args, 0, 1);
     if (err.had) {
         return err;
     }
-    FILE* dest = SUMMA_SCHEME_OUTPUT ? SUMMA_SCHEME_OUTPUT : stdout;
-    fputc('\n', dest);
+    SummaSchemePort        port = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg("newline", env, args, 0, 1, false, true, true, false, &port);
+    if (perr.had) {
+        return perr;
+    }
+    SummaSchemeOutSink sink = {.fp = nullptr, .port = port};
+    summa_scheme_sink_putc(&sink, '\n');
     *out = summa_scheme_unspecified();
     return summa_success();
 }
@@ -10852,6 +11448,1368 @@ static SummaSchemeError summa_scheme_builtin_is_file_error([[maybe_unused]] cons
     return summa_success();
 }
 
+static SummaSchemeError summa_scheme_lib_resolve(SummaSchemeLibRegistry  reg,
+                                                 const SummaSchemeValue* lib_name,
+                                                 SummaSchemeEnvironment* out_exports);
+static SummaSchemeError summa_scheme_eval_import_set(SummaSchemeLibRegistry  reg,
+                                                     const SummaSchemeValue* set_expr,
+                                                     SummaSchemeBindingList  out_bindings);
+static bool             summa_scheme_lib_exists(SummaSchemeLibRegistry reg, const SummaSchemeValue* lib_name);
+static SummaSchemeError
+summa_scheme_eval_feature_req(SummaSchemeLibRegistry reg, const SummaSchemeValue* req, bool* out);
+static SummaSchemeError summa_scheme_read_file_datums(const char* path, bool fold_case, SummaList out_list);
+static SummaSchemeError summa_scheme_null_env_populate(SummaSchemeEnvironment target);
+
+static SummaSchemeError summa_scheme_require_cstr_no_nul(const char*             op_name,
+                                                         const SummaSchemeValue* arg,
+                                                         bool                    as_file_err,
+                                                         const char**            out_str) {
+    if (arg->type != SummaSchemeStringType || !arg->value.string.value) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - expected string", op_name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaString s = arg->value.string.value;
+    if (strlen(s->value) != s->length) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - string contains embedded NUL byte", op_name);
+        return as_file_err ? summa_make_file_error(ERROR_MESSAGE) : summa_make_error(ERROR_MESSAGE);
+    }
+    *out_str = s->value;
+    return summa_success();
+}
+
+static bool summa_scheme_port_get_byte(SummaSchemePort p, int* out_byte) {
+    if (!p) {
+        return false;
+    }
+    if (p->peek_len > 0) {
+        *out_byte = (int)p->peek_buf[--p->peek_len];
+        return true;
+    }
+    if (p->kind == SUMMA_PORT_MEMORY) {
+        if (p->pos < p->len) {
+            *out_byte = (int)p->buf[p->pos++];
+            return true;
+        }
+        return false;
+    }
+    FILE* fp = summa_scheme_port_resolved_fp(p);
+    if (!fp) {
+        return false;
+    }
+    const int ch = fgetc(fp);
+    if (ch == EOF) {
+        return false;
+    }
+    *out_byte = ch;
+    return true;
+}
+
+static void summa_scheme_port_unget_byte(SummaSchemePort p, uint8_t b) {
+    if (p && p->peek_len < sizeof(p->peek_buf)) {
+        p->peek_buf[p->peek_len++] = b;
+    }
+}
+
+static SummaSchemeError
+summa_scheme_port_read_char_raw(SummaSchemePort p, bool peek, uint32_t* out_cp, bool* out_eof) {
+    *out_eof                = false;
+    const size_t saved_pos  = p->pos;
+    const size_t saved_plen = p->peek_len;
+    uint8_t      saved_pbuf[4];
+    if (p->kind == SUMMA_PORT_MEMORY && peek) {
+        memcpy(saved_pbuf, p->peek_buf, sizeof(saved_pbuf));
+    }
+
+    int b0 = 0;
+    if (!summa_scheme_port_get_byte(p, &b0)) {
+        if (p->kind == SUMMA_PORT_MEMORY && peek) {
+            p->pos      = saved_pos;
+            p->peek_len = saved_plen;
+            memcpy(p->peek_buf, saved_pbuf, sizeof(saved_pbuf));
+        }
+        *out_eof = true;
+        return summa_success();
+    }
+
+    uint8_t bytes[4] = {(uint8_t)b0, 0, 0, 0};
+    size_t  need     = 1u;
+    if ((bytes[0] & 0xE0u) == 0xC0u) {
+        need = 2u;
+    } else if ((bytes[0] & 0xF0u) == 0xE0u) {
+        need = 3u;
+    } else if ((bytes[0] & 0xF8u) == 0xF0u) {
+        need = 4u;
+    }
+
+    size_t actual = 1u;
+    while (actual < need) {
+        int bx = 0;
+        if (!summa_scheme_port_get_byte(p, &bx)) {
+            break;
+        }
+        bytes[actual++] = (uint8_t)bx;
+    }
+
+    uint32_t cp   = 0xFFFDu;
+    size_t   used = 1u;
+    if (bytes[0] < 0x80u) {
+        cp   = (uint32_t)bytes[0];
+        used = 1u;
+    } else if (summa_scheme_utf8_decode_strict((const char*)bytes, actual, &cp, &used)) {
+        /* decoded valid scalar of `used` bytes */
+    } else {
+        cp   = 0xFFFDu;
+        used = 1u;
+    }
+
+    if (peek) {
+        if (p->kind == SUMMA_PORT_MEMORY) {
+            p->pos      = saved_pos;
+            p->peek_len = saved_plen;
+            memcpy(p->peek_buf, saved_pbuf, sizeof(saved_pbuf));
+        } else {
+            for (size_t i = actual; i > 0; i--) {
+                summa_scheme_port_unget_byte(p, bytes[i - 1u]);
+            }
+        }
+    } else if (actual > used) {
+        for (size_t i = actual; i > used; i--) {
+            summa_scheme_port_unget_byte(p, bytes[i - 1u]);
+        }
+    }
+    *out_cp = cp;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_port([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("port?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(args->value[0].type == SummaSchemePortType);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_input_port([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                           const SummaList                               args,
+                                                           SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("input-port?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(args->value[0].type == SummaSchemePortType && args->value[0].value.port &&
+                                     args->value[0].value.port->is_input);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_output_port([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("output-port?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(args->value[0].type == SummaSchemePortType && args->value[0].value.port &&
+                                     args->value[0].value.port->is_output);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_textual_port([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                             const SummaList                               args,
+                                                             SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("textual-port?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(args->value[0].type == SummaSchemePortType && args->value[0].value.port &&
+                                     args->value[0].value.port->is_textual);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_binary_port([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("binary-port?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(args->value[0].type == SummaSchemePortType && args->value[0].value.port &&
+                                     args->value[0].value.port->is_binary);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_input_port_open([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                const SummaList                               args,
+                                                                SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("input-port-open?", args, 1, SummaSchemePortType);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemePort p = args->value[0].value.port;
+    *out                    = summa_make_scheme_boolean(p && p->is_input && !p->input_closed);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_output_port_open([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                 const SummaList                               args,
+                                                                 SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("output-port-open?", args, 1, SummaSchemePortType);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemePort p = args->value[0].value.port;
+    *out                    = summa_make_scheme_boolean(p && p->is_output && !p->output_closed);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_eof_object([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("eof-object", args, 0);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_eof();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_is_eof_object([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                           const SummaList                               args,
+                                                           SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("eof-object?", args, 1);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_boolean(args->value[0].type == SummaSchemeEofType);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_close_port([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("close-port", args, 1, SummaSchemePortType);
+    if (err.had) {
+        return err;
+    }
+    summa_scheme_port_close(args->value[0].value.port, true, true);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_close_input_port([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("close-input-port", args, 1, SummaSchemePortType);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemePort p = args->value[0].value.port;
+    if (!p->is_input) {
+        return summa_make_error("close-input-port - expected input port");
+    }
+    summa_scheme_port_close(p, true, false);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_close_output_port([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                               const SummaList                               args,
+                                                               SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("close-output-port", args, 1, SummaSchemePortType);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemePort p = args->value[0].value.port;
+    if (!p->is_output) {
+        return summa_make_error("close-output-port - expected output port");
+    }
+    summa_scheme_port_close(p, false, true);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_open_input_string([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                               const SummaList                               args,
+                                                               SummaSchemeValue*                             out) {
+    const SummaSchemeError err =
+        summa_scheme_require_arity_of_type("open-input-string", args, 1, SummaSchemeStringType);
+    if (err.had) {
+        return err;
+    }
+    const SummaString s = args->value[0].value.string.value;
+    *out = summa_make_scheme_port(summa_scheme_port_make_mem(true, false, true, (const uint8_t*)s->value, s->length));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_open_output_string([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                const SummaList                               args,
+                                                                SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("open-output-string", args, 0);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_port(summa_scheme_port_make_mem(false, true, true, nullptr, 0));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_get_output_string([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                               const SummaList                               args,
+                                                               SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity_of_type("get-output-string", args, 1, SummaSchemePortType);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemePort p = args->value[0].value.port;
+    if (!p || p->kind != SUMMA_PORT_MEMORY || !p->is_output || !p->is_textual) {
+        return summa_make_error("get-output-string - expected string output port");
+    }
+    const SummaString str = summa_scheme_string_make_n(p->buf ? (const char*)p->buf : "", p->len);
+    *out                  = (SummaSchemeValue){.type = SummaSchemeStringType, .value.string = {.value = str}};
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_open_input_bytevector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                   const SummaList                               args,
+                                                                   SummaSchemeValue*                             out) {
+    const SummaSchemeError err =
+        summa_scheme_require_arity_of_type("open-input-bytevector", args, 1, SummaSchemeBytevectorType);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeBytevectorData bv = args->value[0].value.bytevector.value;
+    *out = summa_make_scheme_port(summa_scheme_port_make_mem(true, false, false, bv->data, bv->length));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_open_output_bytevector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                    const SummaList                               args,
+                                                                    SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity("open-output-bytevector", args, 0);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_port(summa_scheme_port_make_mem(false, true, false, nullptr, 0));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_get_output_bytevector([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                   const SummaList                               args,
+                                                                   SummaSchemeValue*                             out) {
+    const SummaSchemeError err =
+        summa_scheme_require_arity_of_type("get-output-bytevector", args, 1, SummaSchemePortType);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemePort p = args->value[0].value.port;
+    if (!p || p->kind != SUMMA_PORT_MEMORY || !p->is_output || !p->is_binary) {
+        return summa_make_error("get-output-bytevector - expected bytevector output port");
+    }
+    const SummaSchemeBytevectorData bv = summa_scheme_bytevector_make(p->len, 0);
+    if (p->len > 0 && p->buf) {
+        memcpy(bv->data, p->buf, p->len);
+    }
+    *out = summa_make_scheme_bytevector(bv);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_char_read_impl(
+    const char* name, bool peek, const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_range(name, args, 0, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg(name, env, args, 0, 0, true, false, true, false, &p);
+    if (perr.had) {
+        return perr;
+    }
+    uint32_t               cp   = 0;
+    bool                   eof  = false;
+    const SummaSchemeError rerr = summa_scheme_port_read_char_raw(p, peek, &cp, &eof);
+    if (rerr.had) {
+        return rerr;
+    }
+    *out = eof ? summa_make_scheme_eof() : summa_make_scheme_character(cp);
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_read_char(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_char_read_impl("read-char", false, env, args, out);
+}
+
+static SummaSchemeError
+summa_scheme_builtin_peek_char(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_char_read_impl("peek-char", true, env, args, out);
+}
+
+static SummaSchemeError
+summa_scheme_builtin_char_ready(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_range("char-ready?", args, 0, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg("char-ready?", env, args, 0, 0, true, false, true, false, &p);
+    if (perr.had) {
+        return perr;
+    }
+    (void)p;
+    *out = summa_make_scheme_boolean(true);
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_read_line(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_range("read-line", args, 0, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg("read-line", env, args, 0, 0, true, false, true, false, &p);
+    if (perr.had) {
+        return perr;
+    }
+    char*  buf = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    for (;;) {
+        uint32_t               cp  = 0;
+        bool                   eof = false;
+        const SummaSchemeError re  = summa_scheme_port_read_char_raw(p, false, &cp, &eof);
+        if (re.had) {
+            free(buf);
+            return re;
+        }
+        if (eof) {
+            if (len == 0) {
+                free(buf);
+                *out = summa_make_scheme_eof();
+                return summa_success();
+            }
+            break;
+        }
+        if (cp == '\n') {
+            break;
+        }
+        if (cp == '\r') {
+            uint32_t next_cp  = 0;
+            bool     next_eof = false;
+            (void)summa_scheme_port_read_char_raw(p, true, &next_cp, &next_eof);
+            if (!next_eof && next_cp == '\n') {
+                (void)summa_scheme_port_read_char_raw(p, false, &next_cp, &next_eof);
+            }
+            break;
+        }
+        char         utf8[4];
+        const size_t ulen = summa_scheme_utf8_encode(cp, utf8);
+        if (len + ulen >= cap) {
+            cap = cap ? cap * 2u : 64u;
+            while (cap <= len + ulen) {
+                cap *= 2u;
+            }
+            buf = realloc(buf, cap);
+            assert(buf);
+        }
+        memcpy(buf + len, utf8, ulen);
+        len += ulen;
+    }
+    const SummaString s = summa_scheme_string_make_n(buf ? buf : "", len);
+    free(buf);
+    *out = (SummaSchemeValue){.type = SummaSchemeStringType, .value.string = {.value = s}};
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_read_string(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity_range("read-string", args, 1, 2);
+    if (!err.had) {
+        err = summa_scheme_require_type("read-string", args, 0, SummaSchemeIntegerType);
+    }
+    if (err.had) {
+        return err;
+    }
+    const int64_t k = args->value[0].value.integer.value;
+    if (k < 0) {
+        return summa_make_error("read-string - count must be non-negative");
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg("read-string", env, args, 1, 0, true, false, true, false, &p);
+    if (perr.had) {
+        return perr;
+    }
+    if (k == 0) {
+        *out = (SummaSchemeValue){.type         = SummaSchemeStringType,
+                                  .value.string = {.value = summa_scheme_string_make_n("", 0)}};
+        return summa_success();
+    }
+    char*  buf = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    for (int64_t i = 0; i < k; i++) {
+        uint32_t               cp  = 0;
+        bool                   eof = false;
+        const SummaSchemeError re  = summa_scheme_port_read_char_raw(p, false, &cp, &eof);
+        if (re.had) {
+            free(buf);
+            return re;
+        }
+        if (eof) {
+            if (len == 0) {
+                free(buf);
+                *out = summa_make_scheme_eof();
+                return summa_success();
+            }
+            break;
+        }
+        char         utf8[4];
+        const size_t ulen = summa_scheme_utf8_encode(cp, utf8);
+        if (len + ulen >= cap) {
+            cap = cap ? cap * 2u : 64u;
+            while (cap <= len + ulen) {
+                cap *= 2u;
+            }
+            buf = realloc(buf, cap);
+            assert(buf);
+        }
+        memcpy(buf + len, utf8, ulen);
+        len += ulen;
+    }
+    const SummaString s = summa_scheme_string_make_n(buf ? buf : "", len);
+    free(buf);
+    *out = (SummaSchemeValue){.type = SummaSchemeStringType, .value.string = {.value = s}};
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_u8_read_impl(
+    const char* name, bool peek, const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_range(name, args, 0, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg(name, env, args, 0, 0, true, false, false, true, &p);
+    if (perr.had) {
+        return perr;
+    }
+    int b = 0;
+    if (!summa_scheme_port_get_byte(p, &b)) {
+        *out = summa_make_scheme_eof();
+        return summa_success();
+    }
+    if (peek) {
+        if (p->kind == SUMMA_PORT_MEMORY && p->peek_len == 0 && p->pos > 0) {
+            p->pos--;
+        } else {
+            summa_scheme_port_unget_byte(p, (uint8_t)b);
+        }
+    }
+    *out = summa_make_scheme_integer((int64_t)(unsigned char)b);
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_read_u8(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_u8_read_impl("read-u8", false, env, args, out);
+}
+
+static SummaSchemeError
+summa_scheme_builtin_peek_u8(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_u8_read_impl("peek-u8", true, env, args, out);
+}
+
+static SummaSchemeError
+summa_scheme_builtin_u8_ready(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_range("u8-ready?", args, 0, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg("u8-ready?", env, args, 0, 0, true, false, false, true, &p);
+    if (perr.had) {
+        return perr;
+    }
+    (void)p;
+    *out = summa_make_scheme_boolean(true);
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_read_bytevector(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity_range("read-bytevector", args, 1, 2);
+    if (!err.had) {
+        err = summa_scheme_require_type("read-bytevector", args, 0, SummaSchemeIntegerType);
+    }
+    if (err.had) {
+        return err;
+    }
+    const int64_t k = args->value[0].value.integer.value;
+    if (k < 0) {
+        return summa_make_error("read-bytevector - count must be non-negative");
+    }
+    SummaSchemePort        p = nullptr;
+    const SummaSchemeError perr =
+        summa_scheme_port_arg("read-bytevector", env, args, 1, 0, true, false, false, true, &p);
+    if (perr.had) {
+        return perr;
+    }
+    if (k == 0) {
+        *out = summa_make_scheme_bytevector(summa_scheme_bytevector_make(0, 0));
+        return summa_success();
+    }
+    uint8_t* tmp = malloc((size_t)k);
+    assert(tmp);
+    size_t actual = 0;
+    for (int64_t i = 0; i < k; i++) {
+        int b = 0;
+        if (!summa_scheme_port_get_byte(p, &b)) {
+            break;
+        }
+        tmp[actual++] = (uint8_t)b;
+    }
+    if (actual == 0) {
+        free(tmp);
+        *out = summa_make_scheme_eof();
+        return summa_success();
+    }
+    const SummaSchemeBytevectorData bv = summa_scheme_bytevector_make(actual, 0);
+    memcpy(bv->data, tmp, actual);
+    free(tmp);
+    *out = summa_make_scheme_bytevector(bv);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_read_bytevector_bang(const SummaSchemeEnvironment env,
+                                                                  const SummaList              args,
+                                                                  SummaSchemeValue*            out) {
+    SummaSchemeError err = summa_scheme_require_arity_range("read-bytevector!", args, 1, 4);
+    if (!err.had) {
+        err = summa_scheme_require_type("read-bytevector!", args, 0, SummaSchemeBytevectorType);
+    }
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeBytevectorData bv = args->value[0].value.bytevector.value;
+    SummaSchemePort                 p  = nullptr;
+    const SummaSchemeError          perr =
+        summa_scheme_port_arg("read-bytevector!", env, args, 1, 0, true, false, false, true, &p);
+    if (perr.had) {
+        return perr;
+    }
+    size_t start = 0;
+    size_t end   = 0;
+    err          = summa_scheme_slice_range("read-bytevector!", args, 2, bv->length, &start, &end);
+    if (err.had) {
+        return err;
+    }
+    if (start == end) {
+        *out = summa_make_scheme_integer(0);
+        return summa_success();
+    }
+    size_t count = 0;
+    for (size_t i = start; i < end; i++) {
+        int b = 0;
+        if (!summa_scheme_port_get_byte(p, &b)) {
+            break;
+        }
+        bv->data[i] = (uint8_t)b;
+        count++;
+    }
+    *out = (count == 0) ? summa_make_scheme_eof() : summa_make_scheme_integer((int64_t)count);
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_write_char(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity_range("write-char", args, 1, 2);
+    if (!err.had) {
+        err = summa_scheme_require_type("write-char", args, 0, SummaSchemeCharacterType);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg("write-char", env, args, 1, 1, false, true, true, false, &p);
+    if (perr.had) {
+        return perr;
+    }
+    char               utf8[4];
+    const size_t       ulen = summa_scheme_utf8_encode(args->value[0].value.character.value, utf8);
+    SummaSchemeOutSink sink = {.fp = nullptr, .port = p};
+    summa_scheme_sink_write(&sink, utf8, ulen);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_write_string(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity_range("write-string", args, 1, 4);
+    if (!err.had) {
+        err = summa_scheme_require_type("write-string", args, 0, SummaSchemeStringType);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg("write-string", env, args, 1, 1, false, true, true, false, &p);
+    if (perr.had) {
+        return perr;
+    }
+    const SummaString s     = args->value[0].value.string.value;
+    const size_t      clen  = summa_scheme_utf8_len(s->value, s->length);
+    size_t            start = 0;
+    size_t            end   = 0;
+    err                     = summa_scheme_slice_range("write-string", args, 2, clen, &start, &end);
+    if (err.had) {
+        return err;
+    }
+    const size_t       bstart = summa_scheme_utf8_offset(s->value, s->length, start);
+    const size_t       bend   = summa_scheme_utf8_offset(s->value, s->length, end);
+    SummaSchemeOutSink sink   = {.fp = nullptr, .port = p};
+    summa_scheme_sink_write(&sink, s->value + bstart, bend - bstart);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_write_u8(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    uint8_t          b   = 0;
+    SummaSchemeError err = summa_scheme_require_arity_range("write-u8", args, 1, 2);
+    if (!err.had) {
+        err = summa_scheme_require_byte("write-u8", args, 0, &b);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg("write-u8", env, args, 1, 1, false, true, false, true, &p);
+    if (perr.had) {
+        return perr;
+    }
+    SummaSchemeOutSink sink = {.fp = nullptr, .port = p};
+    summa_scheme_sink_write(&sink, &b, 1u);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_write_bytevector(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity_range("write-bytevector", args, 1, 4);
+    if (!err.had) {
+        err = summa_scheme_require_type("write-bytevector", args, 0, SummaSchemeBytevectorType);
+    }
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p = nullptr;
+    const SummaSchemeError perr =
+        summa_scheme_port_arg("write-bytevector", env, args, 1, 1, false, true, false, true, &p);
+    if (perr.had) {
+        return perr;
+    }
+    const SummaSchemeBytevectorData bv    = args->value[0].value.bytevector.value;
+    size_t                          start = 0;
+    size_t                          end   = 0;
+    err = summa_scheme_slice_range("write-bytevector", args, 2, bv->length, &start, &end);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeOutSink sink = {.fp = nullptr, .port = p};
+    summa_scheme_sink_write(&sink, bv->data + start, end - start);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_flush_output_port(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_range("flush-output-port", args, 0, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p = nullptr;
+    const SummaSchemeError perr =
+        summa_scheme_port_arg("flush-output-port", env, args, 0, 1, false, true, false, false, &p);
+    if (perr.had) {
+        return perr;
+    }
+    FILE* fp = summa_scheme_port_resolved_fp(p);
+    if (fp) {
+        fflush(fp);
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_port_read_nonseekable_datum(SummaSchemePort p, SummaSchemeValue* out) {
+    size_t len = 0;
+    size_t cap = 256;
+    char*  buf = malloc(cap);
+    assert(buf);
+
+    int  depth      = 0;
+    bool in_str     = false;
+    bool escaped    = false;
+    bool in_comment = false;
+    bool in_pipe    = false;
+    bool started    = false;
+    for (;;) {
+        int ch = 0;
+        if (!summa_scheme_port_get_byte(p, &ch)) {
+            break;
+        }
+        if (!started && depth == 0 && !in_str && !in_pipe) {
+            if (in_comment) {
+                if (ch == '\n') {
+                    in_comment = false;
+                }
+                continue;
+            }
+            if (isspace((unsigned char)ch)) {
+                continue;
+            }
+            if (ch == ';') {
+                in_comment = true;
+                continue;
+            }
+            started = true;
+        }
+        if (started && depth == 0 && !in_str && !in_pipe && !in_comment &&
+            (isspace((unsigned char)ch) || summa_scheme_read_is_delimiter((char)ch)) && len > 0) {
+            const bool keep_close = (buf[0] != '(' && buf[0] != '#');
+            if (!keep_close || ch != ')') {
+                summa_scheme_port_unget_byte(p, (uint8_t)ch);
+                break;
+            }
+        }
+        if (len + 2u >= cap) {
+            cap *= 2u;
+            buf = realloc(buf, cap);
+            assert(buf);
+        }
+        buf[len++] = (char)ch;
+        if (in_comment) {
+            if (ch == '\n') {
+                in_comment = false;
+            }
+            continue;
+        }
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (in_str) {
+            if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_str = false;
+                if (depth == 0) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (in_pipe) {
+            if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '|') {
+                in_pipe = false;
+                if (depth == 0) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (ch == ';') {
+            in_comment = true;
+        } else if (ch == '"') {
+            in_str = true;
+        } else if (ch == '|') {
+            in_pipe = true;
+        } else if (ch == '(') {
+            depth++;
+        } else if (ch == ')' && depth > 0) {
+            depth--;
+            if (depth == 0) {
+                break;
+            }
+        }
+    }
+    buf[len] = '\0';
+
+    SummaSchemeReadState rstate = {.fold_case = p->fold_case};
+    const char*          cursor = buf;
+    SummaSchemeError     err    = summa_scheme_read_skip_atmosphere_ex(&cursor, &rstate, 0);
+    p->fold_case                = rstate.fold_case;
+    if (err.had) {
+        summa_scheme_read_state_dispose(&rstate, true);
+        free(buf);
+        return summa_make_read_error(err.message);
+    }
+    if (!*cursor) {
+        summa_scheme_read_state_dispose(&rstate, false);
+        free(buf);
+        *out = summa_make_scheme_eof();
+        return summa_success();
+    }
+    SummaSchemeValue datum = {};
+    err                    = summa_scheme_read_with_state(cursor, &cursor, &rstate, &datum);
+    p->fold_case           = rstate.fold_case;
+    summa_scheme_read_state_dispose(&rstate, err.had);
+    free(buf);
+    if (err.had) {
+        return summa_make_read_error(err.message);
+    }
+    *out = datum;
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_read(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity_range("read", args, 0, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemePort        p    = nullptr;
+    const SummaSchemeError perr = summa_scheme_port_arg("read", env, args, 0, 0, true, false, true, false, &p);
+    if (perr.had) {
+        return perr;
+    }
+
+    if (p->kind == SUMMA_PORT_MEMORY) {
+        SummaSchemeReadState rstate = {.fold_case = p->fold_case};
+        const char*          start  = (const char*)(p->buf ? p->buf : (const uint8_t*)"");
+        const char*          cursor = start + p->pos;
+        SummaSchemeError     re     = summa_scheme_read_skip_atmosphere_ex(&cursor, &rstate, 0);
+        p->fold_case                = rstate.fold_case;
+        p->pos                      = (size_t)(cursor - start);
+        if (re.had) {
+            summa_scheme_read_state_dispose(&rstate, true);
+            return summa_make_read_error(re.message);
+        }
+        if (!*cursor) {
+            summa_scheme_read_state_dispose(&rstate, false);
+            *out = summa_make_scheme_eof();
+            return summa_success();
+        }
+        SummaSchemeValue datum = {};
+        re                     = summa_scheme_read_with_state(cursor, &cursor, &rstate, &datum);
+        p->fold_case           = rstate.fold_case;
+        p->pos                 = (size_t)(cursor - start);
+        summa_scheme_read_state_dispose(&rstate, re.had);
+        if (re.had) {
+            return summa_make_read_error(re.message);
+        }
+        *out = datum;
+        return summa_success();
+    }
+
+    FILE* fp = summa_scheme_port_resolved_fp(p);
+    if (!fp) {
+        *out = summa_make_scheme_eof();
+        return summa_success();
+    }
+    const long file_start = ftell(fp);
+    if (file_start < 0) {
+        return summa_scheme_port_read_nonseekable_datum(p, out);
+    }
+
+    uint8_t      prefix[4];
+    const size_t prefix_len = p->peek_len;
+    for (size_t i = 0; i < prefix_len; i++) {
+        prefix[i] = p->peek_buf[p->peek_len - 1u - i];
+    }
+    p->peek_len = 0;
+
+    size_t cap = prefix_len + 256u;
+    size_t len = prefix_len;
+    char*  buf = malloc(cap);
+    assert(buf);
+    if (prefix_len > 0) {
+        memcpy(buf, prefix, prefix_len);
+    }
+    for (;;) {
+        if (len + 4096u >= cap) {
+            cap = (cap * 2u > len + 4096u + 1u) ? (cap * 2u) : (len + 4096u + 1u);
+            buf = realloc(buf, cap);
+            assert(buf);
+        }
+        const size_t n = fread(buf + len, 1u, 4096u, fp);
+        len += n;
+        if (n < 4096u) {
+            break;
+        }
+    }
+    buf[len] = '\0';
+
+    SummaSchemeReadState rstate = {.fold_case = p->fold_case};
+    const char*          cursor = buf;
+    SummaSchemeError     re     = summa_scheme_read_skip_atmosphere_ex(&cursor, &rstate, 0);
+    p->fold_case                = rstate.fold_case;
+    if (re.had) {
+        summa_scheme_read_state_dispose(&rstate, true);
+        free(buf);
+        return summa_make_read_error(re.message);
+    }
+    if (!*cursor) {
+        summa_scheme_read_state_dispose(&rstate, false);
+        free(buf);
+        *out = summa_make_scheme_eof();
+        return summa_success();
+    }
+    SummaSchemeValue datum = {};
+    re                     = summa_scheme_read_with_state(cursor, &cursor, &rstate, &datum);
+    const size_t consumed  = (size_t)(cursor - buf);
+    p->fold_case           = rstate.fold_case;
+    summa_scheme_read_state_dispose(&rstate, re.had);
+    free(buf);
+
+    if (consumed >= prefix_len) {
+        (void)fseek(fp, file_start + (long)(consumed - prefix_len), SEEK_SET);
+    } else {
+        (void)fseek(fp, file_start, SEEK_SET);
+        for (size_t i = prefix_len; i > consumed; i--) {
+            summa_scheme_port_unget_byte(p, prefix[i - 1u]);
+        }
+    }
+    if (re.had) {
+        return summa_make_read_error(re.message);
+    }
+    *out = datum;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_open_file_impl(
+    const char* name, bool is_input, bool is_textual, const SummaList args, SummaSchemeValue* out) {
+    const char*      path = nullptr;
+    SummaSchemeError err  = summa_scheme_require_arity(name, args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_cstr_no_nul(name, &args->value[0], true, &path);
+    }
+    if (err.had) {
+        return err;
+    }
+    FILE* fp = fopen(path, is_input ? "rb" : "wb");
+    if (!fp) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - cannot open file: %.900s", name, path);
+        return summa_make_file_error(ERROR_MESSAGE);
+    }
+    *out = summa_make_scheme_port(summa_scheme_port_make_file(fp, is_input, !is_input, is_textual));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_open_input_file([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                             const SummaList                               args,
+                                                             SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_open_file_impl("open-input-file", true, true, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_open_binary_input_file([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                    const SummaList                               args,
+                                                                    SummaSchemeValue* out) {
+    return summa_scheme_builtin_open_file_impl("open-binary-input-file", true, false, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_open_output_file([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                              const SummaList                               args,
+                                                              SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_open_file_impl("open-output-file", false, true, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_open_binary_output_file([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                     const SummaList   args,
+                                                                     SummaSchemeValue* out) {
+    return summa_scheme_builtin_open_file_impl("open-binary-output-file", false, false, args, out);
+}
+
+static SummaSchemeError summa_scheme_builtin_file_exists([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    const char*      path = nullptr;
+    SummaSchemeError err  = summa_scheme_require_arity("file-exists?", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_cstr_no_nul("file-exists?", &args->value[0], true, &path);
+    }
+    if (err.had) {
+        return err;
+    }
+    FILE* fp = fopen(path, "rb");
+    if (fp) {
+        fclose(fp);
+        *out = summa_make_scheme_boolean(true);
+    } else {
+        *out = summa_make_scheme_boolean(false);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_delete_file([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    const char*      path = nullptr;
+    SummaSchemeError err  = summa_scheme_require_arity("delete-file", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_cstr_no_nul("delete-file", &args->value[0], true, &path);
+    }
+    if (err.had) {
+        return err;
+    }
+    if (remove(path) != 0) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "delete-file - cannot remove file: %.900s", path);
+        return summa_make_file_error(ERROR_MESSAGE);
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_current_second([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                            const SummaList                               args,
+                                                            SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("current-second", args, 0);
+    if (err.had) {
+        return err;
+    }
+    struct timespec ts = {};
+    (void)timespec_get(&ts, TIME_UTC);
+    *out = summa_make_scheme_floating((double)ts.tv_sec + (double)ts.tv_nsec * 1e-9);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_current_jiffy([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                           const SummaList                               args,
+                                                           SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("current-jiffy", args, 0);
+    if (err.had) {
+        return err;
+    }
+    struct timespec ts = {};
+    (void)timespec_get(&ts, TIME_UTC);
+    const int64_t j = (int64_t)ts.tv_sec * INT64_C(1000000) + (int64_t)(ts.tv_nsec / 1000L);
+    *out            = summa_make_scheme_integer(j);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_jiffies_per_second([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                const SummaList                               args,
+                                                                SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("jiffies-per-second", args, 0);
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_integer(1000000);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_command_line([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                          const SummaList                               args,
+                                                          SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("command-line", args, 0);
+    if (err.had) {
+        return err;
+    }
+    if (!SUMMA_SCHEME_CMD_ARGV || SUMMA_SCHEME_CMD_ARGC <= 0) {
+        const SummaSchemeValue s = summa_make_scheme_string("summa");
+        *out                     = summa_scheme_pair_make(s, summa_make_scheme_null());
+        return summa_success();
+    }
+    SummaSchemeValue list = summa_make_scheme_null();
+    for (int i = SUMMA_SCHEME_CMD_ARGC; i > 0; i--) {
+        const char*            arg = SUMMA_SCHEME_CMD_ARGV[i - 1];
+        const SummaSchemeValue s   = summa_make_scheme_string(arg ? arg : "");
+        list                       = summa_scheme_pair_make(s, list);
+    }
+    *out = list;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_get_env_var([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                         const SummaList                               args,
+                                                         SummaSchemeValue*                             out) {
+    const char*      key = nullptr;
+    SummaSchemeError err = summa_scheme_require_arity("get-environment-variable", args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_cstr_no_nul("get-environment-variable", &args->value[0], false, &key);
+    }
+    if (err.had) {
+        return err;
+    }
+    if (SUMMA_SCHEME_ENVP) {
+        const size_t klen = strlen(key);
+        for (size_t i = 0; SUMMA_SCHEME_ENVP[i]; i++) {
+            const char* e = SUMMA_SCHEME_ENVP[i];
+            if (strncmp(e, key, klen) == 0 && e[klen] == '=') {
+                *out = summa_make_scheme_string(e + klen + 1u);
+                return summa_success();
+            }
+        }
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+    const char* val = getenv(key);
+    *out            = val ? summa_make_scheme_string(val) : summa_make_scheme_boolean(false);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_get_env_vars([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                          const SummaList                               args,
+                                                          SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("get-environment-variables", args, 0);
+    if (err.had) {
+        return err;
+    }
+    if (!SUMMA_SCHEME_ENVP) {
+        *out = summa_make_scheme_null();
+        return summa_success();
+    }
+    size_t count = 0;
+    while (SUMMA_SCHEME_ENVP[count]) {
+        count++;
+    }
+    SummaSchemeValue alist = summa_make_scheme_null();
+    for (size_t i = count; i > 0; i--) {
+        const char*            entry = SUMMA_SCHEME_ENVP[i - 1u];
+        const char*            eq    = strchr(entry, '=');
+        const size_t           klen  = eq ? (size_t)(eq - entry) : strlen(entry);
+        const SummaSchemeValue k     = {.type         = SummaSchemeStringType,
+                                        .value.string = {.value = summa_scheme_string_make_n(entry, klen)}};
+        const SummaSchemeValue v     = summa_make_scheme_string(eq ? (eq + 1) : "");
+        const SummaSchemeValue pair  = summa_scheme_pair_make(k, v);
+        alist                        = summa_scheme_pair_make(pair, alist);
+    }
+    *out = alist;
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_features([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                      const SummaList                               args,
+                                                      SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("features", args, 0);
+    if (err.had) {
+        return err;
+    }
+    const uint16_t endian_test   = 1u;
+    const bool     little_endian = (*((const uint8_t*)&endian_test) == 1u);
+    const char*    feats[]       = {
+        "r7rs",
+        "exact-complex",
+        "ieee-float",
+        "full-unicode",
+        "ratios",
+        little_endian ? "little-endian" : "big-endian",
+        "summa",
+    };
+    const size_t     n    = sizeof(feats) / sizeof(feats[0]);
+    SummaSchemeValue list = summa_make_scheme_null();
+    for (size_t i = n; i > 0; i--) {
+        list = summa_scheme_pair_make(summa_make_scheme_symbol(feats[i - 1u]), list);
+    }
+    *out = list;
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_builtin_environment(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeLibRegistry reg    = summa_scheme_env_get_registry(env);
+    const SummaSchemeEnvironment target = summa_scheme_environment_make(nullptr);
+    target->lib_registry                = summa_scheme_rc_retain(reg);
+    for (size_t i = 0; i < args->length; i++) {
+        SummaSchemeBindingList_t imported = {};
+        summa_binding_list_init_with_capacity(&imported, 0);
+        const SummaSchemeError ierr = summa_scheme_eval_import_set(reg, &args->value[i], &imported);
+        if (ierr.had) {
+            for (size_t j = 0; j < imported.length; j++) {
+                summa_scheme_value_free(&imported.value[j].value);
+            }
+            summa_binding_list_dispose(&imported);
+            summa_scheme_environment_release(target);
+            return ierr;
+        }
+        for (size_t j = 0; j < imported.length; j++) {
+            summa_scheme_environment_set(target, imported.value[j]);
+        }
+        summa_binding_list_dispose(&imported);
+    }
+    target->immutable           = true;
+    const SummaSchemeEnvSpec es = summa_scheme_env_spec_make(target, true);
+    summa_scheme_environment_release(target);
+    *out = summa_make_scheme_env_spec(es);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_interaction_environment(const SummaSchemeEnvironment env,
+                                                                     const SummaList              args,
+                                                                     SummaSchemeValue*            out) {
+    const SummaSchemeError err = summa_scheme_require_arity("interaction-environment", args, 0);
+    if (err.had) {
+        return err;
+    }
+    SummaSchemeEnvironment root = env;
+    while (root && root->parent) {
+        root = root->parent;
+    }
+    *out = summa_make_scheme_env_spec(summa_scheme_env_spec_make(root, false));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_report_env_impl(
+    const char* name, bool null_only, const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity(name, args, 1);
+    if (!err.had) {
+        err = summa_scheme_require_type(name, args, 0, SummaSchemeIntegerType);
+    }
+    if (err.had) {
+        return err;
+    }
+    if (args->value[0].value.integer.value != 5) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - only version 5 is supported", name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeLibRegistry reg    = summa_scheme_env_get_registry(env);
+    const SummaSchemeEnvironment target = summa_scheme_environment_make(nullptr);
+    target->lib_registry                = summa_scheme_rc_retain(reg);
+    if (null_only) {
+        err = summa_scheme_null_env_populate(target);
+    } else {
+        SummaSchemeValue r5rs_name =
+            summa_scheme_pair_make(summa_make_scheme_symbol("scheme"),
+                                   summa_scheme_pair_make(summa_make_scheme_symbol("r5rs"), summa_make_scheme_null()));
+        SummaSchemeBindingList_t imported = {};
+        summa_binding_list_init_with_capacity(&imported, 0);
+        err = summa_scheme_eval_import_set(reg, &r5rs_name, &imported);
+        summa_scheme_value_free(&r5rs_name);
+        for (size_t i = 0; !err.had && i < imported.length; i++) {
+            summa_scheme_environment_set(target, imported.value[i]);
+        }
+        if (err.had) {
+            for (size_t i = 0; i < imported.length; i++) {
+                summa_scheme_value_free(&imported.value[i].value);
+            }
+        }
+        summa_binding_list_dispose(&imported);
+    }
+    if (err.had) {
+        summa_scheme_environment_release(target);
+        return err;
+    }
+    target->immutable           = true;
+    const SummaSchemeEnvSpec es = summa_scheme_env_spec_make(target, true);
+    summa_scheme_environment_release(target);
+    *out = summa_make_scheme_env_spec(es);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_builtin_scheme_report_environment(const SummaSchemeEnvironment env,
+                                                                       const SummaList              args,
+                                                                       SummaSchemeValue*            out) {
+    return summa_scheme_builtin_report_env_impl("scheme-report-environment", false, env, args, out);
+}
+
+static SummaSchemeError
+summa_scheme_builtin_null_environment(const SummaSchemeEnvironment env, const SummaList args, SummaSchemeValue* out) {
+    return summa_scheme_builtin_report_env_impl("null-environment", true, env, args, out);
+}
+
 static SummaSchemeError summa_scheme_builtin_cek_only([[maybe_unused]] const SummaSchemeEnvironment env,
                                                       [[maybe_unused]] const SummaList              args,
                                                       [[maybe_unused]] SummaSchemeValue*            out) {
@@ -11094,6 +13052,66 @@ static const SummaSchemeBuiltin SUMMA_SCHEME_BUILTINS[] = {
     {"error-object-irritants", summa_scheme_builtin_error_object_irritants},
     {"read-error?", summa_scheme_builtin_is_read_error},
     {"file-error?", summa_scheme_builtin_is_file_error},
+    {"port?", summa_scheme_builtin_is_port},
+    {"input-port?", summa_scheme_builtin_is_input_port},
+    {"output-port?", summa_scheme_builtin_is_output_port},
+    {"textual-port?", summa_scheme_builtin_is_textual_port},
+    {"binary-port?", summa_scheme_builtin_is_binary_port},
+    {"input-port-open?", summa_scheme_builtin_is_input_port_open},
+    {"output-port-open?", summa_scheme_builtin_is_output_port_open},
+    {"eof-object", summa_scheme_builtin_eof_object},
+    {"eof-object?", summa_scheme_builtin_is_eof_object},
+    {"close-port", summa_scheme_builtin_close_port},
+    {"close-input-port", summa_scheme_builtin_close_input_port},
+    {"close-output-port", summa_scheme_builtin_close_output_port},
+    {"open-input-string", summa_scheme_builtin_open_input_string},
+    {"open-output-string", summa_scheme_builtin_open_output_string},
+    {"get-output-string", summa_scheme_builtin_get_output_string},
+    {"open-input-bytevector", summa_scheme_builtin_open_input_bytevector},
+    {"open-output-bytevector", summa_scheme_builtin_open_output_bytevector},
+    {"get-output-bytevector", summa_scheme_builtin_get_output_bytevector},
+    {"read-char", summa_scheme_builtin_read_char},
+    {"peek-char", summa_scheme_builtin_peek_char},
+    {"char-ready?", summa_scheme_builtin_char_ready},
+    {"read-line", summa_scheme_builtin_read_line},
+    {"read-string", summa_scheme_builtin_read_string},
+    {"read-u8", summa_scheme_builtin_read_u8},
+    {"peek-u8", summa_scheme_builtin_peek_u8},
+    {"u8-ready?", summa_scheme_builtin_u8_ready},
+    {"read-bytevector", summa_scheme_builtin_read_bytevector},
+    {"read-bytevector!", summa_scheme_builtin_read_bytevector_bang},
+    {"write-char", summa_scheme_builtin_write_char},
+    {"write-string", summa_scheme_builtin_write_string},
+    {"write-u8", summa_scheme_builtin_write_u8},
+    {"write-bytevector", summa_scheme_builtin_write_bytevector},
+    {"flush-output-port", summa_scheme_builtin_flush_output_port},
+    {"call-with-port", summa_scheme_builtin_cek_only},
+    {"read", summa_scheme_builtin_read},
+    {"open-input-file", summa_scheme_builtin_open_input_file},
+    {"open-binary-input-file", summa_scheme_builtin_open_binary_input_file},
+    {"open-output-file", summa_scheme_builtin_open_output_file},
+    {"open-binary-output-file", summa_scheme_builtin_open_binary_output_file},
+    {"file-exists?", summa_scheme_builtin_file_exists},
+    {"delete-file", summa_scheme_builtin_delete_file},
+    {"call-with-input-file", summa_scheme_builtin_cek_only},
+    {"call-with-output-file", summa_scheme_builtin_cek_only},
+    {"with-input-from-file", summa_scheme_builtin_cek_only},
+    {"with-output-to-file", summa_scheme_builtin_cek_only},
+    {"current-second", summa_scheme_builtin_current_second},
+    {"current-jiffy", summa_scheme_builtin_current_jiffy},
+    {"jiffies-per-second", summa_scheme_builtin_jiffies_per_second},
+    {"command-line", summa_scheme_builtin_command_line},
+    {"get-environment-variable", summa_scheme_builtin_get_env_var},
+    {"get-environment-variables", summa_scheme_builtin_get_env_vars},
+    {"exit", summa_scheme_builtin_cek_only},
+    {"emergency-exit", summa_scheme_builtin_cek_only},
+    {"features", summa_scheme_builtin_features},
+    {"load", summa_scheme_builtin_cek_only},
+    {"eval", summa_scheme_builtin_cek_only},
+    {"environment", summa_scheme_builtin_environment},
+    {"interaction-environment", summa_scheme_builtin_interaction_environment},
+    {"scheme-report-environment", summa_scheme_builtin_scheme_report_environment},
+    {"null-environment", summa_scheme_builtin_null_environment},
 };
 
 #define SUMMA_SCHEME_BUILTIN_COUNT (sizeof(SUMMA_SCHEME_BUILTINS) / sizeof(SUMMA_SCHEME_BUILTINS[0]))
@@ -12295,6 +14313,11 @@ static const SummaSchemeSyntaxKeywordDef SUMMA_SCHEME_SYNTAX_KEYWORDS[] = {
     {"=>", SUMMA_SYNTAX_ARROW},
     {"_", SUMMA_SYNTAX_UNDERSCORE},
     {"...", SUMMA_SYNTAX_ELLIPSIS},
+    {"cond-expand", SUMMA_SYNTAX_COND_EXPAND},
+    {"include", SUMMA_SYNTAX_INCLUDE},
+    {"include-ci", SUMMA_SYNTAX_INCLUDE_CI},
+    {"define-library", SUMMA_SYNTAX_DEFINE_LIBRARY},
+    {"import", SUMMA_SYNTAX_IMPORT},
 };
 
 #define SUMMA_SCHEME_SYNTAX_KEYWORD_COUNT \
@@ -12323,20 +14346,47 @@ typedef enum {
     SUMMA_CEK_INTR_RAISE,
     SUMMA_CEK_INTR_RAISE_CONTINUABLE,
     SUMMA_CEK_INTR_ERROR,
+    SUMMA_CEK_INTR_CALL_WITH_PORT,
+    SUMMA_CEK_INTR_CALL_WITH_INPUT_FILE,
+    SUMMA_CEK_INTR_CALL_WITH_OUTPUT_FILE,
+    SUMMA_CEK_INTR_WITH_INPUT_FROM_FILE,
+    SUMMA_CEK_INTR_WITH_OUTPUT_TO_FILE,
+    SUMMA_CEK_INTR_EVAL,
+    SUMMA_CEK_INTR_LOAD,
+    SUMMA_CEK_INTR_EXIT,
+    SUMMA_CEK_INTR_EMERGENCY_EXIT,
     SUMMA_CEK_INTR_COUNT,
 } SummaSchemeCekIntrinsic;
 
 static const char* const SUMMA_SCHEME_CEK_INTRINSIC_NAMES[SUMMA_CEK_INTR_COUNT] = {
-    "call/cc",         "call-with-current-continuation",
-    "dynamic-wind",    "call-with-values",
-    "apply",           "map",
-    "for-each",        "vector-map",
-    "vector-for-each", "string-map",
-    "string-for-each", "member",
-    "assoc",           "force",
-    "make-parameter",  "with-exception-handler",
-    "raise",           "raise-continuable",
+    "call/cc",
+    "call-with-current-continuation",
+    "dynamic-wind",
+    "call-with-values",
+    "apply",
+    "map",
+    "for-each",
+    "vector-map",
+    "vector-for-each",
+    "string-map",
+    "string-for-each",
+    "member",
+    "assoc",
+    "force",
+    "make-parameter",
+    "with-exception-handler",
+    "raise",
+    "raise-continuable",
     "error",
+    "call-with-port",
+    "call-with-input-file",
+    "call-with-output-file",
+    "with-input-from-file",
+    "with-output-to-file",
+    "eval",
+    "load",
+    "exit",
+    "emergency-exit",
 };
 
 static SummaSchemeSymbolName SUMMA_SCHEME_CEK_INTRINSIC_SYMBOLS[SUMMA_CEK_INTR_COUNT];
@@ -12415,6 +14465,1383 @@ static SummaSchemeCekIntrinsic summa_scheme_cek_intrinsic_lookup(SummaSchemeSymb
     }
     return SUMMA_CEK_INTR_NONE;
 }
+
+#pragma region Standard Libraries, Features, Include, and Modules
+
+static SummaSchemeError summa_scheme_read_file_datums(const char* path, bool fold_case, SummaList out_list) {
+    if (!path || !out_list) {
+        return summa_make_error("include - invalid argument");
+    }
+    FILE* fp = fopen(path, "rb");
+    if (!fp) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "include - cannot open file: %.900s", path);
+        return summa_make_file_error(ERROR_MESSAGE);
+    }
+    size_t len = 0;
+    size_t cap = 4096u;
+    char*  src = malloc(cap);
+    assert(src);
+    for (;;) {
+        if (len + 4096u >= cap) {
+            cap *= 2u;
+            src = realloc(src, cap);
+            assert(src);
+        }
+        const size_t n = fread(src + len, 1u, 4096u, fp);
+        len += n;
+        if (n < 4096u) {
+            break;
+        }
+    }
+    if (ferror(fp)) {
+        fclose(fp);
+        free(src);
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "include - failed to read file: %.900s", path);
+        return summa_make_file_error(ERROR_MESSAGE);
+    }
+    fclose(fp);
+    src[len] = '\0';
+
+    SummaSchemeReadState rstate = {.fold_case = fold_case};
+    const char*          cursor = src;
+    SummaSchemeError     err    = summa_success();
+    while (*cursor && !err.had) {
+        err = summa_scheme_read_skip_atmosphere_ex(&cursor, &rstate, 0);
+        if (err.had || !*cursor) {
+            break;
+        }
+        SummaSchemeValue datum = {};
+        err                    = summa_scheme_read_with_state(cursor, &cursor, &rstate, &datum);
+        summa_scheme_read_state_clear_labels(&rstate, err.had);
+        if (!err.had) {
+            summa_list_push(out_list, &datum);
+        }
+    }
+    summa_scheme_read_state_dispose(&rstate, err.had);
+    free(src);
+    if (err.had) {
+        summa_scheme_free_values(out_list->value, out_list->length);
+        out_list->length = 0;
+        return summa_make_read_error(err.message);
+    }
+    return summa_success();
+}
+
+static const char* const SUMMA_SCHEME_LIB_BASE_SYMS[] = {
+    "*",
+    "+",
+    "-",
+    "...",
+    "/",
+    "<",
+    "<=",
+    "=",
+    "=>",
+    ">",
+    ">=",
+    "_",
+    "abs",
+    "and",
+    "append",
+    "apply",
+    "assoc",
+    "assq",
+    "assv",
+    "begin",
+    "binary-port?",
+    "boolean=?",
+    "boolean?",
+    "bytevector",
+    "bytevector-append",
+    "bytevector-copy",
+    "bytevector-copy!",
+    "bytevector-length",
+    "bytevector-u8-ref",
+    "bytevector-u8-set!",
+    "bytevector?",
+    "caar",
+    "cadr",
+    "call-with-current-continuation",
+    "call-with-port",
+    "call-with-values",
+    "call/cc",
+    "car",
+    "case",
+    "cdar",
+    "cddr",
+    "cdr",
+    "ceiling",
+    "char->integer",
+    "char-ready?",
+    "char<=?",
+    "char<?",
+    "char=?",
+    "char>=?",
+    "char>?",
+    "char?",
+    "close-input-port",
+    "close-output-port",
+    "close-port",
+    "complex?",
+    "cond",
+    "cond-expand",
+    "cons",
+    "current-error-port",
+    "current-input-port",
+    "current-output-port",
+    "define",
+    "define-record-type",
+    "define-syntax",
+    "define-values",
+    "denominator",
+    "do",
+    "dynamic-wind",
+    "else",
+    "eof-object",
+    "eof-object?",
+    "eq?",
+    "equal?",
+    "eqv?",
+    "error",
+    "error-object-irritants",
+    "error-object-message",
+    "error-object?",
+    "even?",
+    "exact",
+    "exact-integer-sqrt",
+    "exact-integer?",
+    "exact?",
+    "expt",
+    "features",
+    "file-error?",
+    "floor",
+    "floor-quotient",
+    "floor-remainder",
+    "floor/",
+    "flush-output-port",
+    "for-each",
+    "gcd",
+    "get-output-bytevector",
+    "get-output-string",
+    "guard",
+    "if",
+    "include",
+    "include-ci",
+    "inexact",
+    "inexact?",
+    "input-port-open?",
+    "input-port?",
+    "integer->char",
+    "integer?",
+    "lambda",
+    "lcm",
+    "length",
+    "let",
+    "let*",
+    "let*-values",
+    "let-syntax",
+    "let-values",
+    "letrec",
+    "letrec*",
+    "letrec-syntax",
+    "list",
+    "list->string",
+    "list->vector",
+    "list-copy",
+    "list-ref",
+    "list-set!",
+    "list-tail",
+    "list?",
+    "make-bytevector",
+    "make-list",
+    "make-parameter",
+    "make-string",
+    "make-vector",
+    "map",
+    "max",
+    "member",
+    "memq",
+    "memv",
+    "min",
+    "modulo",
+    "negative?",
+    "newline",
+    "not",
+    "null?",
+    "number->string",
+    "number?",
+    "numerator",
+    "odd?",
+    "open-input-bytevector",
+    "open-input-string",
+    "open-output-bytevector",
+    "open-output-string",
+    "or",
+    "output-port-open?",
+    "output-port?",
+    "pair?",
+    "parameterize",
+    "peek-char",
+    "peek-u8",
+    "port?",
+    "positive?",
+    "procedure?",
+    "quasiquote",
+    "quote",
+    "quotient",
+    "raise",
+    "raise-continuable",
+    "rational?",
+    "rationalize",
+    "read-bytevector",
+    "read-bytevector!",
+    "read-char",
+    "read-error?",
+    "read-line",
+    "read-string",
+    "read-u8",
+    "real?",
+    "remainder",
+    "reverse",
+    "round",
+    "set!",
+    "set-car!",
+    "set-cdr!",
+    "square",
+    "string",
+    "string->list",
+    "string->number",
+    "string->symbol",
+    "string->utf8",
+    "string->vector",
+    "string-append",
+    "string-copy",
+    "string-copy!",
+    "string-fill!",
+    "string-for-each",
+    "string-length",
+    "string-map",
+    "string-ref",
+    "string-set!",
+    "string<=?",
+    "string<?",
+    "string=?",
+    "string>=?",
+    "string>?",
+    "string?",
+    "substring",
+    "symbol->string",
+    "symbol=?",
+    "symbol?",
+    "syntax-error",
+    "syntax-rules",
+    "textual-port?",
+    "truncate",
+    "truncate-quotient",
+    "truncate-remainder",
+    "truncate/",
+    "u8-ready?",
+    "unless",
+    "unquote",
+    "unquote-splicing",
+    "utf8->string",
+    "values",
+    "vector",
+    "vector->list",
+    "vector->string",
+    "vector-append",
+    "vector-copy",
+    "vector-copy!",
+    "vector-fill!",
+    "vector-for-each",
+    "vector-length",
+    "vector-map",
+    "vector-ref",
+    "vector-set!",
+    "vector?",
+    "when",
+    "with-exception-handler",
+    "write-bytevector",
+    "write-char",
+    "write-string",
+    "write-u8",
+    "zero?",
+};
+
+static const char* const SUMMA_SCHEME_LIB_CASE_LAMBDA_SYMS[] = {"case-lambda"};
+
+static const char* const SUMMA_SCHEME_LIB_CHAR_SYMS[] = {
+    "char-alphabetic?", "char-ci<=?",      "char-ci<?",        "char-ci=?",     "char-ci>=?",  "char-ci>?",
+    "char-downcase",    "char-foldcase",   "char-lower-case?", "char-numeric?", "char-upcase", "char-upper-case?",
+    "char-whitespace?", "digit-value",     "string-ci<=?",     "string-ci<?",   "string-ci=?", "string-ci>=?",
+    "string-ci>?",      "string-downcase", "string-foldcase",  "string-upcase",
+};
+
+static const char* const SUMMA_SCHEME_LIB_COMPLEX_SYMS[] = {
+    "angle",
+    "imag-part",
+    "magnitude",
+    "make-polar",
+    "make-rectangular",
+    "real-part",
+};
+
+static const char* const SUMMA_SCHEME_LIB_CXR_SYMS[] = {
+    "caaaar", "caaadr", "caaar", "caadar", "caaddr", "caadr", "cadaar", "cadadr", "cadar", "caddar", "cadddr", "caddr",
+    "cdaaar", "cdaadr", "cdaar", "cdadar", "cdaddr", "cdadr", "cddaar", "cddadr", "cddar", "cdddar", "cddddr", "cdddr",
+};
+
+static const char* const SUMMA_SCHEME_LIB_EVAL_SYMS[] = {"environment", "eval"};
+
+static const char* const SUMMA_SCHEME_LIB_FILE_SYMS[] = {
+    "call-with-input-file",
+    "call-with-output-file",
+    "delete-file",
+    "file-exists?",
+    "open-binary-input-file",
+    "open-binary-output-file",
+    "open-input-file",
+    "open-output-file",
+    "with-input-from-file",
+    "with-output-to-file",
+};
+
+static const char* const SUMMA_SCHEME_LIB_INEXACT_SYMS[] = {
+    "acos",
+    "asin",
+    "atan",
+    "cos",
+    "exp",
+    "finite?",
+    "infinite?",
+    "log",
+    "nan?",
+    "sin",
+    "sqrt",
+    "tan",
+};
+
+static const char* const SUMMA_SCHEME_LIB_LAZY_SYMS[] = {
+    "delay",
+    "delay-force",
+    "force",
+    "make-promise",
+    "promise?",
+};
+
+static const char* const SUMMA_SCHEME_LIB_LOAD_SYMS[] = {"load"};
+
+static const char* const SUMMA_SCHEME_LIB_PROCESS_CONTEXT_SYMS[] = {
+    "command-line",
+    "emergency-exit",
+    "exit",
+    "get-environment-variable",
+    "get-environment-variables",
+};
+
+static const char* const SUMMA_SCHEME_LIB_R5RS_SYMS[] = {
+    "*",
+    "+",
+    "-",
+    "...",
+    "/",
+    "<",
+    "<=",
+    "=",
+    "=>",
+    ">",
+    ">=",
+    "_",
+    "abs",
+    "acos",
+    "and",
+    "angle",
+    "append",
+    "apply",
+    "asin",
+    "assoc",
+    "assq",
+    "assv",
+    "atan",
+    "begin",
+    "boolean?",
+    "caaaar",
+    "caaadr",
+    "caaar",
+    "caadar",
+    "caaddr",
+    "caadr",
+    "caar",
+    "cadaar",
+    "cadadr",
+    "cadar",
+    "caddar",
+    "cadddr",
+    "caddr",
+    "cadr",
+    "call-with-current-continuation",
+    "call-with-input-file",
+    "call-with-output-file",
+    "call-with-values",
+    "car",
+    "case",
+    "cdaaar",
+    "cdaadr",
+    "cdaar",
+    "cdadar",
+    "cdaddr",
+    "cdadr",
+    "cdar",
+    "cddaar",
+    "cddadr",
+    "cddar",
+    "cdddar",
+    "cddddr",
+    "cdddr",
+    "cddr",
+    "cdr",
+    "ceiling",
+    "char->integer",
+    "char-alphabetic?",
+    "char-ci<=?",
+    "char-ci<?",
+    "char-ci=?",
+    "char-ci>=?",
+    "char-ci>?",
+    "char-downcase",
+    "char-lower-case?",
+    "char-numeric?",
+    "char-ready?",
+    "char-upcase",
+    "char-upper-case?",
+    "char-whitespace?",
+    "char<=?",
+    "char<?",
+    "char=?",
+    "char>=?",
+    "char>?",
+    "char?",
+    "close-input-port",
+    "close-output-port",
+    "complex?",
+    "cond",
+    "cons",
+    "cos",
+    "current-input-port",
+    "current-output-port",
+    "define",
+    "define-syntax",
+    "delay",
+    "denominator",
+    "display",
+    "do",
+    "dynamic-wind",
+    "else",
+    "eof-object?",
+    "eq?",
+    "equal?",
+    "eqv?",
+    "eval",
+    "even?",
+    "exact->inexact",
+    "exact?",
+    "exp",
+    "expt",
+    "floor",
+    "for-each",
+    "force",
+    "gcd",
+    "if",
+    "imag-part",
+    "inexact->exact",
+    "inexact?",
+    "input-port?",
+    "integer->char",
+    "integer?",
+    "interaction-environment",
+    "lambda",
+    "lcm",
+    "length",
+    "let",
+    "let*",
+    "let-syntax",
+    "letrec",
+    "letrec-syntax",
+    "list",
+    "list->string",
+    "list->vector",
+    "list-ref",
+    "list-tail",
+    "list?",
+    "load",
+    "log",
+    "magnitude",
+    "make-polar",
+    "make-rectangular",
+    "make-string",
+    "make-vector",
+    "map",
+    "max",
+    "member",
+    "memq",
+    "memv",
+    "min",
+    "modulo",
+    "negative?",
+    "newline",
+    "not",
+    "null-environment",
+    "null?",
+    "number->string",
+    "number?",
+    "numerator",
+    "odd?",
+    "open-input-file",
+    "open-output-file",
+    "or",
+    "output-port?",
+    "pair?",
+    "peek-char",
+    "positive?",
+    "procedure?",
+    "quasiquote",
+    "quote",
+    "quotient",
+    "rational?",
+    "rationalize",
+    "read",
+    "read-char",
+    "real-part",
+    "real?",
+    "remainder",
+    "reverse",
+    "round",
+    "scheme-report-environment",
+    "set!",
+    "set-car!",
+    "set-cdr!",
+    "sin",
+    "sqrt",
+    "string",
+    "string->list",
+    "string->number",
+    "string->symbol",
+    "string-append",
+    "string-ci<=?",
+    "string-ci<?",
+    "string-ci=?",
+    "string-ci>=?",
+    "string-ci>?",
+    "string-copy",
+    "string-fill!",
+    "string-length",
+    "string-ref",
+    "string-set!",
+    "string<=?",
+    "string<?",
+    "string=?",
+    "string>=?",
+    "string>?",
+    "string?",
+    "substring",
+    "symbol->string",
+    "symbol?",
+    "syntax-rules",
+    "tan",
+    "truncate",
+    "unquote",
+    "unquote-splicing",
+    "values",
+    "vector",
+    "vector->list",
+    "vector-fill!",
+    "vector-length",
+    "vector-ref",
+    "vector-set!",
+    "vector?",
+    "with-input-from-file",
+    "with-output-to-file",
+    "write",
+    "write-char",
+    "zero?",
+};
+
+static const char* const SUMMA_SCHEME_LIB_READ_SYMS[] = {"read"};
+
+static const char* const SUMMA_SCHEME_LIB_REPL_SYMS[] = {"interaction-environment"};
+
+static const char* const SUMMA_SCHEME_LIB_TIME_SYMS[] = {
+    "current-jiffy",
+    "current-second",
+    "jiffies-per-second",
+};
+
+static const char* const SUMMA_SCHEME_LIB_WRITE_SYMS[] = {
+    "display",
+    "write",
+    "write-shared",
+    "write-simple",
+};
+
+static const char* const SUMMA_SCHEME_NULL_ENV_SYMS[] = {
+    "...",
+    "=>",
+    "_",
+    "and",
+    "begin",
+    "case",
+    "cond",
+    "define",
+    "define-syntax",
+    "delay",
+    "do",
+    "else",
+    "if",
+    "lambda",
+    "let",
+    "let*",
+    "let-syntax",
+    "letrec",
+    "letrec-syntax",
+    "or",
+    "quasiquote",
+    "quote",
+    "set!",
+    "syntax-rules",
+    "unquote",
+    "unquote-splicing",
+};
+
+typedef struct {
+    const char*        subname;
+    const char* const* syms;
+    size_t             count;
+} SummaSchemeStdLibSpec;
+
+#define SUMMA_STD_LIB_SPEC(sub_, arr_) {sub_, arr_, sizeof(arr_) / sizeof((arr_)[0])}
+
+static const SummaSchemeStdLibSpec SUMMA_SCHEME_STD_LIBS[] = {
+    SUMMA_STD_LIB_SPEC("base", SUMMA_SCHEME_LIB_BASE_SYMS),
+    SUMMA_STD_LIB_SPEC("case-lambda", SUMMA_SCHEME_LIB_CASE_LAMBDA_SYMS),
+    SUMMA_STD_LIB_SPEC("char", SUMMA_SCHEME_LIB_CHAR_SYMS),
+    SUMMA_STD_LIB_SPEC("complex", SUMMA_SCHEME_LIB_COMPLEX_SYMS),
+    SUMMA_STD_LIB_SPEC("cxr", SUMMA_SCHEME_LIB_CXR_SYMS),
+    SUMMA_STD_LIB_SPEC("eval", SUMMA_SCHEME_LIB_EVAL_SYMS),
+    SUMMA_STD_LIB_SPEC("file", SUMMA_SCHEME_LIB_FILE_SYMS),
+    SUMMA_STD_LIB_SPEC("inexact", SUMMA_SCHEME_LIB_INEXACT_SYMS),
+    SUMMA_STD_LIB_SPEC("lazy", SUMMA_SCHEME_LIB_LAZY_SYMS),
+    SUMMA_STD_LIB_SPEC("load", SUMMA_SCHEME_LIB_LOAD_SYMS),
+    SUMMA_STD_LIB_SPEC("process-context", SUMMA_SCHEME_LIB_PROCESS_CONTEXT_SYMS),
+    SUMMA_STD_LIB_SPEC("r5rs", SUMMA_SCHEME_LIB_R5RS_SYMS),
+    SUMMA_STD_LIB_SPEC("read", SUMMA_SCHEME_LIB_READ_SYMS),
+    SUMMA_STD_LIB_SPEC("repl", SUMMA_SCHEME_LIB_REPL_SYMS),
+    SUMMA_STD_LIB_SPEC("time", SUMMA_SCHEME_LIB_TIME_SYMS),
+    SUMMA_STD_LIB_SPEC("write", SUMMA_SCHEME_LIB_WRITE_SYMS),
+};
+
+#define SUMMA_SCHEME_STD_LIB_COUNT (sizeof(SUMMA_SCHEME_STD_LIBS) / sizeof(SUMMA_SCHEME_STD_LIBS[0]))
+
+static SummaSchemeError
+summa_scheme_canonical_binding(SummaSchemeLibRegistry reg, SummaSchemeSymbolName sym, SummaSchemeBinding* out) {
+    summa_scheme_symbols_ensure();
+    if (reg) {
+        if (strcmp(sym->value, "current-input-port") == 0) {
+            const SummaSchemeValue v = {.type            = SummaSchemeParameterType,
+                                        .value.parameter = summa_scheme_rc_retain(reg->std_in_param)};
+            *out                     = summa_scheme_binding_make(sym, v);
+            return summa_success();
+        }
+        if (strcmp(sym->value, "current-output-port") == 0) {
+            const SummaSchemeValue v = {.type            = SummaSchemeParameterType,
+                                        .value.parameter = summa_scheme_rc_retain(reg->std_out_param)};
+            *out                     = summa_scheme_binding_make(sym, v);
+            return summa_success();
+        }
+        if (strcmp(sym->value, "current-error-port") == 0) {
+            const SummaSchemeValue v = {.type            = SummaSchemeParameterType,
+                                        .value.parameter = summa_scheme_rc_retain(reg->std_err_param)};
+            *out                     = summa_scheme_binding_make(sym, v);
+            return summa_success();
+        }
+    }
+    for (size_t i = 0; i < SUMMA_SCHEME_SYNTAX_KEYWORD_COUNT; i++) {
+        if (sym == SUMMA_SCHEME_SYNTAX_KEYWORD_SYMBOLS[i]) {
+            *out = summa_scheme_binding_make(
+                sym, summa_make_scheme_builtin_syntax(sym, SUMMA_SCHEME_SYNTAX_KEYWORDS[i].id));
+            return summa_success();
+        }
+    }
+    for (size_t i = 0; i < SUMMA_SCHEME_BUILTIN_COUNT; i++) {
+        if (sym == SUMMA_SCHEME_BUILTIN_SYMBOLS[i]) {
+            *out = summa_scheme_binding_make(
+                sym, summa_make_scheme_procedure(sym, summa_symbol_list_make_empty(), nullptr));
+            return summa_success();
+        }
+    }
+    snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "internal: unknown standard binding %.900s", sym->value);
+    return summa_make_error(ERROR_MESSAGE);
+}
+
+static SummaSchemeError summa_scheme_null_env_populate(SummaSchemeEnvironment target) {
+    summa_scheme_symbols_ensure();
+    const size_t n = sizeof(SUMMA_SCHEME_NULL_ENV_SYMS) / sizeof(SUMMA_SCHEME_NULL_ENV_SYMS[0]);
+    summa_scheme_environment_reserve(target, n);
+    for (size_t i = 0; i < n; i++) {
+        const SummaSchemeSymbolName sym = summa_scheme_symbol_intern(SUMMA_SCHEME_NULL_ENV_SYMS[i]);
+        SummaSchemeBinding          b   = {};
+        const SummaSchemeError      err = summa_scheme_canonical_binding(nullptr, sym, &b);
+        if (err.had) {
+            return err;
+        }
+        summa_scheme_environment_set(target, b);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_normalize_lib_name(const SummaSchemeValue* raw, SummaSchemeValue* out_stripped) {
+    summa_scheme_strip_syntax(raw, out_stripped);
+    SummaSchemeFormView fv  = {};
+    SummaSchemeError    err = summa_scheme_flatten_list_view(
+        out_stripped, &fv, nullptr, "library name cannot be circular", "library name must be a non-empty proper list");
+    if (!err.had && fv.length == 0) {
+        err = summa_make_error("library name cannot be empty");
+    }
+    for (size_t i = 0; !err.had && i < fv.length; i++) {
+        const SummaSchemeValue* part   = fv.ptrs[i];
+        const bool              ok_sym = (part->type == SummaSchemeSymbolType);
+        const bool              ok_int = (part->type == SummaSchemeIntegerType && part->value.integer.value >= 0);
+        if (!ok_sym && !ok_int) {
+            err = summa_make_error("library name components must be symbols or non-negative exact integers");
+        }
+    }
+    summa_scheme_form_view_dispose(&fv);
+    if (err.had) {
+        summa_scheme_value_free(out_stripped);
+    }
+    return err;
+}
+
+static void summa_scheme_lib_registry_put(SummaSchemeLibRegistry  reg,
+                                          const SummaSchemeValue* name,
+                                          SummaSchemeEnvironment  exports_env,
+                                          SummaSchemeEnvironment  body_env) {
+    for (size_t i = 0; i < reg->length; i++) {
+        if (summa_scheme_value_equals(&reg->entries[i].name, name)) {
+            SUMMA_SCHEME_FREE_HANDLE(reg->entries[i].exports_env, summa_scheme_environment_release);
+            SUMMA_SCHEME_FREE_HANDLE(reg->entries[i].body_env, summa_scheme_environment_release);
+            reg->entries[i].exports_env = summa_scheme_environment_acquire(exports_env);
+            reg->entries[i].body_env    = summa_scheme_environment_acquire(body_env);
+            return;
+        }
+    }
+    if (reg->length == reg->capacity) {
+        reg->capacity = reg->capacity ? reg->capacity * 2u : 8u;
+        reg->entries  = realloc(reg->entries, reg->capacity * sizeof(SummaSchemeLibEntry));
+        assert(reg->entries);
+    }
+    SummaSchemeValue name_copy = {};
+    summa_scheme_value_copy(&name_copy, name);
+    reg->entries[reg->length++] = (SummaSchemeLibEntry){
+        .name        = name_copy,
+        .exports_env = summa_scheme_environment_acquire(exports_env),
+        .body_env    = summa_scheme_environment_acquire(body_env),
+    };
+}
+
+static const SummaSchemeStdLibSpec* summa_scheme_find_std_lib(const SummaSchemeValue* stripped_name) {
+    if (!stripped_name || stripped_name->type != SummaSchemePairType || !stripped_name->value.pair) {
+        return nullptr;
+    }
+    const SummaSchemePair first = stripped_name->value.pair;
+    if (first->car.type != SummaSchemeSymbolType || strcmp(first->car.value.symbol.value->value, "scheme") != 0 ||
+        first->cdr.type != SummaSchemePairType || !first->cdr.value.pair) {
+        return nullptr;
+    }
+    const SummaSchemePair second = first->cdr.value.pair;
+    if (second->cdr.type != SummaSchemeNullType || second->car.type != SummaSchemeSymbolType) {
+        return nullptr;
+    }
+    const char* sub = second->car.value.symbol.value->value;
+    for (size_t i = 0; i < SUMMA_SCHEME_STD_LIB_COUNT; i++) {
+        if (strcmp(SUMMA_SCHEME_STD_LIBS[i].subname, sub) == 0) {
+            return &SUMMA_SCHEME_STD_LIBS[i];
+        }
+    }
+    return nullptr;
+}
+
+static SummaSchemeError summa_scheme_lib_resolve(SummaSchemeLibRegistry  reg,
+                                                 const SummaSchemeValue* lib_name,
+                                                 SummaSchemeEnvironment* out_exports) {
+    SummaSchemeValue       stripped = {};
+    const SummaSchemeError nerr     = summa_scheme_normalize_lib_name(lib_name, &stripped);
+    if (nerr.had) {
+        return nerr;
+    }
+    for (size_t i = 0; reg && i < reg->length; i++) {
+        if (summa_scheme_value_equals(&reg->entries[i].name, &stripped)) {
+            summa_scheme_value_free(&stripped);
+            *out_exports = reg->entries[i].exports_env;
+            return summa_success();
+        }
+    }
+    const SummaSchemeStdLibSpec* spec = summa_scheme_find_std_lib(&stripped);
+    if (!spec) {
+        char desc[SUMMA_SCHEME_DESCRIPTION_LENGTH];
+        summa_scheme_describe(&stripped, desc, sizeof(desc));
+        summa_scheme_value_free(&stripped);
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "import - unknown library: %s", desc);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    const SummaSchemeEnvironment exp_env = summa_scheme_environment_make_with_capacity(nullptr, spec->count);
+    for (size_t i = 0; i < spec->count; i++) {
+        const SummaSchemeSymbolName sym  = summa_scheme_symbol_intern(spec->syms[i]);
+        SummaSchemeBinding          b    = {};
+        const SummaSchemeError      berr = summa_scheme_canonical_binding(reg, sym, &b);
+        if (berr.had) {
+            summa_scheme_environment_release(exp_env);
+            summa_scheme_value_free(&stripped);
+            return berr;
+        }
+        summa_scheme_environment_set(exp_env, b);
+    }
+    exp_env->immutable = true;
+    summa_scheme_lib_registry_put(reg, &stripped, exp_env, nullptr);
+    summa_scheme_value_free(&stripped);
+    summa_scheme_environment_release(exp_env);
+    *out_exports = reg->entries[reg->length - 1u].exports_env;
+    return summa_success();
+}
+
+static bool summa_scheme_lib_exists(SummaSchemeLibRegistry reg, const SummaSchemeValue* lib_name) {
+    SummaSchemeValue       stripped = {};
+    const SummaSchemeError nerr     = summa_scheme_normalize_lib_name(lib_name, &stripped);
+    if (nerr.had) {
+        return false;
+    }
+    bool found = false;
+    for (size_t i = 0; reg && i < reg->length; i++) {
+        if (summa_scheme_value_equals(&reg->entries[i].name, &stripped)) {
+            found = true;
+            break;
+        }
+    }
+    if (!found && summa_scheme_find_std_lib(&stripped) != nullptr) {
+        found = true;
+    }
+    summa_scheme_value_free(&stripped);
+    return found;
+}
+
+static void summa_scheme_binding_list_free_all(SummaSchemeBindingList list) {
+    for (size_t i = 0; i < list->length; i++) {
+        summa_scheme_value_free(&list->value[i].value);
+    }
+    summa_binding_list_dispose(list);
+}
+
+static SummaSchemeError summa_scheme_eval_import_set_stripped(SummaSchemeLibRegistry  reg,
+                                                              const SummaSchemeValue* set_expr,
+                                                              SummaSchemeBindingList  out_bindings) {
+    SummaSchemeFormView fv = {};
+    SummaSchemeError    err =
+        summa_scheme_flatten_list_view(set_expr, &fv, nullptr, "import - circular set", "import - invalid set");
+    if (err.had) {
+        return err;
+    }
+    if (fv.length >= 2u && fv.ptrs[0]->type == SummaSchemeSymbolType) {
+        const char* head = fv.ptrs[0]->value.symbol.value->value;
+        if (strcmp(head, "only") == 0 || strcmp(head, "except") == 0) {
+            const bool               is_only = (strcmp(head, "only") == 0);
+            SummaSchemeBindingList_t base    = {};
+            summa_binding_list_init_with_capacity(&base, 0);
+            err = summa_scheme_eval_import_set_stripped(reg, fv.ptrs[1], &base);
+            if (!err.had) {
+                for (size_t k = 2; k < fv.length; k++) {
+                    if (fv.ptrs[k]->type != SummaSchemeSymbolType) {
+                        err = summa_make_error("import - identifier expected in only/except");
+                        break;
+                    }
+                    const SummaSchemeSymbolName sym   = fv.ptrs[k]->value.symbol.value;
+                    bool                        found = false;
+                    for (size_t b = 0; b < base.length; b++) {
+                        if (base.value[b].name == sym) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        snprintf(ERROR_MESSAGE,
+                                 ERROR_MESSAGE_LENGTH,
+                                 "import - %s identifier not exported: %.900s",
+                                 head,
+                                 sym->value);
+                        err = summa_make_error(ERROR_MESSAGE);
+                        break;
+                    }
+                }
+            }
+            for (size_t b = 0; !err.had && b < base.length; b++) {
+                bool listed = false;
+                for (size_t k = 2; k < fv.length; k++) {
+                    if (fv.ptrs[k]->value.symbol.value == base.value[b].name) {
+                        listed = true;
+                        break;
+                    }
+                }
+                if ((is_only && listed) || (!is_only && !listed)) {
+                    SummaSchemeValue cp = {};
+                    summa_scheme_value_copy(&cp, &base.value[b].value);
+                    SummaSchemeBinding nb = summa_scheme_binding_make(base.value[b].name, cp);
+                    summa_binding_list_push(out_bindings, &nb);
+                }
+            }
+            summa_scheme_binding_list_free_all(&base);
+            summa_scheme_form_view_dispose(&fv);
+            return err;
+        }
+        if (strcmp(head, "prefix") == 0) {
+            if (fv.length != 3u || fv.ptrs[2]->type != SummaSchemeSymbolType) {
+                summa_scheme_form_view_dispose(&fv);
+                return summa_make_error("import - prefix expects (prefix import-set identifier)");
+            }
+            const char*              pfx  = fv.ptrs[2]->value.symbol.value->value;
+            const size_t             plen = fv.ptrs[2]->value.symbol.value->length;
+            SummaSchemeBindingList_t base = {};
+            summa_binding_list_init_with_capacity(&base, 0);
+            err = summa_scheme_eval_import_set_stripped(reg, fv.ptrs[1], &base);
+            for (size_t b = 0; !err.had && b < base.length; b++) {
+                const SummaSchemeSymbolName orig  = base.value[b].name;
+                char*                       cname = malloc(plen + orig->length + 1u);
+                assert(cname);
+                memcpy(cname, pfx, plen);
+                memcpy(cname + plen, orig->value, orig->length + 1u);
+                const SummaSchemeSymbolName nsym = summa_scheme_symbol_intern(cname);
+                free(cname);
+                SummaSchemeValue cp = {};
+                summa_scheme_value_copy(&cp, &base.value[b].value);
+                SummaSchemeBinding nb = summa_scheme_binding_make(nsym, cp);
+                summa_binding_list_push(out_bindings, &nb);
+            }
+            summa_scheme_binding_list_free_all(&base);
+            summa_scheme_form_view_dispose(&fv);
+            return err;
+        }
+        if (strcmp(head, "rename") == 0) {
+            SummaSchemeBindingList_t base = {};
+            summa_binding_list_init_with_capacity(&base, 0);
+            err = summa_scheme_eval_import_set_stripped(reg, fv.ptrs[1], &base);
+            for (size_t k = 2; !err.had && k < fv.length; k++) {
+                SummaSchemeFormView pair_v = {};
+                err                        = summa_scheme_flatten_list_view(fv.ptrs[k],
+                                                                            &pair_v,
+                                                                            nullptr,
+                                                                            "import - circular rename pair",
+                                                                            "import - rename expects (old new)");
+                if (!err.had && (pair_v.length != 2u || pair_v.ptrs[0]->type != SummaSchemeSymbolType ||
+                                 pair_v.ptrs[1]->type != SummaSchemeSymbolType)) {
+                    err = summa_make_error("import - rename pair must be (identifier identifier)");
+                }
+                if (!err.had) {
+                    const SummaSchemeSymbolName old_s = pair_v.ptrs[0]->value.symbol.value;
+                    bool                        found = false;
+                    for (size_t b = 0; b < base.length; b++) {
+                        if (base.value[b].name == old_s) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        snprintf(ERROR_MESSAGE,
+                                 ERROR_MESSAGE_LENGTH,
+                                 "import - rename identifier not exported: %.900s",
+                                 old_s->value);
+                        err = summa_make_error(ERROR_MESSAGE);
+                    }
+                }
+                summa_scheme_form_view_dispose(&pair_v);
+            }
+            for (size_t b = 0; !err.had && b < base.length; b++) {
+                SummaSchemeSymbolName new_s = base.value[b].name;
+                for (size_t k = 2; k < fv.length; k++) {
+                    const SummaSchemePair pr = fv.ptrs[k]->value.pair;
+                    if (pr->car.value.symbol.value == base.value[b].name) {
+                        new_s = pr->cdr.value.pair->car.value.symbol.value;
+                        break;
+                    }
+                }
+                SummaSchemeValue cp = {};
+                summa_scheme_value_copy(&cp, &base.value[b].value);
+                SummaSchemeBinding nb = summa_scheme_binding_make(new_s, cp);
+                summa_binding_list_push(out_bindings, &nb);
+            }
+            summa_scheme_binding_list_free_all(&base);
+            summa_scheme_form_view_dispose(&fv);
+            return err;
+        }
+    }
+    summa_scheme_form_view_dispose(&fv);
+    SummaSchemeEnvironment exports_env = nullptr;
+    err                                = summa_scheme_lib_resolve(reg, set_expr, &exports_env);
+    if (err.had) {
+        return err;
+    }
+    summa_binding_list_reserve(out_bindings, out_bindings->length + exports_env->bindings.length);
+    for (size_t i = 0; i < exports_env->bindings.length; i++) {
+        SummaSchemeValue cp = {};
+        summa_scheme_value_copy(&cp, &exports_env->bindings.value[i].value);
+        SummaSchemeBinding nb = summa_scheme_binding_make(exports_env->bindings.value[i].name, cp);
+        summa_binding_list_push(out_bindings, &nb);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_eval_import_set(SummaSchemeLibRegistry  reg,
+                                                     const SummaSchemeValue* set_expr,
+                                                     SummaSchemeBindingList  out_bindings) {
+    SummaSchemeValue stripped = {};
+    summa_scheme_strip_syntax(set_expr, &stripped);
+    const SummaSchemeError err = summa_scheme_eval_import_set_stripped(reg, &stripped, out_bindings);
+    summa_scheme_value_free(&stripped);
+    return err;
+}
+
+static bool summa_scheme_has_feature(const char* name) {
+    const uint16_t endian_test   = 1u;
+    const bool     little_endian = (*((const uint8_t*)&endian_test) == 1u);
+    if (strcmp(name, "r7rs") == 0 || strcmp(name, "exact-complex") == 0 || strcmp(name, "ieee-float") == 0 ||
+        strcmp(name, "full-unicode") == 0 || strcmp(name, "ratios") == 0 || strcmp(name, "summa") == 0) {
+        return true;
+    }
+    if (little_endian && strcmp(name, "little-endian") == 0) {
+        return true;
+    }
+    if (!little_endian && strcmp(name, "big-endian") == 0) {
+        return true;
+    }
+    return false;
+}
+
+static SummaSchemeError
+summa_scheme_eval_feature_req(SummaSchemeLibRegistry reg, const SummaSchemeValue* req, bool* out) {
+    if (summa_scheme_is_id(req)) {
+        *out = summa_scheme_has_feature(summa_scheme_id_sym(req)->value);
+        return summa_success();
+    }
+    if (req->type != SummaSchemePairType) {
+        return summa_make_error("cond-expand - invalid feature requirement");
+    }
+    SummaSchemeFormView fv  = {};
+    SummaSchemeError    err = summa_scheme_flatten_list_view(
+        req, &fv, nullptr, "cond-expand - circular", "cond-expand - invalid requirement");
+    if (err.had) {
+        return err;
+    }
+    if (fv.length < 1u || !summa_scheme_is_id(fv.ptrs[0])) {
+        summa_scheme_form_view_dispose(&fv);
+        return summa_make_error("cond-expand - invalid feature requirement");
+    }
+    const char* head = summa_scheme_id_sym(fv.ptrs[0])->value;
+    if (strcmp(head, "library") == 0) {
+        if (fv.length != 2u) {
+            err = summa_make_error("cond-expand - (library ...) expects 1 library name");
+        } else {
+            *out = summa_scheme_lib_exists(reg, fv.ptrs[1]);
+        }
+    } else if (strcmp(head, "and") == 0) {
+        bool all = true;
+        for (size_t i = 1; i < fv.length && all && !err.had; i++) {
+            bool sub = false;
+            err      = summa_scheme_eval_feature_req(reg, fv.ptrs[i], &sub);
+            if (!sub) {
+                all = false;
+            }
+        }
+        *out = all;
+    } else if (strcmp(head, "or") == 0) {
+        bool any = false;
+        for (size_t i = 1; i < fv.length && !any && !err.had; i++) {
+            bool sub = false;
+            err      = summa_scheme_eval_feature_req(reg, fv.ptrs[i], &sub);
+            if (sub) {
+                any = true;
+            }
+        }
+        *out = any;
+    } else if (strcmp(head, "not") == 0) {
+        if (fv.length != 2u) {
+            err = summa_make_error("cond-expand - (not ...) expects 1 requirement");
+        } else {
+            bool sub = false;
+            err      = summa_scheme_eval_feature_req(reg, fv.ptrs[1], &sub);
+            *out     = !sub;
+        }
+    } else {
+        err = summa_make_error("cond-expand - unknown feature combinator");
+    }
+    summa_scheme_form_view_dispose(&fv);
+    return err;
+}
+
+static SummaSchemeError summa_scheme_select_cond_expand(const SummaSchemeEnvironment env,
+                                                        SummaSchemeLibRegistry       reg,
+                                                        const SummaSchemeFormView*   ce_fv,
+                                                        SummaList                    out_forms) {
+    for (size_t i = 1; i < ce_fv->length; i++) {
+        SummaSchemeFormView cl  = {};
+        SummaSchemeError    err = summa_scheme_flatten_list_view(
+            ce_fv->ptrs[i], &cl, nullptr, "cond-expand - circular clause", "cond-expand - clause must be list");
+        if (err.had) {
+            return err;
+        }
+        if (cl.length < 1u) {
+            summa_scheme_form_view_dispose(&cl);
+            return summa_make_error("cond-expand - empty clause");
+        }
+        bool matched = false;
+        if (summa_scheme_is_id(cl.ptrs[0]) &&
+            ((env && summa_scheme_is_syntax_id(env, cl.ptrs[0], SUMMA_SYNTAX_ELSE)) ||
+             strcmp(summa_scheme_id_sym(cl.ptrs[0])->value, "else") == 0)) {
+            if (i + 1u != ce_fv->length) {
+                summa_scheme_form_view_dispose(&cl);
+                return summa_make_error("cond-expand - else clause must be last");
+            }
+            matched = true;
+        } else {
+            err = summa_scheme_eval_feature_req(reg, cl.ptrs[0], &matched);
+            if (err.had) {
+                summa_scheme_form_view_dispose(&cl);
+                return err;
+            }
+        }
+        if (matched) {
+            for (size_t j = 1; j < cl.length; j++) {
+                SummaSchemeValue cp = {};
+                summa_scheme_value_copy(&cp, cl.ptrs[j]);
+                summa_list_push(out_forms, &cp);
+            }
+            summa_scheme_form_view_dispose(&cl);
+            return summa_success();
+        }
+        summa_scheme_form_view_dispose(&cl);
+    }
+    return summa_make_error("cond-expand - no matching clause");
+}
+
+static SummaSchemeError summa_scheme_read_include_list(
+    const char* op_name, bool fold_case, const SummaSchemeFormView* fv, size_t start_idx, SummaList out_datums) {
+    if (fv->length <= start_idx) {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - expects at least one filename", op_name);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    for (size_t i = start_idx; i < fv->length; i++) {
+        const char*            path = nullptr;
+        const SummaSchemeError perr = summa_scheme_require_cstr_no_nul(op_name, fv->ptrs[i], true, &path);
+        if (perr.had) {
+            summa_scheme_free_values(out_datums->value, out_datums->length);
+            out_datums->length = 0;
+            return perr;
+        }
+        const SummaSchemeError rerr = summa_scheme_read_file_datums(path, fold_case, out_datums);
+        if (rerr.had) {
+            summa_scheme_free_values(out_datums->value, out_datums->length);
+            out_datums->length = 0;
+            return rerr;
+        }
+    }
+    return summa_success();
+}
+
+typedef struct {
+    SummaSchemeSymbolName internal_name;
+    SummaSchemeSymbolName external_name;
+} SummaSchemeLibExportSpec;
+
+typedef struct {
+    SummaSchemeLibExportSpec* items;
+    size_t                    len;
+    size_t                    cap;
+} SummaSchemeLibExportList;
+
+static SummaSchemeError summa_scheme_lib_collect_decls(SummaSchemeLibRegistry    reg,
+                                                       const SummaSchemeValue*   decl,
+                                                       SummaSchemeLibExportList* exports,
+                                                       SummaList                 import_sets,
+                                                       SummaList                 body_forms,
+                                                       int                       depth) {
+    if (depth > SUMMA_SCHEME_MACRO_MAX_DEPTH) {
+        return summa_make_error("define-library - include nesting depth exceeded");
+    }
+    SummaSchemeFormView fv = {};
+    SummaSchemeError    err =
+        summa_scheme_flatten_list_view(decl, &fv, nullptr, "define-library - circular decl", "define-library - decl");
+    if (err.had) {
+        return err;
+    }
+    if (fv.length < 1u || !summa_scheme_is_id(fv.ptrs[0])) {
+        summa_scheme_form_view_dispose(&fv);
+        return summa_make_error("define-library - invalid library declaration");
+    }
+    const char* head = summa_scheme_id_sym(fv.ptrs[0])->value;
+    if (strcmp(head, "export") == 0) {
+        for (size_t i = 1; i < fv.length && !err.had; i++) {
+            SummaSchemeSymbolName internal_s = nullptr;
+            SummaSchemeSymbolName external_s = nullptr;
+            if (summa_scheme_is_id(fv.ptrs[i])) {
+                internal_s = summa_scheme_id_sym(fv.ptrs[i]);
+                external_s = internal_s;
+            } else {
+                SummaSchemeFormView rfv = {};
+                err                     = summa_scheme_flatten_list_view(
+                    fv.ptrs[i], &rfv, nullptr, "export - circular", "export - invalid export spec");
+                if (!err.had && (rfv.length != 3u || !summa_scheme_is_id(rfv.ptrs[0]) ||
+                                 strcmp(summa_scheme_id_sym(rfv.ptrs[0])->value, "rename") != 0 ||
+                                 !summa_scheme_is_id(rfv.ptrs[1]) || !summa_scheme_is_id(rfv.ptrs[2]))) {
+                    err = summa_make_error("export - expected identifier or (rename id1 id2)");
+                }
+                if (!err.had) {
+                    internal_s = summa_scheme_id_sym(rfv.ptrs[1]);
+                    external_s = summa_scheme_id_sym(rfv.ptrs[2]);
+                }
+                summa_scheme_form_view_dispose(&rfv);
+            }
+            if (!err.had) {
+                if (exports->len == exports->cap) {
+                    exports->cap   = exports->cap ? exports->cap * 2u : 16u;
+                    exports->items = realloc(exports->items, exports->cap * sizeof(SummaSchemeLibExportSpec));
+                    assert(exports->items);
+                }
+                exports->items[exports->len++] =
+                    (SummaSchemeLibExportSpec){.internal_name = internal_s, .external_name = external_s};
+            }
+        }
+    } else if (strcmp(head, "import") == 0) {
+        for (size_t i = 1; i < fv.length; i++) {
+            SummaSchemeValue cp = {};
+            summa_scheme_value_copy(&cp, fv.ptrs[i]);
+            summa_list_push(import_sets, &cp);
+        }
+    } else if (strcmp(head, "begin") == 0) {
+        for (size_t i = 1; i < fv.length; i++) {
+            SummaSchemeValue cp = {};
+            summa_scheme_value_copy(&cp, fv.ptrs[i]);
+            summa_list_push(body_forms, &cp);
+        }
+    } else if (strcmp(head, "include") == 0 || strcmp(head, "include-ci") == 0) {
+        err = summa_scheme_read_include_list(head, strcmp(head, "include-ci") == 0, &fv, 1u, body_forms);
+    } else if (strcmp(head, "include-library-declarations") == 0) {
+        SummaList_t decls = {};
+        summa_list_init_with_capacity(&decls, 0);
+        err = summa_scheme_read_include_list(head, false, &fv, 1u, &decls);
+        for (size_t i = 0; !err.had && i < decls.length; i++) {
+            err = summa_scheme_lib_collect_decls(reg, &decls.value[i], exports, import_sets, body_forms, depth + 1);
+        }
+        summa_scheme_free_values(decls.value, decls.length);
+        summa_list_dispose(&decls);
+    } else if (strcmp(head, "cond-expand") == 0) {
+        SummaList_t subdecls = {};
+        summa_list_init_with_capacity(&subdecls, 0);
+        err = summa_scheme_select_cond_expand(nullptr, reg, &fv, &subdecls);
+        for (size_t i = 0; !err.had && i < subdecls.length; i++) {
+            err = summa_scheme_lib_collect_decls(reg, &subdecls.value[i], exports, import_sets, body_forms, depth + 1);
+        }
+        summa_scheme_free_values(subdecls.value, subdecls.length);
+        summa_list_dispose(&subdecls);
+    } else {
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "define-library - unknown declaration: %.900s", head);
+        err = summa_make_error(ERROR_MESSAGE);
+    }
+    summa_scheme_form_view_dispose(&fv);
+    return err;
+}
+
+static SummaSchemeError summa_scheme_apply_import_sets(SummaSchemeEnvironment  target,
+                                                       SummaSchemeLibRegistry  reg,
+                                                       const SummaSchemeValue* sets,
+                                                       size_t                  count) {
+    if (target->immutable) {
+        return summa_make_error("import - cannot import into immutable environment");
+    }
+    for (size_t i = 0; i < count; i++) {
+        SummaSchemeBindingList_t imported = {};
+        summa_binding_list_init_with_capacity(&imported, 0);
+        const SummaSchemeError err = summa_scheme_eval_import_set(reg, &sets[i], &imported);
+        if (err.had) {
+            summa_scheme_binding_list_free_all(&imported);
+            return err;
+        }
+        for (size_t j = 0; j < imported.length; j++) {
+            summa_scheme_environment_set(target, imported.value[j]);
+        }
+        summa_binding_list_dispose(&imported);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_define_library_exec(const SummaSchemeEnvironment env,
+                                                         const SummaSchemeFormView*   fv) {
+    if (fv->length < 2u) {
+        return summa_make_error("define-library - expects (define-library name declaration ...)");
+    }
+    SummaSchemeValue norm_name = {};
+    SummaSchemeError err       = summa_scheme_normalize_lib_name(fv->ptrs[1], &norm_name);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeLibRegistry reg         = summa_scheme_env_get_registry(env);
+    SummaSchemeLibExportList     exports     = {};
+    SummaList_t                  import_sets = {};
+    SummaList_t                  body_forms  = {};
+    summa_list_init_with_capacity(&import_sets, 0);
+    summa_list_init_with_capacity(&body_forms, 0);
+
+    for (size_t i = 2; !err.had && i < fv->length; i++) {
+        err = summa_scheme_lib_collect_decls(reg, fv->ptrs[i], &exports, &import_sets, &body_forms, 0);
+    }
+
+    const SummaSchemeEnvironment body_env = summa_scheme_environment_make(nullptr);
+    body_env->lib_registry                = summa_scheme_rc_retain(reg);
+    if (!err.had) {
+        err = summa_scheme_apply_import_sets(body_env, reg, import_sets.value, import_sets.length);
+    }
+    for (size_t i = 0; !err.had && i < body_forms.length; i++) {
+        SummaSchemeValue ignored = {};
+        err                      = summa_scheme_evaluate(body_env, body_forms.value[i], &ignored);
+        summa_scheme_value_free(&ignored);
+    }
+
+    SummaSchemeEnvironment exports_env = nullptr;
+    if (!err.had) {
+        exports_env               = summa_scheme_environment_make_with_capacity(nullptr, exports.len);
+        exports_env->lib_registry = summa_scheme_rc_retain(reg);
+        for (size_t i = 0; !err.had && i < exports.len; i++) {
+            SummaSchemeBinding b = {};
+            err                  = summa_scheme_environment_get_name(body_env, exports.items[i].internal_name, &b);
+            if (!err.had) {
+                SummaSchemeValue cp = {};
+                summa_scheme_value_copy(&cp, &b.value);
+                summa_scheme_environment_set(exports_env,
+                                             summa_scheme_binding_make(exports.items[i].external_name, cp));
+            }
+        }
+        if (!err.had) {
+            exports_env->immutable = true;
+            summa_scheme_lib_registry_put(reg, &norm_name, exports_env, body_env);
+        }
+    }
+
+    summa_scheme_environment_release(exports_env);
+    summa_scheme_environment_release(body_env);
+    free(exports.items);
+    summa_scheme_free_values(import_sets.value, import_sets.length);
+    summa_list_dispose(&import_sets);
+    summa_scheme_free_values(body_forms.value, body_forms.length);
+    summa_list_dispose(&body_forms);
+    summa_scheme_value_free(&norm_name);
+    return err;
+}
+
+#pragma endregion Standard Libraries, Features, Include, and Modules
 
 #pragma endregion Special forms
 
@@ -13044,9 +16471,30 @@ static bool summa_scheme_form_starts_with_body_head(const SummaSchemeEnvironment
     if (!summa_scheme_resolve_syntax_id(env, &v->value.pair->car, &sid, nullptr)) {
         return false;
     }
-    return sid == (int)SUMMA_SYNTAX_MACRO || sid == (int)SUMMA_SYNTAX_BEGIN || sid == (int)SUMMA_SYNTAX_DEFINE ||
-           sid == (int)SUMMA_SYNTAX_DEFINE_VALUES || sid == (int)SUMMA_SYNTAX_DEFINE_RECORD_TYPE ||
-           sid == (int)SUMMA_SYNTAX_DEFINE_SYNTAX;
+    return sid == (int)SUMMA_SYNTAX_MACRO || sid == (int)SUMMA_SYNTAX_BEGIN || sid == (int)SUMMA_SYNTAX_COND_EXPAND ||
+           sid == (int)SUMMA_SYNTAX_INCLUDE || sid == (int)SUMMA_SYNTAX_INCLUDE_CI ||
+           sid == (int)SUMMA_SYNTAX_DEFINE || sid == (int)SUMMA_SYNTAX_DEFINE_VALUES ||
+           sid == (int)SUMMA_SYNTAX_DEFINE_RECORD_TYPE || sid == (int)SUMMA_SYNTAX_DEFINE_SYNTAX;
+}
+
+static void summa_scheme_splice_body_work(
+    SummaList work, size_t pos, const SummaSchemeValue* vals, const SummaSchemeValue* const* ptrs, size_t splice_n) {
+    SummaList_t  nwork = {};
+    const size_t rem   = work->length - (pos + 1u);
+    summa_list_init_with_capacity(&nwork, splice_n + rem);
+    for (size_t i = 0; i < splice_n; i++) {
+        SummaSchemeValue cp = {};
+        summa_scheme_value_copy(&cp, ptrs ? ptrs[i] : &vals[i]);
+        summa_list_push(&nwork, &cp);
+    }
+    for (size_t i = pos + 1u; i < work->length; i++) {
+        summa_list_push(&nwork, &work->value[i]);
+    }
+    for (size_t i = 0; i <= pos; i++) {
+        summa_scheme_value_free(&work->value[i]);
+    }
+    summa_list_dispose(work);
+    *work = nwork;
 }
 
 static SummaSchemeError summa_scheme_enter_sequence(const SummaSchemeEnvironment env,
@@ -13164,24 +16612,37 @@ static SummaSchemeError summa_scheme_enter_body(const SummaSchemeEnvironment env
         }
 
         if (sid == (int)SUMMA_SYNTAX_BEGIN) {
-            const size_t splice_n = fv.length - 1u;
-            SummaList_t  nwork    = {};
-            const size_t rem      = work.length - (pos + 1u);
-            summa_list_init_with_capacity(&nwork, splice_n + rem);
-            for (size_t i = 1; i < fv.length; i++) {
-                SummaSchemeValue cp = {};
-                summa_scheme_value_copy(&cp, fv.ptrs[i]);
-                summa_list_push(&nwork, &cp);
+            summa_scheme_splice_body_work(&work, pos, nullptr, fv.ptrs + 1u, fv.length - 1u);
+            pos = 0;
+            summa_scheme_form_view_dispose(&fv);
+            continue;
+        }
+
+        if (sid == (int)SUMMA_SYNTAX_COND_EXPAND) {
+            SummaList_t sel = {};
+            summa_list_init_with_capacity(&sel, 0);
+            err = summa_scheme_select_cond_expand(env, summa_scheme_env_get_registry(env), &fv, &sel);
+            if (!err.had) {
+                summa_scheme_splice_body_work(&work, pos, sel.value, nullptr, sel.length);
+                pos = 0;
             }
-            for (size_t i = pos + 1u; i < work.length; i++) {
-                summa_list_push(&nwork, &work.value[i]);
+            summa_scheme_free_values(sel.value, sel.length);
+            summa_list_dispose(&sel);
+            summa_scheme_form_view_dispose(&fv);
+            continue;
+        }
+
+        if (sid == (int)SUMMA_SYNTAX_INCLUDE || sid == (int)SUMMA_SYNTAX_INCLUDE_CI) {
+            const char* op_name = (sid == (int)SUMMA_SYNTAX_INCLUDE_CI) ? "include-ci" : "include";
+            SummaList_t datums  = {};
+            summa_list_init_with_capacity(&datums, 0);
+            err = summa_scheme_read_include_list(op_name, sid == (int)SUMMA_SYNTAX_INCLUDE_CI, &fv, 1u, &datums);
+            if (!err.had) {
+                summa_scheme_splice_body_work(&work, pos, datums.value, nullptr, datums.length);
+                pos = 0;
             }
-            for (size_t i = 0; i <= pos; i++) {
-                summa_scheme_value_free(&work.value[i]);
-            }
-            summa_list_dispose(&work);
-            work = nwork;
-            pos  = 0;
+            summa_scheme_free_values(datums.value, datums.length);
+            summa_list_dispose(&datums);
             summa_scheme_form_view_dispose(&fv);
             continue;
         }
@@ -14320,6 +17781,223 @@ static SummaSchemeError summa_scheme_cek_eval_intrinsic(SummaSchemeCekIntrinsic 
         *out_raise_noncont = true;
         return summa_success();
     }
+    case SUMMA_CEK_INTR_CALL_WITH_PORT: {
+        SummaSchemeError err = summa_scheme_require_arity("call-with-port", args, 2);
+        if (!err.had) {
+            err = summa_scheme_require_type("call-with-port", args, 0, SummaSchemePortType);
+        }
+        if (!err.had && !summa_scheme_is_callable(&args->value[1])) {
+            err = summa_make_error("call-with-port - second argument must be procedure");
+        }
+        if (err.had) {
+            return err;
+        }
+        if (*io_k && (*io_k)->depth + SUMMA_SCHEME_DEPTH >= SUMMA_SCHEME_MAX_DEPTH) {
+            return summa_make_error("summa_scheme_evaluate - recursion limit exceeded");
+        }
+        const SummaSchemeContFrame cf =
+            summa_scheme_cont_frame_make(SUMMA_CONT_CALL_WITH_PORT, *io_k, env, *io_winds, *io_params, *io_handlers);
+        summa_scheme_value_copy(&cf->a, &args->value[0]);
+        summa_scheme_rc_release(*io_k);
+        *io_k = cf;
+        summa_scheme_value_copy(out_tail_proc, &args->value[1]);
+        summa_list_init_with_capacity(out_tail_args, 1);
+        SummaSchemeValue parg = {};
+        summa_scheme_value_copy(&parg, &args->value[0]);
+        summa_list_push(out_tail_args, &parg);
+        *out_tail_apply = true;
+        return summa_success();
+    }
+    case SUMMA_CEK_INTR_CALL_WITH_INPUT_FILE:
+    case SUMMA_CEK_INTR_CALL_WITH_OUTPUT_FILE: {
+        const bool       is_in = (intr == SUMMA_CEK_INTR_CALL_WITH_INPUT_FILE);
+        const char*      nm    = is_in ? "call-with-input-file" : "call-with-output-file";
+        const char*      path  = nullptr;
+        SummaSchemeError err   = summa_scheme_require_arity(nm, args, 2);
+        if (!err.had) {
+            err = summa_scheme_require_cstr_no_nul(nm, &args->value[0], true, &path);
+        }
+        if (!err.had && !summa_scheme_is_callable(&args->value[1])) {
+            err = summa_make_error("call-with-*-file - second argument must be procedure");
+        }
+        if (err.had) {
+            return err;
+        }
+        if (*io_k && (*io_k)->depth + SUMMA_SCHEME_DEPTH >= SUMMA_SCHEME_MAX_DEPTH) {
+            return summa_make_error("summa_scheme_evaluate - recursion limit exceeded");
+        }
+        FILE* fp = fopen(path, is_in ? "rb" : "wb");
+        if (!fp) {
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - cannot open file: %.900s", nm, path);
+            return summa_make_file_error(ERROR_MESSAGE);
+        }
+        const SummaSchemePort      port = summa_scheme_port_make_file(fp, is_in, !is_in, true);
+        SummaSchemeValue           pval = summa_make_scheme_port(port);
+        const SummaSchemeContFrame cf =
+            summa_scheme_cont_frame_make(SUMMA_CONT_CALL_WITH_PORT, *io_k, env, *io_winds, *io_params, *io_handlers);
+        cf->a = pval;
+        summa_scheme_rc_release(*io_k);
+        *io_k = cf;
+        summa_scheme_value_copy(out_tail_proc, &args->value[1]);
+        summa_list_init_with_capacity(out_tail_args, 1);
+        SummaSchemeValue parg = {};
+        summa_scheme_value_copy(&parg, &pval);
+        summa_list_push(out_tail_args, &parg);
+        *out_tail_apply = true;
+        return summa_success();
+    }
+    case SUMMA_CEK_INTR_WITH_INPUT_FROM_FILE:
+    case SUMMA_CEK_INTR_WITH_OUTPUT_TO_FILE: {
+        const bool       is_in = (intr == SUMMA_CEK_INTR_WITH_INPUT_FROM_FILE);
+        const char*      nm    = is_in ? "with-input-from-file" : "with-output-to-file";
+        const char*      path  = nullptr;
+        SummaSchemeError err   = summa_scheme_require_arity(nm, args, 2);
+        if (!err.had) {
+            err = summa_scheme_require_cstr_no_nul(nm, &args->value[0], true, &path);
+        }
+        if (!err.had && !summa_scheme_is_callable(&args->value[1])) {
+            err = summa_make_error("with-*-file - second argument must be procedure");
+        }
+        if (err.had) {
+            return err;
+        }
+        if (*io_k && (*io_k)->depth + SUMMA_SCHEME_DEPTH >= SUMMA_SCHEME_MAX_DEPTH) {
+            return summa_make_error("summa_scheme_evaluate - recursion limit exceeded");
+        }
+        FILE* fp = fopen(path, is_in ? "rb" : "wb");
+        if (!fp) {
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - cannot open file: %.900s", nm, path);
+            return summa_make_file_error(ERROR_MESSAGE);
+        }
+        const SummaSchemeLibRegistry reg  = summa_scheme_env_get_registry(env);
+        const SummaSchemeParameter   pm   = is_in ? reg->std_in_param : reg->std_out_param;
+        const SummaSchemePort        port = summa_scheme_port_make_file(fp, is_in, !is_in, true);
+        SummaSchemeValue             pval = summa_make_scheme_port(port);
+        const SummaSchemeContFrame   cf =
+            summa_scheme_cont_frame_make(SUMMA_CONT_CALL_WITH_PORT, *io_k, env, *io_winds, *io_params, *io_handlers);
+        cf->a                      = pval;
+        SummaSchemeParamCell* cell = malloc(sizeof(SummaSchemeParamCell));
+        assert(cell);
+        cell->param = summa_scheme_rc_retain(pm);
+        summa_scheme_value_copy(&cell->value, &pval);
+        const SummaSchemeParamFrame npf = summa_scheme_param_frame_push(*io_params, cell, 1u);
+        const SummaSchemeContFrame  rf =
+            summa_scheme_cont_frame_make(SUMMA_CONT_RESTORE_PARAMS, cf, env, *io_winds, *io_params, *io_handlers);
+        summa_scheme_rc_release(cf);
+        summa_scheme_rc_release(*io_k);
+        *io_k = rf;
+        summa_scheme_rc_release(*io_params);
+        *io_params = npf;
+        summa_scheme_value_copy(out_tail_proc, &args->value[1]);
+        summa_list_init_with_capacity(out_tail_args, 0);
+        *out_tail_apply = true;
+        return summa_success();
+    }
+    case SUMMA_CEK_INTR_EVAL: {
+        SummaSchemeError err = summa_scheme_require_arity("eval", args, 2);
+        if (!err.had) {
+            err = summa_scheme_require_type("eval", args, 1, SummaSchemeEnvType);
+        }
+        if (err.had) {
+            return err;
+        }
+        const SummaSchemeEnvironment target_env = summa_scheme_environment_acquire(args->value[1].value.env_spec->env);
+        SummaSchemeValue             expr_copy  = {};
+        summa_scheme_value_copy(&expr_copy, &args->value[0]);
+        summa_scheme_environment_release(*io_env);
+        *io_env = target_env;
+        summa_scheme_value_free(io_expr);
+        *io_expr = expr_copy;
+        *io_eval = true;
+        return summa_success();
+    }
+    case SUMMA_CEK_INTR_LOAD: {
+        const char*      path = nullptr;
+        SummaSchemeError err  = summa_scheme_require_arity_range("load", args, 1, 2);
+        if (!err.had) {
+            err = summa_scheme_require_cstr_no_nul("load", &args->value[0], true, &path);
+        }
+        if (!err.had && args->length == 2u) {
+            err = summa_scheme_require_type("load", args, 1, SummaSchemeEnvType);
+        }
+        if (err.had) {
+            return err;
+        }
+        SummaSchemeEnvironment target = nullptr;
+        if (args->length == 2u) {
+            target = summa_scheme_environment_acquire(args->value[1].value.env_spec->env);
+        } else {
+            SummaSchemeEnvironment root = env;
+            while (root && root->parent) {
+                root = root->parent;
+            }
+            target = summa_scheme_environment_acquire(root);
+        }
+        SummaList_t forms = {};
+        summa_list_init_with_capacity(&forms, 0);
+        err = summa_scheme_read_file_datums(path, false, &forms);
+        if (!err.had) {
+            if (forms.length == 0) {
+                summa_scheme_value_free(io_val);
+                *io_val  = summa_scheme_unspecified();
+                *io_eval = false;
+            } else {
+                err = summa_scheme_enter_sequence(target,
+                                                  forms.value,
+                                                  forms.length,
+                                                  io_k,
+                                                  *io_winds,
+                                                  *io_params,
+                                                  *io_handlers,
+                                                  io_env,
+                                                  io_expr,
+                                                  io_eval);
+            }
+        }
+        summa_scheme_free_values(forms.value, forms.length);
+        summa_list_dispose(&forms);
+        summa_scheme_environment_release(target);
+        return err;
+    }
+    case SUMMA_CEK_INTR_EXIT:
+    case SUMMA_CEK_INTR_EMERGENCY_EXIT: {
+        const bool             normal = (intr == SUMMA_CEK_INTR_EXIT);
+        const char*            nm     = normal ? "exit" : "emergency-exit";
+        const SummaSchemeError err    = summa_scheme_require_arity_range(nm, args, 0, 1);
+        if (err.had) {
+            return err;
+        }
+        SummaSchemeValue exit_val = summa_make_scheme_boolean(true);
+        if (args->length == 1u) {
+            summa_scheme_value_copy(&exit_val, &args->value[0]);
+        }
+        int code = 0;
+        if (exit_val.type == SummaSchemeBooleanType) {
+            code = exit_val.value.boolean.value ? 0 : 1;
+        } else if (exit_val.type == SummaSchemeIntegerType) {
+            code = (int)exit_val.value.integer.value;
+        }
+        if (!normal || !*io_winds) {
+            SUMMA_SCHEME_EXITED    = true;
+            SUMMA_SCHEME_EXIT_CODE = code;
+            summa_scheme_value_free(io_val);
+            *io_val = exit_val;
+            summa_scheme_rc_release(*io_k);
+            *io_k    = nullptr;
+            *io_eval = false;
+            return summa_success();
+        }
+        const SummaSchemeContFrame ef =
+            summa_scheme_cont_frame_make(SUMMA_CONT_EXIT_UNWIND, nullptr, env, nullptr, *io_params, *io_handlers);
+        ef->a = exit_val;
+        ef->b = summa_make_scheme_integer(code);
+        summa_scheme_rc_release(*io_k);
+        *io_k = ef;
+        summa_scheme_value_free(io_val);
+        *io_val  = summa_make_scheme_unspecified();
+        *io_eval = false;
+        return summa_success();
+    }
     default:
         return summa_make_error("internal: unknown CEK intrinsic");
     }
@@ -14366,6 +18044,11 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
     bool                   evaluating  = true;
     size_t                 macro_steps = 0;
     SummaSchemeError       result_err  = summa_success();
+    SUMMA_SCHEME_LAST_ERR_KIND         = SUMMA_ERR_GENERAL;
+    if (SUMMA_SCHEME_DEPTH <= 1u) {
+        SUMMA_SCHEME_EXITED    = false;
+        SUMMA_SCHEME_EXIT_CODE = 0;
+    }
 
     SummaSchemeValue cur_proc  = summa_make_scheme_unspecified();
     SummaList_t      call_args = {.element_size = sizeof(SummaSchemeValue)};
@@ -14579,8 +18262,11 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
 
             if (proc.native) {
                 summa_scheme_value_free(&cur_val);
-                cur_val    = summa_scheme_unspecified();
-                result_err = proc.native(cur_env, &call_args, proc.native_userdata, &cur_val);
+                cur_val                          = summa_scheme_unspecified();
+                const SummaSchemeParamFrame prev = SUMMA_SCHEME_ACTIVE_PARAMS;
+                SUMMA_SCHEME_ACTIVE_PARAMS       = params;
+                result_err                       = proc.native(cur_env, &call_args, proc.native_userdata, &cur_val);
+                SUMMA_SCHEME_ACTIVE_PARAMS       = prev;
                 summa_scheme_argument_list_dispose(&call_args);
                 summa_scheme_value_free(&cur_proc);
                 if (result_err.had) {
@@ -14640,8 +18326,11 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                 }
 
                 summa_scheme_value_free(&cur_val);
-                cur_val    = summa_scheme_unspecified();
+                cur_val                          = summa_scheme_unspecified();
+                const SummaSchemeParamFrame prev = SUMMA_SCHEME_ACTIVE_PARAMS;
+                SUMMA_SCHEME_ACTIVE_PARAMS       = params;
                 result_err = summa_scheme_procedure_dispatch_global(cur_env, proc, &call_args, &cur_val);
+                SUMMA_SCHEME_ACTIVE_PARAMS = prev;
                 summa_scheme_argument_list_dispose(&call_args);
                 summa_scheme_value_free(&cur_proc);
                 if (result_err.had) {
@@ -14845,6 +18534,11 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     continue;
                 }
                 case SUMMA_SYNTAX_DEFINE: {
+                    if (cur_env->immutable) {
+                        summa_scheme_form_view_dispose(&fv);
+                        result_err = summa_make_error("define - cannot define in immutable environment");
+                        goto raise_err_label;
+                    }
                     if (fv.length < 3u) {
                         summa_scheme_form_view_dispose(&fv);
                         result_err = summa_make_error(
@@ -14908,6 +18602,11 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     continue;
                 }
                 case SUMMA_SYNTAX_DEFINE_VALUES: {
+                    if (cur_env->immutable) {
+                        summa_scheme_form_view_dispose(&fv);
+                        result_err = summa_make_error("define-values - cannot define in immutable environment");
+                        goto raise_err_label;
+                    }
                     if (fv.length != 3u) {
                         summa_scheme_form_view_dispose(&fv);
                         result_err = summa_make_error("define-values - expects (define-values formals expr)");
@@ -15829,6 +19528,11 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     continue;
                 }
                 case SUMMA_SYNTAX_DEFINE_RECORD_TYPE: {
+                    if (cur_env->immutable) {
+                        summa_scheme_form_view_dispose(&fv);
+                        result_err = summa_make_error("define-record-type - cannot define in immutable environment");
+                        goto raise_err_label;
+                    }
                     result_err = summa_scheme_define_record_type_exec(cur_env, &fv);
                     summa_scheme_form_view_dispose(&fv);
                     if (result_err.had) {
@@ -15840,12 +19544,118 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     continue;
                 }
                 case SUMMA_SYNTAX_DEFINE_SYNTAX: {
+                    if (cur_env->immutable) {
+                        summa_scheme_form_view_dispose(&fv);
+                        result_err = summa_make_error("define-syntax - cannot define in immutable environment");
+                        goto raise_err_label;
+                    }
                     summa_scheme_value_free(&cur_val);
                     result_err = summa_scheme_special_define_syntax(cur_env, &fv, &cur_val);
                     summa_scheme_form_view_dispose(&fv);
                     if (result_err.had) {
                         goto raise_err_label;
                     }
+                    evaluating = false;
+                    continue;
+                }
+                case SUMMA_SYNTAX_COND_EXPAND: {
+                    SummaList_t forms = {};
+                    summa_list_init_with_capacity(&forms, 0);
+                    result_err =
+                        summa_scheme_select_cond_expand(cur_env, summa_scheme_env_get_registry(cur_env), &fv, &forms);
+                    summa_scheme_form_view_dispose(&fv);
+                    if (!result_err.had) {
+                        if (forms.length == 0) {
+                            summa_scheme_value_free(&cur_val);
+                            cur_val    = summa_scheme_unspecified();
+                            evaluating = false;
+                        } else {
+                            result_err = summa_scheme_enter_sequence(cur_env,
+                                                                     forms.value,
+                                                                     forms.length,
+                                                                     &k,
+                                                                     winds,
+                                                                     params,
+                                                                     handlers,
+                                                                     &cur_env,
+                                                                     &cur_expr,
+                                                                     &evaluating);
+                        }
+                    }
+                    summa_scheme_free_values(forms.value, forms.length);
+                    summa_list_dispose(&forms);
+                    if (result_err.had) {
+                        goto raise_err_label;
+                    }
+                    continue;
+                }
+                case SUMMA_SYNTAX_INCLUDE:
+                case SUMMA_SYNTAX_INCLUDE_CI: {
+                    const bool  ci      = (sid == (int)SUMMA_SYNTAX_INCLUDE_CI);
+                    const char* op_name = ci ? "include-ci" : "include";
+                    SummaList_t datums  = {};
+                    summa_list_init_with_capacity(&datums, 0);
+                    result_err = summa_scheme_read_include_list(op_name, ci, &fv, 1u, &datums);
+                    summa_scheme_form_view_dispose(&fv);
+                    if (!result_err.had) {
+                        if (datums.length == 0) {
+                            summa_scheme_value_free(&cur_val);
+                            cur_val    = summa_scheme_unspecified();
+                            evaluating = false;
+                        } else {
+                            result_err = summa_scheme_enter_sequence(cur_env,
+                                                                     datums.value,
+                                                                     datums.length,
+                                                                     &k,
+                                                                     winds,
+                                                                     params,
+                                                                     handlers,
+                                                                     &cur_env,
+                                                                     &cur_expr,
+                                                                     &evaluating);
+                        }
+                    }
+                    summa_scheme_free_values(datums.value, datums.length);
+                    summa_list_dispose(&datums);
+                    if (result_err.had) {
+                        goto raise_err_label;
+                    }
+                    continue;
+                }
+                case SUMMA_SYNTAX_DEFINE_LIBRARY: {
+                    result_err = summa_scheme_define_library_exec(cur_env, &fv);
+                    summa_scheme_form_view_dispose(&fv);
+                    if (result_err.had) {
+                        goto raise_err_label;
+                    }
+                    summa_scheme_value_free(&cur_val);
+                    cur_val    = summa_scheme_unspecified();
+                    evaluating = false;
+                    continue;
+                }
+                case SUMMA_SYNTAX_IMPORT: {
+                    if (fv.length < 2u) {
+                        summa_scheme_form_view_dispose(&fv);
+                        result_err = summa_make_error("import - expects at least one import set");
+                        goto raise_err_label;
+                    }
+                    SummaList_t sets = {};
+                    summa_list_init_with_capacity(&sets, fv.length - 1u);
+                    for (size_t i = 1; i < fv.length; i++) {
+                        SummaSchemeValue cp = {};
+                        summa_scheme_value_copy(&cp, fv.ptrs[i]);
+                        summa_list_push(&sets, &cp);
+                    }
+                    summa_scheme_form_view_dispose(&fv);
+                    result_err = summa_scheme_apply_import_sets(
+                        cur_env, summa_scheme_env_get_registry(cur_env), sets.value, sets.length);
+                    summa_scheme_free_values(sets.value, sets.length);
+                    summa_list_dispose(&sets);
+                    if (result_err.had) {
+                        goto raise_err_label;
+                    }
+                    summa_scheme_value_free(&cur_val);
+                    cur_val    = summa_scheme_unspecified();
                     evaluating = false;
                     continue;
                 }
@@ -17047,6 +20857,40 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             k = next;
             continue;
         }
+        case SUMMA_CONT_CALL_WITH_PORT: {
+            if (k->a.type == SummaSchemePortType && k->a.value.port) {
+                summa_scheme_port_close(k->a.value.port, true, true);
+            }
+            const SummaSchemeContFrame next = summa_scheme_rc_retain(k->next);
+            summa_scheme_rc_release(k);
+            k          = next;
+            evaluating = false;
+            continue;
+        }
+        case SUMMA_CONT_EXIT_UNWIND: {
+            if (winds) {
+                const SummaSchemeWindNode cw = summa_scheme_rc_retain(winds);
+                summa_scheme_rc_release(winds);
+                winds = summa_scheme_rc_retain(cw->parent);
+                summa_scheme_rc_release(params);
+                params = summa_scheme_rc_retain(cw->outer_params);
+                summa_scheme_rc_release(handlers);
+                handlers = summa_scheme_rc_retain(cw->outer_handlers);
+                summa_scheme_value_free(&cur_proc);
+                summa_scheme_value_copy(&cur_proc, &cw->after);
+                summa_scheme_rc_release(cw);
+                summa_list_init_with_capacity(&call_args, 0);
+                goto apply_proc_label;
+            }
+            SUMMA_SCHEME_EXITED    = true;
+            SUMMA_SCHEME_EXIT_CODE = (int)k->b.value.integer.value;
+            summa_scheme_value_free(&cur_val);
+            summa_scheme_value_copy(&cur_val, &k->a);
+            summa_scheme_rc_release(k);
+            k          = nullptr;
+            evaluating = false;
+            continue;
+        }
         case SUMMA_CONT_RESTORE_HANDLERS: {
             summa_scheme_rc_release(handlers);
             handlers                        = summa_scheme_rc_retain(k->handlers);
@@ -17463,11 +21307,14 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
         summa_scheme_argument_list_dispose(&call_args);
         summa_scheme_value_free(&cur_proc);
         if (!handlers) {
+            SUMMA_SCHEME_LAST_ERR_KIND = SUMMA_ERR_GENERAL;
             goto cleanup_exit;
         }
         {
+            const SummaSchemeErrorKind ek = SUMMA_SCHEME_LAST_ERR_KIND;
+            SUMMA_SCHEME_LAST_ERR_KIND    = SUMMA_ERR_GENERAL;
             const SummaSchemeErrorObj eo =
-                summa_scheme_make_error_obj(SUMMA_ERR_GENERAL, result_err.message, summa_make_scheme_null());
+                summa_scheme_make_error_obj(ek, result_err.message, summa_make_scheme_null());
             result_err = summa_success();
             summa_scheme_value_free(&cur_val);
             cur_val = (SummaSchemeValue){.type = SummaSchemeErrorObjType, .value.error_obj = eo};
@@ -17503,6 +21350,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
     }
 
 cleanup_exit:
+    SUMMA_SCHEME_LAST_ERR_KIND = SUMMA_ERR_GENERAL;
     summa_scheme_argument_list_dispose(&call_args);
     summa_scheme_value_free(&cur_proc);
     summa_scheme_environment_release(cur_env);
@@ -17594,6 +21442,9 @@ SummaSchemeError summa_scheme_eval_cstr(SummaSchemeEnvironment env, const char* 
         }
         summa_scheme_value_free(&last);
         last = result;
+        if (SUMMA_SCHEME_EXITED) {
+            break;
+        }
     }
     summa_scheme_read_state_dispose(&rstate, false);
     *out = last;
