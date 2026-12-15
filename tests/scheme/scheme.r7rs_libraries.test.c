@@ -753,6 +753,39 @@ void test_scheme_sld_search_paths_and_autoloading(void) {
     }
 }
 
+void test_scheme_r7rs_large_foundation(void) {
+    SCOPED_GLOBAL_ENV(env) {
+        assert_eval_bool(env, "(cond-expand ((library (scheme comparator)) #t) (else #f))", true);
+        assert_eval_bool(env, "(cond-expand ((library (summa r7rs-large-internal)) #t) (else #f))", true);
+
+        assert_eval_bool(env,
+                         "(begin\n"
+                         "  (import (scheme base) (summa r7rs-large-internal) (scheme comparator))\n"
+                         "  (let ((c (make-default-comparator))\n"
+                         "        (pc (make-pair-comparator (make-default-comparator) (make-default-comparator)))\n"
+                         "        (big (expt 2 100)))\n"
+                         "    (and (comparator? c)\n"
+                         "         (comparator-ordered? c)\n"
+                         "         (comparator-hashable? c)\n"
+                         "         (=? c 42 42)\n"
+                         "         (<? c \"alpha\" \"beta\" \"gamma\")\n"
+                         "         (<? pc '(1 . \"a\") '(1 . \"b\") '(2 . \"a\"))\n"
+                         "         (eq? (comparator-if<=> c 1 2 'lt 'eq 'gt) 'lt)\n"
+                         "         (eq? (comparator-if<=> 5 5 'lt 'eq 'gt) 'eq)\n"
+                         "         (= (comparator-hash c \"hello\") (string-hash \"hello\"))\n"
+                         "         (= (%bitwise-and #b1100 #b1010) #b1000)\n"
+                         "         (= (%bitwise-and -5 3) 3)\n"
+                         "         (= (%bitwise-ior -5 3) -5)\n"
+                         "         (= (%bitwise-not 0) -1)\n"
+                         "         (= (%bitwise-and (+ big 7) 5) 5)\n"
+                         "         (= (%arithmetic-shift -5 -1) -3)\n"
+                         "         (= (%integer-length big) 101)\n"
+                         "         (= (%bit-count big) 1)\n"
+                         "         (= (%first-set-bit big) 100))))",
+                         true);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("scheme.r7rs_libraries", argc, argv);
     SUMMA_TEST_RUN(test_scheme_ports_and_memory_io);
@@ -763,5 +796,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_define_library_import_and_eval);
     SUMMA_TEST_RUN(test_scheme_all_sixteen_standard_libraries);
     SUMMA_TEST_RUN(test_scheme_sld_search_paths_and_autoloading);
+    SUMMA_TEST_RUN(test_scheme_r7rs_large_foundation);
     return summa_test_end();
 }
