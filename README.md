@@ -12,6 +12,7 @@ Zero external dependencies — only standard C23:
 | `arena/`      | Chained growing arena, scratch checkpoints, and O(1) fixed-size pool allocator     |
 | `array/`      | Generic dynamic arrays (`SummaArray`, typed macro generators)                      |
 | `bigint/`     | Arbitrary-precision signed integers                                                |
+| `cli/`        | Declarative CLI option, positional, subcommand, and --help parser                  |
 | `dron/`       | S-expression DRON text & binary (`v1`) codec                                       |
 | `hash_map/`   | Open-addressed hash maps                                                           |
 | `hash_set/`   | Open-addressed hash sets                                                           |
@@ -22,10 +23,11 @@ Zero external dependencies — only standard C23:
 | `regex/`      | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine             |
 | `scheme/`     | R7RS-small + R7RS-large (Red & Tangerine Editions) Scheme interpreter + native FFI |
 | `spirv/`      | Direct Scheme S-expression → SPIR-V 1.3 binary + Metal MSL                         |
-| `spitball/`   | Zero-dep 3D rigid-body physics engine (GJK/EPA, BVH, joints, spatial queries)      |
+| `spitball/`   | 3D rigid-body physics (15-axis SAT, GJK/EPA, 4-wide SIMD solver, BVH, joints)      |
 | `spitflat/`   | Zero-dep 2D rigid-body physics engine (BVH, SAT, warm-started PGS, joints)         |
 | `string/`     | Reference-tracked growable strings (`SummaString`)                                 |
 | `test/`       | Minimal unit test runner + scoped cleanup helpers                                  |
+| `utf8/`       | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width            |
 
 ## Applications
 
@@ -66,9 +68,11 @@ bazel run //spitball:sandbox
 bazel run //daybreak:daybreak -- emit -I daybreak/examples daybreak/examples/euler/001.day
 
 # Run release benchmarks
+bazel run --config=release //benchmarks:spitball
 bazel run --config=release //benchmarks:spitflat
 bazel run --config=release //benchmarks:arena
 bazel run --config=release //benchmarks:regex
+bazel run --config=release //benchmarks:utf8
 make benchmark CONFIG=release
 ```
 
