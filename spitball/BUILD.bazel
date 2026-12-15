@@ -1,0 +1,50 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+cc_library(
+    name = "spitball_scheme",
+    srcs = ["src/spitball_scheme.c"],
+    hdrs = ["include/spitball/spitball_scheme.h"],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    linkopts = ["-lm"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//komodo:scheme",
+        "//:summa",
+    ],
+)
+
+cc_binary(
+    name = "sandbox",
+    srcs = ["main.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lib/**/*.sld",
+        "cartridges/**/*.scm",
+    ]),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":spitball_scheme",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//komodo:sdl3",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "spitball_scheme_test",
+    srcs = ["tests/spitball_scheme.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lib/**/*.sld",
+        "cartridges/**/*.scm",
+    ]),
+    deps = [
+        ":spitball_scheme",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//:summa",
+    ],
+)
