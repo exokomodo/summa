@@ -50,19 +50,7 @@ static void km_set_err(char* err_buf, size_t err_cap, const char* msg) {
 }
 
 static bool km_scm_num(SummaSchemeValue v, double* out) {
-    if (v.type == SummaSchemeIntegerType) {
-        *out = (double)v.value.integer.value;
-        return true;
-    }
-    if (v.type == SummaSchemeRationalType) {
-        *out = (double)v.value.rational.numerator / (double)v.value.rational.denominator;
-        return true;
-    }
-    if (v.type == SummaSchemeFloatingType) {
-        *out = v.value.floating.value;
-        return true;
-    }
-    return false;
+    return summa_scheme_number_to_double(&v, out);
 }
 
 static bool km_scm_float(SummaSchemeValue v, float* out) {
@@ -88,19 +76,7 @@ static bool km_scm_u8(SummaSchemeValue v, uint8_t* out) {
 }
 
 static bool km_scm_int(SummaSchemeValue v, int64_t* out) {
-    if (v.type == SummaSchemeIntegerType) {
-        *out = v.value.integer.value;
-        return true;
-    }
-    if (v.type == SummaSchemeRationalType) {
-        *out = v.value.rational.numerator / v.value.rational.denominator;
-        return true;
-    }
-    if (v.type == SummaSchemeFloatingType) {
-        *out = (int64_t)v.value.floating.value;
-        return true;
-    }
-    return false;
+    return summa_scheme_number_to_i64(&v, out);
 }
 
 static const char* km_scm_cstr(SummaSchemeValue v) {
@@ -184,59 +160,27 @@ static size_t km_utf8_encode(uint32_t cp, char out[5]) {
     return 1;
 }
 
-static void km_append_scm_real(KmStrAcc* acc, SummaSchemeReal r, bool force_sign) {
-    char tmp[128];
-    if (r.is_exact) {
-        if (r.as.exact.den == 1) {
-            snprintf(tmp, sizeof(tmp), force_sign ? "%+" PRId64 : "%" PRId64, r.as.exact.num);
-        } else {
-            snprintf(tmp,
-                     sizeof(tmp),
-                     force_sign ? "%+" PRId64 "/%" PRId64 : "%" PRId64 "/%" PRId64,
-                     r.as.exact.num,
-                     r.as.exact.den);
-        }
-        km_acc_append(acc, tmp);
-        return;
-    }
-    double d = r.as.inexact;
-    if (isnan(d)) {
-        km_acc_append(acc, "+nan.0");
-    } else if (isinf(d)) {
-        km_acc_append(acc, signbit(d) ? "-inf.0" : "+inf.0");
-    } else {
-        snprintf(tmp, sizeof(tmp), force_sign ? "%+.6g" : "%.6g", d);
-        km_acc_append(acc, tmp);
-    }
-}
-
 static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int depth) {
     if (!v || depth > 32) {
         km_acc_append(acc, "...");
         return;
     }
-    char tmp[128];
     switch (v->type) {
     case SummaSchemeBooleanType:
         km_acc_append(acc, v->value.boolean.value ? "#t" : "#f");
         break;
     case SummaSchemeIntegerType:
-        snprintf(tmp, sizeof(tmp), "%" PRId64, v->value.integer.value);
-        km_acc_append(acc, tmp);
-        break;
+    case SummaSchemeBigIntType:
     case SummaSchemeRationalType:
-        snprintf(tmp, sizeof(tmp), "%" PRId64 "/%" PRId64, v->value.rational.numerator, v->value.rational.denominator);
-        km_acc_append(acc, tmp);
-        break;
     case SummaSchemeFloatingType:
-        snprintf(tmp, sizeof(tmp), "%.6g", v->value.floating.value);
-        km_acc_append(acc, tmp);
+    case SummaSchemeComplexType: {
+        char* s = summa_scheme_number_to_cstr(v, 10);
+        if (s) {
+            km_acc_append(acc, s);
+            free(s);
+        }
         break;
-    case SummaSchemeComplexType:
-        km_append_scm_real(acc, v->value.complex_value.real, false);
-        km_append_scm_real(acc, v->value.complex_value.imag, true);
-        km_acc_append(acc, "i");
-        break;
+    }
     case SummaSchemeCharacterType: {
         char ch[5];
         km_utf8_encode(v->value.character.value, ch);
@@ -289,7 +233,8 @@ static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int 
         }
         km_acc_append(acc, ")");
         break;
-    case SummaSchemeBytevectorType:
+    case SummaSchemeBytevectorType: {
+        char tmp[32];
         km_acc_append(acc, "#u8(");
         if (v->value.bytevector.value) {
             for (size_t i = 0; i < v->value.bytevector.value->length; ++i) {
@@ -301,6 +246,7 @@ static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int 
         }
         km_acc_append(acc, ")");
         break;
+    }
     case SummaSchemeProcedureType:
         km_acc_append(acc, "#<procedure:");
         km_acc_append(acc, v->value.procedure.name ? v->value.procedure.name->value : "lambda");
@@ -891,9 +837,13 @@ km_ffi_set_state(const SummaSchemeEnvironment env, const SummaList args, void* u
     case SummaSchemeIntegerType:
         dv = summa_dron_make_int(val.value.integer.value);
         break;
-    case SummaSchemeRationalType:
-        dv = summa_dron_make_float((double)val.value.rational.numerator / (double)val.value.rational.denominator);
+    case SummaSchemeBigIntType:
+    case SummaSchemeRationalType: {
+        double d = 0.0;
+        summa_scheme_number_to_double(&val, &d);
+        dv = summa_dron_make_float(d);
         break;
+    }
     case SummaSchemeFloatingType:
         dv = summa_dron_make_float(val.value.floating.value);
         break;
@@ -995,8 +945,12 @@ static KmHostValue km_scm_to_host_val(SummaSchemeValue v) {
         return km_host_bool(v.value.boolean.value);
     case SummaSchemeIntegerType:
         return km_host_int(v.value.integer.value);
-    case SummaSchemeRationalType:
-        return km_host_float((double)v.value.rational.numerator / (double)v.value.rational.denominator);
+    case SummaSchemeBigIntType:
+    case SummaSchemeRationalType: {
+        double d = 0.0;
+        summa_scheme_number_to_double(&v, &d);
+        return km_host_float(d);
+    }
     case SummaSchemeFloatingType:
         return km_host_float(v.value.floating.value);
     case SummaSchemeStringType:

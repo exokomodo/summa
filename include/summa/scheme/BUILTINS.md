@@ -26,13 +26,15 @@ C23 R7RS-small Scheme runtime built on:
   splitmix mark chain, `fallback_id`) with zero symbol-table interning on macro
   expansion, custom/disabled ellipses, `(... ...)` escaping, and vector/dotted
   ellipsis patterns and templates.
-- **Full numeric tower & R7RS reader/printer**: arbitrary-sign exact integers
-  and normalized exact rationals, IEEE-754 inexact reals (`+inf.0`, `-inf.0`,
-  `+nan.0`), exact and inexact rectangular/polar complex numbers (`a+bi`, `@`),
-  exact/inexact contagion, exact-preserving round-trip floating formatting, radix
-  and `#e`/`#i` prefixes, `#!fold-case`/`#!no-fold-case`, datum labels
-  (`#n=`/`#n#`), and cycle-aware `write` / `write-shared` / `write-simple` /
-  `display`.
+- **Full numeric tower & R7RS reader/printer**: arbitrary-precision exact
+  integers (backed by [bigint.h](file:///Users/jamesaorson/github.com/exokomodo/summa/include/summa/bigint/bigint.h),
+  with zero-allocation fixnum fast paths and the `exact-closed` feature),
+  normalized arbitrary-precision rationals, IEEE-754 inexact reals (`+inf.0`,
+  `-inf.0`, `+nan.0`), exact and inexact rectangular/polar complex numbers
+  (`a+bi`, `@`), exact/inexact contagion, exact-preserving round-trip floating
+  formatting, radix and `#e`/`#i` prefixes, `#!fold-case`/`#!no-fold-case`, datum
+  labels (`#n=`/`#n#`), and cycle-aware `write` / `write-shared` /
+  `write-simple` / `display`.
 - **Mutable pairs & UTF-8 containers**: heap-allocated `cons` cells with
   `set-car!`/`set-cdr!`, full Unicode UTF-8 characters and strings (`char*`,
   `string*`, UTF-8 conversions), vectors, bytevectors, and cycle-aware
@@ -43,9 +45,13 @@ C23 R7RS-small Scheme runtime built on:
 - **ISO C23 I/O, system context, and modules**: textual & binary file/memory
   ports, `(scheme read)`, `(scheme write)`, `(scheme file)`, `(scheme load)`,
   `(scheme time)`, `(scheme process-context)`, `(features)`, `cond-expand`,
-  `include`/`include-ci`, `define-library`, `import` (`only`, `except`,
-  `prefix`, `rename`), `eval`, `environment`, `interaction-environment`,
-  `scheme-report-environment`, and `null-environment`.
+  `include`/`include-ci`/`include-library-declarations`, `define-library`,
+  `import` (`only`, `except`, `prefix`, `rename`), `.sld` library search paths
+  and autoloading (`SUMMA_SCHEME_LIBRARY_PATH`,
+  `summa_scheme_environment_add_library_path`, relative `.sld` includes,
+  circular dependency detection, and `cond-expand` `(library ...)` probing),
+  `eval`, `environment`, `interaction-environment`, `scheme-report-environment`,
+  and `null-environment`.
 
 ### Standard Libraries (All 16 R7RS-Small Libraries)
 

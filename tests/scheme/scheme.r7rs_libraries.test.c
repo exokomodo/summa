@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #define SUMMA_TEST_IMPLEMENTATION
 #include <summa/test/test.h>
 
@@ -9,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define SCOPED_GLOBAL_ENV(var) \
     SUMMA_TEST_SCOPED_VALUE(   \
@@ -596,6 +602,157 @@ void test_scheme_all_sixteen_standard_libraries(void) {
     }
 }
 
+typedef struct {
+    char root[512];
+    char demo_dir[544];
+    char v_dir[576];
+    char math_sld[640];
+    char impl_scm[640];
+    char ci_scm[640];
+    char decls_scm[640];
+    char ext_sld[640];
+    char app_sld[640];
+    char v2_sld[640];
+    char cyca_sld[640];
+    char cycb_sld[640];
+} SldFixture;
+
+static SldFixture sld_fixture_create(void) {
+    SldFixture f = {};
+    make_tmp_path(f.root, sizeof(f.root), "sld_tree");
+    snprintf(f.demo_dir, sizeof(f.demo_dir), "%s/demo", f.root);
+    snprintf(f.v_dir, sizeof(f.v_dir), "%s/v", f.demo_dir);
+    snprintf(f.math_sld, sizeof(f.math_sld), "%s/math.sld", f.demo_dir);
+    snprintf(f.impl_scm, sizeof(f.impl_scm), "%s/impl.scm", f.demo_dir);
+    snprintf(f.ci_scm, sizeof(f.ci_scm), "%s/ci_inc.scm", f.demo_dir);
+    snprintf(f.decls_scm, sizeof(f.decls_scm), "%s/decls.scm", f.demo_dir);
+    snprintf(f.ext_sld, sizeof(f.ext_sld), "%s/ext.sld", f.demo_dir);
+    snprintf(f.app_sld, sizeof(f.app_sld), "%s/app.sld", f.demo_dir);
+    snprintf(f.v2_sld, sizeof(f.v2_sld), "%s/2.sld", f.v_dir);
+    snprintf(f.cyca_sld, sizeof(f.cyca_sld), "%s/cyc_a.sld", f.demo_dir);
+    snprintf(f.cycb_sld, sizeof(f.cycb_sld), "%s/cyc_b.sld", f.demo_dir);
+
+    mkdir(f.root, 0755);
+    mkdir(f.demo_dir, 0755);
+    mkdir(f.v_dir, 0755);
+
+    write_text_file(f.math_sld,
+                    "(define-library (demo math)\n"
+                    "  (export add1 double-it)\n"
+                    "  (import (scheme base))\n"
+                    "  (begin\n"
+                    "    (define (add1 x) (+ x 1))\n"
+                    "    (define (double-it x) (* x 2))))\n");
+    write_text_file(f.impl_scm, "(define hidden-factor 7)\n(define (mul-factor x) (* x hidden-factor))\n");
+    write_text_file(f.ci_scm, "(define CaseFolded 'MIXED)\n");
+    write_text_file(f.decls_scm, "(export mul-factor ci-sym)\n(import (scheme base))\n");
+    write_text_file(f.ext_sld,
+                    "(define-library (demo ext)\n"
+                    "  (include-library-declarations \"decls.scm\")\n"
+                    "  (include \"impl.scm\")\n"
+                    "  (include-ci \"ci_inc.scm\")\n"
+                    "  (begin (define ci-sym casefolded)))\n");
+    write_text_file(f.app_sld,
+                    "(define-library (demo app)\n"
+                    "  (export compute)\n"
+                    "  (import (scheme base) (demo math) (demo ext))\n"
+                    "  (begin (define (compute x) (+ (mul-factor (add1 x)) (double-it x)))))\n");
+    write_text_file(f.v2_sld,
+                    "(define-library (demo v 2)\n"
+                    "  (export version-tag)\n"
+                    "  (import (scheme base))\n"
+                    "  (begin (define version-tag 'v2)))\n");
+    write_text_file(f.cyca_sld,
+                    "(define-library (demo cyc_a)\n"
+                    "  (export a)\n"
+                    "  (import (scheme base) (demo cyc_b))\n"
+                    "  (begin (define a 1)))\n");
+    write_text_file(f.cycb_sld,
+                    "(define-library (demo cyc_b)\n"
+                    "  (export b)\n"
+                    "  (import (scheme base) (demo cyc_a))\n"
+                    "  (begin (define b 2)))\n");
+    return f;
+}
+
+static void sld_fixture_destroy(SldFixture f) {
+    remove(f.math_sld);
+    remove(f.impl_scm);
+    remove(f.ci_scm);
+    remove(f.decls_scm);
+    remove(f.ext_sld);
+    remove(f.app_sld);
+    remove(f.v2_sld);
+    remove(f.cyca_sld);
+    remove(f.cycb_sld);
+    rmdir(f.v_dir);
+    rmdir(f.demo_dir);
+    rmdir(f.root);
+}
+
+typedef struct {
+    const char* name;
+    char*       prev;
+} ScopedEnvVar;
+
+static ScopedEnvVar scoped_env_set(const char* name, const char* value) {
+    const char* existing = getenv(name);
+    char*       saved    = nullptr;
+    if (existing) {
+        const size_t n = strlen(existing);
+        saved          = malloc(n + 1u);
+        if (saved) {
+            memcpy(saved, existing, n + 1u);
+        }
+    }
+    setenv(name, value, 1);
+    return (ScopedEnvVar){.name = name, .prev = saved};
+}
+
+static void scoped_env_restore(ScopedEnvVar s) {
+    if (s.prev) {
+        setenv(s.name, s.prev, 1);
+        free(s.prev);
+    } else {
+        unsetenv(s.name);
+    }
+}
+
+void test_scheme_sld_search_paths_and_autoloading(void) {
+    SUMMA_TEST_SCOPED_VALUE(SldFixture, fix, sld_fixture_create(), sld_fixture_destroy) {
+        SCOPED_GLOBAL_ENV(env) {
+            summa_scheme_environment_add_library_path(env, fix.root);
+
+            /* cond-expand probes .sld files prior to import */
+            assert_eval_bool(env, "(eq? (cond-expand ((library (demo math)) 'yes) (else 'no)) 'yes)", true);
+            assert_eval_bool(env, "(eq? (cond-expand ((library (demo nope)) 'yes) (else 'no)) 'no)", true);
+
+            /* Transitive autoload + relative include + include-ci + include-library-declarations */
+            assert_eval_int(env, "(begin (import (demo app)) (compute 3))", 34);
+            assert_eval_bool(env, "(begin (import (demo ext)) (eq? ci-sym 'mixed))", true);
+
+            /* Numeric component library name */
+            assert_eval_bool(env, "(begin (import (demo v 2)) (eq? version-tag 'v2))", true);
+
+            /* Circular .sld imports fail cleanly without leaking or corrupting loading stack */
+            SummaSchemeValue       bad_res = summa_scheme_unspecified();
+            const SummaSchemeError cerr    = eval_src(env, "(import (demo cyc_a))", &bad_res);
+            SUMMA_TEST_ASSERT(cerr.had);
+            summa_scheme_value_free(&bad_res);
+
+            assert_eval_int(env, "(begin (import (demo math)) (add1 41))", 42);
+        }
+
+        SUMMA_TEST_SCOPED_VALUE(
+            ScopedEnvVar, evar, scoped_env_set("SUMMA_SCHEME_LIBRARY_PATH", fix.root), scoped_env_restore) {
+            (void)evar;
+            SCOPED_GLOBAL_ENV(env2) {
+                assert_eval_int(env2, "(begin (import (demo math)) (add1 9))", 10);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("scheme.r7rs_libraries", argc, argv);
     SUMMA_TEST_RUN(test_scheme_ports_and_memory_io);
@@ -605,5 +762,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_features_and_cond_expand);
     SUMMA_TEST_RUN(test_scheme_define_library_import_and_eval);
     SUMMA_TEST_RUN(test_scheme_all_sixteen_standard_libraries);
+    SUMMA_TEST_RUN(test_scheme_sld_search_paths_and_autoloading);
     return summa_test_end();
 }
