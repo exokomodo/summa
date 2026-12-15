@@ -421,16 +421,16 @@ static void test_canvas_input_and_clip_draw_bindings(void) {
 }
 
 static void test_library_paths_and_host_libraries(void) {
-    char  root_dir[] = "/tmp/komodo_lib_test_XXXXXX";
-    char* tmp_root   = mkdtemp(root_dir);
-    SUMMA_TEST_ASSERT(tmp_root != nullptr);
-    if (!tmp_root)
-        return;
-
+    char tmp_root[128] = {0};
+    snprintf(tmp_root, sizeof(tmp_root), "/tmp/komodo_lib_test_%ld", (long)getpid());
     char sub_dir[256]  = {0};
     char sld_path[320] = {0};
     snprintf(sub_dir, sizeof(sub_dir), "%s/test", tmp_root);
     snprintf(sld_path, sizeof(sld_path), "%s/sldlib.sld", sub_dir);
+    remove(sld_path);
+    rmdir(sub_dir);
+    rmdir(tmp_root);
+    SUMMA_TEST_ASSERT(mkdir(tmp_root, 0755) == 0);
     SUMMA_TEST_ASSERT(mkdir(sub_dir, 0755) == 0);
 
     FILE* f = fopen(sld_path, "wb");
