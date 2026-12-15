@@ -43,21 +43,39 @@ typedef struct {
     uint64_t     group_id;
 } BredEditOp;
 
+typedef enum {
+    BRED_BUF_NORMAL = 0,
+    BRED_BUF_DIRED,
+    BRED_BUF_GREP,
+    BRED_BUF_COMPILE,
+} BredBufferKind;
+
+typedef struct {
+    char     name[256];
+    bool     is_dir;
+    uint64_t size;
+    uint32_t mode;
+} BredDiredEntry;
+
 typedef struct BredBuffer {
-    char          name[BRED_NAME_CAP];
-    char          path[BRED_PATH_CAP];
-    BredMajorMode mode;
-    BredLine*     lines;
-    size_t        line_count;
-    size_t        line_cap;
-    size_t        cursor_line;
-    size_t        cursor_col;
-    size_t        goal_col;
-    bool          dirty;
-    bool          read_only;
-    bool          is_repl;
-    size_t        repl_prompt_line;
-    size_t        repl_prompt_col;
+    char            name[BRED_NAME_CAP];
+    char            path[BRED_PATH_CAP];
+    BredMajorMode   mode;
+    BredBufferKind  kind;
+    BredDiredEntry* dired_entries;
+    size_t          dired_entry_count;
+    size_t          dired_entry_cap;
+    BredLine*       lines;
+    size_t          line_count;
+    size_t          line_cap;
+    size_t          cursor_line;
+    size_t          cursor_col;
+    size_t          goal_col;
+    bool            dirty;
+    bool            read_only;
+    bool            is_repl;
+    size_t          repl_prompt_line;
+    size_t          repl_prompt_col;
 
     BredEditOp*  undo_ops;
     size_t       undo_len;

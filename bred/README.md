@@ -5,9 +5,17 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
 
 ## Features
 
-- Multi-buffer line-array editor (`*scratch*`, `*messages*`, `*help*`, `*buffers*`, `*repl*`, file
-  buffers) with delta undo/redo (`C-/`, `C-_`, `C-?`, `M-_`, `Cmd-z`, `Cmd-S-z`) and pause/word
-  coalescing.
+- Multi-buffer line-array editor (`*scratch*`, `*messages*`, `*help*`, `*buffers*`, `*repl*`, `*dired*`,
+  `*grep*`, `*compilation*`, file buffers) with delta undo/redo (`C-/`, `C-_`, `C-?`, `M-_`, `Cmd-z`,
+  `Cmd-S-z`) and pause/word coalescing.
+- Directory browser (`C-x d` / `M-x dired`) with permissions/type/size formatting, navigation (`n`/`p`),
+  open/descend (`RET`), parent (`^`), refresh (`g`), mkdir (`+`), and delete (`D` with confirmation), plus
+  live fuzzy project file finder (`C-x p f` / `M-x project-find-file`) skipping `.git` and `bazel-*`.
+- Project search (`M-x grep`) and compilation runner (`M-x compile`) capturing stdout/stderr into
+  read-only `*grep*` / `*compilation*` buffers with diagnostic parsing and jump-to-error (`RET`, ``C-x ` ``,
+  `M-x next-error`).
+- Keyboard macros (`C-x (`, `C-x )`, `C-x e` with `C-u N` repeat counts and clean error/bell abort) and
+  column rectangle editing (`C-x r k`, `C-x r y`, `C-x r t`).
 - Binary split-tree window management (`C-x 2`, `C-x 3`, `C-x 0`, `C-x 1`, `C-x o`, `C-x ^/{/}/+`)
   with per-pane cursors and outline inactive cursors.
 - Language major modes and stateful multi-line syntax highlighting (Scheme, C/C23, Daybreak, DRON,
@@ -17,8 +25,8 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
   OS clipboard), and mouse support (click, double/triple click, drag select, wheel hover scroll,
   split divider drag).
 - Interactive `*repl*` buffer (`M-x repl`) and live Scheme customization loaded from disk
-  (`bred/lisp/*.scm`, `~/.config/bred/init.scm`, `~/.bred.scm`, `--init`, `-q`, `M-x reload-init`,
-  and hygienic `defcmd` macros).
+  (`bred/lisp/*.scm`, R7RS `.sld` libraries in `bred/lisp/` and `~/.bred/lib`, `~/.config/bred/init.scm`,
+  `~/.bred.scm`, `--init`, `-q`, `M-x reload-init`, and hygienic `defcmd` macros).
 - Built-in bitmap font with zoom scaling (`C-x C-+/C--/C-0`) or optional TrueType font atlas via
   `--font PATH --font-size N`.
 
@@ -42,26 +50,46 @@ bazel test //bred/...
 
 ## Keybindings
 
-| Chord                                   | Command                        | Purpose                             |
-| --------------------------------------- | ------------------------------ | ----------------------------------- |
-| `C-h ?` / `F1`                          | `help-menu`                    | Open categorized help reference     |
-| `C-h b` / `k` / `f` / `a`               | `describe-*` / `apropos`       | Inspect bindings and commands       |
-| `C-x C-e`                               | `eval-last-sexp`               | Evaluate Scheme s-expr before point |
-| `M-x repl`                              | `repl`                         | Open interactive `*repl*` buffer    |
-| `M-x reload-init`                       | `reload-init`                  | Reload `bred/lisp/` and user init   |
-| `C-s` / `C-r`                           | `isearch-forward` / `backward` | Incremental search with highlights  |
-| `M-%`                                   | `query-replace`                | Interactive search & replace        |
-| `M-g g`                                 | `goto-line`                    | Jump to 1-based line number         |
-| `C-x 2` / `3` / `0` / `1` / `o`         | Split tree windows             | Split, close, or cycle panes        |
-| `C-SPC` / `C-w` / `M-w` / `C-y` / `M-y` | Mark & kill ring               | Select, cut/copy, yank & cycle      |
-| `C-/` / `C-?`                           | `undo` / `redo`                | Delta undo and redo                 |
+| Chord                                   | Command                        | Purpose                                  |
+| --------------------------------------- | ------------------------------ | ---------------------------------------- |
+| `C-h ?` / `F1`                          | `help-menu`                    | Open categorized help reference          |
+| `C-h b` / `k` / `f` / `a`               | `describe-*` / `apropos`       | Inspect bindings and commands            |
+| `C-x d`                                 | `dired`                        | Browse directory (`n`/`p`/`^`/`+`/`D`)   |
+| `C-x p f`                               | `project-find-file`            | Fuzzy find file under workspace root     |
+| `M-x grep`                              | `grep`                         | Search project text files into `*grep*`  |
+| `M-x compile`                           | `compile`                      | Run shell build command into buffer      |
+| ``C-x ` ``                              | `next-error`                   | Jump to next grep/compile diagnostic     |
+| `C-x (` / `C-x )` / `C-x e`             | `kmacro-*`                     | Record, end, and replay macro (`C-u`)    |
+| `C-x r k` / `y` / `t`                   | `*-rectangle`                  | Kill, yank, or replace column text       |
+| `C-x C-e`                               | `eval-last-sexp`               | Evaluate Scheme s-expr before point      |
+| `M-x repl`                              | `repl`                         | Open interactive `*repl*` buffer         |
+| `M-x reload-init`                       | `reload-init`                  | Reload `bred/lisp/` and user init        |
+| `C-s` / `C-r`                           | `isearch-forward` / `backward` | Incremental search with highlights       |
+| `M-%`                                   | `query-replace`                | Interactive search & replace             |
+| `M-g g`                                 | `goto-line`                    | Jump to 1-based line number              |
+| `C-x 2` / `3` / `0` / `1` / `o`         | Split tree windows             | Split, close, or cycle panes             |
+| `C-SPC` / `C-w` / `M-w` / `C-y` / `M-y` | Mark & kill ring               | Select, cut/copy, yank & cycle           |
+| `C-/` / `C-?`                           | `undo` / `redo`                | Delta undo and redo                      |
 
 ## Disk Scheme Runtime & Customization
 
 On startup, Bred resolves `bred/lisp/` on disk (`BRED_LISP_DIR`, runfiles, executable-relative, or
-workspace root) and loads `init.scm`, which modularly loads `helpers.scm`, `theme.scm`, `modes.scm`,
-`commands.scm`, `keybindings.scm`, and `scratch.scm` via `(bred/load-file ...)`. User configuration
-is loaded automatically from `~/.config/bred/init.scm` or `~/.bred.scm` unless `-q` is passed.
+workspace root), registers `bred/lisp/` (with runfiles fallbacks) and `$HOME/.bred/lib` as R7RS `.sld`
+library search paths via `km_cartridge_add_library_path`, and loads `init.scm`. `init.scm` modularly
+loads `helpers.scm`, `theme.scm`, `modes.scm`, `commands.scm`, `keybindings.scm`, and `scratch.scm` via
+`(bred/load-file ...)`. User configuration is loaded automatically from `~/.config/bred/init.scm` or
+`~/.bred.scm` unless `-q` is passed.
+
+### R7RS `.sld` Modules (`(bred core)` & `(bred helpers)`)
+
+Both `init.scm`, `*scratch*`, `*repl*`, and user `.sld` packages under `~/.bred/lib/` can `(import ...)`
+R7RS libraries seamlessly:
+
+- `(bred core)` — native host library exposing Bred's `bred/*` primitives inside isolated R7RS
+  `define-library` definitions.
+- `(bred helpers)` (defined in `bred/lisp/bred/helpers.sld`) — reusable helpers built on `(scheme base)`
+  and `(bred core)`: `bred/status!`, `bred/bind-keys!`, `bred/on-hook!`, `bred/define-simple-command!`,
+  and `bred/buffer-summary`.
 
 Typed Scheme primitives include `defcmd`, `bred/point-line`, `bred/point-col`, `bred/line-count`,
 `bred/buffer-list`, `bred/region-active?`, `bred/region-text`, `bred/replace-region!`,

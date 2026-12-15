@@ -32,6 +32,13 @@ static bool bred_file_is_regular(const char* path) {
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
+static bool bred_dir_is_dir(const char* path) {
+    if (!path || !*path)
+        return false;
+    struct stat st = {0};
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 static bool bred_dir_has_init(const char* dir) {
     if (!dir || !*dir)
         return false;
@@ -51,8 +58,11 @@ static bool bred_add_load_path(BredEditor* ed, const char* dir) {
     if (!ed || !dir || !*dir)
         return false;
     for (size_t i = 0; i < ed->load_path_count; ++i) {
-        if (strcmp(ed->load_paths[i], dir) == 0)
+        if (strcmp(ed->load_paths[i], dir) == 0) {
+            if (ed->scheme)
+                km_cartridge_add_library_path(ed->scheme, dir);
             return true;
+        }
     }
     if (ed->load_path_count == ed->load_path_cap) {
         size_t next  = ed->load_path_cap ? ed->load_path_cap * 2u : 8u;
@@ -66,7 +76,55 @@ static bool bred_add_load_path(BredEditor* ed, const char* dir) {
     if (!copy)
         return false;
     ed->load_paths[ed->load_path_count++] = copy;
+    if (ed->scheme)
+        km_cartridge_add_library_path(ed->scheme, dir);
     return true;
+}
+
+static void bred_scheme_register_library_paths(BredEditor* ed, bool include_fallbacks) {
+    if (!ed || !ed->scheme)
+        return;
+
+    if (ed->lisp_dir[0] != '\0') {
+        km_cartridge_add_library_path(ed->scheme, ed->lisp_dir);
+    }
+
+    if (include_fallbacks) {
+        const char* RF_BASES[] = {getenv("TEST_SRCDIR"), getenv("RUNFILES_DIR")};
+        for (size_t i = 0; i < sizeof(RF_BASES) / sizeof(RF_BASES[0]); ++i) {
+            if (!RF_BASES[i] || !*RF_BASES[i])
+                continue;
+            char cand[BRED_PATH_CAP] = {0};
+            snprintf(cand, sizeof(cand), "%.440s/_main/bred/lisp", RF_BASES[i]);
+            if (bred_dir_is_dir(cand))
+                km_cartridge_add_library_path(ed->scheme, cand);
+            snprintf(cand, sizeof(cand), "%.440s/__main__/bred/lisp", RF_BASES[i]);
+            if (bred_dir_is_dir(cand))
+                km_cartridge_add_library_path(ed->scheme, cand);
+        }
+
+        const char* bwd = getenv("BUILD_WORKSPACE_DIRECTORY");
+        if (bwd && *bwd) {
+            char cand[BRED_PATH_CAP] = {0};
+            snprintf(cand, sizeof(cand), "%.440s/bred/lisp", bwd);
+            if (bred_dir_is_dir(cand))
+                km_cartridge_add_library_path(ed->scheme, cand);
+        }
+
+        if (bred_dir_is_dir("bred/lisp"))
+            km_cartridge_add_library_path(ed->scheme, "bred/lisp");
+    }
+
+    const char* home = getenv("HOME");
+    if (home && *home) {
+        size_t hlen = strlen(home);
+        if (hlen + sizeof("/.bred/lib") < BRED_PATH_CAP) {
+            char user_lib[BRED_PATH_CAP] = {0};
+            memcpy(user_lib, home, hlen);
+            memcpy(user_lib + hlen, "/.bred/lib", sizeof("/.bred/lib"));
+            km_cartridge_add_library_path(ed->scheme, user_lib);
+        }
+    }
 }
 
 static bool bred_get_exe_path(char* out, size_t cap) {
@@ -318,6 +376,7 @@ bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override) {
     if (!ed)
         return false;
     if (!bred_scheme_resolve_lisp_dir(ed, lisp_dir_override)) {
+        bred_scheme_register_library_paths(ed, false);
         const char* hint = lisp_dir_override ? lisp_dir_override : "bred/lisp";
         char        msg[320];
         snprintf(msg, sizeof(msg), "Failed to locate Scheme runtime dir (init.scm) near '%.180s'", hint);
@@ -327,6 +386,7 @@ bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override) {
     }
 
     bred_add_load_path(ed, ed->lisp_dir);
+    bred_scheme_register_library_paths(ed, lisp_dir_override == nullptr);
     char init_path[BRED_PATH_CAP];
     snprintf(init_path, sizeof(init_path), "%.480s/init.scm", ed->lisp_dir);
     char err[256] = {0};
@@ -342,6 +402,7 @@ bool bred_scheme_reload_init(BredEditor* ed) {
         return false;
     char err[256] = {0};
     if (ed->lisp_dir[0]) {
+        bred_scheme_register_library_paths(ed, false);
         char init_path[BRED_PATH_CAP];
         snprintf(init_path, sizeof(init_path), "%.480s/init.scm", ed->lisp_dir);
         if (!bred_scheme_load_file(ed, init_path, err, sizeof(err)))
@@ -1428,9 +1489,18 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/remove-hook!", bred_scm_remove_hook},
         {"bred/run-hooks!", bred_scm_run_hooks},
     };
+    KmHostNativeEntry lib_entries[sizeof(NATIVES) / sizeof(NATIVES[0])] = {};
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
         km_cartridge_define_native(ed->scheme, NATIVES[i].name, NATIVES[i].fn, ed);
+        lib_entries[i] = (KmHostNativeEntry){
+            .name     = NATIVES[i].name,
+            .fn       = NATIVES[i].fn,
+            .userdata = ed,
+        };
     }
+    const char* core_parts[2] = {"bred", "core"};
+    km_cartridge_register_library(
+        ed->scheme, core_parts, 2u, lib_entries, sizeof(lib_entries) / sizeof(lib_entries[0]));
 }
 
 void bred_scheme_free(BredEditor* ed) {

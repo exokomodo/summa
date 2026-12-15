@@ -17,6 +17,32 @@ static void free_cstr_ptr(BredOwnedStr p) {
 
 #define SCOPED_CSTR(var, init) SUMMA_TEST_SCOPED_VALUE(BredOwnedStr, var, init, free_cstr_ptr)
 
+typedef struct {
+    char** items;
+    size_t count;
+} BredScopedFileList;
+
+static void free_file_list(BredScopedFileList fl) {
+    bred_project_files_free(fl.items, fl.count);
+}
+
+#define SCOPED_FILES(var, root)                                                 \
+    BredScopedFileList var##_box = {0};                                         \
+    bred_project_collect_files((root), &var##_box.items, &var##_box.count, 0u); \
+    SUMMA_TEST_SCOPED_VALUE(BredScopedFileList, var, var##_box, free_file_list)
+
+static void write_test_file(const char* path, const void* data, size_t len) {
+    FILE* f = fopen(path, "wb");
+    SUMMA_TEST_ASSERT(f != nullptr);
+    if (f) {
+        if (len > 0) {
+            size_t written = fwrite(data, 1u, len, f);
+            SUMMA_TEST_ASSERT_EQ(len, written);
+        }
+        fclose(f);
+    }
+}
+
 static void test_buffer_insert_kill_yank_and_undo(void) {
     BredBuffer buf = {0};
     SUMMA_TEST_ASSERT(bred_buffer_init(&buf, "*test*"));
@@ -352,6 +378,21 @@ static void send_text_step(KmEngine* eng, BredEditor* ed, const char* s) {
     km_engine_begin_step(eng, 0.016f);
     bred_editor_update(ed, &eng->input);
     km_engine_end_step(eng, false);
+}
+
+static void send_long_text_step(KmEngine* eng, BredEditor* ed, const char* s) {
+    if (!s)
+        return;
+    size_t len = strlen(s);
+    for (size_t off = 0; off < len; off += 48u) {
+        char   chunk[49] = {};
+        size_t take      = len - off;
+        if (take > 48u)
+            take = 48u;
+        memcpy(chunk, s + off, take);
+        chunk[take] = '\0';
+        send_text_step(eng, ed, chunk);
+    }
 }
 
 static void test_help_system_and_command_registry(void) {
@@ -1505,6 +1546,605 @@ static void test_scheme_defcmd_describe_bindings_and_ttf(void) {
     km_engine_free(&eng);
 }
 
+static void test_dired_and_fuzzy_project_find_file(void) {
+    char root[128]       = {};
+    char git_dir[160]    = {};
+    char git_head[192]   = {};
+    char cache_dir[160]  = {};
+    char cache_file[192] = {};
+    char bazel_dir[160]  = {};
+    char bazel_file[192] = {};
+    char src_dir[160]    = {};
+    char docs_dir[160]   = {};
+    char f_main[192]     = {};
+    char f_util[192]     = {};
+    char f_alpha[192]    = {};
+    char f_guide[192]    = {};
+    char f_top[192]      = {};
+    char f_newdir[192]   = {};
+
+    snprintf(root, sizeof(root), "/tmp/bred_proj_test_%ld", (long)getpid());
+    snprintf(git_dir, sizeof(git_dir), "%s/.git", root);
+    snprintf(git_head, sizeof(git_head), "%s/HEAD", git_dir);
+    snprintf(cache_dir, sizeof(cache_dir), "%s/.cache", root);
+    snprintf(cache_file, sizeof(cache_file), "%s/skip.txt", cache_dir);
+    snprintf(bazel_dir, sizeof(bazel_dir), "%s/bazel-out", root);
+    snprintf(bazel_file, sizeof(bazel_file), "%s/skip.txt", bazel_dir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", root);
+    snprintf(docs_dir, sizeof(docs_dir), "%s/docs", root);
+    snprintf(f_main, sizeof(f_main), "%s/main.c", src_dir);
+    snprintf(f_util, sizeof(f_util), "%s/util.c", src_dir);
+    snprintf(f_alpha, sizeof(f_alpha), "%s/alpha_beta.c", src_dir);
+    snprintf(f_guide, sizeof(f_guide), "%s/guide.md", docs_dir);
+    snprintf(f_top, sizeof(f_top), "%s/top_file.txt", root);
+    snprintf(f_newdir, sizeof(f_newdir), "%s/newdir", root);
+
+    mkdir(root, 0755);
+    mkdir(git_dir, 0755);
+    mkdir(cache_dir, 0755);
+    mkdir(bazel_dir, 0755);
+    mkdir(src_dir, 0755);
+    mkdir(docs_dir, 0755);
+    write_test_file(git_head, "ref: refs/heads/main\n", 21u);
+    write_test_file(cache_file, "ignored\n", 8u);
+    write_test_file(bazel_file, "ignored\n", 8u);
+    write_test_file(f_main, "int main(void) { return 0; }\n", 29u);
+    write_test_file(f_util, "int util(void) { return 1; }\n", 29u);
+    write_test_file(f_alpha, "int ab(void) { return 2; }\n", 27u);
+    write_test_file(f_guide, "# Guide\n", 8u);
+    write_test_file(f_top, "top\n", 4u);
+
+    KmEngine eng = {};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    /* C-x d opens dired minibuffer prompt */
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'd', 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_DIRED, ed.mini_mode);
+    ed.mini_input[0] = '\0';
+    ed.mini_cursor   = 0;
+    send_text_step(&eng, &ed, root);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+
+    BredBuffer* dired = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT_EQ(BRED_BUF_DIRED, dired->kind);
+    SUMMA_TEST_ASSERT(dired->read_only);
+    SUMMA_TEST_ASSERT(strstr(dired->name, "*dired:") != nullptr);
+    SCOPED_CSTR(dtxt, bred_buffer_to_string(dired, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(dtxt, "[dir]") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(dtxt, "[file]") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(dtxt, "src/") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(dtxt, "top_file.txt") != nullptr);
+    }
+
+    /* Navigate with n/p to 'src/' and descend with RET */
+    size_t src_idx = BRED_INVALID_IDX;
+    for (size_t i = 0; i < dired->dired_entry_count; ++i) {
+        if (strcmp(dired->dired_entries[i].name, "src") == 0) {
+            src_idx = i;
+            break;
+        }
+    }
+    SUMMA_TEST_ASSERT(src_idx != BRED_INVALID_IDX);
+    while (ed.panes[0].cursor_line < 2u + src_idx) {
+        send_key_step(&eng, &ed, 'n', 0);
+    }
+    SUMMA_TEST_ASSERT_EQ(2u + src_idx, ed.panes[0].cursor_line);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+
+    dired = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT_EQ(BRED_BUF_DIRED, dired->kind);
+    SUMMA_TEST_ASSERT(strcmp(dired->path, src_dir) == 0);
+
+    /* Descend open main.c via RET */
+    size_t main_idx = BRED_INVALID_IDX;
+    for (size_t i = 0; i < dired->dired_entry_count; ++i) {
+        if (strcmp(dired->dired_entries[i].name, "main.c") == 0) {
+            main_idx = i;
+            break;
+        }
+    }
+    SUMMA_TEST_ASSERT(main_idx != BRED_INVALID_IDX);
+    while (ed.panes[0].cursor_line < 2u + main_idx) {
+        send_key_step(&eng, &ed, 'n', 0);
+    }
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, f_main) == 0);
+
+    /* C-x d from main.c, then ^ climbs to parent root */
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'd', 0);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, src_dir) == 0);
+    send_key_step(&eng, &ed, '^', 0);
+    dired = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(strcmp(dired->path, root) == 0);
+
+    /* + creates subdirectory and refreshes */
+    send_key_step(&eng, &ed, '+', 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_DIRED_MKDIR, ed.mini_mode);
+    send_text_step(&eng, &ed, "newdir");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    struct stat st = {};
+    SUMMA_TEST_ASSERT(stat(f_newdir, &st) == 0 && S_ISDIR(st.st_mode));
+    send_key_step(&eng, &ed, 'g', 0);
+    dired = bred_editor_active_buffer(&ed);
+
+    /* D deletes newdir with n cancel then y confirm */
+    size_t newdir_idx = BRED_INVALID_IDX;
+    for (size_t i = 0; i < dired->dired_entry_count; ++i) {
+        if (strcmp(dired->dired_entries[i].name, "newdir") == 0) {
+            newdir_idx = i;
+            break;
+        }
+    }
+    SUMMA_TEST_ASSERT(newdir_idx != BRED_INVALID_IDX);
+    ed.panes[0].cursor_line = 2u + newdir_idx;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, 'd', KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_CONFIRM_DIRED_DELETE, ed.mini_mode);
+    send_key_step(&eng, &ed, 'n', 0);
+    SUMMA_TEST_ASSERT(stat(f_newdir, &st) == 0);
+    send_key_step(&eng, &ed, 'd', KM_MOD_SHIFT);
+    send_key_step(&eng, &ed, 'y', 0);
+    SUMMA_TEST_ASSERT(stat(f_newdir, &st) != 0);
+
+    /* Delete top_file.txt via D + y */
+    dired          = bred_editor_active_buffer(&ed);
+    size_t top_idx = BRED_INVALID_IDX;
+    for (size_t i = 0; i < dired->dired_entry_count; ++i) {
+        if (strcmp(dired->dired_entries[i].name, "top_file.txt") == 0) {
+            top_idx = i;
+            break;
+        }
+    }
+    SUMMA_TEST_ASSERT(top_idx != BRED_INVALID_IDX);
+    ed.panes[0].cursor_line = 2u + top_idx;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, 'd', KM_MOD_SHIFT);
+    send_key_step(&eng, &ed, 'y', 0);
+    SUMMA_TEST_ASSERT(stat(f_top, &st) != 0);
+
+    /* q exits dired buffer */
+    send_key_step(&eng, &ed, 'q', 0);
+    SUMMA_TEST_ASSERT(bred_editor_active_buffer(&ed)->kind == BRED_BUF_NORMAL);
+
+    /* Verify workspace walker skips .git, hidden dirs, and bazel-* */
+    SCOPED_FILES(collected, root) {
+        bool saw_main  = false;
+        bool saw_alpha = false;
+        bool saw_guide = false;
+        for (size_t i = 0; i < collected.count; ++i) {
+            SUMMA_TEST_ASSERT(strstr(collected.items[i], ".git") == nullptr);
+            SUMMA_TEST_ASSERT(strstr(collected.items[i], ".cache") == nullptr);
+            SUMMA_TEST_ASSERT(strstr(collected.items[i], "bazel-") == nullptr);
+            if (strcmp(collected.items[i], "src/main.c") == 0)
+                saw_main = true;
+            if (strcmp(collected.items[i], "src/alpha_beta.c") == 0)
+                saw_alpha = true;
+            if (strcmp(collected.items[i], "docs/guide.md") == 0)
+                saw_guide = true;
+        }
+        SUMMA_TEST_ASSERT(saw_main && saw_alpha && saw_guide);
+    }
+
+    /* C-x p f fuzzy project file finder */
+    bred_editor_set_project_root(&ed, root);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'p', 0);
+    send_key_step(&eng, &ed, 'f', 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_PROJECT_FIND_FILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(ed.mini_cand_count >= 4u);
+
+    send_text_step(&eng, &ed, "ab");
+    SUMMA_TEST_ASSERT(ed.mini_cand_count >= 1u);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_candidates[0], "src/alpha_beta.c") == 0);
+
+    /* Render fuzzy popup cleanly */
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(eng.draw.count > 10u);
+
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, f_alpha) == 0);
+
+    remove(f_main);
+    remove(f_util);
+    remove(f_alpha);
+    remove(f_guide);
+    remove(git_head);
+    remove(cache_file);
+    remove(bazel_file);
+    rmdir(src_dir);
+    rmdir(docs_dir);
+    rmdir(git_dir);
+    rmdir(cache_dir);
+    rmdir(bazel_dir);
+    rmdir(root);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
+static void test_grep_compile_and_jump_to_error(void) {
+    /* Diagnostic parser unit checks */
+    char   df[BRED_PATH_CAP] = {};
+    size_t dl                = 0;
+    size_t dc                = 0;
+    SUMMA_TEST_ASSERT(bred_parse_diagnostic_line("src/foo.c:12:5: error: boom", df, sizeof(df), &dl, &dc));
+    SUMMA_TEST_ASSERT(strcmp(df, "src/foo.c") == 0);
+    SUMMA_TEST_ASSERT_EQ(12u, dl);
+    SUMMA_TEST_ASSERT_EQ(5u, dc);
+    SUMMA_TEST_ASSERT(bred_parse_diagnostic_line("bar.c:7: warning: x", df, sizeof(df), &dl, &dc));
+    SUMMA_TEST_ASSERT(strcmp(df, "bar.c") == 0);
+    SUMMA_TEST_ASSERT_EQ(7u, dl);
+    SUMMA_TEST_ASSERT_EQ(0u, dc);
+    SUMMA_TEST_ASSERT(!bred_parse_diagnostic_line("12:34:56 timestamp", df, sizeof(df), &dl, &dc));
+    SUMMA_TEST_ASSERT(!bred_parse_diagnostic_line("https://example.com:443:1", df, sizeof(df), &dl, &dc));
+
+    char root[128]     = {};
+    char git_dir[160]  = {};
+    char git_file[192] = {};
+    char bzl_dir[160]  = {};
+    char bzl_file[192] = {};
+    char sub_dir[160]  = {};
+    char bin_file[192] = {};
+    char alpha_c[192]  = {};
+    char beta_c[192]   = {};
+
+    snprintf(root, sizeof(root), "/tmp/bred_grep_test_%ld", (long)getpid());
+    snprintf(git_dir, sizeof(git_dir), "%s/.git", root);
+    snprintf(git_file, sizeof(git_file), "%s/ignored.txt", git_dir);
+    snprintf(bzl_dir, sizeof(bzl_dir), "%s/bazel-bin", root);
+    snprintf(bzl_file, sizeof(bzl_file), "%s/ignored.txt", bzl_dir);
+    snprintf(sub_dir, sizeof(sub_dir), "%s/sub", root);
+    snprintf(bin_file, sizeof(bin_file), "%s/bin.dat", root);
+    snprintf(alpha_c, sizeof(alpha_c), "%s/alpha.c", sub_dir);
+    snprintf(beta_c, sizeof(beta_c), "%s/beta.c", sub_dir);
+
+    mkdir(root, 0755);
+    mkdir(git_dir, 0755);
+    mkdir(bzl_dir, 0755);
+    mkdir(sub_dir, 0755);
+    write_test_file(git_file, "TARGET_TOKEN in git\n", 20u);
+    write_test_file(bzl_file, "TARGET_TOKEN in bazel\n", 22u);
+    const char bin_bytes[] = {'T', 'A', 'R', 'G', 'E', 'T', '_', 'T', 'O', 'K', 'E', 'N', '\0', 'b', 'i', 'n'};
+    write_test_file(bin_file, bin_bytes, sizeof(bin_bytes));
+    write_test_file(alpha_c, "line1\nint TARGET_TOKEN = 1;\nline3\n", 34u);
+    write_test_file(beta_c, "// another TARGET_TOKEN here\n", 29u);
+
+    KmEngine eng = {};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+    bred_editor_set_project_root(&ed, root);
+
+    /* M-x grep */
+    send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
+    send_text_step(&eng, &ed, "grep");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_GREP, ed.mini_mode);
+    send_text_step(&eng, &ed, "TARGET_TOKEN");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+
+    BredBuffer* gbuf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT_EQ(BRED_BUF_GREP, gbuf->kind);
+    SUMMA_TEST_ASSERT(gbuf->read_only);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.error_loc_count);
+    SCOPED_CSTR(gtxt, bred_buffer_to_string(gbuf, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(gtxt, "sub/alpha.c:2:") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(gtxt, "sub/beta.c:1:") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(gtxt, ".git") == nullptr);
+        SUMMA_TEST_ASSERT(strstr(gtxt, "bazel-bin") == nullptr);
+        SUMMA_TEST_ASSERT(strstr(gtxt, "bin.dat") == nullptr);
+    }
+
+    /* RET jumps to first match (sub/alpha.c line 2 -> 0-based line 1) */
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, alpha_c) == 0);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+
+    /* C-x ` advances to second match (sub/beta.c line 1 -> 0-based line 0) */
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '`', 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, beta_c) == 0);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_line);
+
+    /* Exhausted next-error sets bell and echoes "No more errors" */
+    ed.bell_triggered = false;
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '`', 0);
+    SUMMA_TEST_ASSERT(ed.bell_triggered);
+    SUMMA_TEST_ASSERT(strstr(ed.echo, "No more errors") != nullptr);
+
+    /* M-x compile captures stdout + stderr and exit status */
+    const char* compile_cmd =
+        "printf 'sub/alpha.c:3:5: warning: test\\n'; printf 'sub/beta.c:1: note: second\\n' >&2; exit 2";
+    send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
+    send_text_step(&eng, &ed, "compile");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    send_long_text_step(&eng, &ed, compile_cmd);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+
+    BredBuffer* cbuf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT_EQ(BRED_BUF_COMPILE, cbuf->kind);
+    SUMMA_TEST_ASSERT(cbuf->read_only);
+    SUMMA_TEST_ASSERT_EQ(2, ed.last_compile_status);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.error_loc_count);
+    SCOPED_CSTR(ctxt, bred_buffer_to_string(cbuf, nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(ctxt, "sub/alpha.c:3:5: warning: test") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(ctxt, "sub/beta.c:1: note: second") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(ctxt, "exit code 2") != nullptr);
+    }
+
+    /* RET on first diagnostic jumps to sub/alpha.c line 3 col 5 (0-based 2, 4) */
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, alpha_c) == 0);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(4u, ed.panes[0].cursor_col);
+
+    /* C-x ` jumps to sub/beta.c line 1 */
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '`', 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, beta_c) == 0);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_line);
+
+    /* Re-opening M-x compile remembers last command */
+    send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
+    send_text_step(&eng, &ed, "compile");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, compile_cmd) == 0);
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+
+    remove(alpha_c);
+    remove(beta_c);
+    remove(git_file);
+    remove(bzl_file);
+    remove(bin_file);
+    rmdir(sub_dir);
+    rmdir(git_dir);
+    rmdir(bzl_dir);
+    rmdir(root);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
+static void test_kmacro_and_rectangle_editing(void) {
+    KmEngine eng = {};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    size_t bi = bred_editor_find_or_create_buffer(&ed, "macro.txt");
+    SUMMA_TEST_ASSERT(bi != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(&ed, bi));
+    BredBuffer* buf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "1\n2\n3\n4\n5"));
+
+    /* C-x ( start recording, C-x ) stop, C-x e replay, C-u 2 C-x e repeat */
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '9', KM_MOD_SHIFT); /* C-x ( */
+    SUMMA_TEST_ASSERT(ed.kmacro_recording);
+
+    /* Nested C-x ( fails cleanly */
+    SUMMA_TEST_ASSERT(!bred_kmacro_start(&ed));
+    SUMMA_TEST_ASSERT(ed.kmacro_recording);
+
+    send_text_step(&eng, &ed, "; ");
+    send_key_step(&eng, &ed, 'a', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'n', KM_MOD_CTRL);
+
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '0', KM_MOD_SHIFT); /* C-x ) */
+    SUMMA_TEST_ASSERT(!ed.kmacro_recording);
+    SUMMA_TEST_ASSERT(ed.kmacro_saved_len > 0u);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "; 1") == 0);
+
+    /* Single replay via C-x e */
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'e', 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[1].text, "; 2") == 0);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
+
+    /* Repeat 2 times via C-u 2 C-x e */
+    send_key_step(&eng, &ed, 'u', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '2', 0);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'e', 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[2].text, "; 3") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[3].text, "; 4") == 0);
+    SUMMA_TEST_ASSERT(!ed.kmacro_replaying);
+
+    /* C-u 10 C-x e aborts cleanly on EOB bell without looping forever */
+    send_key_step(&eng, &ed, 'u', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '1', 0);
+    send_key_step(&eng, &ed, '0', 0);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'e', 0);
+    SUMMA_TEST_ASSERT(!ed.kmacro_replaying);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[4].text, "; 5") == 0);
+    SUMMA_TEST_ASSERT(strstr(ed.echo, "aborted") != nullptr);
+
+    /* C-x e ends an active recording and replays once */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "p\nq\nr"));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '(', 0);
+    send_text_step(&eng, &ed, "X");
+    send_key_step(&eng, &ed, 'a', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'n', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'e', 0);
+    SUMMA_TEST_ASSERT(!ed.kmacro_recording);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "Xp") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[1].text, "Xq") == 0);
+
+    /* Guard against recursive replay */
+    ed.kmacro_replaying = true;
+    SUMMA_TEST_ASSERT(!bred_kmacro_end_and_call(&ed));
+    SUMMA_TEST_ASSERT(!bred_kmacro_start(&ed));
+    ed.kmacro_replaying = false;
+
+    /* Rectangle kill (C-x r k) & undo & yank (C-x r y) */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "01234567\nab\n01234\nABCDEFGH"));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 5;
+    send_key_step(&eng, &ed, ' ', KM_MOD_CTRL);
+    ed.panes[0].cursor_line = 3;
+    ed.panes[0].cursor_col  = 2;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'r', 0);
+    send_key_step(&eng, &ed, 'k', 0);
+
+    SUMMA_TEST_ASSERT_EQ(4u, ed.rect_kill_count);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "01567") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[1].text, "ab") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[2].text, "01") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[3].text, "ABFGH") == 0);
+
+    /* Single undo restores entire killed rectangle */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "undo"));
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "01234567") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[2].text, "01234") == 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[3].text, "ABCDEFGH") == 0);
+
+    /* Yank rectangle at col 2 inserts, pads short lines, and extends buffer past EOF */
+    size_t ybi = bred_editor_find_or_create_buffer(&ed, "yank_rect.txt");
+    SUMMA_TEST_ASSERT(ybi != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(&ed, ybi));
+    BredBuffer* ybuf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(ybuf, "abcd\nx\nyz"));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 2;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'r', 0);
+    send_key_step(&eng, &ed, 'y', 0);
+    SUMMA_TEST_ASSERT_EQ(4u, ybuf->line_count);
+    SUMMA_TEST_ASSERT(strcmp(ybuf->lines[0].text, "ab234cd") == 0);
+    SUMMA_TEST_ASSERT(strcmp(ybuf->lines[1].text, "x ") == 0);
+    SUMMA_TEST_ASSERT(strcmp(ybuf->lines[2].text, "yz234") == 0);
+    SUMMA_TEST_ASSERT(strcmp(ybuf->lines[3].text, "  CDE") == 0);
+
+    /* string-rectangle (C-x r t) replaces column range and pads short lines */
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(ybuf, "alpha  end\nhi\nalphaXXend"));
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 7;
+    send_key_step(&eng, &ed, ' ', KM_MOD_CTRL);
+    ed.panes[0].cursor_line = 2;
+    ed.panes[0].cursor_col  = 5;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'r', 0);
+    send_key_step(&eng, &ed, 't', 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_STRING_RECTANGLE, ed.mini_mode);
+    send_text_step(&eng, &ed, "--");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(strcmp(ybuf->lines[0].text, "alpha--end") == 0);
+    SUMMA_TEST_ASSERT(strcmp(ybuf->lines[1].text, "hi   --") == 0);
+    SUMMA_TEST_ASSERT(strcmp(ybuf->lines[2].text, "alpha--end") == 0);
+
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "undo"));
+    SUMMA_TEST_ASSERT(strcmp(ybuf->lines[0].text, "alpha  end") == 0);
+    SUMMA_TEST_ASSERT(strcmp(ybuf->lines[1].text, "hi") == 0);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
+static void test_r7rs_sld_library_paths_and_bred_helpers(void) {
+    char tmp_home[128]  = {};
+    char dot_bred[160]  = {};
+    char lib_dir[192]   = {};
+    char pkg_dir[224]   = {};
+    char greet_sld[256] = {};
+
+    snprintf(tmp_home, sizeof(tmp_home), "/tmp/bred_sld_home_%ld", (long)getpid());
+    snprintf(dot_bred, sizeof(dot_bred), "%s/.bred", tmp_home);
+    snprintf(lib_dir, sizeof(lib_dir), "%s/lib", dot_bred);
+    snprintf(pkg_dir, sizeof(pkg_dir), "%s/userpkg", lib_dir);
+    snprintf(greet_sld, sizeof(greet_sld), "%s/greet.sld", pkg_dir);
+
+    mkdir(tmp_home, 0755);
+    mkdir(dot_bred, 0755);
+    mkdir(lib_dir, 0755);
+    mkdir(pkg_dir, 0755);
+    const char* sld_src = "(define-library (userpkg greet)\n"
+                          "  (export greet)\n"
+                          "  (import (scheme base))\n"
+                          "  (begin\n"
+                          "    (define (greet name) (string-append \"Hello, \" name \"!\"))))\n";
+    write_test_file(greet_sld, sld_src, strlen(sld_src));
+
+    const char* old_home_env                = getenv("HOME");
+    char        old_home_buf[BRED_PATH_CAP] = {};
+    bool        had_old_home                = (old_home_env && *old_home_env);
+    if (had_old_home)
+        snprintf(old_home_buf, sizeof(old_home_buf), "%.511s", old_home_env);
+    setenv("HOME", tmp_home, 1);
+
+    KmEngine eng = {};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor      ed   = {};
+    BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+
+    char out[256] = {};
+    /* Import built-in (bred helpers) from bred/lisp/bred/helpers.sld */
+    SUMMA_TEST_ASSERT(
+        bred_editor_eval_cstr(&ed,
+                              "(begin "
+                              "(import (scheme base) (bred helpers)) "
+                              "(define sld-hook-hit #f) "
+                              "(bred/on-hook! \"mode-hook\" \"(set! sld-hook-hit #t)\") "
+                              "(bred/define-simple-command! \"sld-cmd\" \"(bred/status! \\\"from-sld\\\")\" \"SLD\") "
+                              "(bred/bind-keys! '((\"C-x !\" . \"sld-cmd\"))) "
+                              "(bred/buffer-summary))",
+                              out,
+                              sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(out, "*scratch*") != nullptr);
+
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "c-mode"));
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "sld-hook-hit", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(strcmp(out, "#t") == 0);
+
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '!', KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(strcmp(ed.echo, "from-sld") == 0);
+
+    /* Import user R7RS module from $HOME/.bred/lib/userpkg/greet.sld */
+    SUMMA_TEST_ASSERT(
+        bred_editor_eval_cstr(&ed, "(begin (import (userpkg greet)) (greet \"Bred\"))", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(strcmp(out, "\"Hello, Bred!\"") == 0);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+
+    if (had_old_home)
+        setenv("HOME", old_home_buf, 1);
+    else
+        unsetenv("HOME");
+
+    remove(greet_sld);
+    rmdir(pkg_dir);
+    rmdir(lib_dir);
+    rmdir(dot_bred);
+    rmdir(tmp_home);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -1522,5 +2162,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_sexpr_scanner_edge_cases);
     SUMMA_TEST_RUN(test_disk_scheme_runtime_typed_api_and_hooks);
     SUMMA_TEST_RUN(test_scheme_defcmd_describe_bindings_and_ttf);
+    SUMMA_TEST_RUN(test_dired_and_fuzzy_project_find_file);
+    SUMMA_TEST_RUN(test_grep_compile_and_jump_to_error);
+    SUMMA_TEST_RUN(test_kmacro_and_rectangle_editing);
+    SUMMA_TEST_RUN(test_r7rs_sld_library_paths_and_bred_helpers);
     return summa_test_end();
 }

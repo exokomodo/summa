@@ -7,6 +7,8 @@
 
 #include <bred/bred_buffer.h>
 #include <bred/bred_keymap.h>
+#include <bred/bred_macro.h>
+#include <bred/bred_project.h>
 #include <bred/bred_split.h>
 #include <bred/bred_syntax.h>
 #include <komodo/km_cartridge.h>
@@ -41,6 +43,13 @@ typedef enum {
     BRED_MINI_QREPL_ACT,
     BRED_MINI_GOTO_LINE,
     BRED_MINI_LOAD_FILE,
+    BRED_MINI_DIRED,
+    BRED_MINI_DIRED_MKDIR,
+    BRED_MINI_CONFIRM_DIRED_DELETE,
+    BRED_MINI_PROJECT_FIND_FILE,
+    BRED_MINI_GREP,
+    BRED_MINI_COMPILE,
+    BRED_MINI_STRING_RECTANGLE,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -87,9 +96,18 @@ typedef struct BredEditor {
     bool          prefix_cx;
     bool          has_prefix;
     BredKeyStroke pending_prefix;
+    BredKeyStroke pending_strokes[BRED_KEY_CHORD_MAX];
+    uint8_t       pending_len;
     bool          describe_key_mode;
     bool          describe_key_has_prefix;
     BredKeyStroke describe_key_prefix;
+    BredKeyStroke describe_key_strokes[BRED_KEY_CHORD_MAX];
+    uint8_t       describe_key_len;
+    bool          uarg_active;
+    bool          uarg_reading_digits;
+    bool          uarg_has_digits;
+    size_t        uarg_count;
+    bool          bell_triggered;
     bool          quit_requested;
     bool          dark_theme;
     bool          show_paren_mode;
@@ -174,6 +192,41 @@ typedef struct BredEditor {
     int             repl_hist_pos;
     char            repl_hist_draft[BRED_PATH_CAP];
 
+    char          project_root[BRED_PATH_CAP];
+    char          project_active_root[BRED_PATH_CAP];
+    char**        project_files;
+    size_t        project_file_count;
+    char          dired_action_dir[BRED_PATH_CAP];
+    char          dired_delete_path[BRED_PATH_CAP];
+    bool          dired_delete_is_dir;
+    char          last_grep_query[BRED_PATH_CAP];
+    char          last_compile_cmd[BRED_PATH_CAP];
+    char          last_compile_dir[BRED_PATH_CAP];
+    int           last_compile_status;
+    BredErrorLoc* error_locs;
+    size_t        error_loc_count;
+    size_t        error_loc_cap;
+    size_t        error_loc_next;
+    char          error_base_dir[BRED_PATH_CAP];
+
+    bool            kmacro_recording;
+    bool            kmacro_replaying;
+    bool            kmacro_from_mx;
+    uint8_t         kmacro_trigger_strokes;
+    size_t          kmacro_pre_mx_len;
+    BredMacroEvent* kmacro_rec;
+    size_t          kmacro_rec_len;
+    size_t          kmacro_rec_cap;
+    BredMacroEvent* kmacro_saved;
+    size_t          kmacro_saved_len;
+
+    char** rect_kill_lines;
+    size_t rect_kill_count;
+    size_t rect_min_line;
+    size_t rect_max_line;
+    size_t rect_min_col;
+    size_t rect_max_col;
+
     KmEngine*    engine;
     KmCartridge* scheme;
     KmFontId     font_id;
@@ -229,6 +282,7 @@ bool bred_editor_eval_buffer(BredEditor* ed);
 bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name);
 
 void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* initial);
+bool bred_minibuffer_push_candidate(BredEditor* ed, const char* s);
 bool bred_minibuffer_complete(BredEditor* ed);
 void bred_minibuffer_clear_candidates(BredEditor* ed);
 void bred_minibuffer_free(BredEditor* ed);

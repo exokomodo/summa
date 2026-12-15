@@ -1,11 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
-#define _POSIX_C_SOURCE 200809L
-
 #include <bred/bred_editor.h>
 #include <bred/bred_scheme.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,11 +197,13 @@ void bred_minibuffer_free(BredEditor* ed) {
     }
 }
 
-static bool bred_mb_push_candidate(BredEditor* ed, const char* s) {
-    if (!s)
+bool bred_minibuffer_push_candidate(BredEditor* ed, const char* s) {
+    if (!ed || !s)
         return false;
     if (ed->mini_cand_count == ed->mini_cand_cap) {
-        size_t next  = ed->mini_cand_cap ? ed->mini_cand_cap * 2u : 16u;
+        size_t next = ed->mini_cand_cap ? ed->mini_cand_cap * 2u : 16u;
+        if (next > (size_t)PTRDIFF_MAX / sizeof(char*))
+            return false;
         char** grown = realloc(ed->mini_candidates, next * sizeof(char*));
         if (!grown)
             return false;
@@ -214,6 +215,14 @@ static bool bred_mb_push_candidate(BredEditor* ed, const char* s) {
         return false;
     ed->mini_candidates[ed->mini_cand_count++] = copy;
     return true;
+}
+
+static void bred_mb_on_input_edited(BredEditor* ed) {
+    if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE) {
+        bred_project_update_fuzzy_candidates(ed);
+    } else {
+        bred_minibuffer_clear_candidates(ed);
+    }
 }
 
 static void bred_mb_history_push(BredEditor* ed, BredMinibufferMode mode, const char* entry) {
@@ -337,7 +346,7 @@ static void bred_mb_complete_paths(BredEditor* ed, const char* prefix) {
 
         char cand[BRED_PATH_CAP];
         snprintf(cand, sizeof(cand), "%.250s%.250s%s", dir_disp, name, isdir ? "/" : "");
-        bred_mb_push_candidate(ed, cand);
+        bred_minibuffer_push_candidate(ed, cand);
     }
     closedir(d);
 }
@@ -345,6 +354,17 @@ static void bred_mb_complete_paths(BredEditor* ed, const char* prefix) {
 bool bred_minibuffer_complete(BredEditor* ed) {
     if (!ed || ed->mini_mode == BRED_MINI_NONE)
         return false;
+
+    if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE) {
+        if (ed->mini_cand_count == 0)
+            return false;
+        if (ed->mini_cand_cycled) {
+            ed->mini_cand_index = (ed->mini_cand_index + 1u) % ed->mini_cand_count;
+        } else {
+            ed->mini_cand_cycled = true;
+        }
+        return true;
+    }
 
     if (ed->mini_cand_count > 1 && ed->mini_cand_cycled) {
         ed->mini_cand_index = (ed->mini_cand_index + 1u) % ed->mini_cand_count;
@@ -360,17 +380,17 @@ bool bred_minibuffer_complete(BredEditor* ed) {
     if (ed->mini_mode == BRED_MINI_MX || ed->mini_mode == BRED_MINI_DESCRIBE_CMD) {
         for (size_t i = 0; i < ed->cmd_count; ++i) {
             if (strncmp(ed->cmds[i].name, pfx, plen) == 0) {
-                bred_mb_push_candidate(ed, ed->cmds[i].name);
+                bred_minibuffer_push_candidate(ed, ed->cmds[i].name);
             }
         }
     } else if (ed->mini_mode == BRED_MINI_SWITCH_BUFFER || ed->mini_mode == BRED_MINI_KILL_BUFFER) {
         for (size_t i = 0; i < ed->buffer_count; ++i) {
             if (strncmp(ed->buffers[i].name, pfx, plen) == 0) {
-                bred_mb_push_candidate(ed, ed->buffers[i].name);
+                bred_minibuffer_push_candidate(ed, ed->buffers[i].name);
             }
         }
     } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE ||
-               ed->mini_mode == BRED_MINI_LOAD_FILE) {
+               ed->mini_mode == BRED_MINI_LOAD_FILE || ed->mini_mode == BRED_MINI_DIRED) {
         bred_mb_complete_paths(ed, pfx);
     }
 
@@ -416,6 +436,11 @@ static void bred_mb_submit(BredEditor* ed) {
     BredMinibufferMode mode = ed->mini_mode;
     char               arg[BRED_PATH_CAP];
     snprintf(arg, sizeof(arg), "%.511s", ed->mini_input);
+    char chosen[BRED_PATH_CAP] = {};
+    if (mode == BRED_MINI_PROJECT_FIND_FILE && ed->mini_cand_count > 0) {
+        size_t ci = ed->mini_cand_index < ed->mini_cand_count ? ed->mini_cand_index : 0u;
+        snprintf(chosen, sizeof(chosen), "%.511s", ed->mini_candidates[ci]);
+    }
     bred_mb_history_push(ed, mode, arg);
 
     ed->mini_mode     = BRED_MINI_NONE;
@@ -424,7 +449,36 @@ static void bred_mb_submit(BredEditor* ed) {
     bred_minibuffer_clear_candidates(ed);
 
     if (mode == BRED_MINI_MX) {
+        ed->kmacro_from_mx = true;
         bred_editor_exec_command(ed, arg);
+        ed->kmacro_from_mx = false;
+    } else if (mode == BRED_MINI_DIRED) {
+        bred_dired_open(ed, arg);
+    } else if (mode == BRED_MINI_DIRED_MKDIR) {
+        bred_dired_create_dir(ed, arg);
+    } else if (mode == BRED_MINI_PROJECT_FIND_FILE) {
+        const char* pick                = chosen[0] ? chosen : (arg[0] ? arg : nullptr);
+        char        full[BRED_PATH_CAP] = {};
+        if (pick) {
+            if (pick[0] == '/' || !ed->project_active_root[0]) {
+                snprintf(full, sizeof(full), "%.511s", pick);
+            } else {
+                bred_project_path_join(ed->project_active_root, pick, full, sizeof(full));
+            }
+        }
+        bred_project_find_file_clear(ed);
+        if (full[0]) {
+            bred_editor_open_file(ed, full);
+        } else {
+            snprintf(ed->echo, sizeof(ed->echo), "No matching project file");
+            ed->bell_triggered = true;
+        }
+    } else if (mode == BRED_MINI_GREP) {
+        bred_project_grep(ed, arg, nullptr);
+    } else if (mode == BRED_MINI_COMPILE) {
+        bred_project_compile(ed, arg, nullptr);
+    } else if (mode == BRED_MINI_STRING_RECTANGLE) {
+        bred_rect_string_apply(ed, arg);
     } else if (mode == BRED_MINI_SWITCH_BUFFER && arg[0]) {
         size_t bi = bred_editor_find_or_create_buffer(ed, arg);
         if (bi != BRED_INVALID_IDX) {
@@ -707,11 +761,15 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         ed->mini_input[0] = '\0';
         ed->mini_cursor   = 0;
         bred_minibuffer_clear_candidates(ed);
+        bred_project_find_file_clear(ed);
+        if (ed->kmacro_replaying)
+            ed->bell_triggered = true;
         snprintf(ed->echo, sizeof(ed->echo), "Quit");
         return;
     }
 
-    if (ed->mini_mode == BRED_MINI_CONFIRM_QUIT || ed->mini_mode == BRED_MINI_CONFIRM_KILL) {
+    if (ed->mini_mode == BRED_MINI_CONFIRM_QUIT || ed->mini_mode == BRED_MINI_CONFIRM_KILL ||
+        ed->mini_mode == BRED_MINI_CONFIRM_DIRED_DELETE) {
         char ans = 0;
         if (input->text_len > 0)
             ans = input->text_input[0];
@@ -724,6 +782,8 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
             ed->mini_mode           = BRED_MINI_NONE;
             if (mode == BRED_MINI_CONFIRM_QUIT) {
                 ed->quit_requested = true;
+            } else if (mode == BRED_MINI_CONFIRM_DIRED_DELETE) {
+                bred_dired_confirm_delete(ed);
             } else if (ed->confirm_buf_idx < ed->buffer_count) {
                 char kname[BRED_NAME_CAP];
                 snprintf(kname, sizeof(kname), "%.63s", ed->buffers[ed->confirm_buf_idx].name);
@@ -731,7 +791,9 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
                 snprintf(ed->echo, sizeof(ed->echo), "Killed buffer %.200s", kname);
             }
         } else if (ans == 'n' || ans == 'N') {
-            ed->mini_mode = BRED_MINI_NONE;
+            ed->mini_mode            = BRED_MINI_NONE;
+            ed->dired_delete_path[0] = '\0';
+            ed->dired_delete_is_dir  = false;
             snprintf(ed->echo, sizeof(ed->echo), "Cancelled");
         }
         return;
@@ -740,6 +802,24 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     size_t len = strlen(ed->mini_input);
     if (ed->mini_cursor > len)
         ed->mini_cursor = len;
+
+    if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE) {
+        if (input->keys_pressed[KM_KEY_UP] || (alt && input->keys_pressed['p']) ||
+            (ctrl && input->keys_pressed['p'])) {
+            if (ed->mini_cand_count > 0) {
+                ed->mini_cand_index =
+                    (ed->mini_cand_index == 0) ? (ed->mini_cand_count - 1u) : (ed->mini_cand_index - 1u);
+            }
+            return;
+        }
+        if (input->keys_pressed[KM_KEY_DOWN] || (alt && input->keys_pressed['n']) ||
+            (ctrl && input->keys_pressed['n'])) {
+            if (ed->mini_cand_count > 0) {
+                ed->mini_cand_index = (ed->mini_cand_index + 1u) % ed->mini_cand_count;
+            }
+            return;
+        }
+    }
 
     if (input->keys_pressed[KM_KEY_TAB]) {
         bred_minibuffer_complete(ed);
@@ -773,19 +853,19 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     }
     if (ctrl && input->keys_pressed['k']) {
         ed->mini_input[ed->mini_cursor] = '\0';
-        bred_minibuffer_clear_candidates(ed);
+        bred_mb_on_input_edited(ed);
         return;
     }
     if (input->keys_pressed[KM_KEY_BACKSPACE] && ed->mini_cursor > 0) {
         memmove(ed->mini_input + ed->mini_cursor - 1u, ed->mini_input + ed->mini_cursor, len - ed->mini_cursor + 1u);
         ed->mini_cursor--;
         len--;
-        bred_minibuffer_clear_candidates(ed);
+        bred_mb_on_input_edited(ed);
     }
     if ((input->keys_pressed[KM_KEY_DELETE] || (ctrl && input->keys_pressed['d'])) && ed->mini_cursor < len) {
         memmove(ed->mini_input + ed->mini_cursor, ed->mini_input + ed->mini_cursor + 1u, len - ed->mini_cursor);
         len--;
-        bred_minibuffer_clear_candidates(ed);
+        bred_mb_on_input_edited(ed);
     }
 
     if (!ctrl && !alt) {
@@ -797,7 +877,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
                         len - ed->mini_cursor + 1u);
                 ed->mini_input[ed->mini_cursor++] = (char)ch;
                 len++;
-                bred_minibuffer_clear_candidates(ed);
+                bred_mb_on_input_edited(ed);
             }
         }
     }
