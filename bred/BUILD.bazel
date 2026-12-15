@@ -8,7 +8,9 @@ cc_library(
         "src/bred_editor.c",
         "src/bred_input.c",
         "src/bred_keymap.c",
+        "src/bred_macro.c",
         "src/bred_minibuffer.c",
+        "src/bred_project.c",
         "src/bred_render.c",
         "src/bred_scheme.c",
         "src/bred_split.c",
@@ -18,6 +20,8 @@ cc_library(
         "include/bred/bred_buffer.h",
         "include/bred/bred_editor.h",
         "include/bred/bred_keymap.h",
+        "include/bred/bred_macro.h",
+        "include/bred/bred_project.h",
         "include/bred/bred_scheme.h",
         "include/bred/bred_split.h",
         "include/bred/bred_syntax.h",
@@ -35,7 +39,10 @@ cc_binary(
     name = "bred",
     srcs = ["main.c"],
     copts = SUMMA_COPTS,
-    data = glob(["lisp/*.scm"]),
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]),
     visibility = ["//visibility:public"],
     deps = [
         ":core",
@@ -48,7 +55,10 @@ cc_test(
     name = "bred_test",
     srcs = ["tests/bred.test.c"],
     copts = SUMMA_COPTS,
-    data = glob(["lisp/*.scm"]) + [
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]) + [
         "//komodo:tests/data/test_mono.ttf",
     ],
     deps = [

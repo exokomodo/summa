@@ -1,0 +1,1639 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <bred/bred_editor.h>
+#include <bred/bred_project.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+enum {
+    BRED_DIRED_HEADER_LINES   = 2,
+    BRED_RESULTS_HEADER_LINES = 2,
+    BRED_PROJECT_MAX_DEPTH    = 24,
+    BRED_PROJECT_MAX_FILES    = 8192,
+    BRED_FUZZY_CAND_LIMIT     = 256,
+    BRED_GREP_MAX_FILE_BYTES  = 4 * 1024 * 1024,
+    BRED_GREP_MAX_MATCHES     = 2000,
+    BRED_COMPILE_MAX_BYTES    = 2 * 1024 * 1024,
+};
+
+typedef struct {
+    char*  buf;
+    size_t len;
+    size_t cap;
+} BredProjText;
+
+static char* bred_proj_strdup_n(const char* s, size_t n) {
+    if (n > (size_t)PTRDIFF_MAX - 1u)
+        return nullptr;
+    char* out = malloc(n + 1u);
+    if (!out)
+        return nullptr;
+    if (s && n > 0)
+        memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+static char* bred_proj_strdup(const char* s) {
+    if (!s)
+        return nullptr;
+    return bred_proj_strdup_n(s, strlen(s));
+}
+
+static bool bred_proj_copy(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0)
+        return false;
+    if (!src) {
+        dst[0] = '\0';
+        return true;
+    }
+    size_t slen = strlen(src);
+    if (slen >= cap) {
+        memcpy(dst, src, cap - 1u);
+        dst[cap - 1u] = '\0';
+        return false;
+    }
+    memcpy(dst, src, slen + 1u);
+    return true;
+}
+
+static bool bred_tb_reserve(BredProjText* tb, size_t extra) {
+    if (extra > (size_t)PTRDIFF_MAX - tb->len - 1u)
+        return false;
+    size_t need = tb->len + extra + 1u;
+    if (need <= tb->cap)
+        return true;
+    size_t next = tb->cap ? tb->cap : 1024u;
+    while (next < need) {
+        if (next > (size_t)PTRDIFF_MAX / 2u) {
+            next = need;
+            break;
+        }
+        next *= 2u;
+    }
+    char* grown = realloc(tb->buf, next);
+    if (!grown)
+        return false;
+    tb->buf = grown;
+    tb->cap = next;
+    return true;
+}
+
+static void bred_tb_append_n(BredProjText* tb, const char* s, size_t n) {
+    if (!tb || !s || n == 0)
+        return;
+    if (!bred_tb_reserve(tb, n))
+        return;
+    memcpy(tb->buf + tb->len, s, n);
+    tb->len += n;
+    tb->buf[tb->len] = '\0';
+}
+
+static void bred_tb_appendf(BredProjText* tb, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char tmp[2048] = {};
+    int  n         = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n <= 0)
+        return;
+    size_t add = (size_t)n;
+    if (add >= sizeof(tmp))
+        add = sizeof(tmp) - 1u;
+    bred_tb_append_n(tb, tmp, add);
+}
+
+bool bred_project_path_join(const char* base, const char* rel, char* out, size_t cap) {
+    if (!out || cap == 0)
+        return false;
+    out[0] = '\0';
+    if (!base || !*base)
+        return bred_proj_copy(out, cap, rel ? rel : "");
+    if (!rel || !*rel)
+        return bred_proj_copy(out, cap, base);
+
+    size_t blen = strlen(base);
+    while (blen > 1u && base[blen - 1u] == '/')
+        blen--;
+    while (*rel == '/')
+        rel++;
+    size_t rlen = strlen(rel);
+    if (rlen == 0) {
+        if (blen >= cap)
+            return false;
+        memcpy(out, base, blen);
+        out[blen] = '\0';
+        return true;
+    }
+
+    bool   need_slash = !(blen == 1u && base[0] == '/');
+    size_t total      = blen + (need_slash ? 1u : 0u) + rlen;
+    if (total >= cap || total > (size_t)PTRDIFF_MAX - 1u)
+        return false;
+
+    memcpy(out, base, blen);
+    size_t pos = blen;
+    if (need_slash)
+        out[pos++] = '/';
+    memcpy(out + pos, rel, rlen);
+    out[pos + rlen] = '\0';
+    return true;
+}
+
+bool bred_project_normalize_path(const char* in, char* out, size_t cap) {
+    if (!out || cap < 2u)
+        return false;
+    out[0] = '\0';
+
+    const char* src                          = (in && *in) ? in : ".";
+    char        expanded[BRED_PATH_CAP * 2u] = {};
+    if (src[0] == '~' && (src[1] == '/' || src[1] == '\0')) {
+        const char* home = getenv("HOME");
+        if (home && *home) {
+            if (!bred_project_path_join(home, src + (src[1] == '/' ? 2 : 1), expanded, sizeof(expanded)))
+                return false;
+        } else {
+            if (!bred_proj_copy(expanded, sizeof(expanded), src))
+                return false;
+        }
+    } else {
+        if (!bred_proj_copy(expanded, sizeof(expanded), src))
+            return false;
+    }
+
+    char combined[BRED_PATH_CAP * 2u] = {};
+    if (expanded[0] == '/') {
+        if (!bred_proj_copy(combined, sizeof(combined), expanded))
+            return false;
+    } else {
+        char cwd[BRED_PATH_CAP] = {};
+        if (!getcwd(cwd, sizeof(cwd)))
+            return false;
+        if (!bred_project_path_join(cwd, expanded, combined, sizeof(combined)))
+            return false;
+    }
+
+    const char* seg_starts[128] = {};
+    size_t      seg_lens[128]   = {};
+    size_t      seg_count       = 0;
+
+    const char* p = combined;
+    while (*p) {
+        while (*p == '/')
+            p++;
+        if (!*p)
+            break;
+        const char* seg = p;
+        while (*p && *p != '/')
+            p++;
+        size_t slen = (size_t)(p - seg);
+        if (slen == 1u && seg[0] == '.')
+            continue;
+        if (slen == 2u && seg[0] == '.' && seg[1] == '.') {
+            if (seg_count > 0)
+                seg_count--;
+            continue;
+        }
+        if (seg_count >= 128u)
+            return false;
+        seg_starts[seg_count] = seg;
+        seg_lens[seg_count]   = slen;
+        seg_count++;
+    }
+
+    if (seg_count == 0) {
+        out[0] = '/';
+        out[1] = '\0';
+        return true;
+    }
+
+    size_t pos = 0;
+    for (size_t i = 0; i < seg_count; ++i) {
+        if (pos + 1u + seg_lens[i] >= cap)
+            return false;
+        out[pos++] = '/';
+        memcpy(out + pos, seg_starts[i], seg_lens[i]);
+        pos += seg_lens[i];
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+static bool bred_parent_dir(const char* path, char* out, size_t cap) {
+    char norm[BRED_PATH_CAP] = {};
+    if (!bred_project_normalize_path(path, norm, sizeof(norm)))
+        return false;
+    if (strcmp(norm, "/") == 0)
+        return bred_proj_copy(out, cap, "/");
+    char* slash = strrchr(norm, '/');
+    if (!slash)
+        return bred_proj_copy(out, cap, "/");
+    if (slash == norm)
+        return bred_proj_copy(out, cap, "/");
+    *slash = '\0';
+    return bred_proj_copy(out, cap, norm);
+}
+
+static bool bred_is_dir_path(const char* path) {
+    if (!path || !*path)
+        return false;
+    struct stat st = {};
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool bred_path_exists(const char* path) {
+    if (!path || !*path)
+        return false;
+    struct stat st = {};
+    return stat(path, &st) == 0;
+}
+
+static bool bred_active_start_dir(const BredEditor* ed, char* out, size_t cap) {
+    char raw[BRED_PATH_CAP] = {};
+    if (ed && ed->buffer_count > 0) {
+        size_t idx = 0;
+        if (ed->pane_count > 0 && ed->active_pane < ed->pane_count &&
+            ed->panes[ed->active_pane].buffer_idx < ed->buffer_count) {
+            idx = ed->panes[ed->active_pane].buffer_idx;
+        }
+        const BredBuffer* buf = &ed->buffers[idx];
+        if (buf->path[0] != '\0') {
+            if (buf->kind == BRED_BUF_DIRED || bred_is_dir_path(buf->path)) {
+                bred_proj_copy(raw, sizeof(raw), buf->path);
+            } else {
+                bred_parent_dir(buf->path, raw, sizeof(raw));
+            }
+        }
+    }
+    if (!raw[0])
+        bred_proj_copy(raw, sizeof(raw), ".");
+    return bred_project_normalize_path(raw, out, cap);
+}
+
+void bred_editor_set_project_root(BredEditor* ed, const char* root_path) {
+    if (!ed)
+        return;
+    if (!root_path || !*root_path) {
+        ed->project_root[0] = '\0';
+        return;
+    }
+    char norm[BRED_PATH_CAP] = {};
+    if (bred_project_normalize_path(root_path, norm, sizeof(norm))) {
+        bred_proj_copy(ed->project_root, sizeof(ed->project_root), norm);
+    }
+}
+
+bool bred_project_detect_root(const BredEditor* ed, char* out, size_t cap) {
+    if (!out || cap == 0)
+        return false;
+    if (ed && ed->project_root[0] != '\0') {
+        return bred_project_normalize_path(ed->project_root, out, cap);
+    }
+
+    char start[BRED_PATH_CAP] = {};
+    if (!bred_active_start_dir(ed, start, sizeof(start)))
+        return false;
+
+    static const char* const MARKERS[] = {
+        ".git",
+        "MODULE.bazel",
+        "WORKSPACE.bazel",
+        "WORKSPACE",
+        "Makefile",
+        "Cargo.toml",
+        "package.json",
+        ".bred-project",
+    };
+
+    char cur[BRED_PATH_CAP] = {};
+    bred_proj_copy(cur, sizeof(cur), start);
+
+    for (;;) {
+        for (size_t i = 0; i < sizeof(MARKERS) / sizeof(MARKERS[0]); ++i) {
+            char probe[BRED_PATH_CAP] = {};
+            if (bred_project_path_join(cur, MARKERS[i], probe, sizeof(probe)) && bred_path_exists(probe)) {
+                return bred_proj_copy(out, cap, cur);
+            }
+        }
+        if (strcmp(cur, "/") == 0)
+            break;
+        char next[BRED_PATH_CAP] = {};
+        if (!bred_parent_dir(cur, next, sizeof(next)) || strcmp(next, cur) == 0)
+            break;
+        bred_proj_copy(cur, sizeof(cur), next);
+    }
+
+    return bred_proj_copy(out, cap, start);
+}
+
+/* ── #96: Dired Directory Browser ──────────────────────────────────────────── */
+
+static int bred_dired_entry_cmp(const void* a, const void* b) {
+    const BredDiredEntry* ea = (const BredDiredEntry*)a;
+    const BredDiredEntry* eb = (const BredDiredEntry*)b;
+    if (ea->is_dir != eb->is_dir)
+        return ea->is_dir ? -1 : 1;
+    return strcmp(ea->name, eb->name);
+}
+
+static void bred_format_mode_bits(uint32_t m, bool is_dir, bool is_link, char out[11]) {
+    out[0]  = is_dir ? 'd' : (is_link ? 'l' : '-');
+    out[1]  = (m & S_IRUSR) ? 'r' : '-';
+    out[2]  = (m & S_IWUSR) ? 'w' : '-';
+    out[3]  = (m & S_IXUSR) ? 'x' : '-';
+    out[4]  = (m & S_IRGRP) ? 'r' : '-';
+    out[5]  = (m & S_IWGRP) ? 'w' : '-';
+    out[6]  = (m & S_IXGRP) ? 'x' : '-';
+    out[7]  = (m & S_IROTH) ? 'r' : '-';
+    out[8]  = (m & S_IWOTH) ? 'w' : '-';
+    out[9]  = (m & S_IXOTH) ? 'x' : '-';
+    out[10] = '\0';
+}
+
+static void bred_make_dired_buf_name(const char* dir_path, char out[BRED_NAME_CAP]) {
+    size_t len = strlen(dir_path);
+    if (len <= 52u) {
+        snprintf(out, BRED_NAME_CAP, "*dired: %.52s*", dir_path);
+    } else {
+        snprintf(out, BRED_NAME_CAP, "*dired: ...%.49s*", dir_path + len - 49u);
+    }
+}
+
+static bool bred_dired_populate(BredBuffer* buf, const char* dir_path) {
+    DIR* d = opendir(dir_path);
+    if (!d)
+        return false;
+
+    BredDiredEntry* items = nullptr;
+    size_t          count = 0;
+    size_t          cap   = 0;
+
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(d)) != nullptr) {
+        const char* name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;
+        if (count == cap) {
+            size_t next = cap ? cap * 2u : 32u;
+            if (next > (size_t)PTRDIFF_MAX / sizeof(BredDiredEntry)) {
+                free(items);
+                closedir(d);
+                return false;
+            }
+            BredDiredEntry* grown = realloc(items, next * sizeof(BredDiredEntry));
+            if (!grown) {
+                free(items);
+                closedir(d);
+                return false;
+            }
+            items = grown;
+            cap   = next;
+        }
+
+        BredDiredEntry item = {};
+        bred_proj_copy(item.name, sizeof(item.name), name);
+
+        char full[BRED_PATH_CAP] = {};
+        if (bred_project_path_join(dir_path, name, full, sizeof(full))) {
+            struct stat lst = {};
+            if (lstat(full, &lst) == 0) {
+                item.mode = (uint32_t)lst.st_mode;
+                item.size = lst.st_size > 0 ? (uint64_t)lst.st_size : 0u;
+                if (S_ISDIR(lst.st_mode)) {
+                    item.is_dir = true;
+                } else if (S_ISLNK(lst.st_mode)) {
+                    struct stat st = {};
+                    if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                        item.is_dir = true;
+                    }
+                }
+            }
+        }
+        items[count++] = item;
+    }
+    closedir(d);
+
+    if (count > 1u) {
+        qsort(items, count, sizeof(BredDiredEntry), bred_dired_entry_cmp);
+    }
+
+    BredProjText tb = {};
+    bred_tb_appendf(
+        &tb, "; *dired: %.200s*  (n/p move, RET open, ^ up, g refresh, + mkdir, D delete, q quit)\n", dir_path);
+    bred_tb_appendf(&tb, "; Directory: %.240s  (%zu %s)\n", dir_path, count, count == 1u ? "entry" : "entries");
+    if (count == 0) {
+        bred_tb_appendf(&tb, "  (empty directory)\n");
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            char perms[11] = {};
+            bool is_link   = S_ISLNK((mode_t)items[i].mode);
+            bred_format_mode_bits(items[i].mode, items[i].is_dir, is_link, perms);
+            if (items[i].is_dir) {
+                bred_tb_appendf(&tb, "  %s  [dir]            -  %.250s/\n", perms, items[i].name);
+            } else {
+                bred_tb_appendf(
+                    &tb, "  %s  [file]  %10llu  %.250s\n", perms, (unsigned long long)items[i].size, items[i].name);
+            }
+        }
+    }
+
+    buf->read_only = false;
+    bool ok        = bred_buffer_set_text(buf, tb.buf ? tb.buf : "");
+    free(tb.buf);
+    if (!ok) {
+        free(items);
+        return false;
+    }
+
+    free(buf->dired_entries);
+    buf->dired_entries     = items;
+    buf->dired_entry_count = count;
+    buf->dired_entry_cap   = cap;
+    buf->kind              = BRED_BUF_DIRED;
+    buf->mode              = BRED_MODE_FUNDAMENTAL;
+    buf->read_only         = true;
+    buf->dirty             = false;
+    bred_proj_copy(buf->path, sizeof(buf->path), dir_path);
+    bred_make_dired_buf_name(dir_path, buf->name);
+    return true;
+}
+
+static size_t bred_find_dired_buffer(const BredEditor* ed, const char* norm_dir) {
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        if (ed->buffers[i].kind == BRED_BUF_DIRED && strcmp(ed->buffers[i].path, norm_dir) == 0) {
+            return i;
+        }
+    }
+    return BRED_INVALID_IDX;
+}
+
+static void bred_record_prev_normal_buffer(BredEditor* ed, size_t target_idx) {
+    const BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap || ap->buffer_idx >= ed->buffer_count || ap->buffer_idx == target_idx)
+        return;
+    const BredBuffer* cur = &ed->buffers[ap->buffer_idx];
+    if (cur->kind == BRED_BUF_NORMAL && strcmp(cur->name, "*help*") != 0 && strcmp(cur->name, "*buffers*") != 0) {
+        ed->help_prev_buffer_idx = ap->buffer_idx;
+    }
+}
+
+size_t bred_dired_open(BredEditor* ed, const char* dir_path) {
+    if (!ed)
+        return BRED_INVALID_IDX;
+    char norm[BRED_PATH_CAP] = {};
+    if (dir_path && *dir_path) {
+        if (!bred_project_normalize_path(dir_path, norm, sizeof(norm))) {
+            snprintf(ed->echo, sizeof(ed->echo), "Invalid directory path");
+            ed->bell_triggered = true;
+            return BRED_INVALID_IDX;
+        }
+    } else if (!bred_active_start_dir(ed, norm, sizeof(norm))) {
+        snprintf(ed->echo, sizeof(ed->echo), "Cannot resolve current directory");
+        ed->bell_triggered = true;
+        return BRED_INVALID_IDX;
+    }
+
+    if (!bred_is_dir_path(norm)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Not a directory: %.180s", norm);
+        ed->bell_triggered = true;
+        return BRED_INVALID_IDX;
+    }
+
+    size_t idx = bred_find_dired_buffer(ed, norm);
+    if (idx == BRED_INVALID_IDX) {
+        char bname[BRED_NAME_CAP] = {};
+        bred_make_dired_buf_name(norm, bname);
+        idx = bred_editor_find_or_create_buffer(ed, bname);
+        if (idx == BRED_INVALID_IDX)
+            return BRED_INVALID_IDX;
+    }
+
+    bred_record_prev_normal_buffer(ed, idx);
+
+    BredBuffer* buf = &ed->buffers[idx];
+    if (!bred_dired_populate(buf, norm)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Failed to open directory: %.180s", norm);
+        ed->bell_triggered = true;
+        return BRED_INVALID_IDX;
+    }
+
+    buf->cursor_line = (size_t)BRED_DIRED_HEADER_LINES;
+    buf->cursor_col  = 0;
+    buf->goal_col    = 0;
+    if (buf->cursor_line >= buf->line_count)
+        buf->cursor_line = buf->line_count > 0 ? buf->line_count - 1u : 0u;
+
+    bred_editor_switch_to_buffer_idx(ed, idx);
+    bred_editor_sync_pane_from_buf(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Dired: %.200s (%zu entries)", norm, buf->dired_entry_count);
+    return idx;
+}
+
+bool bred_dired_refresh(BredEditor* ed, BredBuffer* buf) {
+    if (!ed || !buf || buf->kind != BRED_BUF_DIRED || !buf->path[0])
+        return false;
+    bred_editor_sync_buf_from_pane(ed);
+
+    char   prev_name[256] = {};
+    size_t cur_line       = buf->cursor_line;
+    if (cur_line >= (size_t)BRED_DIRED_HEADER_LINES) {
+        size_t eidx = cur_line - (size_t)BRED_DIRED_HEADER_LINES;
+        if (eidx < buf->dired_entry_count) {
+            bred_proj_copy(prev_name, sizeof(prev_name), buf->dired_entries[eidx].name);
+        }
+    }
+
+    char dir_copy[BRED_PATH_CAP] = {};
+    bred_proj_copy(dir_copy, sizeof(dir_copy), buf->path);
+    if (!bred_dired_populate(buf, dir_copy)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Dired refresh failed");
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    size_t target = (size_t)BRED_DIRED_HEADER_LINES;
+    if (buf->dired_entry_count > 0) {
+        bool found = false;
+        if (prev_name[0]) {
+            for (size_t i = 0; i < buf->dired_entry_count; ++i) {
+                if (strcmp(buf->dired_entries[i].name, prev_name) == 0) {
+                    target = (size_t)BRED_DIRED_HEADER_LINES + i;
+                    found  = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            size_t max_l = (size_t)BRED_DIRED_HEADER_LINES + buf->dired_entry_count - 1u;
+            target       = cur_line < (size_t)BRED_DIRED_HEADER_LINES ? (size_t)BRED_DIRED_HEADER_LINES : cur_line;
+            if (target > max_l)
+                target = max_l;
+        }
+    }
+    if (target >= buf->line_count && buf->line_count > 0)
+        target = buf->line_count - 1u;
+
+    buf->cursor_line = target;
+    buf->cursor_col  = 0;
+    buf->goal_col    = 0;
+    bred_editor_sync_pane_from_buf(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Refreshed %.200s", dir_copy);
+    return true;
+}
+
+static const BredDiredEntry* bred_dired_selected_entry(BredEditor* ed, const BredBuffer* buf) {
+    if (!ed || !buf || buf->kind != BRED_BUF_DIRED || buf->dired_entry_count == 0)
+        return nullptr;
+    bred_editor_sync_buf_from_pane(ed);
+    if (buf->cursor_line < (size_t)BRED_DIRED_HEADER_LINES)
+        return nullptr;
+    size_t idx = buf->cursor_line - (size_t)BRED_DIRED_HEADER_LINES;
+    if (idx >= buf->dired_entry_count)
+        return nullptr;
+    return &buf->dired_entries[idx];
+}
+
+static size_t bred_find_dired_for_action_dir(const BredEditor* ed) {
+    if (!ed || !ed->dired_action_dir[0])
+        return BRED_INVALID_IDX;
+    return bred_find_dired_buffer(ed, ed->dired_action_dir);
+}
+
+bool bred_dired_create_dir(BredEditor* ed, const char* name) {
+    if (!ed || !name || !*name) {
+        if (ed) {
+            snprintf(ed->echo, sizeof(ed->echo), "Directory name is empty");
+            ed->bell_triggered = true;
+        }
+        return false;
+    }
+
+    char base[BRED_PATH_CAP] = {};
+    if (ed->dired_action_dir[0]) {
+        bred_proj_copy(base, sizeof(base), ed->dired_action_dir);
+    } else {
+        BredBuffer* buf = bred_editor_active_buffer(ed);
+        if (buf && buf->kind == BRED_BUF_DIRED)
+            bred_proj_copy(base, sizeof(base), buf->path);
+        else
+            bred_active_start_dir(ed, base, sizeof(base));
+    }
+
+    char target[BRED_PATH_CAP] = {};
+    if (name[0] == '/') {
+        if (!bred_project_normalize_path(name, target, sizeof(target)))
+            return false;
+    } else {
+        char joined[BRED_PATH_CAP] = {};
+        if (!bred_project_path_join(base, name, joined, sizeof(joined)) ||
+            !bred_project_normalize_path(joined, target, sizeof(target))) {
+            snprintf(ed->echo, sizeof(ed->echo), "Invalid directory path");
+            ed->bell_triggered = true;
+            return false;
+        }
+    }
+
+    if (mkdir(target, 0755) != 0) {
+        snprintf(ed->echo, sizeof(ed->echo), "mkdir failed: %.180s", target);
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    size_t didx = bred_find_dired_for_action_dir(ed);
+    if (didx == BRED_INVALID_IDX) {
+        BredBuffer* cur = bred_editor_active_buffer(ed);
+        if (cur && cur->kind == BRED_BUF_DIRED)
+            bred_dired_refresh(ed, cur);
+    } else {
+        bred_dired_refresh(ed, &ed->buffers[didx]);
+    }
+    snprintf(ed->echo, sizeof(ed->echo), "Created directory %.180s", target);
+    return true;
+}
+
+bool bred_dired_confirm_delete(BredEditor* ed) {
+    if (!ed || !ed->dired_delete_path[0])
+        return false;
+
+    int rc = ed->dired_delete_is_dir ? rmdir(ed->dired_delete_path) : remove(ed->dired_delete_path);
+    if (rc != 0) {
+        snprintf(
+            ed->echo, sizeof(ed->echo), "Delete failed (non-empty dir or permission): %.140s", ed->dired_delete_path);
+        ed->bell_triggered       = true;
+        ed->dired_delete_path[0] = '\0';
+        return false;
+    }
+
+    char deleted[BRED_PATH_CAP] = {};
+    bred_proj_copy(deleted, sizeof(deleted), ed->dired_delete_path);
+    ed->dired_delete_path[0] = '\0';
+    ed->dired_delete_is_dir  = false;
+
+    size_t didx = bred_find_dired_for_action_dir(ed);
+    if (didx != BRED_INVALID_IDX) {
+        bred_dired_refresh(ed, &ed->buffers[didx]);
+    } else {
+        BredBuffer* cur = bred_editor_active_buffer(ed);
+        if (cur && cur->kind == BRED_BUF_DIRED)
+            bred_dired_refresh(ed, cur);
+    }
+    snprintf(ed->echo, sizeof(ed->echo), "Deleted %.180s", deleted);
+    return true;
+}
+
+static bool bred_dired_step(BredEditor* ed, BredBuffer* buf, int delta) {
+    bred_editor_sync_buf_from_pane(ed);
+    if (buf->dired_entry_count == 0) {
+        buf->cursor_line = buf->line_count > (size_t)BRED_DIRED_HEADER_LINES ? (size_t)BRED_DIRED_HEADER_LINES : 0u;
+        buf->cursor_col  = 0;
+        bred_editor_sync_pane_from_buf(ed);
+        return true;
+    }
+    size_t min_l = (size_t)BRED_DIRED_HEADER_LINES;
+    size_t max_l = min_l + buf->dired_entry_count - 1u;
+    size_t cur   = buf->cursor_line;
+    if (cur < min_l) {
+        cur = min_l;
+    } else if (delta > 0) {
+        if (cur < max_l)
+            cur++;
+    } else if (delta < 0) {
+        if (cur > min_l)
+            cur--;
+    }
+    if (cur > max_l)
+        cur = max_l;
+    buf->cursor_line = cur;
+    buf->cursor_col  = 0;
+    buf->goal_col    = 0;
+    bred_editor_sync_pane_from_buf(ed);
+    return true;
+}
+
+/* ── #96: Recursive Workspace Walker & Fuzzy Finder ────────────────────────── */
+
+static bool bred_should_skip_dir_name(const char* name) {
+    if (!name || !*name)
+        return true;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return true;
+    if (strcmp(name, ".git") == 0 || strncmp(name, "bazel-", 6) == 0)
+        return true;
+    if (name[0] == '.')
+        return true;
+    return false;
+}
+
+static bool bred_has_suffix_ci(const char* s, const char* suf) {
+    size_t sl = strlen(s);
+    size_t fl = strlen(suf);
+    if (sl < fl)
+        return false;
+    for (size_t i = 0; i < fl; ++i) {
+        if (tolower((unsigned char)s[sl - fl + i]) != tolower((unsigned char)suf[i]))
+            return false;
+    }
+    return true;
+}
+
+static bool bred_should_skip_file_name(const char* name) {
+    if (!name || !*name)
+        return true;
+    if (strcmp(name, ".DS_Store") == 0)
+        return true;
+    if (bred_has_suffix_ci(name, ".o") || bred_has_suffix_ci(name, ".a") || bred_has_suffix_ci(name, ".so") ||
+        bred_has_suffix_ci(name, ".dylib") || bred_has_suffix_ci(name, ".pyc")) {
+        return true;
+    }
+    return false;
+}
+
+typedef struct {
+    char** items;
+    size_t count;
+    size_t cap;
+    size_t max_files;
+} BredFileCollector;
+
+static bool bred_collector_push(BredFileCollector* col, const char* rel) {
+    if (col->count >= col->max_files)
+        return false;
+    if (col->count == col->cap) {
+        size_t next = col->cap ? col->cap * 2u : 64u;
+        if (next > col->max_files)
+            next = col->max_files;
+        if (next > (size_t)PTRDIFF_MAX / sizeof(char*))
+            return false;
+        char** grown = realloc(col->items, next * sizeof(char*));
+        if (!grown)
+            return false;
+        col->items = grown;
+        col->cap   = next;
+    }
+    char* copy = bred_proj_strdup(rel);
+    if (!copy)
+        return false;
+    col->items[col->count++] = copy;
+    return true;
+}
+
+static void bred_walk_dir_rec(const char* root, const char* rel_prefix, int depth, BredFileCollector* col) {
+    if (depth > BRED_PROJECT_MAX_DEPTH || col->count >= col->max_files)
+        return;
+
+    char dir_full[BRED_PATH_CAP] = {};
+    if (rel_prefix && *rel_prefix) {
+        if (!bred_project_path_join(root, rel_prefix, dir_full, sizeof(dir_full)))
+            return;
+    } else {
+        if (!bred_proj_copy(dir_full, sizeof(dir_full), root))
+            return;
+    }
+
+    DIR* d = opendir(dir_full);
+    if (!d)
+        return;
+
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(d)) != nullptr && col->count < col->max_files) {
+        const char* name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;
+
+        char full[BRED_PATH_CAP] = {};
+        if (!bred_project_path_join(dir_full, name, full, sizeof(full)))
+            continue;
+
+        struct stat lst = {};
+        if (lstat(full, &lst) != 0)
+            continue;
+        if (S_ISLNK(lst.st_mode))
+            continue;
+
+        char rel[BRED_PATH_CAP] = {};
+        if (rel_prefix && *rel_prefix) {
+            if (!bred_project_path_join(rel_prefix, name, rel, sizeof(rel)))
+                continue;
+        } else {
+            if (!bred_proj_copy(rel, sizeof(rel), name))
+                continue;
+        }
+
+        if (S_ISDIR(lst.st_mode)) {
+            if (bred_should_skip_dir_name(name))
+                continue;
+            bred_walk_dir_rec(root, rel, depth + 1, col);
+        } else if (S_ISREG(lst.st_mode)) {
+            if (bred_should_skip_file_name(name))
+                continue;
+            bred_collector_push(col, rel);
+        }
+    }
+    closedir(d);
+}
+
+static int bred_proj_cmp_str(const void* a, const void* b) {
+    const char* sa = *(const char* const*)a;
+    const char* sb = *(const char* const*)b;
+    return strcmp(sa, sb);
+}
+
+bool bred_project_collect_files(const char* root, char*** out_files, size_t* out_count, size_t max_files) {
+    if (!root || !*root || !out_files || !out_count)
+        return false;
+    *out_files = nullptr;
+    *out_count = 0;
+
+    char norm[BRED_PATH_CAP] = {};
+    if (!bred_project_normalize_path(root, norm, sizeof(norm)) || !bred_is_dir_path(norm))
+        return false;
+
+    BredFileCollector col = {
+        .max_files = max_files > 0 ? max_files : BRED_PROJECT_MAX_FILES,
+    };
+    bred_walk_dir_rec(norm, "", 0, &col);
+    if (col.count > 1u) {
+        qsort(col.items, col.count, sizeof(char*), bred_proj_cmp_str);
+    }
+    *out_files = col.items;
+    *out_count = col.count;
+    return true;
+}
+
+void bred_project_files_free(char** files, size_t count) {
+    if (!files)
+        return;
+    for (size_t i = 0; i < count; ++i)
+        free(files[i]);
+    free(files);
+}
+
+static bool bred_fuzzy_score_from(const char* query, const char* cand, size_t start_off, size_t base_off, int* out) {
+    size_t clen = strlen(cand);
+    if (!query || !*query) {
+        *out = -(int)(clen / 4u);
+        return true;
+    }
+
+    int    score      = 0;
+    size_t qi         = 0;
+    size_t prev_match = SIZE_MAX;
+
+    for (size_t ci = start_off; ci < clen && query[qi] != '\0'; ++ci) {
+        unsigned char qc = (unsigned char)query[qi];
+        unsigned char cc = (unsigned char)cand[ci];
+        if (tolower(qc) != tolower(cc))
+            continue;
+
+        int char_score = 10;
+        if (qc == cc)
+            char_score += 2;
+        if (prev_match != SIZE_MAX && ci == prev_match + 1u) {
+            char_score += 15;
+        } else if (prev_match != SIZE_MAX) {
+            size_t gap = ci - prev_match - 1u;
+            int    pen = gap > 10u ? 10 : (int)gap;
+            char_score -= pen;
+        }
+        if (ci == 0) {
+            char_score += 20;
+        } else {
+            char prev = cand[ci - 1u];
+            if (prev == '/' || prev == '_' || prev == '-' || prev == '.' || prev == ' ') {
+                char_score += 20;
+            } else if (islower((unsigned char)prev) && isupper(cc)) {
+                char_score += 16;
+            }
+        }
+        if (ci >= base_off)
+            char_score += 10;
+
+        score += char_score;
+        prev_match = ci;
+        qi++;
+    }
+
+    if (query[qi] != '\0')
+        return false;
+    score -= (int)(clen / 4u);
+    *out = score;
+    return true;
+}
+
+bool bred_fuzzy_score(const char* query, const char* candidate, int* out_score) {
+    if (!candidate)
+        return false;
+    const char* slash    = strrchr(candidate, '/');
+    size_t      base_off = slash ? (size_t)(slash - candidate + 1) : 0u;
+
+    int  s1  = 0;
+    bool ok1 = bred_fuzzy_score_from(query ? query : "", candidate, 0u, base_off, &s1);
+    int  s2  = 0;
+    bool ok2 = (base_off > 0u) && bred_fuzzy_score_from(query ? query : "", candidate, base_off, base_off, &s2);
+
+    if (!ok1 && !ok2)
+        return false;
+    int best = ok1 ? s1 : s2;
+    if (ok2 && (!ok1 || s2 > best))
+        best = s2;
+    if (out_score)
+        *out_score = best;
+    return true;
+}
+
+typedef struct {
+    const char* path;
+    int         score;
+} BredFuzzyMatch;
+
+static int bred_fuzzy_match_cmp(const void* a, const void* b) {
+    const BredFuzzyMatch* ma = (const BredFuzzyMatch*)a;
+    const BredFuzzyMatch* mb = (const BredFuzzyMatch*)b;
+    if (ma->score != mb->score)
+        return (mb->score > ma->score) ? 1 : -1;
+    size_t la = strlen(ma->path);
+    size_t lb = strlen(mb->path);
+    if (la != lb)
+        return (la < lb) ? -1 : 1;
+    return strcmp(ma->path, mb->path);
+}
+
+void bred_project_find_file_clear(BredEditor* ed) {
+    if (!ed)
+        return;
+    bred_project_files_free(ed->project_files, ed->project_file_count);
+    ed->project_files          = nullptr;
+    ed->project_file_count     = 0;
+    ed->project_active_root[0] = '\0';
+}
+
+void bred_project_update_fuzzy_candidates(BredEditor* ed) {
+    if (!ed || ed->mini_mode != BRED_MINI_PROJECT_FIND_FILE)
+        return;
+    bred_minibuffer_clear_candidates(ed);
+    if (ed->project_file_count == 0)
+        return;
+
+    size_t n = ed->project_file_count;
+    if (n > (size_t)PTRDIFF_MAX / sizeof(BredFuzzyMatch))
+        return;
+    BredFuzzyMatch* matches = malloc(n * sizeof(BredFuzzyMatch));
+    if (!matches)
+        return;
+
+    size_t mcount = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int score = 0;
+        if (bred_fuzzy_score(ed->mini_input, ed->project_files[i], &score)) {
+            matches[mcount++] = (BredFuzzyMatch){.path = ed->project_files[i], .score = score};
+        }
+    }
+
+    if (mcount > 1u) {
+        qsort(matches, mcount, sizeof(BredFuzzyMatch), bred_fuzzy_match_cmp);
+    }
+
+    size_t limit = mcount < (size_t)BRED_FUZZY_CAND_LIMIT ? mcount : (size_t)BRED_FUZZY_CAND_LIMIT;
+    for (size_t i = 0; i < limit; ++i) {
+        bred_minibuffer_push_candidate(ed, matches[i].path);
+    }
+    free(matches);
+    ed->mini_cand_index  = 0;
+    ed->mini_cand_cycled = false;
+}
+
+bool bred_project_find_file_open(BredEditor* ed) {
+    if (!ed)
+        return false;
+    bred_project_find_file_clear(ed);
+
+    char root[BRED_PATH_CAP] = {};
+    if (!bred_project_detect_root(ed, root, sizeof(root))) {
+        snprintf(ed->echo, sizeof(ed->echo), "Cannot determine project root");
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    if (!bred_project_collect_files(root, &ed->project_files, &ed->project_file_count, BRED_PROJECT_MAX_FILES)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Failed to scan project root: %.180s", root);
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    bred_proj_copy(ed->project_active_root, sizeof(ed->project_active_root), root);
+    bred_minibuffer_open(ed, BRED_MINI_PROJECT_FIND_FILE, "");
+    bred_project_update_fuzzy_candidates(ed);
+    return true;
+}
+
+/* ── #97: Diagnostic Parser, Grep, Compile, Jump-to-Error ──────────────────── */
+
+bool bred_parse_diagnostic_line(const char* line, char* out_file, size_t file_cap, size_t* out_line, size_t* out_col) {
+    if (!line || !out_file || file_cap == 0 || !out_line)
+        return false;
+
+    const char* p = line;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p == '\0' || *p == ';')
+        return false;
+
+    const char* c1 = strchr(p, ':');
+    if (!c1 || c1 == p)
+        return false;
+    if (c1[1] == '/' && c1[2] == '/')
+        return false;
+
+    size_t flen          = (size_t)(c1 - p);
+    bool   has_non_digit = false;
+    for (size_t i = 0; i < flen; ++i) {
+        unsigned char ch = (unsigned char)p[i];
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')
+            return false;
+        if (!isdigit(ch))
+            has_non_digit = true;
+    }
+    if (!has_non_digit || flen >= file_cap)
+        return false;
+
+    const char* lp = c1 + 1;
+    if (!isdigit((unsigned char)*lp))
+        return false;
+    size_t line_num = 0;
+    while (isdigit((unsigned char)*lp)) {
+        size_t d = (size_t)(*lp - '0');
+        if (line_num > (SIZE_MAX - d) / 10u)
+            return false;
+        line_num = line_num * 10u + d;
+        lp++;
+    }
+    if (*lp != ':' || line_num == 0)
+        return false;
+
+    size_t      col_num = 0;
+    const char* cp      = lp + 1;
+    if (isdigit((unsigned char)*cp)) {
+        size_t cval = 0;
+        while (isdigit((unsigned char)*cp)) {
+            size_t d = (size_t)(*cp - '0');
+            if (cval > (SIZE_MAX - d) / 10u) {
+                cval = 0;
+                break;
+            }
+            cval = cval * 10u + d;
+            cp++;
+        }
+        if (*cp == ':' && cval > 0)
+            col_num = cval;
+    }
+
+    memcpy(out_file, p, flen);
+    out_file[flen] = '\0';
+    *out_line      = line_num;
+    if (out_col)
+        *out_col = col_num;
+    return true;
+}
+
+static void bred_error_locs_clear(BredEditor* ed) {
+    ed->error_loc_count = 0;
+    ed->error_loc_next  = 0;
+}
+
+static bool bred_error_locs_push(BredEditor* ed, const char* file, size_t line, size_t col, size_t result_line) {
+    if (!ed || !file || !*file || line == 0)
+        return false;
+    if (ed->error_loc_count == ed->error_loc_cap) {
+        size_t next = ed->error_loc_cap ? ed->error_loc_cap * 2u : 32u;
+        if (next > (size_t)PTRDIFF_MAX / sizeof(BredErrorLoc))
+            return false;
+        BredErrorLoc* grown = realloc(ed->error_locs, next * sizeof(BredErrorLoc));
+        if (!grown)
+            return false;
+        ed->error_locs    = grown;
+        ed->error_loc_cap = next;
+    }
+    BredErrorLoc* slot = &ed->error_locs[ed->error_loc_count++];
+    memset(slot, 0, sizeof(*slot));
+    bred_proj_copy(slot->file, sizeof(slot->file), file);
+    slot->line        = line;
+    slot->col         = col;
+    slot->result_line = result_line;
+    return true;
+}
+
+static bool bred_jump_to_loc(BredEditor* ed, const char* base_dir, const char* file, size_t line, size_t col) {
+    if (!ed || !file || !*file)
+        return false;
+
+    char target[BRED_PATH_CAP] = {};
+    if (file[0] == '/') {
+        if (!bred_project_normalize_path(file, target, sizeof(target)))
+            return false;
+    } else {
+        const char* base                  = (base_dir && *base_dir) ? base_dir : ".";
+        char        joined[BRED_PATH_CAP] = {};
+        if (!bred_project_path_join(base, file, joined, sizeof(joined)) ||
+            !bred_project_normalize_path(joined, target, sizeof(target))) {
+            return false;
+        }
+    }
+
+    size_t idx = bred_editor_open_file(ed, target);
+    if (idx == BRED_INVALID_IDX) {
+        snprintf(ed->echo, sizeof(ed->echo), "Failed to open %.180s", target);
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    if (buf && ap && buf->line_count > 0) {
+        size_t l = line > 0 ? line - 1u : 0u;
+        if (l >= buf->line_count)
+            l = buf->line_count - 1u;
+        size_t c = col > 0 ? col - 1u : 0u;
+        if (c > buf->lines[l].len)
+            c = buf->lines[l].len;
+        buf->cursor_line          = l;
+        buf->cursor_col           = c;
+        buf->goal_col             = c;
+        ap->cursor_line           = l;
+        ap->cursor_col            = c;
+        ap->goal_col              = c;
+        ap->ensure_cursor_visible = true;
+        bred_editor_load_pane_cursor(ed);
+    }
+    snprintf(ed->echo, sizeof(ed->echo), "Jumped to %.180s:%zu", file, line);
+    return true;
+}
+
+bool bred_project_grep(struct BredEditor* ed, const char* query, const char* root_override) {
+    if (!ed || !query || !*query) {
+        if (ed) {
+            snprintf(ed->echo, sizeof(ed->echo), "Grep query is empty");
+            ed->bell_triggered = true;
+        }
+        return false;
+    }
+
+    char root[BRED_PATH_CAP] = {};
+    if (root_override && *root_override) {
+        if (!bred_project_normalize_path(root_override, root, sizeof(root)))
+            return false;
+    } else if (!bred_project_detect_root(ed, root, sizeof(root))) {
+        return false;
+    }
+
+    char** files      = nullptr;
+    size_t file_count = 0;
+    if (!bred_project_collect_files(root, &files, &file_count, BRED_PROJECT_MAX_FILES)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Grep failed to scan %.180s", root);
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    bred_proj_copy(ed->last_grep_query, sizeof(ed->last_grep_query), query);
+    bred_error_locs_clear(ed);
+    bred_proj_copy(ed->error_base_dir, sizeof(ed->error_base_dir), root);
+
+    BredProjText tb = {};
+    bred_tb_appendf(&tb, "; *grep* - \"%.120s\"  (RET/C-x ` jump, n/p step, g rerun, q quit)\n", query);
+    bred_tb_appendf(&tb, "; Root: %.240s\n", root);
+
+    size_t cur_line    = (size_t)BRED_RESULTS_HEADER_LINES;
+    size_t match_count = 0;
+
+    for (size_t fi = 0; fi < file_count && match_count < (size_t)BRED_GREP_MAX_MATCHES; ++fi) {
+        char full[BRED_PATH_CAP] = {};
+        if (!bred_project_path_join(root, files[fi], full, sizeof(full)))
+            continue;
+
+        struct stat st = {};
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        if (st.st_size <= 0 || st.st_size > (off_t)BRED_GREP_MAX_FILE_BYTES)
+            continue;
+
+        size_t sz = (size_t)st.st_size;
+        if (sz > (size_t)PTRDIFF_MAX - 1u)
+            continue;
+
+        FILE* fp = fopen(full, "rb");
+        if (!fp)
+            continue;
+        char* data = malloc(sz + 1u);
+        if (!data) {
+            fclose(fp);
+            continue;
+        }
+        size_t n = fread(data, 1u, sz, fp);
+        fclose(fp);
+        data[n] = '\0';
+
+        if (n == 0 || memchr(data, '\0', n) != nullptr) {
+            free(data);
+            continue;
+        }
+
+        size_t      line_no = 1;
+        const char* p       = data;
+        const char* end     = data + n;
+        while (p < end && match_count < (size_t)BRED_GREP_MAX_MATCHES) {
+            const char* nl   = memchr(p, '\n', (size_t)(end - p));
+            size_t      llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+            if (llen > 0 && p[llen - 1u] == '\r')
+                llen--;
+
+            size_t mcol = 0;
+            if (bred_search_find_on_line(p, llen, query, 0u, &mcol)) {
+                size_t snippet_len = llen > 512u ? 512u : llen;
+                bred_tb_appendf(&tb, "%.255s:%zu:", files[fi], line_no);
+                bred_tb_append_n(&tb, p, snippet_len);
+                bred_tb_append_n(&tb, "\n", 1u);
+                bred_error_locs_push(ed, files[fi], line_no, mcol + 1u, cur_line);
+                cur_line++;
+                match_count++;
+            }
+
+            if (!nl)
+                break;
+            p = nl + 1;
+            line_no++;
+        }
+        free(data);
+    }
+    bred_project_files_free(files, file_count);
+
+    if (match_count == 0) {
+        bred_tb_appendf(&tb, "(No matches found)\n");
+    }
+
+    size_t gidx = bred_editor_find_or_create_buffer(ed, "*grep*");
+    if (gidx == BRED_INVALID_IDX) {
+        free(tb.buf);
+        return false;
+    }
+    bred_record_prev_normal_buffer(ed, gidx);
+
+    BredBuffer* gbuf = &ed->buffers[gidx];
+    gbuf->read_only  = false;
+    bred_buffer_set_text(gbuf, tb.buf ? tb.buf : "");
+    free(tb.buf);
+    gbuf->kind      = BRED_BUF_GREP;
+    gbuf->mode      = BRED_MODE_FUNDAMENTAL;
+    gbuf->read_only = true;
+    gbuf->dirty     = false;
+    bred_proj_copy(gbuf->path, sizeof(gbuf->path), root);
+
+    gbuf->cursor_line = (size_t)BRED_RESULTS_HEADER_LINES;
+    gbuf->cursor_col  = 0;
+    gbuf->goal_col    = 0;
+    if (gbuf->cursor_line >= gbuf->line_count && gbuf->line_count > 0)
+        gbuf->cursor_line = gbuf->line_count - 1u;
+
+    bred_editor_switch_to_buffer_idx(ed, gidx);
+    bred_editor_sync_pane_from_buf(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Grep: %zu match(es) for \"%.100s\"", match_count, query);
+    return true;
+}
+
+static bool bred_append_shell_single_quoted(BredProjText* tb, const char* s) {
+    bred_tb_append_n(tb, "'", 1u);
+    for (const char* p = s; *p; ++p) {
+        if (*p == '\'') {
+            bred_tb_append_n(tb, "'\\''", 4u);
+        } else {
+            bred_tb_append_n(tb, p, 1u);
+        }
+    }
+    bred_tb_append_n(tb, "'", 1u);
+    return true;
+}
+
+bool bred_project_compile(struct BredEditor* ed, const char* command, const char* dir_override) {
+    if (!ed || !command || !*command) {
+        if (ed) {
+            snprintf(ed->echo, sizeof(ed->echo), "Compile command is empty");
+            ed->bell_triggered = true;
+        }
+        return false;
+    }
+
+    char work_dir[BRED_PATH_CAP] = {};
+    if (dir_override && *dir_override) {
+        if (!bred_project_normalize_path(dir_override, work_dir, sizeof(work_dir)))
+            return false;
+    } else if (!bred_project_detect_root(ed, work_dir, sizeof(work_dir))) {
+        return false;
+    }
+
+    bred_proj_copy(ed->last_compile_cmd, sizeof(ed->last_compile_cmd), command);
+    bred_proj_copy(ed->last_compile_dir, sizeof(ed->last_compile_dir), work_dir);
+    bred_error_locs_clear(ed);
+    bred_proj_copy(ed->error_base_dir, sizeof(ed->error_base_dir), work_dir);
+
+    BredProjText sh_cmd = {};
+    bred_tb_append_n(&sh_cmd, "cd ", 3u);
+    bred_append_shell_single_quoted(&sh_cmd, work_dir);
+    bred_tb_append_n(&sh_cmd, " && ( ", 6u);
+    bred_tb_append_n(&sh_cmd, command, strlen(command));
+    bred_tb_append_n(&sh_cmd, " ) 2>&1", 7u);
+    if (!sh_cmd.buf)
+        return false;
+
+    FILE* pipe = popen(sh_cmd.buf, "r");
+    free(sh_cmd.buf);
+    if (!pipe) {
+        snprintf(ed->echo, sizeof(ed->echo), "Failed to execute compile command");
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    BredProjText cap_out     = {};
+    char         chunk[4096] = {};
+    size_t       total       = 0;
+    while (total < (size_t)BRED_COMPILE_MAX_BYTES) {
+        size_t want = sizeof(chunk);
+        if (want > (size_t)BRED_COMPILE_MAX_BYTES - total)
+            want = (size_t)BRED_COMPILE_MAX_BYTES - total;
+        size_t nr = fread(chunk, 1u, want, pipe);
+        if (nr == 0)
+            break;
+        bred_tb_append_n(&cap_out, chunk, nr);
+        total += nr;
+    }
+
+    int pstatus   = pclose(pipe);
+    int exit_code = -1;
+    if (pstatus != -1 && WIFEXITED(pstatus)) {
+        exit_code = WEXITSTATUS(pstatus);
+    } else if (pstatus != -1 && WIFSIGNALED(pstatus)) {
+        exit_code = 128 + WTERMSIG(pstatus);
+    }
+    ed->last_compile_status = exit_code;
+
+    BredProjText tb = {};
+    bred_tb_appendf(&tb, "; *compilation* - %.140s  (RET/C-x ` jump, n/p step, g recompile, q quit)\n", command);
+    bred_tb_appendf(&tb, "; Directory: %.240s\n", work_dir);
+
+    size_t cur_line = (size_t)BRED_RESULTS_HEADER_LINES;
+    if (cap_out.buf && cap_out.len > 0) {
+        const char* p   = cap_out.buf;
+        const char* end = cap_out.buf + cap_out.len;
+        while (p < end) {
+            const char* nl   = memchr(p, '\n', (size_t)(end - p));
+            size_t      llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+            if (llen > 0 && p[llen - 1u] == '\r')
+                llen--;
+
+            char* line_copy = bred_proj_strdup_n(p, llen);
+            if (line_copy) {
+                char   dfile[BRED_PATH_CAP] = {};
+                size_t dline                = 0;
+                size_t dcol                 = 0;
+                if (bred_parse_diagnostic_line(line_copy, dfile, sizeof(dfile), &dline, &dcol)) {
+                    bred_error_locs_push(ed, dfile, dline, dcol, cur_line);
+                }
+                free(line_copy);
+            }
+
+            bred_tb_append_n(&tb, p, llen);
+            bred_tb_append_n(&tb, "\n", 1u);
+            cur_line++;
+            if (!nl)
+                break;
+            p = nl + 1;
+        }
+    }
+    free(cap_out.buf);
+
+    bred_tb_appendf(&tb, "\nCompilation %s (exit code %d)\n", exit_code == 0 ? "finished" : "exited", exit_code);
+
+    size_t cidx = bred_editor_find_or_create_buffer(ed, "*compilation*");
+    if (cidx == BRED_INVALID_IDX) {
+        free(tb.buf);
+        return false;
+    }
+    bred_record_prev_normal_buffer(ed, cidx);
+
+    BredBuffer* cbuf = &ed->buffers[cidx];
+    cbuf->read_only  = false;
+    bred_buffer_set_text(cbuf, tb.buf ? tb.buf : "");
+    free(tb.buf);
+    cbuf->kind      = BRED_BUF_COMPILE;
+    cbuf->mode      = BRED_MODE_FUNDAMENTAL;
+    cbuf->read_only = true;
+    cbuf->dirty     = false;
+    bred_proj_copy(cbuf->path, sizeof(cbuf->path), work_dir);
+
+    size_t init_line = (ed->error_loc_count > 0) ? ed->error_locs[0].result_line : (size_t)BRED_RESULTS_HEADER_LINES;
+    if (init_line >= cbuf->line_count && cbuf->line_count > 0)
+        init_line = cbuf->line_count - 1u;
+    cbuf->cursor_line = init_line;
+    cbuf->cursor_col  = 0;
+    cbuf->goal_col    = 0;
+
+    bred_editor_switch_to_buffer_idx(ed, cidx);
+    bred_editor_sync_pane_from_buf(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Compile exited %d (%zu diagnostic(s))", exit_code, ed->error_loc_count);
+    return true;
+}
+
+bool bred_project_next_error(struct BredEditor* ed) {
+    if (!ed)
+        return false;
+    if (ed->error_loc_count == 0 || ed->error_loc_next >= ed->error_loc_count) {
+        snprintf(ed->echo, sizeof(ed->echo), "No more errors");
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    const BredErrorLoc loc = ed->error_locs[ed->error_loc_next++];
+    return bred_jump_to_loc(ed, ed->error_base_dir, loc.file, loc.line, loc.col);
+}
+
+bool bred_project_jump_at_point(struct BredEditor* ed) {
+    if (!ed)
+        return false;
+    bred_editor_sync_buf_from_pane(ed);
+    const BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!buf || (buf->kind != BRED_BUF_GREP && buf->kind != BRED_BUF_COMPILE))
+        return false;
+    if (buf->cursor_line >= buf->line_count)
+        return false;
+
+    const char* base = buf->path[0] ? buf->path : ed->error_base_dir;
+    for (size_t i = 0; i < ed->error_loc_count; ++i) {
+        if (ed->error_locs[i].result_line == buf->cursor_line) {
+            ed->error_loc_next     = i + 1u;
+            const BredErrorLoc loc = ed->error_locs[i];
+            return bred_jump_to_loc(ed, base, loc.file, loc.line, loc.col);
+        }
+    }
+
+    char   file[BRED_PATH_CAP] = {};
+    size_t line                = 0;
+    size_t col                 = 0;
+    if (!bred_parse_diagnostic_line(buf->lines[buf->cursor_line].text, file, sizeof(file), &line, &col)) {
+        snprintf(ed->echo, sizeof(ed->echo), "No error location on current line");
+        ed->bell_triggered = true;
+        return false;
+    }
+    return bred_jump_to_loc(ed, base, file, line, col);
+}
+
+/* ── Special Buffer Key Dispatch & Cleanup ─────────────────────────────────── */
+
+static bool bred_special_lower_hit(const KmInputState* input, int ch) {
+    if (input->mods != 0)
+        return false;
+    if (input->keys_pressed[ch])
+        return true;
+    if (input->text_len == 1 && input->text_input[0] == (char)ch)
+        return true;
+    return false;
+}
+
+static bool bred_special_shifted_hit(const KmInputState* input, int ch, int base_key) {
+    if ((input->mods & ~KM_MOD_SHIFT) != 0)
+        return false;
+    if (input->keys_pressed[ch])
+        return true;
+    if (base_key >= 0 && (input->mods & KM_MOD_SHIFT) != 0 && input->keys_pressed[base_key])
+        return true;
+    if (input->text_len == 1 && input->text_input[0] == (char)ch)
+        return true;
+    return false;
+}
+
+bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* input) {
+    if (!ed || !input || ed->has_prefix)
+        return false;
+
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!buf)
+        return false;
+
+    bool plain_no_mod = (input->mods == 0);
+
+    if (buf->kind == BRED_BUF_DIRED) {
+        if (bred_special_lower_hit(input, 'n') || (plain_no_mod && input->keys_pressed[KM_KEY_DOWN])) {
+            return bred_dired_step(ed, buf, 1);
+        }
+        if (bred_special_lower_hit(input, 'p') || (plain_no_mod && input->keys_pressed[KM_KEY_UP])) {
+            return bred_dired_step(ed, buf, -1);
+        }
+        if (plain_no_mod && input->keys_pressed[KM_KEY_ENTER]) {
+            const BredDiredEntry* ent = bred_dired_selected_entry(ed, buf);
+            if (!ent) {
+                snprintf(ed->echo, sizeof(ed->echo), "No entry at point");
+                ed->bell_triggered = true;
+                return true;
+            }
+            char full[BRED_PATH_CAP] = {};
+            if (!bred_project_path_join(buf->path, ent->name, full, sizeof(full)))
+                return true;
+            if (ent->is_dir) {
+                bred_dired_open(ed, full);
+            } else {
+                bred_editor_open_file(ed, full);
+            }
+            return true;
+        }
+        if (bred_special_shifted_hit(input, '^', '6')) {
+            char parent[BRED_PATH_CAP] = {};
+            if (bred_parent_dir(buf->path, parent, sizeof(parent))) {
+                bred_dired_open(ed, parent);
+            }
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'g')) {
+            bred_dired_refresh(ed, buf);
+            return true;
+        }
+        if (bred_special_shifted_hit(input, '+', '=')) {
+            bred_proj_copy(ed->dired_action_dir, sizeof(ed->dired_action_dir), buf->path);
+            bred_minibuffer_open(ed, BRED_MINI_DIRED_MKDIR, "");
+            return true;
+        }
+        if (bred_special_shifted_hit(input, 'D', 'd')) {
+            const BredDiredEntry* ent = bred_dired_selected_entry(ed, buf);
+            if (!ent) {
+                snprintf(ed->echo, sizeof(ed->echo), "No entry at point");
+                ed->bell_triggered = true;
+                return true;
+            }
+            char full[BRED_PATH_CAP] = {};
+            if (!bred_project_path_join(buf->path, ent->name, full, sizeof(full)))
+                return true;
+            bred_proj_copy(ed->dired_action_dir, sizeof(ed->dired_action_dir), buf->path);
+            bred_proj_copy(ed->dired_delete_path, sizeof(ed->dired_delete_path), full);
+            ed->dired_delete_is_dir = ent->is_dir;
+            bred_minibuffer_open(ed, BRED_MINI_CONFIRM_DIRED_DELETE, "");
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'q')) {
+            bred_editor_exec_command(ed, "quit-window");
+            return true;
+        }
+        return false;
+    }
+
+    if (buf->kind == BRED_BUF_GREP || buf->kind == BRED_BUF_COMPILE) {
+        if (plain_no_mod && input->keys_pressed[KM_KEY_ENTER]) {
+            bred_project_jump_at_point(ed);
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'n')) {
+            bred_editor_exec_command(ed, "next-line");
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'p')) {
+            bred_editor_exec_command(ed, "previous-line");
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'g')) {
+            if (buf->kind == BRED_BUF_GREP && ed->last_grep_query[0]) {
+                char q[BRED_PATH_CAP] = {};
+                char d[BRED_PATH_CAP] = {};
+                bred_proj_copy(q, sizeof(q), ed->last_grep_query);
+                bred_proj_copy(d, sizeof(d), buf->path);
+                bred_project_grep(ed, q, d[0] ? d : nullptr);
+            } else if (buf->kind == BRED_BUF_COMPILE && ed->last_compile_cmd[0]) {
+                char c[BRED_PATH_CAP] = {};
+                char d[BRED_PATH_CAP] = {};
+                bred_proj_copy(c, sizeof(c), ed->last_compile_cmd);
+                bred_proj_copy(d, sizeof(d), ed->last_compile_dir[0] ? ed->last_compile_dir : buf->path);
+                bred_project_compile(ed, c, d[0] ? d : nullptr);
+            }
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'q')) {
+            bred_editor_exec_command(ed, "quit-window");
+            return true;
+        }
+        return false;
+    }
+
+    return false;
+}
+
+void bred_project_free(struct BredEditor* ed) {
+    if (!ed)
+        return;
+    bred_project_find_file_clear(ed);
+    free(ed->error_locs);
+    ed->error_locs      = nullptr;
+    ed->error_loc_count = 0;
+    ed->error_loc_cap   = 0;
+    ed->error_loc_next  = 0;
+}

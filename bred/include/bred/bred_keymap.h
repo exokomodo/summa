@@ -23,13 +23,17 @@ typedef struct {
     bool          is_scheme;
 } BredCommand;
 
+enum {
+    BRED_KEY_CHORD_MAX = 4,
+};
+
 typedef struct {
     int      key;
     uint32_t mods;
 } BredKeyStroke;
 
 typedef struct {
-    BredKeyStroke strokes[2];
+    BredKeyStroke strokes[BRED_KEY_CHORD_MAX];
     uint8_t       len;
 } BredKeyChord;
 
@@ -61,7 +65,10 @@ bool bred_keymap_bind_str(BredKeyBinding** binds, size_t* count, size_t* cap, co
 const char* bred_keymap_lookup_single(const BredKeyBinding* binds, size_t count, int key, uint32_t mods);
 const char*
 bred_keymap_lookup_prefix(const BredKeyBinding* binds, size_t count, BredKeyStroke prefix, int key, uint32_t mods);
+const char*
+bred_keymap_lookup_seq(const BredKeyBinding* binds, size_t count, const BredKeyStroke* strokes, uint8_t len);
 bool bred_keymap_is_prefix(const BredKeyBinding* binds, size_t count, BredKeyStroke stroke);
+bool bred_keymap_is_prefix_seq(const BredKeyBinding* binds, size_t count, const BredKeyStroke* strokes, uint8_t len);
 void bred_keymap_format_bindings_for_cmd(
     const BredKeyBinding* binds, size_t count, const char* cmd_name, char* out, size_t cap);
 

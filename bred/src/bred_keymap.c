@@ -197,20 +197,33 @@ bool bred_key_parse_stroke(const char* spec, BredKeyStroke* out) {
 bool bred_key_parse_chord(const char* spec, BredKeyChord* out) {
     if (!spec || !*spec || !out)
         return false;
-    char copy[128];
+    memset(out, 0, sizeof(*out));
+    char copy[128] = {};
     snprintf(copy, sizeof(copy), "%.127s", spec);
-    char* space = strchr(copy, ' ');
-    if (!space) {
-        out->len = 1;
-        return bred_key_parse_stroke(copy, &out->strokes[0]);
+
+    char*   p   = copy;
+    uint8_t len = 0;
+    while (*p == ' ')
+        p++;
+    while (*p) {
+        if (len >= BRED_KEY_CHORD_MAX)
+            return false;
+        char* tok = p;
+        while (*p && *p != ' ')
+            p++;
+        if (*p == ' ') {
+            *p++ = '\0';
+            while (*p == ' ')
+                p++;
+        }
+        if (!bred_key_parse_stroke(tok, &out->strokes[len]))
+            return false;
+        len++;
     }
-    *space = '\0';
-    while (*(space + 1) == ' ')
-        space++;
-    if (!*(space + 1))
+    if (len == 0)
         return false;
-    out->len = 2;
-    return bred_key_parse_stroke(copy, &out->strokes[0]) && bred_key_parse_stroke(space + 1, &out->strokes[1]);
+    out->len = len;
+    return true;
 }
 
 void bred_key_format_stroke(BredKeyStroke st, char* out, size_t cap) {
@@ -270,18 +283,22 @@ void bred_key_format_stroke(BredKeyStroke st, char* out, size_t cap) {
 void bred_key_format_chord(BredKeyChord chord, char* out, size_t cap) {
     if (!out || cap == 0)
         return;
-    char a[48] = {0};
-    char b[48] = {0};
-    if (chord.len == 0) {
-        out[0] = '\0';
+    out[0] = '\0';
+    if (chord.len == 0)
         return;
-    }
-    bred_key_format_stroke(chord.strokes[0], a, sizeof(a));
-    if (chord.len == 1) {
-        snprintf(out, cap, "%s", a);
-    } else {
-        bred_key_format_stroke(chord.strokes[1], b, sizeof(b));
-        snprintf(out, cap, "%.47s %.47s", a, b);
+    size_t pos = 0;
+    for (uint8_t i = 0; i < chord.len && i < BRED_KEY_CHORD_MAX; ++i) {
+        char st_buf[48] = {};
+        bred_key_format_stroke(chord.strokes[i], st_buf, sizeof(st_buf));
+        int w = snprintf(out + pos, cap - pos, "%s%.47s", (i > 0) ? " " : "", st_buf);
+        if (w <= 0)
+            break;
+        size_t adv = (size_t)w;
+        if (pos + adv >= cap) {
+            pos = cap - 1u;
+            break;
+        }
+        pos += adv;
     }
 }
 
@@ -444,48 +461,75 @@ bool bred_keymap_bind_str(BredKeyBinding** binds, size_t* count, size_t* cap, co
     return bred_keymap_bind(binds, count, cap, chord, cmd_name);
 }
 
-const char* bred_keymap_lookup_single(const BredKeyBinding* binds, size_t count, int key, uint32_t mods) {
-    if (!binds)
+const char*
+bred_keymap_lookup_seq(const BredKeyBinding* binds, size_t count, const BredKeyStroke* strokes, uint8_t len) {
+    if (!binds || !strokes || len == 0 || len > BRED_KEY_CHORD_MAX)
         return nullptr;
     for (size_t i = 0; i < count; ++i) {
-        if (binds[i].chord.len == 1 && bred_stroke_matches_exact(binds[i].chord.strokes[0], key, mods))
+        if (binds[i].chord.len != len)
+            continue;
+        bool prefix_ok = true;
+        for (uint8_t j = 0; j + 1u < len; ++j) {
+            if (!bred_key_stroke_matches(binds[i].chord.strokes[j], strokes[j].key, strokes[j].mods)) {
+                prefix_ok = false;
+                break;
+            }
+        }
+        if (prefix_ok && bred_stroke_matches_exact(
+                             binds[i].chord.strokes[len - 1u], strokes[len - 1u].key, strokes[len - 1u].mods)) {
             return binds[i].cmd_name;
+        }
     }
     for (size_t i = 0; i < count; ++i) {
-        if (binds[i].chord.len == 1 && bred_stroke_matches_shifted(binds[i].chord.strokes[0], key, mods))
+        if (binds[i].chord.len != len)
+            continue;
+        bool prefix_ok = true;
+        for (uint8_t j = 0; j + 1u < len; ++j) {
+            if (!bred_key_stroke_matches(binds[i].chord.strokes[j], strokes[j].key, strokes[j].mods)) {
+                prefix_ok = false;
+                break;
+            }
+        }
+        if (prefix_ok && bred_stroke_matches_shifted(
+                             binds[i].chord.strokes[len - 1u], strokes[len - 1u].key, strokes[len - 1u].mods)) {
             return binds[i].cmd_name;
+        }
     }
     return nullptr;
+}
+
+bool bred_keymap_is_prefix_seq(const BredKeyBinding* binds, size_t count, const BredKeyStroke* strokes, uint8_t len) {
+    if (!binds || !strokes || len == 0 || len >= BRED_KEY_CHORD_MAX)
+        return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (binds[i].chord.len <= len)
+            continue;
+        bool ok = true;
+        for (uint8_t j = 0; j < len; ++j) {
+            if (!bred_key_stroke_matches(binds[i].chord.strokes[j], strokes[j].key, strokes[j].mods)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok)
+            return true;
+    }
+    return false;
+}
+
+const char* bred_keymap_lookup_single(const BredKeyBinding* binds, size_t count, int key, uint32_t mods) {
+    BredKeyStroke st = {.key = key, .mods = mods};
+    return bred_keymap_lookup_seq(binds, count, &st, 1u);
 }
 
 const char*
 bred_keymap_lookup_prefix(const BredKeyBinding* binds, size_t count, BredKeyStroke prefix, int key, uint32_t mods) {
-    if (!binds)
-        return nullptr;
-    for (size_t i = 0; i < count; ++i) {
-        if (binds[i].chord.len == 2 && bred_key_stroke_matches(binds[i].chord.strokes[0], prefix.key, prefix.mods) &&
-            bred_stroke_matches_exact(binds[i].chord.strokes[1], key, mods)) {
-            return binds[i].cmd_name;
-        }
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (binds[i].chord.len == 2 && bred_key_stroke_matches(binds[i].chord.strokes[0], prefix.key, prefix.mods) &&
-            bred_stroke_matches_shifted(binds[i].chord.strokes[1], key, mods)) {
-            return binds[i].cmd_name;
-        }
-    }
-    return nullptr;
+    BredKeyStroke seq[2] = {prefix, {.key = key, .mods = mods}};
+    return bred_keymap_lookup_seq(binds, count, seq, 2u);
 }
 
 bool bred_keymap_is_prefix(const BredKeyBinding* binds, size_t count, BredKeyStroke stroke) {
-    if (!binds)
-        return false;
-    for (size_t i = 0; i < count; ++i) {
-        if (binds[i].chord.len == 2 && bred_key_stroke_matches(binds[i].chord.strokes[0], stroke.key, stroke.mods)) {
-            return true;
-        }
-    }
-    return false;
+    return bred_keymap_is_prefix_seq(binds, count, &stroke, 1u);
 }
 
 void bred_keymap_format_bindings_for_cmd(

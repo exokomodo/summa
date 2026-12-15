@@ -28,6 +28,18 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Goto line: ";
     case BRED_MINI_LOAD_FILE:
         return "Load Scheme file: ";
+    case BRED_MINI_DIRED:
+        return "Dired (directory): ";
+    case BRED_MINI_DIRED_MKDIR:
+        return "Create directory: ";
+    case BRED_MINI_PROJECT_FIND_FILE:
+        return "Find project file: ";
+    case BRED_MINI_GREP:
+        return "Grep (project): ";
+    case BRED_MINI_COMPILE:
+        return "Compile command: ";
+    case BRED_MINI_STRING_RECTANGLE:
+        return "String rectangle: ";
     case BRED_MINI_QREPL_FROM:
         return "Query replace: ";
     default:
@@ -70,6 +82,11 @@ static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap,
                  ed->qrepl_to,
                  ed->isearch_match_idx,
                  ed->isearch_match_total);
+        break;
+    case BRED_MINI_CONFIRM_DIRED_DELETE:
+        if (out_show_cursor)
+            *out_show_cursor = false;
+        snprintf(out, cap, "Delete %.96s? (y/n) ", ed->dired_delete_path);
         break;
     default:
         snprintf(out, cap, "%.127s", bred_mini_prompt(ed));
@@ -454,12 +471,13 @@ static void bred_render_pane(
     char status[256];
     snprintf(status,
              sizeof(status),
-             "-uu-%s- %.64s  L%zu C%zu  (%s)",
+             "-uu-%s- %.64s  L%zu C%zu  (%s)%s",
              buf->read_only ? "%" : (buf->dirty ? "*" : "-"),
              buf->name,
              pane->cursor_line + 1u,
              pane->cursor_col,
-             bred_mode_name(buf->mode));
+             bred_mode_name(buf->mode),
+             ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
 
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
@@ -493,7 +511,39 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
     }
     bred_span_list_free(&spans);
 
-    if (ed->mini_mode != BRED_MINI_NONE && ed->mini_cand_count > 0) {
+    if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE && ed->mini_cand_count > 0) {
+        size_t max_rows = 6u;
+        size_t rows     = ed->mini_cand_count < max_rows ? ed->mini_cand_count : max_rows;
+        size_t start    = 0;
+        if (ed->mini_cand_index >= rows)
+            start = ed->mini_cand_index - rows + 1u;
+        if (start + rows > ed->mini_cand_count)
+            start = ed->mini_cand_count - rows;
+
+        const float row_h = 20.0f;
+        float       top_y = h - echo_h - (float)rows * row_h;
+        if (top_y < 0.0f)
+            top_y = 0.0f;
+        KmRect popup_r = {0.0f, top_y, w, (float)rows * row_h};
+        km_draw_rect(&engine->draw, popup_r, th.modeline_inactive_bg);
+        for (size_t r = 0; r < rows; ++r) {
+            size_t idx = start + r;
+            float  ry  = top_y + (float)r * row_h;
+            bool   sel = (idx == ed->mini_cand_index);
+            if (sel) {
+                km_draw_rect(&engine->draw, (KmRect){0.0f, ry, w, row_h}, th.search_cur_bg);
+            }
+            char row_buf[320] = {};
+            snprintf(row_buf,
+                     sizeof(row_buf),
+                     "%s [%zu/%zu] %.240s",
+                     sel ? ">" : " ",
+                     idx + 1u,
+                     ed->mini_cand_count,
+                     ed->mini_candidates[idx]);
+            bred_draw_str(ed, &engine->draw, row_buf, 8.0f, ry + 3.0f, 2.0f, th.fg);
+        }
+    } else if (ed->mini_mode != BRED_MINI_NONE && ed->mini_cand_count > 0) {
         KmRect cand_r = {0.0f, h - echo_h - 22.0f, w, 22.0f};
         km_draw_rect(&engine->draw, cand_r, th.modeline_inactive_bg);
         char   cbar[512];

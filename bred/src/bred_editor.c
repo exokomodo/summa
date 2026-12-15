@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static char* bred_cstr_dup_n(const char* s, size_t n) {
     char* copy = malloc(n + 1u);
@@ -471,25 +472,50 @@ static void bred_ensure_shift_mark(BredEditor* ed) {
 
 static bool bred_cmd_forward_char(BredEditor* ed) {
     bred_clear_shift_mark(ed);
-    bred_buffer_move(bred_editor_active_buffer(ed), 0, 1);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->line_count > 0 && buf->cursor_line + 1u == buf->line_count &&
+        buf->cursor_col >= buf->lines[buf->cursor_line].len) {
+        ed->bell_triggered = true;
+        snprintf(ed->echo, sizeof(ed->echo), "End of buffer");
+        return false;
+    }
+    bred_buffer_move(buf, 0, 1);
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_backward_char(BredEditor* ed) {
     bred_clear_shift_mark(ed);
-    bred_buffer_move(bred_editor_active_buffer(ed), 0, -1);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->cursor_line == 0 && buf->cursor_col == 0) {
+        ed->bell_triggered = true;
+        snprintf(ed->echo, sizeof(ed->echo), "Beginning of buffer");
+        return false;
+    }
+    bred_buffer_move(buf, 0, -1);
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_next_line(BredEditor* ed) {
     bred_clear_shift_mark(ed);
-    bred_buffer_move_vert(bred_editor_active_buffer(ed), 1);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && (buf->line_count == 0 || buf->cursor_line + 1u >= buf->line_count)) {
+        ed->bell_triggered = true;
+        snprintf(ed->echo, sizeof(ed->echo), "End of buffer");
+        return false;
+    }
+    bred_buffer_move_vert(buf, 1);
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
 static bool bred_cmd_previous_line(BredEditor* ed) {
     bred_clear_shift_mark(ed);
-    bred_buffer_move_vert(bred_editor_active_buffer(ed), -1);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->cursor_line == 0) {
+        ed->bell_triggered = true;
+        snprintf(ed->echo, sizeof(ed->echo), "Beginning of buffer");
+        return false;
+    }
+    bred_buffer_move_vert(buf, -1);
     bred_sync_active_pane_from_buf(ed);
     return true;
 }
@@ -1239,8 +1265,79 @@ static bool bred_cmd_switch_buffer(BredEditor* ed) {
     return true;
 }
 static bool bred_cmd_mx(BredEditor* ed) {
+    if (ed->kmacro_recording) {
+        ed->kmacro_pre_mx_len = (ed->kmacro_rec_len >= ed->kmacro_trigger_strokes)
+                                    ? (ed->kmacro_rec_len - ed->kmacro_trigger_strokes)
+                                    : 0u;
+    }
     bred_minibuffer_open(ed, BRED_MINI_MX, "");
     return true;
+}
+static bool bred_cmd_dired(BredEditor* ed) {
+    char        initial[BRED_PATH_CAP] = {};
+    BredBuffer* buf                    = bred_editor_active_buffer(ed);
+    if (buf && buf->path[0]) {
+        if (buf->kind == BRED_BUF_DIRED) {
+            bred_project_normalize_path(buf->path, initial, sizeof(initial));
+        } else {
+            const char* slash = strrchr(buf->path, '/');
+            if (slash && slash > buf->path) {
+                size_t len = (size_t)(slash - buf->path);
+                if (len < sizeof(initial)) {
+                    memcpy(initial, buf->path, len);
+                    initial[len] = '\0';
+                }
+            } else {
+                bred_project_normalize_path(".", initial, sizeof(initial));
+            }
+        }
+    } else if (ed->project_root[0]) {
+        bred_project_normalize_path(ed->project_root, initial, sizeof(initial));
+    } else {
+        bred_project_normalize_path(".", initial, sizeof(initial));
+    }
+    size_t ilen = strlen(initial);
+    if (ilen > 1u && ilen + 1u < sizeof(initial) && initial[ilen - 1u] != '/') {
+        initial[ilen]      = '/';
+        initial[ilen + 1u] = '\0';
+    }
+    bred_minibuffer_open(ed, BRED_MINI_DIRED, initial);
+    return true;
+}
+static bool bred_cmd_project_find_file(BredEditor* ed) {
+    return bred_project_find_file_open(ed);
+}
+static bool bred_cmd_grep(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_GREP, ed->last_grep_query);
+    return true;
+}
+static bool bred_cmd_compile(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_COMPILE, ed->last_compile_cmd);
+    return true;
+}
+static bool bred_cmd_next_error(BredEditor* ed) {
+    return bred_project_next_error(ed);
+}
+static bool bred_cmd_universal_argument(BredEditor* ed) {
+    return bred_uarg_command(ed);
+}
+static bool bred_cmd_kmacro_start(BredEditor* ed) {
+    return bred_kmacro_start(ed);
+}
+static bool bred_cmd_kmacro_end(BredEditor* ed) {
+    return bred_kmacro_end(ed);
+}
+static bool bred_cmd_kmacro_end_and_call(BredEditor* ed) {
+    return bred_kmacro_end_and_call(ed);
+}
+static bool bred_cmd_kill_rectangle(BredEditor* ed) {
+    return bred_rect_kill(ed);
+}
+static bool bred_cmd_yank_rectangle(BredEditor* ed) {
+    return bred_rect_yank(ed);
+}
+static bool bred_cmd_string_rectangle(BredEditor* ed) {
+    return bred_rect_string_prompt(ed);
 }
 static bool bred_cmd_quit_editor(BredEditor* ed) {
     for (size_t i = 0; i < ed->buffer_count; ++i) {
@@ -1253,8 +1350,15 @@ static bool bred_cmd_quit_editor(BredEditor* ed) {
     return true;
 }
 static bool bred_cmd_keyboard_quit(BredEditor* ed) {
-    ed->has_prefix          = false;
-    ed->prefix_cx           = false;
+    ed->has_prefix  = false;
+    ed->prefix_cx   = false;
+    ed->pending_len = 0;
+    memset(ed->pending_strokes, 0, sizeof(ed->pending_strokes));
+    bred_uarg_reset(ed);
+    bred_project_find_file_clear(ed);
+    bred_kmacro_abort_recording(ed);
+    if (ed->kmacro_replaying)
+        ed->bell_triggered = true;
     ed->mouse_dragging_text = false;
     ed->mouse_drag_divider  = nullptr;
     ed->mini_mode           = BRED_MINI_NONE;
@@ -1294,6 +1398,8 @@ static bool bred_cmd_describe_bindings(BredEditor* ed) {
 static bool bred_cmd_describe_key(BredEditor* ed) {
     ed->describe_key_mode       = true;
     ed->describe_key_has_prefix = false;
+    ed->describe_key_len        = 0;
+    memset(ed->describe_key_strokes, 0, sizeof(ed->describe_key_strokes));
     snprintf(ed->echo, sizeof(ed->echo), "Describe key: ");
     return true;
 }
@@ -1390,6 +1496,9 @@ static void bred_register_builtins(BredEditor* ed) {
         {"kill-sexp", "Editing", "Kill balanced s-expr forward", bred_cmd_kill_sexp},
         {"yank", "Editing", "Insert most recently killed or copied text", bred_cmd_yank},
         {"yank-pop", "Editing", "Replace prior yank with older kill-ring entry", bred_cmd_yank_pop},
+        {"kill-rectangle", "Editing", "Kill column rectangle between point and mark", bred_cmd_kill_rectangle},
+        {"yank-rectangle", "Editing", "Insert most recently killed rectangle at point", bred_cmd_yank_rectangle},
+        {"string-rectangle", "Editing", "Replace column rectangle with prompted string", bred_cmd_string_rectangle},
         {"comment-dwim", "Editing", "Toggle line or region comments for active mode", bred_cmd_comment_dwim},
         {"newline", "Editing", "Insert newline and match indentation", bred_cmd_newline},
         {"open-line", "Editing", "Insert newline after cursor without moving", bred_cmd_open_line},
@@ -1408,6 +1517,18 @@ static void bred_register_builtins(BredEditor* ed) {
         {"shrink-window-horizontally", "Windows", "Shrink active pane horizontally", bred_cmd_shrink_window_h},
         {"balance-windows", "Windows", "Rebalance split tree ratios evenly", bred_cmd_balance_windows},
         {"find-file", "Buffers & Files", "Open a file into a buffer", bred_cmd_find_file},
+        {"dired", "Buffers & Files", "Browse a directory in *dired* buffer", bred_cmd_dired},
+        {"project-find-file", "Project & Build", "Fuzzy find a file in workspace root", bred_cmd_project_find_file},
+        {"grep", "Project & Build", "Search project files into *grep* buffer", bred_cmd_grep},
+        {"compile", "Project & Build", "Run shell command into *compilation* buffer", bred_cmd_compile},
+        {"next-error", "Project & Build", "Jump to next *grep* or *compilation* match", bred_cmd_next_error},
+        {"universal-argument", "Macros", "Set numeric prefix count for next command", bred_cmd_universal_argument},
+        {"kmacro-start-macro", "Macros", "Start recording keyboard macro events", bred_cmd_kmacro_start},
+        {"kmacro-end-macro", "Macros", "Stop recording keyboard macro", bred_cmd_kmacro_end},
+        {"kmacro-end-and-call-macro",
+         "Macros",
+         "End recording if active and replay keyboard macro",
+         bred_cmd_kmacro_end_and_call},
         {"switch-to-buffer", "Buffers & Files", "Switch to or create a named buffer", bred_cmd_switch_buffer},
         {"kill-buffer", "Buffers & Files", "Close a buffer by name", bred_cmd_kill_buffer},
         {"list-buffers", "Buffers & Files", "List all open buffers in *buffers*", bred_cmd_list_buffers},
@@ -1530,6 +1651,16 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-x C-q", "read-only-mode"},
         {"C-x C-c", "save-buffers-kill-terminal"},
         {"C-x C-f", "find-file"},
+        {"C-x d", "dired"},
+        {"C-x p f", "project-find-file"},
+        {"C-x `", "next-error"},
+        {"C-u", "universal-argument"},
+        {"C-x (", "kmacro-start-macro"},
+        {"C-x )", "kmacro-end-macro"},
+        {"C-x e", "kmacro-end-and-call-macro"},
+        {"C-x r k", "kill-rectangle"},
+        {"C-x r y", "yank-rectangle"},
+        {"C-x r t", "string-rectangle"},
         {"C-x C-b", "list-buffers"},
         {"C-x b", "switch-to-buffer"},
         {"C-x k", "kill-buffer"},
@@ -1671,6 +1802,8 @@ void bred_editor_free(BredEditor* ed) {
     bred_cmds_free(ed->cmds, ed->cmd_count);
     free(ed->binds);
     bred_minibuffer_free(ed);
+    bred_project_free(ed);
+    bred_macro_free(ed);
     bred_scheme_free(ed);
     if (ed->font_id != 0 && ed->engine) {
         km_font_destroy(&ed->engine->fonts, &ed->engine->textures, ed->font_id);
@@ -1708,6 +1841,9 @@ size_t bred_editor_find_or_create_buffer(BredEditor* ed, const char* name) {
 size_t bred_editor_open_file(BredEditor* ed, const char* path) {
     if (!ed || !path || !*path)
         return BRED_INVALID_IDX;
+    struct stat st = {};
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+        return bred_dired_open(ed, path);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (strcmp(ed->buffers[i].path, path) == 0) {
             bred_editor_switch_to_buffer_idx(ed, i);
@@ -1819,18 +1955,30 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     const BredCommand* cmd = bred_cmd_find(ed->cmds, ed->cmd_count, cmd_name);
     if (!cmd) {
         snprintf(ed->echo, sizeof(ed->echo), "Unknown command: %.200s", cmd_name);
+        ed->bell_triggered = true;
+        bred_uarg_reset(ed);
         return false;
     }
+    bool ok = false;
     if (cmd->is_scheme) {
         char out[512] = {0};
         char err[256] = {0};
         if (!km_cartridge_eval(ed->scheme, cmd->scheme_expr, out, sizeof(out), err, sizeof(err))) {
             snprintf(ed->echo, sizeof(ed->echo), "Command error: %.200s", err);
-            return false;
+            ed->bell_triggered = true;
+            ok                 = false;
+        } else {
+            ok = true;
         }
-        return true;
+    } else {
+        ok = cmd->fn ? cmd->fn(ed) : false;
+        if (!ok)
+            ed->bell_triggered = true;
     }
-    return cmd->fn ? cmd->fn(ed) : false;
+    if (strcmp(cmd_name, "universal-argument") != 0 && strcmp(cmd_name, "kmacro-end-and-call-macro") != 0) {
+        bred_uarg_reset(ed);
+    }
+    return ok;
 }
 
 void bred_editor_finish_edit_step(BredEditor* ed,

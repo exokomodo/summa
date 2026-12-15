@@ -153,9 +153,11 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
         size_t p_idx = bred_pane_at_pos(ed, mx, my);
         if (p_idx != BRED_INVALID_IDX) {
             bred_editor_sync_buf_from_pane(ed);
-            ed->active_pane        = p_idx;
-            ed->has_prefix         = false;
-            ed->prefix_cx          = false;
+            ed->active_pane = p_idx;
+            ed->has_prefix  = false;
+            ed->prefix_cx   = false;
+            ed->pending_len = 0;
+            bred_uarg_reset(ed);
             ed->mouse_drag_pane_id = ed->panes[p_idx].id;
 
             BredPane*         p       = &ed->panes[p_idx];
@@ -299,37 +301,90 @@ static bool bred_handle_describe_key(BredEditor* ed, const KmInputState* input) 
         return false;
 
     BredKeyStroke st = {.key = pressed_k, .mods = input->mods};
-    if (!ed->describe_key_has_prefix && bred_keymap_is_prefix(ed->binds, ed->bind_count, st)) {
-        ed->describe_key_prefix     = st;
+    if (ed->describe_key_len < BRED_KEY_CHORD_MAX) {
+        ed->describe_key_strokes[ed->describe_key_len++] = st;
+    }
+    if (ed->describe_key_len < BRED_KEY_CHORD_MAX &&
+        bred_keymap_is_prefix_seq(ed->binds, ed->bind_count, ed->describe_key_strokes, ed->describe_key_len)) {
         ed->describe_key_has_prefix = true;
-        char pstr[48];
-        bred_key_format_stroke(st, pstr, sizeof(pstr));
-        snprintf(ed->echo, sizeof(ed->echo), "Describe key: %s-", pstr);
+        ed->describe_key_prefix     = ed->describe_key_strokes[0];
+        BredKeyChord pfx_chord      = {.len = ed->describe_key_len};
+        for (uint8_t i = 0; i < ed->describe_key_len; ++i)
+            pfx_chord.strokes[i] = ed->describe_key_strokes[i];
+        char pstr[96] = {};
+        bred_key_format_chord(pfx_chord, pstr, sizeof(pstr));
+        snprintf(ed->echo, sizeof(ed->echo), "Describe key: %.80s-", pstr);
         return true;
     }
 
-    BredKeyChord chord = {0};
-    const char*  cname = nullptr;
-    if (ed->describe_key_has_prefix) {
-        chord.len        = 2;
-        chord.strokes[0] = ed->describe_key_prefix;
-        chord.strokes[1] = st;
-        cname = bred_keymap_lookup_prefix(ed->binds, ed->bind_count, ed->describe_key_prefix, pressed_k, input->mods);
-    } else {
-        chord.len        = 1;
-        chord.strokes[0] = st;
-        cname            = bred_keymap_lookup_single(ed->binds, ed->bind_count, pressed_k, input->mods);
-    }
+    BredKeyChord chord = {.len = ed->describe_key_len};
+    for (uint8_t i = 0; i < ed->describe_key_len; ++i)
+        chord.strokes[i] = ed->describe_key_strokes[i];
+    const char* cname =
+        bred_keymap_lookup_seq(ed->binds, ed->bind_count, ed->describe_key_strokes, ed->describe_key_len);
     ed->describe_key_mode       = false;
     ed->describe_key_has_prefix = false;
+    ed->describe_key_len        = 0;
 
-    const BredCommand* cmd = cname ? bred_cmd_find(ed->cmds, ed->cmd_count, cname) : nullptr;
-    char*              txt = bred_help_build_key(chord, cname, cmd, ed->binds, ed->bind_count);
-    char               cstr[64];
+    const BredCommand* cmd      = cname ? bred_cmd_find(ed->cmds, ed->cmd_count, cname) : nullptr;
+    char*              txt      = bred_help_build_key(chord, cname, cmd, ed->binds, ed->bind_count);
+    char               cstr[96] = {};
     bred_key_format_chord(chord, cstr, sizeof(cstr));
-    snprintf(ed->echo, sizeof(ed->echo), "%s -> %s", cstr, cname ? cname : "(undefined)");
+    snprintf(ed->echo, sizeof(ed->echo), "%.96s -> %.96s", cstr, cname ? cname : "(undefined)");
     bred_show_help_text(ed, txt);
     return true;
+}
+
+static void bred_dispatch_prefix_stroke(BredEditor*   ed,
+                                        BredKeyStroke st,
+                                        size_t        pane_id,
+                                        size_t        buf_idx,
+                                        size_t        blines,
+                                        size_t        bline,
+                                        size_t        bcol,
+                                        size_t        bllen) {
+    BredKeyStroke seq[BRED_KEY_CHORD_MAX] = {};
+    uint8_t       seq_len                 = ed->pending_len < BRED_KEY_CHORD_MAX ? ed->pending_len : 0u;
+    for (uint8_t i = 0; i < seq_len; ++i)
+        seq[i] = ed->pending_strokes[i];
+    if (seq_len < BRED_KEY_CHORD_MAX)
+        seq[seq_len++] = st;
+
+    if (seq_len < BRED_KEY_CHORD_MAX && bred_keymap_is_prefix_seq(ed->binds, ed->bind_count, seq, seq_len)) {
+        for (uint8_t i = 0; i < seq_len; ++i)
+            ed->pending_strokes[i] = seq[i];
+        ed->pending_len    = seq_len;
+        ed->pending_prefix = seq[0];
+        ed->has_prefix     = true;
+        ed->prefix_cx      = (seq[0].key == 'x' && (seq[0].mods & KM_MOD_CTRL) != 0);
+        BredKeyChord pc    = {.len = seq_len};
+        for (uint8_t i = 0; i < seq_len; ++i)
+            pc.strokes[i] = seq[i];
+        char pstr[96] = {};
+        bred_key_format_chord(pc, pstr, sizeof(pstr));
+        snprintf(ed->echo, sizeof(ed->echo), "%.80s-", pstr);
+        return;
+    }
+
+    const char* cmd = bred_keymap_lookup_seq(ed->binds, ed->bind_count, seq, seq_len);
+    ed->pending_len = 0;
+    ed->has_prefix  = false;
+    ed->prefix_cx   = false;
+    if (cmd) {
+        ed->kmacro_trigger_strokes = seq_len;
+        bred_editor_exec_command(ed, cmd);
+        ed->kmacro_trigger_strokes = 0;
+    } else {
+        BredKeyChord ch = {.len = seq_len};
+        for (uint8_t i = 0; i < seq_len; ++i)
+            ch.strokes[i] = seq[i];
+        char cstr[96] = {};
+        bred_key_format_chord(ch, cstr, sizeof(cstr));
+        snprintf(ed->echo, sizeof(ed->echo), "%.96s is undefined", cstr);
+        ed->bell_triggered = true;
+        bred_uarg_reset(ed);
+    }
+    bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
 }
 
 void bred_editor_update(BredEditor* ed, const KmInputState* input) {
@@ -337,6 +392,7 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
     ed->update_tick++;
     bred_editor_ensure_layout(ed);
+    bred_kmacro_record_input(ed, input);
 
     if (ed->describe_key_mode) {
         bred_handle_describe_key(ed, input);
@@ -359,6 +415,47 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
     }
 
+    if (ed->uarg_active && ed->uarg_reading_digits && !ed->has_prefix && !ctrl && !alt && !gui) {
+        int digit = -1;
+        for (int d = '0'; d <= '9'; ++d) {
+            if (input->keys_pressed[d]) {
+                digit = d - '0';
+                break;
+            }
+        }
+        if (digit >= 0) {
+            size_t base = ed->uarg_has_digits ? ed->uarg_count : 0u;
+            size_t next = base * 10u + (size_t)digit;
+            if (next > 100000u)
+                next = 100000u;
+            ed->uarg_count      = next;
+            ed->uarg_has_digits = true;
+            snprintf(ed->echo, sizeof(ed->echo), "C-u %zu-", ed->uarg_count);
+            return;
+        }
+        if (input->text_len > 0) {
+            bool all_digits = true;
+            for (size_t i = 0; i < input->text_len; ++i) {
+                if (input->text_input[i] < '0' || input->text_input[i] > '9') {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits) {
+                for (size_t i = 0; i < input->text_len; ++i) {
+                    size_t base = ed->uarg_has_digits ? ed->uarg_count : 0u;
+                    size_t next = base * 10u + (size_t)(input->text_input[i] - '0');
+                    if (next > 100000u)
+                        next = 100000u;
+                    ed->uarg_count      = next;
+                    ed->uarg_has_digits = true;
+                }
+                snprintf(ed->echo, sizeof(ed->echo), "C-u %zu-", ed->uarg_count);
+                return;
+            }
+        }
+    }
+
     bred_editor_sync_buf_from_pane(ed);
     BredBuffer* buf     = bred_editor_active_buffer(ed);
     BredPane*   ap      = bred_editor_active_pane(ed);
@@ -371,6 +468,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     }
     if (bred_repl_handle_key(ed, input))
         return;
+    if (bred_project_handle_special_key(ed, input))
+        return;
 
     size_t blines = buf->line_count;
     size_t bline  = buf->cursor_line;
@@ -382,19 +481,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             continue;
 
         if (ed->has_prefix) {
-            const char* cmd = bred_keymap_lookup_prefix(ed->binds, ed->bind_count, ed->pending_prefix, k, input->mods);
-            BredKeyStroke pfx = ed->pending_prefix;
-            ed->has_prefix    = false;
-            ed->prefix_cx     = false;
-            if (cmd) {
-                bred_editor_exec_command(ed, cmd);
-            } else {
-                char pstr[48], kstr[48];
-                bred_key_format_stroke(pfx, pstr, sizeof(pstr));
-                bred_key_format_stroke((BredKeyStroke){.key = k, .mods = input->mods}, kstr, sizeof(kstr));
-                snprintf(ed->echo, sizeof(ed->echo), "%.48s %.48s is undefined", pstr, kstr);
-            }
-            bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
+            bred_dispatch_prefix_stroke(
+                ed, (BredKeyStroke){.key = k, .mods = input->mods}, pane_id, buf_idx, blines, bline, bcol, bllen);
             return;
         }
 
@@ -408,27 +496,43 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
 
         if (has_mod || is_special) {
             BredKeyStroke st = {.key = k, .mods = input->mods};
-            if (bred_keymap_is_prefix(ed->binds, ed->bind_count, st)) {
-                ed->has_prefix     = true;
-                ed->pending_prefix = st;
-                ed->prefix_cx      = (k == 'x' && ctrl);
-                char pstr[48];
+            if (bred_keymap_is_prefix_seq(ed->binds, ed->bind_count, &st, 1u)) {
+                ed->pending_strokes[0] = st;
+                ed->pending_len        = 1;
+                ed->has_prefix         = true;
+                ed->pending_prefix     = st;
+                ed->prefix_cx          = (k == 'x' && ctrl);
+                if (ed->uarg_active)
+                    ed->uarg_reading_digits = false;
+                char pstr[48] = {};
                 bred_key_format_stroke(st, pstr, sizeof(pstr));
                 snprintf(ed->echo, sizeof(ed->echo), "%s-", pstr);
                 return;
             }
-            const char* cmd = bred_keymap_lookup_single(ed->binds, ed->bind_count, k, input->mods);
+            const char* cmd = bred_keymap_lookup_seq(ed->binds, ed->bind_count, &st, 1u);
             if (cmd) {
+                ed->kmacro_trigger_strokes = 1;
                 bred_editor_exec_command(ed, cmd);
+                ed->kmacro_trigger_strokes = 0;
                 bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
                 return;
             }
         }
     }
 
+    if (ed->has_prefix && !ctrl && !alt && !gui && input->text_len == 1) {
+        unsigned char ch = (unsigned char)input->text_input[0];
+        if (ch >= 32 && ch < 127) {
+            bred_dispatch_prefix_stroke(
+                ed, (BredKeyStroke){.key = (int)ch, .mods = 0}, pane_id, buf_idx, blines, bline, bcol, bllen);
+            return;
+        }
+    }
+
     if (!mouse_consumed && !ctrl && !alt && !gui && !ed->has_prefix && input->text_len > 0) {
         if (buf->read_only) {
             snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+            ed->bell_triggered = true;
             return;
         }
         bool inserted = false;
@@ -440,6 +544,7 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             }
         }
         if (inserted) {
+            bred_uarg_reset(ed);
             ed->last_cmd_was_kill = false;
             ed->last_cmd_was_yank = false;
             bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
