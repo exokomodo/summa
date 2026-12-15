@@ -87,6 +87,13 @@ typedef struct {
     KmColor search_cur_bg;
     KmColor scrollbar_bg;
     KmColor scrollbar_fg;
+
+    KmColor diag_error_fg;
+    KmColor diag_error_bg;
+    KmColor diag_warn_fg;
+    KmColor diag_warn_bg;
+    KmColor diag_info_fg;
+    KmColor diag_info_bg;
 } BredTheme;
 
 BredMajorMode bred_mode_detect(const char* name, const char* path);

@@ -217,9 +217,17 @@ bool bred_minibuffer_push_candidate(BredEditor* ed, const char* s) {
     return true;
 }
 
+static bool bred_mini_is_fuzzy_popup(BredMinibufferMode mode) {
+    return mode == BRED_MINI_PROJECT_FIND_FILE || mode == BRED_MINI_XREF_SELECT || mode == BRED_MINI_IMENU;
+}
+
 static void bred_mb_on_input_edited(BredEditor* ed) {
     if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE) {
         bred_project_update_fuzzy_candidates(ed);
+    } else if (ed->mini_mode == BRED_MINI_XREF_SELECT) {
+        bred_xref_update_candidates(ed);
+    } else if (ed->mini_mode == BRED_MINI_IMENU) {
+        bred_imenu_update_candidates(ed);
     } else {
         bred_minibuffer_clear_candidates(ed);
     }
@@ -355,7 +363,7 @@ bool bred_minibuffer_complete(BredEditor* ed) {
     if (!ed || ed->mini_mode == BRED_MINI_NONE)
         return false;
 
-    if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE) {
+    if (bred_mini_is_fuzzy_popup(ed->mini_mode)) {
         if (ed->mini_cand_count == 0)
             return false;
         if (ed->mini_cand_cycled) {
@@ -446,6 +454,18 @@ static void bred_mb_submit(BredEditor* ed) {
     ed->mini_mode     = BRED_MINI_NONE;
     ed->mini_input[0] = '\0';
     ed->mini_cursor   = 0;
+
+    if (mode == BRED_MINI_XREF_SELECT) {
+        bred_minibuffer_clear_candidates(ed);
+        bred_xref_select_current(ed);
+        return;
+    }
+    if (mode == BRED_MINI_IMENU) {
+        bred_minibuffer_clear_candidates(ed);
+        bred_imenu_select_current(ed);
+        return;
+    }
+
     bred_minibuffer_clear_candidates(ed);
 
     if (mode == BRED_MINI_MX) {
@@ -479,6 +499,30 @@ static void bred_mb_submit(BredEditor* ed) {
         bred_project_compile(ed, arg, nullptr);
     } else if (mode == BRED_MINI_STRING_RECTANGLE) {
         bred_rect_string_apply(ed, arg);
+    } else if (mode == BRED_MINI_OCCUR) {
+        snprintf(ed->last_occur_query, sizeof(ed->last_occur_query), "%.511s", arg);
+        bred_occur_run(ed, arg);
+    } else if (mode == BRED_MINI_REGEX_OCCUR) {
+        if (!arg[0]) {
+            snprintf(ed->echo, sizeof(ed->echo), "Regex occur pattern is empty");
+            ed->bell_triggered = true;
+            return;
+        }
+        snprintf(ed->last_regex_occur_query, sizeof(ed->last_regex_occur_query), "%.511s", arg);
+        char   expr[BRED_PATH_CAP * 2u + 64u] = {};
+        size_t pos                            = 0;
+        int    hdr                            = snprintf(expr, sizeof(expr), "(bred/regex-occur! \"");
+        if (hdr > 0)
+            pos = (size_t)hdr;
+        for (size_t i = 0; arg[i] && pos + 3u < sizeof(expr); ++i) {
+            if (arg[i] == '\\' || arg[i] == '"') {
+                expr[pos++] = '\\';
+            }
+            expr[pos++] = arg[i];
+        }
+        snprintf(expr + pos, sizeof(expr) - pos, "\")");
+        char out[256] = {};
+        bred_editor_eval_cstr(ed, expr, out, sizeof(out));
     } else if (mode == BRED_MINI_SWITCH_BUFFER && arg[0]) {
         size_t bi = bred_editor_find_or_create_buffer(ed, arg);
         if (bi != BRED_INVALID_IDX) {
@@ -541,7 +585,8 @@ static void bred_mb_submit(BredEditor* ed) {
             ap->goal_col              = 0;
             ap->ensure_cursor_visible = true;
             bred_editor_load_pane_cursor(ed);
-            snprintf(ed->echo, sizeof(ed->echo), "Line %zu", target + 1u);
+            if (!bred_project_echo_diagnostic_at_point(ed))
+                snprintf(ed->echo, sizeof(ed->echo), "Line %zu", target + 1u);
         }
     } else if (mode == BRED_MINI_QREPL_FROM) {
         if (!arg[0]) {
@@ -762,9 +807,44 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         ed->mini_cursor   = 0;
         bred_minibuffer_clear_candidates(ed);
         bred_project_find_file_clear(ed);
+        bred_xref_clear_selection(ed);
         if (ed->kmacro_replaying)
             ed->bell_triggered = true;
         snprintf(ed->echo, sizeof(ed->echo), "Quit");
+        return;
+    }
+
+    if (ed->mini_mode == BRED_MINI_REG_POINT || ed->mini_mode == BRED_MINI_REG_JUMP ||
+        ed->mini_mode == BRED_MINI_REG_COPY || ed->mini_mode == BRED_MINI_REG_INSERT) {
+        char reg_key = 0;
+        if (!ctrl && !alt && input->text_len > 0) {
+            unsigned char ch = (unsigned char)input->text_input[0];
+            if (ch >= 32 && ch < 127)
+                reg_key = (char)ch;
+        } else if (!ctrl && !alt) {
+            for (int k = 32; k < 127; ++k) {
+                if (input->keys_pressed[k]) {
+                    reg_key = (char)k;
+                    if ((input->mods & KM_MOD_SHIFT) != 0 && reg_key >= 'a' && reg_key <= 'z')
+                        reg_key = (char)(reg_key - 'a' + 'A');
+                    break;
+                }
+            }
+        }
+        if (reg_key != 0) {
+            BredMinibufferMode rmode = ed->mini_mode;
+            ed->mini_mode            = BRED_MINI_NONE;
+            ed->mini_input[0]        = '\0';
+            ed->mini_cursor          = 0;
+            if (rmode == BRED_MINI_REG_POINT)
+                bred_reg_point_to(ed, reg_key);
+            else if (rmode == BRED_MINI_REG_JUMP)
+                bred_reg_jump_to(ed, reg_key);
+            else if (rmode == BRED_MINI_REG_COPY)
+                bred_reg_copy_to(ed, reg_key);
+            else
+                bred_reg_insert(ed, reg_key);
+        }
         return;
     }
 
@@ -803,7 +883,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     if (ed->mini_cursor > len)
         ed->mini_cursor = len;
 
-    if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE) {
+    if (bred_mini_is_fuzzy_popup(ed->mini_mode)) {
         if (input->keys_pressed[KM_KEY_UP] || (alt && input->keys_pressed['p']) ||
             (ctrl && input->keys_pressed['p'])) {
             if (ed->mini_cand_count > 0) {

@@ -12,21 +12,28 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
   open/descend (`RET`), parent (`^`), refresh (`g`), mkdir (`+`), and delete (`D` with confirmation), plus
   live fuzzy project file finder (`C-x p f` / `M-x project-find-file`) skipping `.git` and `bazel-*`.
 - Project search (`M-x grep`) and compilation runner (`M-x compile`) capturing stdout/stderr into
-  read-only `*grep*` / `*compilation*` buffers with diagnostic parsing and jump-to-error (`RET`, ``C-x ` ``,
-  `M-x next-error`).
-- Keyboard macros (`C-x (`, `C-x )`, `C-x e` with `C-u N` repeat counts and clean error/bell abort) and
-  column rectangle editing (`C-x r k`, `C-x r y`, `C-x r t`).
+  read-only `*grep*` / `*compilation*` buffers with diagnostic parsing, inline gutter markers and line
+  highlights, echo on point hover, and jump-to-error (`RET`, ``C-x ` ``, `M-n`, `M-p`).
+- Cross-project symbol index (`C`/`H`, Scheme, Daybreak, Markdown) powering `M-.` (`xref-find-definitions`)
+  with popup disambiguation, `M-,` (`xref-pop-marker-stack`), and `C-c i` / `M-x imenu` fuzzy buffer
+  symbol navigation.
+- Keyboard macros (`C-x (`, `C-x )`, `C-x e` with `C-u N` repeat counts and clean error/bell abort),
+  column rectangle editing (`C-x r k`, `C-x r y`, `C-x r t`), and Emacs registers (`C-x r SPC`, `C-x r j`,
+  `C-x r s`, `C-x r i`).
 - Binary split-tree window management (`C-x 2`, `C-x 3`, `C-x 0`, `C-x 1`, `C-x o`, `C-x ^/{/}/+`)
   with per-pane cursors and outline inactive cursors.
 - Language major modes and stateful multi-line syntax highlighting (Scheme, C/C23, Daybreak, DRON,
-  Markdown, Bazel) with `show-paren-mode` and dark/light themes (`M-x theme-toggle`).
-- Incremental search (`C-s`, `C-r`), query-replace (`M-%`), `M-g g` (`goto-line`), minibuffer Tab
+  Markdown, Bazel) with `show-paren-mode`, smart mode-aware `TAB` indentation (`indent-for-tab-command`),
+  and dark/light themes (`M-x theme-toggle`).
+- Incremental search (`C-s`, `C-r`), clickable `*occur*` search (`M-s o` / `M-x occur`), query-replace
+  (`M-%`), `M-g g` (`goto-line`), dynamic abbreviation completion (`M-/` `dabbrev-expand`), minibuffer Tab
   completion and history, mark/region/32-entry kill ring (`C-SPC`, `C-w`, `M-w`, `C-y`, `M-y`, `M-;`,
   OS clipboard), and mouse support (click, double/triple click, drag select, wheel hover scroll,
   split divider drag).
 - Interactive `*repl*` buffer (`M-x repl`) and live Scheme customization loaded from disk
-  (`bred/lisp/*.scm`, R7RS `.sld` libraries in `bred/lisp/` and `~/.bred/lib`, `~/.config/bred/init.scm`,
-  `~/.bred.scm`, `--init`, `-q`, `M-x reload-init`, and hygienic `defcmd` macros).
+  (`bred/lisp/*.scm`, R7RS `.sld` libraries in `bred/lisp/` and `~/.bred/lib`, including `(bred core)`,
+  `(bred helpers)`, and R7RS-large powered `(bred extras)` commands: `sort-lines`,
+  `delete-duplicate-lines`, `count-words`, `regex-occur`).
 - Built-in bitmap font with zoom scaling (`C-x C-+/C--/C-0`) or optional TrueType font atlas via
   `--font PATH --font-size N`.
 
@@ -59,6 +66,13 @@ bazel test //bred/...
 | `M-x grep`                              | `grep`                         | Search project text files into `*grep*`  |
 | `M-x compile`                           | `compile`                      | Run shell build command into buffer      |
 | ``C-x ` ``                              | `next-error`                   | Jump to next grep/compile diagnostic     |
+| `M-n` / `M-p`                           | `next-error-in-file` / `prev`  | Cycle inline diagnostics cleanly         |
+| `M-.` / `M-,`                           | `xref-find-definitions` / `pop`| Jump to symbol definition and return     |
+| `C-c i` / `M-x imenu`                   | `imenu`                        | Fuzzy jump to symbol in current buffer   |
+| `M-/`                                   | `dabbrev-expand`               | Cycle completions across open buffers    |
+| `M-s o` / `M-x occur`                   | `occur`                        | List clickable line matches in `*occur*` |
+| `TAB`                                   | `indent-for-tab-command`       | Smart indent (C/C23, Scheme, region)     |
+| `C-x r SPC` / `j` / `s` / `i`           | Register commands              | Save/jump point and copy/insert text     |
 | `C-x (` / `C-x )` / `C-x e`             | `kmacro-*`                     | Record, end, and replay macro (`C-u`)    |
 | `C-x r k` / `y` / `t`                   | `*-rectangle`                  | Kill, yank, or replace column text       |
 | `C-x C-e`                               | `eval-last-sexp`               | Evaluate Scheme s-expr before point      |
@@ -80,7 +94,7 @@ loads `helpers.scm`, `theme.scm`, `modes.scm`, `commands.scm`, `keybindings.scm`
 `(bred/load-file ...)`. User configuration is loaded automatically from `~/.config/bred/init.scm` or
 `~/.bred.scm` unless `-q` is passed.
 
-### R7RS `.sld` Modules (`(bred core)` & `(bred helpers)`)
+### R7RS `.sld` Modules (`(bred core)`, `(bred helpers)`, `(bred extras)`)
 
 Both `init.scm`, `*scratch*`, `*repl*`, and user `.sld` packages under `~/.bred/lib/` can `(import ...)`
 R7RS libraries seamlessly:
@@ -90,6 +104,9 @@ R7RS libraries seamlessly:
 - `(bred helpers)` (defined in `bred/lisp/bred/helpers.sld`) — reusable helpers built on `(scheme base)`
   and `(bred core)`: `bred/status!`, `bred/bind-keys!`, `bred/on-hook!`, `bred/define-simple-command!`,
   and `bred/buffer-summary`.
+- `(bred extras)` (defined in `bred/lisp/bred/extras.sld`) — R7RS-large commands powered by
+  `(scheme sort)`, `(scheme comparator)`, `(scheme set)`, and `(scheme regex)`: `sort-lines`,
+  `delete-duplicate-lines`, `count-words`, and `regex-occur`.
 
 Typed Scheme primitives include `defcmd`, `bred/point-line`, `bred/point-col`, `bred/line-count`,
 `bred/buffer-list`, `bred/region-active?`, `bred/region-text`, `bred/replace-region!`,

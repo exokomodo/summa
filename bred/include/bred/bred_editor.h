@@ -6,11 +6,13 @@
  */
 
 #include <bred/bred_buffer.h>
+#include <bred/bred_ergo.h>
 #include <bred/bred_keymap.h>
 #include <bred/bred_macro.h>
 #include <bred/bred_project.h>
 #include <bred/bred_split.h>
 #include <bred/bred_syntax.h>
+#include <bred/bred_xref.h>
 #include <komodo/km_cartridge.h>
 #include <komodo/km_engine.h>
 #include <stdbool.h>
@@ -50,6 +52,14 @@ typedef enum {
     BRED_MINI_GREP,
     BRED_MINI_COMPILE,
     BRED_MINI_STRING_RECTANGLE,
+    BRED_MINI_XREF_SELECT,
+    BRED_MINI_IMENU,
+    BRED_MINI_OCCUR,
+    BRED_MINI_REGEX_OCCUR,
+    BRED_MINI_REG_POINT,
+    BRED_MINI_REG_JUMP,
+    BRED_MINI_REG_COPY,
+    BRED_MINI_REG_INSERT,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -226,6 +236,44 @@ typedef struct BredEditor {
     size_t rect_max_line;
     size_t rect_min_col;
     size_t rect_max_col;
+
+    BredXrefMarker* xref_stack;
+    size_t          xref_stack_len;
+    size_t          xref_stack_cap;
+    BredSymbolDef*  xref_matches;
+    size_t          xref_match_count;
+    size_t          xref_match_cap;
+    size_t*         xref_filtered;
+    size_t          xref_filtered_count;
+    size_t          xref_filtered_cap;
+    BredSymbolDef*  imenu_items;
+    size_t          imenu_count;
+    size_t          imenu_cap;
+    size_t*         imenu_filtered;
+    size_t          imenu_filtered_count;
+    size_t          imenu_filtered_cap;
+
+    bool   last_cmd_was_dabbrev;
+    bool   prev_cmd_was_dabbrev;
+    bool   dabbrev_active;
+    size_t dabbrev_buf_idx;
+    size_t dabbrev_line;
+    size_t dabbrev_start_col;
+    size_t dabbrev_end_col;
+    char   dabbrev_prefix[128];
+    char** dabbrev_cands;
+    size_t dabbrev_cand_count;
+    size_t dabbrev_cand_cap;
+    size_t dabbrev_cand_idx;
+
+    char occur_source_name[BRED_NAME_CAP];
+    char occur_source_path[BRED_PATH_CAP];
+    char last_occur_query[BRED_PATH_CAP];
+    char last_regex_occur_query[BRED_PATH_CAP];
+
+    BredRegisterSlot* registers;
+    size_t            reg_count;
+    size_t            reg_cap;
 
     KmEngine*    engine;
     KmCartridge* scheme;

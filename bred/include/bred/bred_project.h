@@ -12,11 +12,20 @@
 
 struct BredEditor;
 
+typedef enum {
+    BRED_DIAG_INFO = 0,
+    BRED_DIAG_WARNING,
+    BRED_DIAG_ERROR,
+} BredDiagSeverity;
+
 typedef struct {
-    char   file[BRED_PATH_CAP];
-    size_t line;
-    size_t col;
-    size_t result_line;
+    char             file[BRED_PATH_CAP];
+    char             abs_path[BRED_PATH_CAP];
+    size_t           line;
+    size_t           col;
+    size_t           result_line;
+    BredDiagSeverity severity;
+    char             message[256];
 } BredErrorLoc;
 
 bool bred_project_normalize_path(const char* in, char* out, size_t cap);
@@ -41,6 +50,10 @@ bool bred_project_grep(struct BredEditor* ed, const char* query, const char* roo
 bool bred_project_compile(struct BredEditor* ed, const char* command, const char* dir_override);
 bool bred_project_next_error(struct BredEditor* ed);
 bool bred_project_jump_at_point(struct BredEditor* ed);
+const BredErrorLoc* bred_diagnostic_at_line(const struct BredEditor* ed, const BredBuffer* buf, size_t line_0based);
+bool                bred_project_echo_diagnostic_at_point(struct BredEditor* ed);
+bool                bred_project_next_error_in_file(struct BredEditor* ed);
+bool                bred_project_previous_error(struct BredEditor* ed);
 
 bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* input);
 void bred_project_free(struct BredEditor* ed);

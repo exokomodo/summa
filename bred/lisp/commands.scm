@@ -26,7 +26,15 @@
     ((defcmd name body ...)
      (bred/register-command-proc! name (lambda () body ...)))))
 
+(import (bred extras))
+
 (bred/define-command! "word-count" "(bred/word-count!)" "Count words, lines, and characters in buffer")
+(bred/define-command! "sort-lines" "(bred/sort-lines!)" "Sort lines lexicographically using (scheme sort)")
+(bred/define-command! "delete-duplicate-lines"
+                      "(bred/delete-duplicate-lines!)"
+                      "Remove duplicate lines using (scheme set)")
+(bred/define-command! "count-words" "(bred/count-words!)" "Count words, lines, and chars using (scheme regex)")
+(bred/define-command! "regex-occur" "(bred/regex-occur!)" "List lines matching regex using (scheme regex)")
 (bred/define-command! "duplicate-line" "(bred/duplicate-line!)" "Duplicate current line below point")
 (bred/define-command! "insert-banner" "(bred/insert-banner!)" "Insert comment banner matching buffer mode")
 (bred/define-command! "describe-point" "(bred/describe-point!)" "Report buffer mode, point, and line count")

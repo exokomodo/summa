@@ -965,6 +965,12 @@ BredTheme bred_theme_default(bool dark) {
             .search_cur_bg        = km_color_rgba(255, 198, 92, 150),
             .scrollbar_bg         = km_color_rgb(24, 27, 37),
             .scrollbar_fg         = km_color_rgb(76, 88, 116),
+            .diag_error_fg        = km_color_rgb(245, 92, 108),
+            .diag_error_bg        = km_color_rgba(245, 92, 108, 34),
+            .diag_warn_fg         = km_color_rgb(248, 196, 84),
+            .diag_warn_bg         = km_color_rgba(248, 196, 84, 28),
+            .diag_info_fg         = km_color_rgb(96, 192, 255),
+            .diag_info_bg         = km_color_rgba(96, 192, 255, 24),
         };
     }
     return (BredTheme){
@@ -997,6 +1003,12 @@ BredTheme bred_theme_default(bool dark) {
         .search_cur_bg        = km_color_rgba(240, 164, 48, 140),
         .scrollbar_bg         = km_color_rgb(228, 232, 239),
         .scrollbar_fg         = km_color_rgb(156, 168, 188),
+        .diag_error_fg        = km_color_rgb(208, 42, 58),
+        .diag_error_bg        = km_color_rgba(220, 56, 72, 26),
+        .diag_warn_fg         = km_color_rgb(196, 128, 16),
+        .diag_warn_bg         = km_color_rgba(214, 152, 24, 26),
+        .diag_info_fg         = km_color_rgb(32, 118, 212),
+        .diag_info_bg         = km_color_rgba(48, 128, 224, 22),
     };
 }
 

@@ -40,6 +40,14 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Compile command: ";
     case BRED_MINI_STRING_RECTANGLE:
         return "String rectangle: ";
+    case BRED_MINI_XREF_SELECT:
+        return "Select definition: ";
+    case BRED_MINI_IMENU:
+        return "Imenu: ";
+    case BRED_MINI_OCCUR:
+        return "Occur: ";
+    case BRED_MINI_REGEX_OCCUR:
+        return "Regex occur: ";
     case BRED_MINI_QREPL_FROM:
         return "Query replace: ";
     default:
@@ -87,6 +95,26 @@ static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap,
         if (out_show_cursor)
             *out_show_cursor = false;
         snprintf(out, cap, "Delete %.96s? (y/n) ", ed->dired_delete_path);
+        break;
+    case BRED_MINI_REG_POINT:
+        if (out_show_cursor)
+            *out_show_cursor = false;
+        snprintf(out, cap, "Point to register: ");
+        break;
+    case BRED_MINI_REG_JUMP:
+        if (out_show_cursor)
+            *out_show_cursor = false;
+        snprintf(out, cap, "Jump to register: ");
+        break;
+    case BRED_MINI_REG_COPY:
+        if (out_show_cursor)
+            *out_show_cursor = false;
+        snprintf(out, cap, "Copy to register: ");
+        break;
+    case BRED_MINI_REG_INSERT:
+        if (out_show_cursor)
+            *out_show_cursor = false;
+        snprintf(out, cap, "Insert register: ");
         break;
     default:
         snprintf(out, cap, "%.127s", bred_mini_prompt(ed));
@@ -347,11 +375,31 @@ static void bred_render_pane(
     km_draw_push_clip(dl, text_area);
     size_t vis_row = 0;
     for (size_t line_idx = pane->scroll_line; line_idx < buf->line_count && vis_row < visible_lines; ++line_idx) {
-        const BredLine* line = &buf->lines[line_idx];
+        const BredLine*     line      = &buf->lines[line_idx];
+        const BredErrorLoc* diag      = bred_diagnostic_at_line(ed, buf, line_idx);
+        KmColor             diag_fg   = th->diag_info_fg;
+        KmColor             diag_bg   = th->diag_info_bg;
+        const char*         diag_mark = "*";
+        if (diag) {
+            if (diag->severity == BRED_DIAG_ERROR) {
+                diag_fg   = th->diag_error_fg;
+                diag_bg   = th->diag_error_bg;
+                diag_mark = "E";
+            } else if (diag->severity == BRED_DIAG_WARNING) {
+                diag_fg   = th->diag_warn_fg;
+                diag_bg   = th->diag_warn_bg;
+                diag_mark = "W";
+            }
+        }
         bred_syntax_tokenize_line(buf->mode, line->text, line->len, &lex_st, spans);
 
         if (!ed->soft_wrap) {
             float ly = text_area.y + 4.0f + (float)vis_row * line_h;
+            if (diag) {
+                km_draw_rect(
+                    dl, (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h}, diag_bg);
+                km_draw_rect(dl, (KmRect){text_area.x, ly - 1.0f, 3.0f, line_h}, diag_fg);
+            }
             if (active && line_idx == pane->cursor_line) {
                 km_draw_rect(dl,
                              (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
@@ -359,7 +407,10 @@ static void bred_render_pane(
             }
             char lnum[32];
             snprintf(lnum, sizeof(lnum), "%*zu", digits, line_idx + 1u);
-            bred_draw_str(ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, th->gutter_fg);
+            bred_draw_str(ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, diag ? diag_fg : th->gutter_fg);
+            if (diag) {
+                bred_draw_str(ed, dl, diag_mark, text_area.x + ((float)digits + 0.75f) * char_w, ly, scale, diag_fg);
+            }
 
             size_t col_start   = pane->scroll_col;
             size_t col_end     = col_start + visible_cols + 1u;
@@ -401,6 +452,12 @@ static void bred_render_pane(
             }
             for (size_t ch = 0; ch < chunks && vis_row < visible_lines; ++ch) {
                 float ly = text_area.y + 4.0f + (float)vis_row * line_h;
+                if (diag) {
+                    km_draw_rect(dl,
+                                 (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
+                                 diag_bg);
+                    km_draw_rect(dl, (KmRect){text_area.x, ly - 1.0f, 3.0f, line_h}, diag_fg);
+                }
                 if (active && line_idx == pane->cursor_line) {
                     km_draw_rect(dl,
                                  (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
@@ -409,7 +466,12 @@ static void bred_render_pane(
                 if (ch == 0) {
                     char lnum[32];
                     snprintf(lnum, sizeof(lnum), "%*zu", digits, line_idx + 1u);
-                    bred_draw_str(ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, th->gutter_fg);
+                    bred_draw_str(
+                        ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, diag ? diag_fg : th->gutter_fg);
+                    if (diag) {
+                        bred_draw_str(
+                            ed, dl, diag_mark, text_area.x + ((float)digits + 0.75f) * char_w, ly, scale, diag_fg);
+                    }
                 }
                 size_t col_start   = ch * visible_cols;
                 size_t col_end     = col_start + visible_cols;
@@ -511,7 +573,9 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
     }
     bred_span_list_free(&spans);
 
-    if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE && ed->mini_cand_count > 0) {
+    if ((ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE || ed->mini_mode == BRED_MINI_XREF_SELECT ||
+         ed->mini_mode == BRED_MINI_IMENU) &&
+        ed->mini_cand_count > 0) {
         size_t max_rows = 6u;
         size_t rows     = ed->mini_cand_count < max_rows ? ed->mini_cand_count : max_rows;
         size_t start    = 0;

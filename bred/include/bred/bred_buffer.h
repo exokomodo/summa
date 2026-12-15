@@ -48,6 +48,7 @@ typedef enum {
     BRED_BUF_DIRED,
     BRED_BUF_GREP,
     BRED_BUF_COMPILE,
+    BRED_BUF_OCCUR,
 } BredBufferKind;
 
 typedef struct {

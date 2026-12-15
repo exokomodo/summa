@@ -553,6 +553,12 @@ static bool bred_apply_theme_slot(BredTheme* th, const char* slot, KmColor col) 
         {"search-cur-bg", offsetof(BredTheme, search_cur_bg)},
         {"scrollbar-bg", offsetof(BredTheme, scrollbar_bg)},
         {"scrollbar-fg", offsetof(BredTheme, scrollbar_fg)},
+        {"diag-error-fg", offsetof(BredTheme, diag_error_fg)},
+        {"diag-error-bg", offsetof(BredTheme, diag_error_bg)},
+        {"diag-warn-fg", offsetof(BredTheme, diag_warn_fg)},
+        {"diag-warn-bg", offsetof(BredTheme, diag_warn_bg)},
+        {"diag-info-fg", offsetof(BredTheme, diag_info_fg)},
+        {"diag-info-bg", offsetof(BredTheme, diag_info_bg)},
     };
     for (size_t i = 0; i < sizeof(SLOTS) / sizeof(SLOTS[0]); ++i) {
         if (strcmp(SLOTS[i].name, slot) == 0) {
@@ -1289,6 +1295,34 @@ bred_scm_run_hooks(size_t argc, const KmHostValue* argv, KmHostValue* out, char*
     return true;
 }
 
+static bool
+bred_scm_show_occur(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed     = ud;
+    const char* header = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
+    const char* body   = (argc >= 2) ? bred_hv_cstr(&argv[1]) : nullptr;
+    const char* sname  = (argc >= 3 && argv[2].kind == KM_HOST_STRING) ? bred_hv_cstr(&argv[2]) : nullptr;
+    if (!header || !body) {
+        snprintf(err, err_cap, "bred/show-occur! expects (header body [source-name])");
+        return false;
+    }
+    const BredBuffer* cur = bred_editor_active_buffer(ed);
+    bool ok = bred_occur_show_buffer(ed, header, body, sname ? sname : (cur ? cur->name : ""), cur ? cur->path : "");
+    *out    = km_host_bool(ok);
+    return true;
+}
+
+static bool bred_scm_prompt_regex_occur(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    bred_minibuffer_open(ed, BRED_MINI_REGEX_OCCUR, ed->last_regex_occur_query);
+    *out = km_host_bool(true);
+    return true;
+}
+
 static bool bred_host_alloc_dispatch(
     const char* cmd, const char* arg, char** out_owned, char* err_buf, size_t err_cap, void* userdata) {
     BredEditor* ed = userdata;
@@ -1488,6 +1522,8 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/add-hook!", bred_scm_add_hook},
         {"bred/remove-hook!", bred_scm_remove_hook},
         {"bred/run-hooks!", bred_scm_run_hooks},
+        {"bred/show-occur!", bred_scm_show_occur},
+        {"bred/prompt-regex-occur!", bred_scm_prompt_regex_occur},
     };
     KmHostNativeEntry lib_entries[sizeof(NATIVES) / sizeof(NATIVES[0])] = {};
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
