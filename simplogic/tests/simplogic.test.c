@@ -1268,7 +1268,7 @@ static void test_ram_gate_read_write_lock_binary_and_radix(void) {
                     "#t");
 
         /* 4. Host .bin write & read roundtrip */
-        char expr[1024] = {};
+        char expr[2048] = {};
         snprintf(expr,
                  sizeof(expr),
                  "(let* ((c (make-circuit))\n"
