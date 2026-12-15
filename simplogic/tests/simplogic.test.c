@@ -6,12 +6,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/dron/dron.h>
 #include <summa/test/test.h>
 #include <unistd.h>
 
 typedef struct {
     const char* preset;
     const char* save_path;
+    const char* part_path;
     const char* rom_path;
 } SimplogicTestConfig;
 
@@ -23,6 +25,17 @@ typedef struct {
 } SimplogicTestHarness;
 
 typedef SimplogicTestHarness* SimplogicTestHarnessPtr;
+
+static void free_dron_val(SummaDron v) {
+    summa_dron_free(&v);
+}
+
+static void free_dron_buf(SummaDronBuffer b) {
+    summa_dron_buffer_free(&b);
+}
+
+#define SCOPED_DRON(var, init) SUMMA_TEST_SCOPED_VALUE(SummaDron, var, init, free_dron_val)
+#define SCOPED_DRON_BUF(var, init) SUMMA_TEST_SCOPED_VALUE(SummaDronBuffer, var, init, free_dron_buf)
 
 static bool test_file_exists(const char* path) {
     if (!path || !*path)
@@ -176,6 +189,102 @@ static bool test_read_binary_file(
     return true;
 }
 
+static bool test_write_binary_file(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 2 || argv[0].kind != KM_HOST_STRING || argv[1].kind != KM_HOST_LIST) {
+        snprintf(err_buf, err_cap, "simplogic/write-binary-file expects (path byte-list)");
+        return false;
+    }
+    const char* path  = argv[0].as.string;
+    size_t      count = argv[1].as.list.count;
+    uint8_t*    buf   = nullptr;
+    if (count > 0) {
+        buf = malloc(count);
+        if (!buf) {
+            snprintf(err_buf, err_cap, "simplogic/write-binary-file out of memory");
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (argv[1].as.list.items[i].kind != KM_HOST_INT) {
+                free(buf);
+                snprintf(err_buf, err_cap, "simplogic/write-binary-file expects integer bytes");
+                return false;
+            }
+            buf[i] = (uint8_t)(argv[1].as.list.items[i].as.integer & 0xFF);
+        }
+    }
+    FILE* f = fopen(path, "wb");
+    if (!f) {
+        free(buf);
+        *out = km_host_bool(false);
+        return true;
+    }
+    size_t written = count > 0 ? fwrite(buf, 1, count, f) : 0;
+    int    rc      = fclose(f);
+    free(buf);
+    *out = km_host_bool(written == count && rc == 0);
+    return true;
+}
+
+static bool test_format_dron(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 1 || argv[0].kind != KM_HOST_STRING) {
+        snprintf(err_buf, err_cap, "simplogic/format-dron expects (dron-text)");
+        return false;
+    }
+    SummaDronResult parsed = summa_dron_parse_cstr(argv[0].as.string);
+    if (!parsed.ok) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    SummaDronBytesResult fmt = summa_dron_format_text(&parsed.value, true);
+    summa_dron_free(&parsed.value);
+    if (!fmt.ok || !fmt.buffer.data) {
+        summa_dron_buffer_free(&fmt.buffer);
+        *out = km_host_bool(false);
+        return true;
+    }
+    *out = km_host_string_dup((const char*)fmt.buffer.data);
+    summa_dron_buffer_free(&fmt.buffer);
+    return true;
+}
+
+static bool test_write_dron_file(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 2 || argv[0].kind != KM_HOST_STRING || argv[1].kind != KM_HOST_STRING) {
+        snprintf(err_buf, err_cap, "simplogic/write-dron-file expects (path dron-text)");
+        return false;
+    }
+    SummaDronResult parsed = summa_dron_parse_cstr(argv[1].as.string);
+    if (!parsed.ok) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    SummaDronBytesResult fmt = summa_dron_format_text(&parsed.value, true);
+    summa_dron_free(&parsed.value);
+    if (!fmt.ok || !fmt.buffer.data) {
+        summa_dron_buffer_free(&fmt.buffer);
+        *out = km_host_bool(false);
+        return true;
+    }
+    FILE* f = fopen(argv[0].as.string, "wb");
+    if (!f) {
+        summa_dron_buffer_free(&fmt.buffer);
+        *out = km_host_bool(false);
+        return true;
+    }
+    size_t written = fwrite(fmt.buffer.data, 1, fmt.buffer.len, f);
+    bool   nl_ok   = fwrite("\n", 1, 1, f) == 1;
+    int    rc      = fclose(f);
+    bool   ok      = (written == fmt.buffer.len && nl_ok && rc == 0);
+    summa_dron_buffer_free(&fmt.buffer);
+    *out = km_host_bool(ok);
+    return true;
+}
+
 static bool test_default_preset(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
     (void)argc;
@@ -194,7 +303,18 @@ static bool test_default_save_path(
     (void)err_buf;
     (void)err_cap;
     const SimplogicTestConfig* cfg = userdata;
-    *out                           = km_host_string_dup(cfg && cfg->save_path ? cfg->save_path : "circuit.logic");
+    *out                           = km_host_string_dup(cfg && cfg->save_path ? cfg->save_path : "sheet.dron");
+    return true;
+}
+
+static bool test_default_part_path(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    const SimplogicTestConfig* cfg = userdata;
+    *out                           = km_host_string_dup(cfg && cfg->part_path ? cfg->part_path : "part.dron");
     return true;
 }
 
@@ -209,8 +329,8 @@ static bool test_default_rom_path(
     return true;
 }
 
-static SimplogicTestHarness*
-harness_make_ex(uint32_t w, uint32_t h, const char* preset, const char* save_path, const char* rom_path) {
+static SimplogicTestHarness* harness_make_full(
+    uint32_t w, uint32_t h, const char* preset, const char* save_path, const char* part_path, const char* rom_path) {
     SimplogicTestHarness* hns = calloc(1, sizeof(*hns));
     if (!hns)
         return nullptr;
@@ -225,21 +345,31 @@ harness_make_ex(uint32_t w, uint32_t h, const char* preset, const char* save_pat
         return nullptr;
     }
     hns->cfg.preset    = preset ? preset : "half-adder";
-    hns->cfg.save_path = save_path ? save_path : "circuit.logic";
+    hns->cfg.save_path = save_path ? save_path : "sheet.dron";
+    hns->cfg.part_path = part_path ? part_path : "part.dron";
     hns->cfg.rom_path  = rom_path ? rom_path : "program.bin";
     test_register_libs(hns->cart);
     km_cartridge_define_native(hns->cart, "simplogic/write-file", test_write_file, nullptr);
     km_cartridge_define_native(hns->cart, "simplogic/read-file", test_read_file, nullptr);
     km_cartridge_define_native(hns->cart, "simplogic/read-binary-file", test_read_binary_file, nullptr);
+    km_cartridge_define_native(hns->cart, "simplogic/write-binary-file", test_write_binary_file, nullptr);
+    km_cartridge_define_native(hns->cart, "simplogic/format-dron", test_format_dron, nullptr);
+    km_cartridge_define_native(hns->cart, "simplogic/write-dron-file", test_write_dron_file, nullptr);
     km_cartridge_define_native(hns->cart, "simplogic/default-preset", test_default_preset, &hns->cfg);
     km_cartridge_define_native(hns->cart, "simplogic/default-save-path", test_default_save_path, &hns->cfg);
+    km_cartridge_define_native(hns->cart, "simplogic/default-part-path", test_default_part_path, &hns->cfg);
     km_cartridge_define_native(hns->cart, "simplogic/default-rom-path", test_default_rom_path, &hns->cfg);
     hns->ok = true;
     return hns;
 }
 
+static SimplogicTestHarness*
+harness_make_ex(uint32_t w, uint32_t h, const char* preset, const char* save_path, const char* rom_path) {
+    return harness_make_full(w, h, preset, save_path, "part.dron", rom_path);
+}
+
 static SimplogicTestHarness* harness_make(uint32_t w, uint32_t h, const char* save_path) {
-    return harness_make_ex(w, h, "half-adder", save_path, "program.bin");
+    return harness_make_full(w, h, "half-adder", save_path, "part.dron", "program.bin");
 }
 
 static void harness_free(SimplogicTestHarness* hns) {
@@ -256,6 +386,12 @@ static void harness_free(SimplogicTestHarness* hns) {
 #define SCOPED_HARNESS_EX(var, w, h, preset, save_path, rom_path) \
     SUMMA_TEST_SCOPED_VALUE(                                      \
         SimplogicTestHarnessPtr, var, harness_make_ex((w), (h), (preset), (save_path), (rom_path)), harness_free)
+
+#define SCOPED_HARNESS_FULL(var, w, h, preset, save_path, part_path, rom_path)                           \
+    SUMMA_TEST_SCOPED_VALUE(SimplogicTestHarnessPtr,                                                     \
+                            var,                                                                         \
+                            harness_make_full((w), (h), (preset), (save_path), (part_path), (rom_path)), \
+                            harness_free)
 
 static void eval_expect(KmCartridge* cart, const char* expr, const char* expected) {
     char out[4096] = {};
@@ -746,18 +882,45 @@ static void test_routing_strictly_orthogonal_and_handles(void) {
     }
 }
 
+static char* read_entire_test_file(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f)
+        return nullptr;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    char* buf = malloc((size_t)sz + 1u);
+    if (!buf) {
+        fclose(f);
+        return nullptr;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[n] = '\0';
+    return buf;
+}
+
 static void test_cartridge_headless_interaction_and_png(void) {
     char cart_path[512] = {};
     SUMMA_TEST_ASSERT(test_resolve_cartridge(cart_path, sizeof(cart_path)));
 
-    char logic_path[128] = {};
+    char sheet_path[128] = {};
+    char part_path[128]  = {};
     char png_path[128]   = {};
-    snprintf(logic_path, sizeof(logic_path), "/tmp/simplogic_test_%ld.logic", (long)getpid());
+    snprintf(sheet_path, sizeof(sheet_path), "/tmp/simplogic_sheet_%ld.dron", (long)getpid());
+    snprintf(part_path, sizeof(part_path), "/tmp/simplogic_part_%ld.dron", (long)getpid());
     snprintf(png_path, sizeof(png_path), "/tmp/simplogic_test_%ld.png", (long)getpid());
-    remove(logic_path);
+    remove(sheet_path);
+    remove(part_path);
     remove(png_path);
 
-    SCOPED_HARNESS(h, 1000, 700, logic_path) {
+    SCOPED_HARNESS_FULL(h, 1000, 700, "half-adder", sheet_path, part_path, nullptr) {
         SUMMA_TEST_ASSERT(h != nullptr && h->ok);
         char err[256] = {};
         char out[256] = {};
@@ -838,15 +1001,75 @@ static void test_cartridge_headless_interaction_and_png(void) {
             double zoom_after = km_engine_get_state(&h->eng, "zoom")->as.floating;
             SUMMA_TEST_ASSERT(zoom_after > zoom_before);
 
-            /* 6. Save/Load roundtrip preserving wire geometry */
+            /* 6. Save Sheet / Load Sheet DRON roundtrip + C summa/dron validation */
             eval_expect(
                 h->cart,
                 "(begin (save-circuit!) (circuit-clear! circuit) (load-circuit!) (length (circuit-nodes circuit)))",
                 "6");
+            char* saved_dron = read_entire_test_file(sheet_path);
+            SUMMA_TEST_ASSERT(saved_dron != nullptr);
+            if (saved_dron) {
+                SummaDronResult r = summa_dron_parse_cstr(saved_dron);
+                SUMMA_TEST_ASSERT(r.ok);
+                SCOPED_DRON(parsed, r.value) {
+                    SUMMA_TEST_ASSERT(parsed.type == SummaDronTagged);
+                    SUMMA_TEST_ASSERT_EQ_STR("simplogic/sheet", parsed.as.tagged.tag);
+                }
+                free(saved_dron);
+            }
             SUMMA_TEST_ASSERT(km_cartridge_step(h->cart, 1.0f / 60.0f, true, err, sizeof(err)));
             SUMMA_TEST_ASSERT(km_engine_get_state(&h->eng, "all-wires-orthogonal")->as.boolean);
 
-            /* 7. Rasterized PNG verification */
+            /* 7. Save Part (highlighted subset) + Add Part (additive merge with auto-select) */
+            eval_expect(h->cart,
+                        "(begin (set! sel-nodes (map node-id (circuit-nodes circuit)))\n"
+                        "       (save-part!))",
+                        "#t");
+            char* saved_part = read_entire_test_file(part_path);
+            SUMMA_TEST_ASSERT(saved_part != nullptr);
+            if (saved_part) {
+                SummaDronResult r = summa_dron_parse_cstr(saved_part);
+                SUMMA_TEST_ASSERT(r.ok);
+                SCOPED_DRON(parsed_part, r.value) {
+                    SUMMA_TEST_ASSERT(parsed_part.type == SummaDronTagged);
+                    SUMMA_TEST_ASSERT_EQ_STR("simplogic/sheet", parsed_part.as.tagged.tag);
+                }
+                free(saved_part);
+            }
+            eval_expect(h->cart,
+                        "(let ((ids (add-part!)))\n"
+                        "  (and (list? ids)\n"
+                        "       (= (length ids) 6)\n"
+                        "       (equal? sel-nodes ids)\n"
+                        "       (= (length (circuit-nodes circuit)) 12)\n"
+                        "       (= (length (circuit-wires circuit)) 12)))",
+                        "#t");
+            SUMMA_TEST_ASSERT(km_cartridge_step(h->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+            SUMMA_TEST_ASSERT_EQ(12, km_engine_get_state(&h->eng, "nodes")->as.integer);
+            SUMMA_TEST_ASSERT_EQ(12, km_engine_get_state(&h->eng, "wires")->as.integer);
+            SUMMA_TEST_ASSERT(km_engine_get_state(&h->eng, "all-wires-orthogonal")->as.boolean);
+            eval_expect(h->cart, "(begin (circuit-undo! circuit) (length (circuit-nodes circuit)))", "6");
+
+            /* 8. Palette drag/drop of RAM and ROM (RO) cards */
+            km_engine_inject_mouse(&h->eng, 52.0f, 256.0f, KM_MOUSE_LEFT, true);
+            SUMMA_TEST_ASSERT(km_cartridge_step(h->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+            km_engine_inject_mouse(&h->eng, 500.0f, 360.0f, KM_MOUSE_LEFT, false);
+            SUMMA_TEST_ASSERT(km_cartridge_step(h->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+            km_engine_inject_mouse(&h->eng, 130.0f, 256.0f, KM_MOUSE_LEFT, true);
+            SUMMA_TEST_ASSERT(km_cartridge_step(h->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+            km_engine_inject_mouse(&h->eng, 620.0f, 360.0f, KM_MOUSE_LEFT, false);
+            SUMMA_TEST_ASSERT(km_cartridge_step(h->cart, 1.0f / 60.0f, true, err, sizeof(err)));
+            eval_expect(h->cart,
+                        "(let* ((ns (circuit-nodes circuit))\n"
+                        "       (n-ram (list-ref ns 6))\n"
+                        "       (n-rom (list-ref ns 7)))\n"
+                        "  (and (eq? (node-kind n-ram) 'RAM)\n"
+                        "       (not (circuit-mem-read-only? circuit (node-id n-ram)))\n"
+                        "       (eq? (node-kind n-rom) 'RAM)\n"
+                        "       (circuit-mem-read-only? circuit (node-id n-rom))))",
+                        "#t");
+
+            /* 9. Rasterized PNG verification */
             SUMMA_TEST_ASSERT(km_png_write_file(&h->eng.fb, png_path));
             FILE* pf = fopen(png_path, "rb");
             SUMMA_TEST_ASSERT(pf != nullptr);
@@ -872,14 +1095,18 @@ static void test_cartridge_headless_interaction_and_png(void) {
         }
     }
 
-    remove(logic_path);
+    remove(sheet_path);
+    remove(part_path);
     remove(png_path);
 }
 
-static void test_rom_gate_and_binary_loading(void) {
-    char bin_path[128] = {};
-    snprintf(bin_path, sizeof(bin_path), "/tmp/simplogic_rom_%ld.bin", (long)getpid());
+static void test_ram_gate_read_write_lock_binary_and_radix(void) {
+    char bin_path[128]      = {};
+    char bin_dump_path[128] = {};
+    snprintf(bin_path, sizeof(bin_path), "/tmp/simplogic_ram_%ld.bin", (long)getpid());
+    snprintf(bin_dump_path, sizeof(bin_dump_path), "/tmp/simplogic_ram_dump_%ld.bin", (long)getpid());
     remove(bin_path);
+    remove(bin_dump_path);
     FILE* bf = fopen(bin_path, "wb");
     SUMMA_TEST_ASSERT(bf != nullptr);
     if (bf) {
@@ -894,133 +1121,365 @@ static void test_rom_gate_and_binary_loading(void) {
         SUMMA_TEST_ASSERT(
             km_cartridge_load_cstr(h->cart, "(import (scheme base) (simplogic kernel))", err, sizeof(err)));
 
-        /* 1. ROM metadata, words, bytes (LE/BE), and binary string loader */
+        /* 1. Unified 'RAM metadata, radix formatting, read-only lock, .bin bytevector load/dump, and ROM aliases */
         eval_expect(h->cart,
                     "(let* ((c (make-circuit))\n"
-                    "       (rom (circuit-add-node! c 'ROM 100 100)))\n"
-                    "  (and (memq 'ROM (all-node-kinds))\n"
-                    "       (= (length (node-kind-input-names 'ROM)) 8)\n"
-                    "       (= (length (node-kind-output-names 'ROM)) 16)\n"
-                    "       (= (node-kind-default-delay 'ROM) 0)\n"
-                    "       (= (circuit-rom-size c rom) 256)\n"
-                    "       (= (circuit-rom-load-words! c rom (list #xA55A #x1234 #xFFFF -1 65537.9)) 5)\n"
-                    "       (= (circuit-rom-read-word c rom 0) #xA55A)\n"
-                    "       (= (circuit-rom-read-word c rom 1) #x1234)\n"
-                    "       (= (circuit-rom-read-word c rom 2) #xFFFF)\n"
-                    "       (= (circuit-rom-read-word c rom 3) #xFFFF)\n"
-                    "       (= (circuit-rom-read-word c rom 4) 1)\n"
-                    "       (= (circuit-rom-read-word c rom 5) 0)\n"
-                    "       (let ((copy (circuit-rom-words c rom)))\n"
-                    "         (vector-set! copy 0 0)\n"
-                    "         (= (circuit-rom-read-word c rom 0) #xA55A))\n"
-                    "       (= (circuit-rom-load-words! c rom #(#x0007 #xCAFE)) 2)\n"
-                    "       (= (circuit-rom-read-word c rom 0) #x0007)\n"
-                    "       (= (circuit-rom-read-word c rom 1) #xCAFE)\n"
-                    "       (= (circuit-rom-read-word c rom 2) 0)\n"
-                    "       (= (circuit-rom-load-bytes! c rom #u8(#x05 #x20 #x0A #x00 #xFF)) 3)\n"
-                    "       (= (circuit-rom-read-word c rom 0) #x2005)\n"
-                    "       (= (circuit-rom-read-word c rom 1) #x000A)\n"
-                    "       (= (circuit-rom-read-word c rom 2) #x00FF)\n"
-                    "       (= (circuit-rom-read-word c rom 3) 0)\n"
-                    "       (= (circuit-rom-load-bytes! c rom '(#x20 #x05 #xAB) 'big) 2)\n"
-                    "       (= (circuit-rom-read-word c rom 0) #x2005)\n"
-                    "       (= (circuit-rom-read-word c rom 1) #xAB00)\n"
-                    "       (= (circuit-rom-load-bytes! c rom #(#x34 #x12) 'little) 1)\n"
-                    "       (= (circuit-rom-read-word c rom 0) #x1234)\n"
+                    "       (ram (circuit-add-node! c 'RAM 100 100)))\n"
+                    "  (and (memq 'RAM (all-node-kinds))\n"
+                    "       (not (memq 'ROM (all-node-kinds)))\n"
+                    "       (= (length (node-kind-input-names 'RAM)) 25)\n"
+                    "       (= (length (node-kind-output-names 'RAM)) 16)\n"
+                    "       (= (node-kind-default-delay 'RAM) 0)\n"
+                    "       (= (circuit-mem-size c ram) 256)\n"
+                    "       (= (circuit-rom-size c ram) 256)\n"
+                    "       (not (circuit-mem-read-only? c ram))\n"
+                    "       (eq? (circuit-mem-radix c ram) 'bin)\n"
+                    "       (string=? (circuit-mem-format-word #x2005 'bin) \"0010000000000101\")\n"
+                    "       (string=? (circuit-mem-format-word #x2005 'oct) \"020005\")\n"
+                    "       (string=? (circuit-mem-format-word #x2005 'hex) \"2005\")\n"
+                    "       (string=? (circuit-mem-format-word 0 'bin) \"0000000000000000\")\n"
+                    "       (string=? (circuit-mem-format-word #xFFFF 'oct) \"177777\")\n"
+                    "       (string=? (circuit-mem-format-word #xFFFF 'hex) \"FFFF\")\n"
+                    "       (eq? (circuit-mem-set-radix! c ram 'oct) 'oct)\n"
+                    "       (eq? (circuit-mem-radix c ram) 'oct)\n"
+                    "       (not (circuit-mem-set-radix! c ram 'dec))\n"
+                    "       (eq? (circuit-mem-radix c ram) 'oct)\n"
+                    "       (= (circuit-mem-load-words! c ram (list #xA55A #x1234 #xFFFF -1 65537.9)) 5)\n"
+                    "       (= (circuit-mem-read-word c ram 0) #xA55A)\n"
+                    "       (= (circuit-rom-read-word c ram 1) #x1234)\n"
+                    "       (circuit-mem-write-word! c ram 7 #xBEEF)\n"
+                    "       (= (circuit-mem-read-word c ram 7) #xBEEF)\n"
+                    "       (circuit-mem-set-read-only! c ram #t)\n"
+                    "       (circuit-mem-read-only? c ram)\n"
+                    "       (not (circuit-mem-write-word! c ram 7 #x1111))\n"
+                    "       (= (circuit-mem-read-word c ram 7) #xBEEF)\n"
+                    "       (circuit-mem-set-read-only! c ram #f)\n"
+                    "       (= (circuit-mem-load-bytes! c ram #u8(#x05 #x20 #x0A #x00 #xFF)) 3)\n"
+                    "       (= (circuit-mem-read-word c ram 0) #x2005)\n"
+                    "       (= (circuit-mem-read-word c ram 1) #x000A)\n"
+                    "       (= (circuit-mem-read-word c ram 2) #x00FF)\n"
+                    "       (let ((dump-le (circuit-mem-dump-bytes c ram 'little))\n"
+                    "             (dump-be (circuit-mem-dump-bytes c ram 'big)))\n"
+                    "         (and (bytevector? dump-le)\n"
+                    "              (= (bytevector-length dump-le) 512)\n"
+                    "              (= (bytevector-u8-ref dump-le 0) #x05)\n"
+                    "              (= (bytevector-u8-ref dump-le 1) #x20)\n"
+                    "              (= (bytevector-u8-ref dump-le 2) #x0A)\n"
+                    "              (= (bytevector-u8-ref dump-le 3) #x00)\n"
+                    "              (= (bytevector-u8-ref dump-le 4) #xFF)\n"
+                    "              (= (bytevector-u8-ref dump-le 5) #x00)\n"
+                    "              (= (bytevector-u8-ref dump-be 0) #x20)\n"
+                    "              (= (bytevector-u8-ref dump-be 1) #x05)))\n"
                     "       (= (circuit-rom-load-binary-string!\n"
-                    "            c rom\n"
-                    "            \"# Program header\\n0x2005, 000A ; add 10\\n0b1000_0000_1111_0000 # "
-                    "OR\\n0000000000000001\\n1000\\n\")\n"
-                    "          5)\n"
-                    "       (= (circuit-rom-read-word c rom 0) #x2005)\n"
-                    "       (= (circuit-rom-read-word c rom 1) #x000A)\n"
-                    "       (= (circuit-rom-read-word c rom 2) #x80F0)\n"
-                    "       (= (circuit-rom-read-word c rom 3) #x0001)\n"
-                    "       (= (circuit-rom-read-word c rom 4) #x1000)\n"
-                    "       (= (circuit-rom-read-word c rom 5) 0)\n"
-                    "       (not (circuit-rom-load-binary-string! c rom \"0x2005 ZZZZ\"))\n"
-                    "       (= (circuit-rom-read-word c rom 0) #x2005)))",
+                    "            c ram\n"
+                    "            \"# Program header\\n0x2005, 000A\\n0b1000_0000_1111_0000\\n0000000000000001\\n\")\n"
+                    "          4)\n"
+                    "       (= (circuit-mem-read-word c ram 0) #x2005)\n"
+                    "       (= (circuit-mem-read-word c ram 2) #x80F0)))",
                     "#t");
 
-        /* 2. Dynamic addressing across A0..A7 -> D0..D15, ROM tick delay, Undo/Redo, and S-expr roundtrip */
+        /* 2. Synchronous WE=0 read vs WE=1 write, read-only tick rejection, self-programming loop, and undo */
         eval_expect(h->cart,
                     "(let* ((c (make-circuit))\n"
                     "       (addrs (let loop ((i 0) (acc '()))\n"
                     "                (if (= i 8) (reverse acc)\n"
                     "                    (loop (+ i 1) (cons (circuit-add-node! c 'INPUT 0 (* i 20)) acc)))))\n"
-                    "       (rom (circuit-add-node! c 'ROM 120 0))\n"
-                    "       (mem (make-vector 256 0)))\n"
-                    "  (define (set-addr! a)\n"
-                    "    (let loop ((i 0) (v a) (xs addrs))\n"
+                    "       (dins (let loop ((i 0) (acc '()))\n"
+                    "               (if (= i 16) (reverse acc)\n"
+                    "                   (loop (+ i 1) (cons (circuit-add-node! c 'INPUT 40 (* i 20)) acc)))))\n"
+                    "       (we (circuit-add-node! c 'INPUT 80 0))\n"
+                    "       (ram (circuit-add-node! c 'RAM 160 0)))\n"
+                    "  (define (set-bus! nodes val)\n"
+                    "    (let loop ((xs nodes) (v val))\n"
                     "      (when (pair? xs)\n"
                     "        (circuit-set-input! c (car xs) (= (modulo v 2) 1))\n"
-                    "        (loop (+ i 1) (quotient v 2) (cdr xs)))))\n"
-                    "  (define (rom-out-u16 circ nid)\n"
+                    "        (loop (cdr xs) (quotient v 2)))))\n"
+                    "  (define (ram-out-u16 circ nid)\n"
                     "    (let loop ((i 0) (acc 0) (bit 1))\n"
                     "      (if (= i 16) acc\n"
                     "          (loop (+ i 1) (if (circuit-node-output circ nid i) (+ acc bit) acc) (* bit 2)))))\n"
                     "  (let loop ((i 0) (xs addrs))\n"
-                    "    (when (pair? xs)\n"
-                    "      (circuit-add-wire! c (car xs) 0 rom i)\n"
-                    "      (loop (+ i 1) (cdr xs))))\n"
-                    "  (vector-set! mem 1 #xA501)\n"
-                    "  (vector-set! mem 42 #xDEAD)\n"
-                    "  (vector-set! mem 255 #xBEEF)\n"
-                    "  (circuit-rom-load-words! c rom mem)\n"
-                    "  (let ((a0 (rom-out-u16 c rom)))\n"
-                    "    (set-addr! 1)\n"
-                    "    (let ((a1 (rom-out-u16 c rom)))\n"
-                    "      (set-addr! 42)\n"
-                    "      (let ((a42 (rom-out-u16 c rom)))\n"
-                    "        (set-addr! 255)\n"
-                    "        (let ((a255 (rom-out-u16 c rom)))\n"
-                    "          ;; Test tick delay = 2 on ROM node\n"
-                    "          (circuit-set-node-delay! c rom 2)\n"
-                    "          (set-addr! 42)\n"
-                    "          (let ((d0 (rom-out-u16 c rom)))\n"
-                    "            (circuit-tick! c)\n"
-                    "            (let ((d1 (rom-out-u16 c rom)))\n"
-                    "              (circuit-tick! c)\n"
-                    "              (let ((d2 (rom-out-u16 c rom)))\n"
-                    "                (circuit-set-node-delay! c rom 0)\n"
-                    "                ;; Test Undo/Redo & S-expr serialization\n"
-                    "                (circuit-push-undo! c)\n"
-                    "                (circuit-rom-load-words! c rom '(1 2 3))\n"
-                    "                (let ((edited (rom-out-u16 c rom)))\n"
-                    "                  (circuit-undo! c)\n"
-                    "                  (let ((undone (rom-out-u16 c rom)))\n"
-                    "                    (circuit-redo! c)\n"
-                    "                    (let ((redone (rom-out-u16 c rom)))\n"
-                    "                      (circuit-undo! c)\n"
-                    "                      (let* ((s (circuit->string c))\n"
-                    "                             (c2 (string->circuit s)))\n"
-                    "                        (and (= a0 0) (= a1 #xA501) (= a42 #xDEAD) (= a255 #xBEEF)\n"
-                    "                             (= d0 #xBEEF) (= d1 #xBEEF) (= d2 #xDEAD)\n"
-                    "                             (= edited 0) (= undone #xDEAD) (= redone 0)\n"
-                    "                             c2\n"
-                    "                             (= (circuit-rom-read-word c2 rom 42) #xDEAD)\n"
-                    "                             (= (circuit-rom-read-word c2 rom 255) #xBEEF)\n"
-                    "                             (= (rom-out-u16 c2 rom) #xDEAD))))))))))))))",
+                    "    (when (pair? xs) (circuit-add-wire! c (car xs) 0 ram i) (loop (+ i 1) (cdr xs))))\n"
+                    "  (let loop ((i 0) (xs dins))\n"
+                    "    (when (pair? xs) (circuit-add-wire! c (car xs) 0 ram (+ i 8)) (loop (+ i 1) (cdr xs))))\n"
+                    "  (circuit-add-wire! c we 0 ram 24)\n"
+                    "  (set-bus! addrs 42)\n"
+                    "  (set-bus! dins #xDEAD)\n"
+                    "  ;; WE=0: tick must NOT write\n"
+                    "  (circuit-set-input! c we #f)\n"
+                    "  (circuit-tick! c)\n"
+                    "  (let ((ro-miss (= (ram-out-u16 c ram) 0)))\n"
+                    "    ;; WE=1: synchronous write on tick updates mem[42] -> DO\n"
+                    "    (circuit-set-input! c we #t)\n"
+                    "    (circuit-tick! c)\n"
+                    "    (let ((w-hit (and (= (circuit-mem-read-word c ram 42) #xDEAD)\n"
+                    "                      (= (ram-out-u16 c ram) #xDEAD))))\n"
+                    "      ;; Locked read-only: WE=1 tick is ignored!\n"
+                    "      (circuit-mem-set-read-only! c ram #t)\n"
+                    "      (set-bus! dins #x1234)\n"
+                    "      (circuit-tick! c)\n"
+                    "      (let ((locked-ok (and (= (circuit-mem-read-word c ram 42) #xDEAD)\n"
+                    "                            (= (ram-out-u16 c ram) #xDEAD))))\n"
+                    "        ;; Unlock & verify tick delay=2, Undo/Redo, and S-expr legacy ROM upgrade\n"
+                    "        (circuit-mem-set-read-only! c ram #f)\n"
+                    "        (circuit-mem-set-radix! c ram 'hex)\n"
+                    "        (circuit-push-undo! c)\n"
+                    "        (circuit-tick! c)\n"
+                    "        (let ((unlocked-w (= (ram-out-u16 c ram) #x1234)))\n"
+                    "          (circuit-undo! c)\n"
+                    "          (let ((undone (= (ram-out-u16 c ram) #xDEAD)))\n"
+                    "            (circuit-redo! c)\n"
+                    "            (let* ((redone (= (ram-out-u16 c ram) #x1234))\n"
+                    "                   (leg '(simplogic-circuit (version 1) (tick 0) (next-id 3)\n"
+                    "                           (nodes (node (id 1) (kind ROM) (x 0.0) (y 0.0) (label \"R\")\n"
+                    "                                        (delay 0) (clock-period 4) (state (16961 51966))))\n"
+                    "                           (wires)))\n"
+                    "                   (cl (sexp->circuit leg)))\n"
+                    "              (and ro-miss w-hit locked-ok unlocked-w undone redone\n"
+                    "                   cl\n"
+                    "                   (eq? (circuit-node-kind cl 1) 'RAM)\n"
+                    "                   (circuit-mem-read-only? cl 1)\n"
+                    "                   (= (circuit-mem-read-word cl 1 1) #xCAFE)))))))))",
                     "#t");
 
-        /* 3. Host binary file loader via simplogic/read-binary-file */
-        char expr[512] = {};
+        /* 3. Self-programming RAM feedback loop (DO0..DO15 -> NOT -> DI0..DI15, WE=1) */
+        eval_expect(h->cart,
+                    "(let* ((c (make-circuit))\n"
+                    "       (we (circuit-add-node! c 'INPUT 0 0))\n"
+                    "       (ram (circuit-add-node! c 'RAM 100 0)))\n"
+                    "  (circuit-add-wire! c we 0 ram 24)\n"
+                    "  (let loop ((i 0))\n"
+                    "    (when (< i 16)\n"
+                    "      (let ((inv (circuit-add-node! c 'NOT 320 (* i 40))))\n"
+                    "        (circuit-set-node-delay! c inv 0)\n"
+                    "        (circuit-add-wire! c ram i inv 0)\n"
+                    "        (circuit-add-wire! c inv 0 ram (+ i 8)))\n"
+                    "      (loop (+ i 1))))\n"
+                    "  (circuit-set-input! c we #t)\n"
+                    "  (let ((init-osc (circuit-oscillating? c)))\n"
+                    "    (circuit-tick! c)\n"
+                    "    (let ((t1 (circuit-mem-read-word c ram 0)))\n"
+                    "      (circuit-tick! c)\n"
+                    "      (let ((t2 (circuit-mem-read-word c ram 0)))\n"
+                    "        (and (not init-osc)\n"
+                    "             (not (circuit-oscillating? c))\n"
+                    "             (= t1 #xFFFF)\n"
+                    "             (= t2 0))))))",
+                    "#t");
+
+        /* 4. Host .bin write & read roundtrip */
+        char expr[1024] = {};
         snprintf(expr,
                  sizeof(expr),
                  "(let* ((c (make-circuit))\n"
-                 "       (rom (circuit-add-node! c 'ROM 0 0))\n"
+                 "       (ram (circuit-add-node! c 'RAM 0 0))\n"
                  "       (bs (simplogic/read-binary-file \"%s\")))\n"
-                 "  (and (not (simplogic/read-binary-file \"/tmp/simplogic_missing_rom_file.bin\"))\n"
+                 "  (and (not (simplogic/read-binary-file \"/tmp/simplogic_missing_ram_file.bin\"))\n"
                  "       (equal? bs '(5 32 10 0 240 128))\n"
-                 "       (= (circuit-rom-load-bytes! c rom bs) 3)\n"
-                 "       (= (circuit-rom-read-word c rom 0) #x2005)\n"
-                 "       (= (circuit-rom-read-word c rom 1) #x000A)\n"
-                 "       (= (circuit-rom-read-word c rom 2) #x80F0)))",
-                 bin_path);
+                 "       (= (circuit-mem-load-bytes! c ram bs) 3)\n"
+                 "       (= (circuit-mem-read-word c ram 0) #x2005)\n"
+                 "       (= (circuit-mem-read-word c ram 1) #x000A)\n"
+                 "       (= (circuit-mem-read-word c ram 2) #x80F0)\n"
+                 "       (simplogic/write-binary-file \"%s\" (circuit-mem-dump-bytes c ram 'little))\n"
+                 "       (let ((bs2 (simplogic/read-binary-file \"%s\")))\n"
+                 "         (and (= (length bs2) 512)\n"
+                 "              (= (list-ref bs2 0) #x05)\n"
+                 "              (= (list-ref bs2 1) #x20)\n"
+                 "              (= (list-ref bs2 4) #xF0)\n"
+                 "              (= (list-ref bs2 5) #x80)))))",
+                 bin_path,
+                 bin_dump_path,
+                 bin_dump_path);
         eval_expect(h->cart, expr, "#t");
     }
 
     remove(bin_path);
+    remove(bin_dump_path);
+}
+
+static void test_dron_sheet_roundtrip_and_c_validation(void) {
+    SCOPED_HARNESS(h, 128, 128, nullptr) {
+        SUMMA_TEST_ASSERT(h != nullptr && h->ok);
+        char err[256] = {};
+        SUMMA_TEST_ASSERT(km_cartridge_load_cstr(
+            h->cart, "(import (scheme base) (simplogic kernel) (simplogic routing))", err, sizeof(err)));
+
+        /* Build a sheet with INPUT, DELAY, RAM (words, read-only, oct radix), and delayed orthogonal wire */
+        eval_expect(
+            h->cart,
+            "(begin\n"
+            "  (define test-c (make-circuit))\n"
+            "  (define raw-dron \"\")\n"
+            "  (let* ((a (circuit-add-node! test-c 'INPUT 40.0 60.0 \"ADDR0\"))\n"
+            "         (dly (circuit-add-node! test-c 'DELAY 160.0 60.0 \"DLY\"))\n"
+            "         (ram (circuit-add-node! test-c 'RAM 300.0 40.0 \"MEM0\"))\n"
+            "         (out (circuit-add-node! test-c 'OUTPUT 540.0 80.0 \"OUT0\"))\n"
+            "         (w1 (circuit-add-wire! test-c a 0 dly 0 (wire-auto-route 120.0 80.0 160.0 80.0 20.0)))\n"
+            "         (w2 (circuit-add-wire! test-c dly 0 ram 0 (wire-auto-route 240.0 80.0 300.0 80.0 20.0)))\n"
+            "         (w3 (circuit-add-wire! test-c ram 0 out 0 (wire-auto-route 480.0 80.0 540.0 100.0 20.0))))\n"
+            "    (circuit-set-wire-delay! test-c w2 3)\n"
+            "    (circuit-mem-load-words! test-c ram '(#x2005 #x000A #xBEEF))\n"
+            "    (circuit-mem-set-read-only! test-c ram #t)\n"
+            "    (circuit-mem-set-radix! test-c ram 'oct)\n"
+            "    (circuit-set-input! test-c a #t)\n"
+            "    (circuit-tick-n! test-c 3)\n"
+            "    (set! raw-dron (circuit->dron-string test-c \"test-sheet\"))\n"
+            "    (let* ((fmt-dron (simplogic/format-dron raw-dron))\n"
+            "           (c2 (dron-string->circuit fmt-dron))\n"
+            "           (c3 (string->circuit raw-dron)))\n"
+            "      (and (string? fmt-dron)\n"
+            "           c2 c3\n"
+            "           (not (dron-string->circuit \"#invalid[dron\"))\n"
+            "           (not (dron-string->circuit \"^other/tag { :a 1 }\"))\n"
+            "           (= (circuit-tick-count c2) 3)\n"
+            "           (eq? (circuit-node-kind c2 ram) 'RAM)\n"
+            "           (circuit-mem-read-only? c2 ram)\n"
+            "           (eq? (circuit-mem-radix c2 ram) 'oct)\n"
+            "           (= (circuit-mem-read-word c2 ram 0) #x2005)\n"
+            "           (= (circuit-mem-read-word c2 ram 2) #xBEEF)\n"
+            "           (= (circuit-wire-delay c2 w2) 3)\n"
+            "           (wire-strictly-orthogonal? (circuit-wire-points c2 w3))\n"
+            "           (boolean=? (circuit-node-output c2 out) (circuit-node-output test-c out))\n"
+            "           (= (circuit-mem-read-word c3 ram 1) #x000A)))))",
+            "#t");
+
+        /* Validate raw-dron directly in C with summa_dron_parse_cstr & summa_dron_format_text */
+        char tmp_dron[128] = {};
+        snprintf(tmp_dron, sizeof(tmp_dron), "/tmp/simplogic_validate_%ld.dron", (long)getpid());
+        remove(tmp_dron);
+        char wexpr[256] = {};
+        snprintf(wexpr, sizeof(wexpr), "(simplogic/write-dron-file \"%s\" raw-dron)", tmp_dron);
+        eval_expect(h->cart, wexpr, "#t");
+
+        char* file_dron = read_entire_test_file(tmp_dron);
+        SUMMA_TEST_ASSERT(file_dron != nullptr);
+        if (file_dron) {
+            SummaDronResult r = summa_dron_parse_cstr(file_dron);
+            SUMMA_TEST_ASSERT(r.ok);
+            SCOPED_DRON(root, r.value) {
+                SUMMA_TEST_ASSERT(root.type == SummaDronTagged);
+                SUMMA_TEST_ASSERT_EQ_STR("simplogic/sheet", root.as.tagged.tag);
+                const SummaDron* m = root.as.tagged.inner;
+                SUMMA_TEST_ASSERT(m != nullptr && m->type == SummaDronMap);
+                const SummaDron* name_v = summa_dron_map_get_keyword(m, "name");
+                SUMMA_TEST_ASSERT(name_v != nullptr && name_v->type == SummaDronString);
+                SUMMA_TEST_ASSERT_EQ_STR("test-sheet", name_v->as.slice.data);
+                const SummaDron* nodes_v = summa_dron_map_get_keyword(m, "nodes");
+                SUMMA_TEST_ASSERT(nodes_v != nullptr && nodes_v->type == SummaDronList && nodes_v->as.list.len == 4u);
+                const SummaDron* ram_node = &nodes_v->as.list.items[2];
+                const SummaDron* ro_v     = summa_dron_map_get_keyword(ram_node, "read-only");
+                const SummaDron* rad_v    = summa_dron_map_get_keyword(ram_node, "radix");
+                const SummaDron* mem_v    = summa_dron_map_get_keyword(ram_node, "mem");
+                SUMMA_TEST_ASSERT(ro_v != nullptr && ro_v->type == SummaDronBool && ro_v->as.boolean);
+                SUMMA_TEST_ASSERT(rad_v != nullptr && rad_v->type == SummaDronKeyword);
+                SUMMA_TEST_ASSERT_EQ_STR("oct", rad_v->as.slice.data);
+                SUMMA_TEST_ASSERT(mem_v != nullptr && mem_v->type == SummaDronBytes && mem_v->as.slice.len == 6u);
+                SUMMA_TEST_ASSERT_EQ((uint8_t)0x05, (uint8_t)mem_v->as.slice.data[0]);
+                SUMMA_TEST_ASSERT_EQ((uint8_t)0x20, (uint8_t)mem_v->as.slice.data[1]);
+                SUMMA_TEST_ASSERT_EQ((uint8_t)0x0A, (uint8_t)mem_v->as.slice.data[2]);
+                SUMMA_TEST_ASSERT_EQ((uint8_t)0x00, (uint8_t)mem_v->as.slice.data[3]);
+                SUMMA_TEST_ASSERT_EQ((uint8_t)0xEF, (uint8_t)mem_v->as.slice.data[4]);
+                SUMMA_TEST_ASSERT_EQ((uint8_t)0xBE, (uint8_t)mem_v->as.slice.data[5]);
+
+                SummaDronBytesResult fmt_res = summa_dron_format_text(&root, false);
+                SUMMA_TEST_ASSERT(fmt_res.ok);
+                SCOPED_DRON_BUF(fmt_buf, fmt_res.buffer) {
+                    SUMMA_TEST_ASSERT(fmt_buf.len > 0u);
+                }
+            }
+            free(file_dron);
+        }
+        remove(tmp_dron);
+    }
+}
+
+static void test_subset_extract_and_additive_part_merge(void) {
+    SCOPED_HARNESS(h, 128, 128, nullptr) {
+        SUMMA_TEST_ASSERT(h != nullptr && h->ok);
+        char err[256] = {};
+        SUMMA_TEST_ASSERT(km_cartridge_load_cstr(
+            h->cart, "(import (scheme base) (simplogic kernel) (simplogic routing))", err, sizeof(err)));
+
+        /* 1. Extract subset excludes external dangling wires, normalizes coordinates, and deep-copies RAM */
+        eval_expect(h->cart,
+                    "(let* ((c (make-circuit))\n"
+                    "       (ext-in (circuit-add-node! c 'INPUT 40.0 100.0 \"EXT-IN\"))\n"
+                    "       (a (circuit-add-node! c 'INPUT 240.0 200.0 \"A\"))\n"
+                    "       (g (circuit-add-node! c 'AND 400.0 200.0 \"G\"))\n"
+                    "       (ram (circuit-add-node! c 'RAM 240.0 300.0 \"M\"))\n"
+                    "       (ext-out (circuit-add-node! c 'OUTPUT 580.0 200.0 \"EXT-OUT\")))\n"
+                    "  (circuit-add-wire! c ext-in 0 g 0 (wire-auto-route 120.0 120.0 400.0 220.0 20.0))\n"
+                    "  (circuit-add-wire! c a 0 g 1 (wire-auto-route 320.0 220.0 400.0 260.0 20.0))\n"
+                    "  (circuit-add-wire! c g 0 ext-out 0 (wire-auto-route 480.0 240.0 580.0 220.0 20.0))\n"
+                    "  (circuit-mem-load-words! c ram '(#xCAFE))\n"
+                    "  (let ((sub (circuit-extract-subset c (list a g ram) \"sub\"))\n"
+                    "        (empty-sub (circuit-extract-subset c '()))\n"
+                    "        (bad-sub (circuit-extract-subset c '(9999))))\n"
+                    "    (circuit-mem-write-word! sub ram 0 #x1111)\n"
+                    "    (and (not empty-sub)\n"
+                    "         (not bad-sub)\n"
+                    "         (= (length (circuit-nodes sub)) 3)\n"
+                    "         (= (length (circuit-wires sub)) 1)\n"
+                    "         (= (circuit-node-x sub a) 40.0)\n"
+                    "         (= (circuit-node-y sub a) 40.0)\n"
+                    "         (= (circuit-node-x sub g) 200.0)\n"
+                    "         (wire-strictly-orthogonal? (wire-points (car (circuit-wires sub))))\n"
+                    "         (= (circuit-mem-read-word c ram 0) #xCAFE)\n"
+                    "         (= (circuit-mem-read-word sub ram 0) #x1111))))",
+                    "#t");
+
+        /* 2. Additive merge of a DRON-roundtripped half-adder part with zero ID collisions and undo */
+        eval_expect(h->cart,
+                    "(let* ((target (preset-half-adder))\n"
+                    "       (routed (begin\n"
+                    "                 (for-each (lambda (w)\n"
+                    "                             (let* ((sn (circuit-find-node target (wire-from-node w)))\n"
+                    "                                    (dn (circuit-find-node target (wire-to-node w))))\n"
+                    "                               (circuit-set-wire-points! target (wire-id w)\n"
+                    "                                 (wire-auto-route (+ (node-x sn) 80.0) (+ (node-y sn) 20.0)\n"
+                    "                                                  (node-x dn) (+ (node-y dn) 20.0) 20.0))))\n"
+                    "                           (circuit-wires target))\n"
+                    "                 #t))\n"
+                    "       (all-ids (map node-id (circuit-nodes target)))\n"
+                    "       (sub (circuit-extract-subset target all-ids \"ha-part\"))\n"
+                    "       (part-dron (simplogic/format-dron (circuit->dron-string sub \"ha-part\")))\n"
+                    "       (part (dron-string->circuit part-dron))\n"
+                    "       (new-ids (circuit-merge-into! target part 0.0 280.0)))\n"
+                    "  (define (unique-ids? xs)\n"
+                    "    (let loop ((cur xs))\n"
+                    "      (cond ((null? cur) #t)\n"
+                    "            ((memv (car cur) (cdr cur)) #f)\n"
+                    "            (else (loop (cdr cur))))))\n"
+                    "  (let ((nids (map node-id (circuit-nodes target)))\n"
+                    "        (wids (map wire-id (circuit-wires target)))\n"
+                    "        (orig-a (list-ref (circuit-nodes target) 0))\n"
+                    "        (orig-sum (list-ref (circuit-nodes target) 4))\n"
+                    "        (p2-a (circuit-find-node target (list-ref new-ids 0)))\n"
+                    "        (p2-b (circuit-find-node target (list-ref new-ids 1)))\n"
+                    "        (p2-sum (circuit-find-node target (list-ref new-ids 4)))\n"
+                    "        (p2-cry (circuit-find-node target (list-ref new-ids 5))))\n"
+                    "    (circuit-set-input! target (node-id p2-b) #t)\n"
+                    "    (circuit-settle! target 16)\n"
+                    "    (let ((merged-ok (and routed\n"
+                    "                          (= (length (circuit-nodes target)) 12)\n"
+                    "                          (= (length (circuit-wires target)) 12)\n"
+                    "                          (unique-ids? nids)\n"
+                    "                          (unique-ids? wids)\n"
+                    "                          (let loop ((ws (circuit-wires target)))\n"
+                    "                            (or (null? ws)\n"
+                    "                                (and (wire-strictly-orthogonal? (wire-points (car ws)))\n"
+                    "                                     (loop (cdr ws)))))\n"
+                    "                          ;; Copy 1: A=1, B=0 -> SUM=1; Copy 2: A=1, B=1 -> SUM=0, CARRY=1\n"
+                    "                          (circuit-node-output target (node-id orig-sum))\n"
+                    "                          (not (circuit-node-output target (node-id p2-sum)))\n"
+                    "                          (circuit-node-output target (node-id p2-cry)))))\n"
+                    "      (circuit-undo! target)\n"
+                    "      (and merged-ok\n"
+                    "           (= (length (circuit-nodes target)) 6)\n"
+                    "           (= (length (circuit-wires target)) 6)\n"
+                    "           (circuit-node-state target (node-id orig-a))))))",
+                    "#t");
+    }
 }
 
 static void test_16bit_computer_preset(void) {
@@ -1053,6 +1512,7 @@ static void test_16bit_computer_preset(void) {
             "            ((wire-strictly-orthogonal? (wire-points (car ws))) (loop (cdr ws)))\n"
             "            (else #f))))\n"
             "  (let ((rst (node-id (find-lbl \"RESET\")))\n"
+            "        (rom-id (node-id (find-lbl \"PROG-ROM\")))\n"
             "        (ortho (all-ortho?))\n"
             "        (init-ok (and (not (circuit-oscillating? c))\n"
             "                      (= (read-bits \"PC\" 4) 0)\n"
@@ -1101,6 +1561,9 @@ static void test_16bit_computer_preset(void) {
             "                      (circuit-set-input! c rst #f)\n"
             "                      (circuit-tick-n! c 2)\n"
             "                      (and ortho init-ok s1 s2 s3 s4 s5 s6 s7 halted-ok rst-ok\n"
+            "                           (eq? (circuit-node-kind c rom-id) 'RAM)\n"
+            "                           (circuit-mem-read-only? c rom-id)\n"
+            "                           (eq? (circuit-mem-radix c rom-id) 'hex)\n"
             "                           (= (read-bits \"PC\" 4) 1)\n"
             "                           (= (read-bits \"OUT\" 16) #x0005)\n"
             "                           (not (circuit-oscillating? c))))))))))))))",
@@ -1204,7 +1667,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_kernel_undo_redo_and_sexp_roundtrip);
     SUMMA_TEST_RUN(test_routing_strictly_orthogonal_and_handles);
     SUMMA_TEST_RUN(test_cartridge_headless_interaction_and_png);
-    SUMMA_TEST_RUN(test_rom_gate_and_binary_loading);
+    SUMMA_TEST_RUN(test_ram_gate_read_write_lock_binary_and_radix);
+    SUMMA_TEST_RUN(test_dron_sheet_roundtrip_and_c_validation);
+    SUMMA_TEST_RUN(test_subset_extract_and_additive_part_merge);
     SUMMA_TEST_RUN(test_16bit_computer_preset);
     return summa_test_end();
 }

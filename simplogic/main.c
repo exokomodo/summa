@@ -5,10 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/dron/dron.h>
 
 typedef struct {
     const char* default_preset;
     const char* default_save_path;
+    const char* default_part_path;
     const char* default_rom_path;
 } SimplogicHostConfig;
 
@@ -25,8 +27,9 @@ static void print_usage(void) {
     printf("  --preset NAME      Initial preset (half-adder, mux4, decoder24, sr-latch, repeater-oscillator, "
            "16bit-computer)\n");
     printf("  --cartridge FILE   Override path to cartridge main.scm\n");
-    printf("  --save-path FILE   Default circuit save/load path (default: circuit.logic)\n");
-    printf("  --rom-path FILE    Default binary ROM path (default: program.bin)\n");
+    printf("  --save-path FILE   Default DRON sheet save/load path (default: sheet.dron)\n");
+    printf("  --part-path FILE   Default reusable DRON part path (default: part.dron)\n");
+    printf("  --rom-path FILE    Default binary memory image path (default: program.bin)\n");
     printf("  --lib-path DIR     Add an R7RS .sld library search directory (repeatable)\n");
     printf("  --dump-dron        Print final DRON state snapshot to stdout\n");
 }
@@ -204,6 +207,103 @@ static bool host_read_binary_file(
     return true;
 }
 
+static bool host_write_binary_file(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 2 || argv[0].kind != KM_HOST_STRING || argv[1].kind != KM_HOST_LIST) {
+        snprintf(err_buf, err_cap, "simplogic/write-binary-file expects (path byte-list)");
+        return false;
+    }
+    const char* path  = argv[0].as.string;
+    size_t      count = argv[1].as.list.count;
+    uint8_t*    buf   = nullptr;
+    if (count > 0) {
+        buf = malloc(count);
+        if (!buf) {
+            snprintf(err_buf, err_cap, "simplogic/write-binary-file out of memory");
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const KmHostValue* item = &argv[1].as.list.items[i];
+            if (item->kind != KM_HOST_INT) {
+                free(buf);
+                snprintf(err_buf, err_cap, "simplogic/write-binary-file expects integer bytes");
+                return false;
+            }
+            buf[i] = (uint8_t)(item->as.integer & 0xFF);
+        }
+    }
+    FILE* f = fopen(path, "wb");
+    if (!f) {
+        free(buf);
+        *out = km_host_bool(false);
+        return true;
+    }
+    size_t written = count > 0 ? fwrite(buf, 1, count, f) : 0;
+    int    rc      = fclose(f);
+    free(buf);
+    *out = km_host_bool(written == count && rc == 0);
+    return true;
+}
+
+static bool host_format_dron(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 1 || argv[0].kind != KM_HOST_STRING) {
+        snprintf(err_buf, err_cap, "simplogic/format-dron expects (dron-text)");
+        return false;
+    }
+    SummaDronResult parsed = summa_dron_parse_cstr(argv[0].as.string);
+    if (!parsed.ok) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    SummaDronBytesResult fmt = summa_dron_format_text(&parsed.value, true);
+    summa_dron_free(&parsed.value);
+    if (!fmt.ok || !fmt.buffer.data) {
+        summa_dron_buffer_free(&fmt.buffer);
+        *out = km_host_bool(false);
+        return true;
+    }
+    *out = km_host_string_dup((const char*)fmt.buffer.data);
+    summa_dron_buffer_free(&fmt.buffer);
+    return true;
+}
+
+static bool host_write_dron_file(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 2 || argv[0].kind != KM_HOST_STRING || argv[1].kind != KM_HOST_STRING) {
+        snprintf(err_buf, err_cap, "simplogic/write-dron-file expects (path dron-text)");
+        return false;
+    }
+    SummaDronResult parsed = summa_dron_parse_cstr(argv[1].as.string);
+    if (!parsed.ok) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    SummaDronBytesResult fmt = summa_dron_format_text(&parsed.value, true);
+    summa_dron_free(&parsed.value);
+    if (!fmt.ok || !fmt.buffer.data) {
+        summa_dron_buffer_free(&fmt.buffer);
+        *out = km_host_bool(false);
+        return true;
+    }
+    FILE* f = fopen(argv[0].as.string, "wb");
+    if (!f) {
+        summa_dron_buffer_free(&fmt.buffer);
+        *out = km_host_bool(false);
+        return true;
+    }
+    size_t written = fwrite(fmt.buffer.data, 1, fmt.buffer.len, f);
+    bool   nl_ok   = fwrite("\n", 1, 1, f) == 1;
+    int    rc      = fclose(f);
+    bool   ok      = (written == fmt.buffer.len && nl_ok && rc == 0);
+    summa_dron_buffer_free(&fmt.buffer);
+    *out = km_host_bool(ok);
+    return true;
+}
+
 static bool host_default_preset(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
     (void)argc;
@@ -222,7 +322,18 @@ static bool host_default_save_path(
     (void)err_buf;
     (void)err_cap;
     const SimplogicHostConfig* cfg = userdata;
-    *out = km_host_string_dup(cfg && cfg->default_save_path ? cfg->default_save_path : "circuit.logic");
+    *out = km_host_string_dup(cfg && cfg->default_save_path ? cfg->default_save_path : "sheet.dron");
+    return true;
+}
+
+static bool host_default_part_path(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    const SimplogicHostConfig* cfg = userdata;
+    *out = km_host_string_dup(cfg && cfg->default_part_path ? cfg->default_part_path : "part.dron");
     return true;
 }
 
@@ -247,7 +358,8 @@ int main(int argc, char** argv) {
     const char* capture_path   = nullptr;
     const char* cart_override  = nullptr;
     const char* preset_name    = "half-adder";
-    const char* save_path      = "circuit.logic";
+    const char* save_path      = "sheet.dron";
+    const char* part_path      = "part.dron";
     const char* rom_path       = "program.bin";
     const char* lib_paths[16]  = {};
     size_t      lib_path_count = 0;
@@ -276,6 +388,8 @@ int main(int argc, char** argv) {
             cart_override = argv[++i];
         } else if (strcmp(argv[i], "--save-path") == 0 && i + 1 < argc) {
             save_path = argv[++i];
+        } else if (strcmp(argv[i], "--part-path") == 0 && i + 1 < argc) {
+            part_path = argv[++i];
         } else if (strcmp(argv[i], "--rom-path") == 0 && i + 1 < argc) {
             rom_path = argv[++i];
         } else if (strcmp(argv[i], "--lib-path") == 0 && i + 1 < argc) {
@@ -313,13 +427,18 @@ int main(int argc, char** argv) {
     SimplogicHostConfig cfg = {
         .default_preset    = preset_name,
         .default_save_path = save_path,
+        .default_part_path = part_path,
         .default_rom_path  = rom_path,
     };
     km_cartridge_define_native(cart, "simplogic/write-file", host_write_file, nullptr);
     km_cartridge_define_native(cart, "simplogic/read-file", host_read_file, nullptr);
     km_cartridge_define_native(cart, "simplogic/read-binary-file", host_read_binary_file, nullptr);
+    km_cartridge_define_native(cart, "simplogic/write-binary-file", host_write_binary_file, nullptr);
+    km_cartridge_define_native(cart, "simplogic/format-dron", host_format_dron, nullptr);
+    km_cartridge_define_native(cart, "simplogic/write-dron-file", host_write_dron_file, nullptr);
     km_cartridge_define_native(cart, "simplogic/default-preset", host_default_preset, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-save-path", host_default_save_path, &cfg);
+    km_cartridge_define_native(cart, "simplogic/default-part-path", host_default_part_path, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-rom-path", host_default_rom_path, &cfg);
 
     char err[256] = {};
