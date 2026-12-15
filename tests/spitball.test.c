@@ -882,6 +882,409 @@ void test_spatial_queries(void) {
     }
 }
 
+static bool find_manifold_for_pair(const SummaSpitballContactManifold* const ms,
+                                   const size_t                              count,
+                                   const SummaSpitballBodyId                 a,
+                                   const SummaSpitballBodyId                 b,
+                                   SummaSpitballContactManifold* const       out_m) {
+    for (size_t i = 0u; i < count; i++) {
+        const bool match_fwd =
+            summa_spitball_body_id_eq(ms[i].body_a, a) && summa_spitball_body_id_eq(ms[i].body_b, b);
+        const bool match_rev =
+            summa_spitball_body_id_eq(ms[i].body_a, b) && summa_spitball_body_id_eq(ms[i].body_b, a);
+        if (match_fwd || match_rev) {
+            if (out_m != nullptr) {
+                *out_m = ms[i];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void test_box_box_sat_cases(void) {
+    SummaSpitballWorldConfig cfg = summa_spitball_world_config_default();
+    cfg.gravity                  = summa_spitball_vec3_zero();
+    SCOPED_WORLD(world, summa_spitball_world_create(&cfg)) {
+        const SummaSpitballShape box_shape = summa_spitball_shape_box(summa_spitball_vec3(1.0f, 1.0f, 1.0f));
+        const SummaSpitballQuat  rot_y45 =
+            summa_spitball_quat_from_axis_angle(summa_spitball_vec3(0.0f, 1.0f, 0.0f), 0.78539816f);
+        const SummaSpitballQuat rot_z45 =
+            summa_spitball_quat_from_axis_angle(summa_spitball_vec3(0.0f, 0.0f, 1.0f), 0.78539816f);
+        const SummaSpitballQuat rot_x45 =
+            summa_spitball_quat_from_axis_angle(summa_spitball_vec3(1.0f, 0.0f, 0.0f), 0.78539816f);
+
+        /* 1. Aligned face-face. */
+        SummaSpitballBodyDesc d      = summa_spitball_body_desc_default();
+        d.type                       = SUMMA_SPITBALL_BODY_STATIC;
+        d.shape                      = box_shape;
+        d.position                   = summa_spitball_vec3(0.0f, 0.0f, 0.0f);
+        const SummaSpitballBodyId a0 = summa_spitball_world_create_body(world, &d);
+        d.type                       = SUMMA_SPITBALL_BODY_DYNAMIC;
+        d.position                   = summa_spitball_vec3(0.0f, 1.95f, 0.0f);
+        const SummaSpitballBodyId b0 = summa_spitball_world_create_body(world, &d);
+
+        /* 2. 45-degree yaw rotated face-face. */
+        d.type                       = SUMMA_SPITBALL_BODY_STATIC;
+        d.rotation                   = summa_spitball_quat_identity();
+        d.position                   = summa_spitball_vec3(10.0f, 0.0f, 0.0f);
+        const SummaSpitballBodyId a1 = summa_spitball_world_create_body(world, &d);
+        d.type                       = SUMMA_SPITBALL_BODY_DYNAMIC;
+        d.position                   = summa_spitball_vec3(10.0f, 1.95f, 0.0f);
+        d.rotation                   = rot_y45;
+        const SummaSpitballBodyId b1 = summa_spitball_world_create_body(world, &d);
+
+        /* 3. 45-degree crossed edge-edge. */
+        d.type                       = SUMMA_SPITBALL_BODY_STATIC;
+        d.position                   = summa_spitball_vec3(20.0f, 0.0f, 0.0f);
+        d.rotation                   = rot_z45;
+        const SummaSpitballBodyId a2 = summa_spitball_world_create_body(world, &d);
+        d.type                       = SUMMA_SPITBALL_BODY_DYNAMIC;
+        d.position                   = summa_spitball_vec3(20.0f, 2.75f, 0.0f);
+        d.rotation                   = rot_x45;
+        const SummaSpitballBodyId b2 = summa_spitball_world_create_body(world, &d);
+
+        /* 4. Separation / miss. */
+        d.type                       = SUMMA_SPITBALL_BODY_STATIC;
+        d.position                   = summa_spitball_vec3(30.0f, 0.0f, 0.0f);
+        d.rotation                   = summa_spitball_quat_identity();
+        const SummaSpitballBodyId a3 = summa_spitball_world_create_body(world, &d);
+        d.type                       = SUMMA_SPITBALL_BODY_DYNAMIC;
+        d.position                   = summa_spitball_vec3(30.0f, 2.1f, 0.0f);
+        const SummaSpitballBodyId b3 = summa_spitball_world_create_body(world, &d);
+
+        summa_spitball_world_step(world, 1.0f / 60.0f);
+
+        size_t                              m_count = 0u;
+        const SummaSpitballContactManifold* ms      = summa_spitball_world_get_manifolds(world, &m_count);
+
+        SummaSpitballContactManifold m0 = {};
+        SUMMA_TEST_ASSERT(find_manifold_for_pair(ms, m_count, a0, b0, &m0));
+        SUMMA_TEST_ASSERT_EQ((uint32_t)4u, m0.point_count);
+        SUMMA_TEST_ASSERT(fabsf(m0.normal.y) > 0.999f);
+        uint32_t fids_step1[4] = {};
+        for (uint32_t i = 0u; i < m0.point_count; i++) {
+            SUMMA_TEST_ASSERT(m0.points[i].depth > 0.0f && m0.points[i].depth < 0.1f);
+            fids_step1[i] = m0.points[i].feature_id;
+        }
+
+        SummaSpitballContactManifold m1 = {};
+        SUMMA_TEST_ASSERT(find_manifold_for_pair(ms, m_count, a1, b1, &m1));
+        SUMMA_TEST_ASSERT_EQ((uint32_t)4u, m1.point_count);
+        SUMMA_TEST_ASSERT(fabsf(m1.normal.y) > 0.99f);
+
+        SummaSpitballContactManifold m2 = {};
+        SUMMA_TEST_ASSERT(find_manifold_for_pair(ms, m_count, a2, b2, &m2));
+        SUMMA_TEST_ASSERT(m2.point_count >= 1u);
+        SUMMA_TEST_ASSERT(fabsf(m2.normal.y) > 0.95f);
+        SUMMA_TEST_ASSERT(isfinite(m2.points[0].depth) && m2.points[0].depth > 0.0f);
+
+        SUMMA_TEST_ASSERT(!find_manifold_for_pair(ms, m_count, a3, b3, nullptr));
+
+        /* Reset aligned dynamic box slightly closer and verify persistent feature IDs on second step. */
+        summa_spitball_body_set_transform(world,
+                                          b0,
+                                          (SummaSpitballTransform){.position = summa_spitball_vec3(0.0f, 1.96f, 0.0f),
+                                                                   .rotation = summa_spitball_quat_identity()});
+        summa_spitball_body_set_linear_velocity(world, b0, summa_spitball_vec3_zero());
+        summa_spitball_body_set_angular_velocity(world, b0, summa_spitball_vec3_zero());
+        summa_spitball_world_step(world, 1.0f / 60.0f);
+
+        const SummaSpitballVec3 p0 = summa_spitball_body_get_position(world, b0);
+        SUMMA_TEST_ASSERT(isfinite(p0.x) && isfinite(p0.y) && isfinite(p0.z));
+        ms = summa_spitball_world_get_manifolds(world, &m_count);
+        SUMMA_TEST_ASSERT(find_manifold_for_pair(ms, m_count, a0, b0, &m0));
+        SUMMA_TEST_ASSERT_EQ((uint32_t)4u, m0.point_count);
+        for (uint32_t i = 0u; i < 4u; i++) {
+            bool found_fid = false;
+            for (uint32_t j = 0u; j < 4u; j++) {
+                if (m0.points[i].feature_id == fids_step1[j]) {
+                    found_fid = true;
+                    break;
+                }
+            }
+            SUMMA_TEST_ASSERT(found_fid);
+        }
+    }
+}
+
+void test_large_box_pile_and_stack(void) {
+    SummaSpitballWorldConfig cfg = summa_spitball_world_config_default();
+    SCOPED_WORLD(world, summa_spitball_world_create(&cfg)) {
+        add_ground_plane(world, 0.6f);
+
+        const SummaSpitballShape unit_box = summa_spitball_shape_box(summa_spitball_vec3(0.5f, 0.5f, 0.5f));
+
+        /* 8-box vertical stack at origin. */
+        SummaSpitballBodyId stack[8] = {};
+        for (uint32_t i = 0u; i < 8u; i++) {
+            SummaSpitballBodyDesc d = summa_spitball_body_desc_default();
+            d.shape                 = unit_box;
+            d.position              = summa_spitball_vec3(0.0f, 0.5f + (float)i * 1.0f, 0.0f);
+            d.friction              = 0.6f;
+            d.restitution           = 0.0f;
+            stack[i]                = summa_spitball_world_create_body(world, &d);
+        }
+
+        /* 4 static basin walls around x=10, z=0. */
+        const SummaSpitballVec3 wall_he_x = summa_spitball_vec3(0.5f, 4.0f, 5.0f);
+        const SummaSpitballVec3 wall_he_z = summa_spitball_vec3(5.0f, 4.0f, 0.5f);
+        SummaSpitballBodyDesc   dw        = summa_spitball_body_desc_default();
+        dw.type                           = SUMMA_SPITBALL_BODY_STATIC;
+        dw.friction                       = 0.6f;
+        dw.shape                          = summa_spitball_shape_box(wall_he_x);
+        dw.position                       = summa_spitball_vec3(6.0f, 4.0f, 0.0f);
+        summa_spitball_world_create_body(world, &dw);
+        dw.position = summa_spitball_vec3(14.0f, 4.0f, 0.0f);
+        summa_spitball_world_create_body(world, &dw);
+        dw.shape    = summa_spitball_shape_box(wall_he_z);
+        dw.position = summa_spitball_vec3(10.0f, 4.0f, -4.0f);
+        summa_spitball_world_create_body(world, &dw);
+        dw.position = summa_spitball_vec3(10.0f, 4.0f, 4.0f);
+        summa_spitball_world_create_body(world, &dw);
+
+        /* 64-box pile (4x4x4) centered at x=10, z=0. */
+        SummaSpitballBodyId pile[64] = {};
+        uint32_t            pidx     = 0u;
+        for (uint32_t y = 0u; y < 4u; y++) {
+            for (uint32_t x = 0u; x < 4u; x++) {
+                for (uint32_t z = 0u; z < 4u; z++) {
+                    SummaSpitballBodyDesc dp = summa_spitball_body_desc_default();
+                    dp.shape                 = unit_box;
+                    dp.position              = summa_spitball_vec3(
+                        10.0f + ((float)x - 1.5f) * 1.05f, 0.6f + (float)y * 1.05f, ((float)z - 1.5f) * 1.05f);
+                    dp.friction    = 0.6f;
+                    dp.restitution = 0.0f;
+                    pile[pidx++]   = summa_spitball_world_create_body(world, &dp);
+                }
+            }
+        }
+
+        for (int step = 0; step < 120; step++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+
+        const SummaSpitballVec3 top_pos = summa_spitball_body_get_position(world, stack[7]);
+        SUMMA_TEST_ASSERT(top_pos.y > 6.5f && top_pos.y < 8.0f);
+        SUMMA_TEST_ASSERT(fabsf(top_pos.x) < 0.5f && fabsf(top_pos.z) < 0.5f);
+
+        for (uint32_t i = 0u; i < 64u; i++) {
+            const SummaSpitballVec3 p = summa_spitball_body_get_position(world, pile[i]);
+            const SummaSpitballVec3 v = summa_spitball_body_get_linear_velocity(world, pile[i]);
+            SUMMA_TEST_ASSERT(isfinite(p.x) && isfinite(p.y) && isfinite(p.z));
+            SUMMA_TEST_ASSERT(isfinite(v.x) && isfinite(v.y) && isfinite(v.z));
+            SUMMA_TEST_ASSERT(p.y >= 0.25f);
+            SUMMA_TEST_ASSERT(fabsf(p.x - 10.0f) < 5.0f && fabsf(p.z) < 5.0f);
+        }
+    }
+}
+
+void test_sleeping_pile_localized_wake(void) {
+    SummaSpitballWorldConfig cfg = summa_spitball_world_config_default();
+    SCOPED_WORLD(world, summa_spitball_world_create(&cfg)) {
+        add_ground_plane(world, 0.8f);
+
+        const SummaSpitballShape box_shape    = summa_spitball_shape_box(summa_spitball_vec3(0.4f, 0.4f, 0.4f));
+        SummaSpitballBodyId      cluster_a[8] = {};
+        SummaSpitballBodyId      cluster_b[8] = {};
+        uint32_t                 idx          = 0u;
+        for (uint32_t y = 0u; y < 2u; y++) {
+            for (uint32_t x = 0u; x < 2u; x++) {
+                for (uint32_t z = 0u; z < 2u; z++) {
+                    SummaSpitballBodyDesc d = summa_spitball_body_desc_default();
+                    d.shape                 = box_shape;
+                    d.friction              = 0.8f;
+                    const float lx          = ((float)x - 0.5f) * 0.84f;
+                    const float ly          = 0.4f + (float)y * 0.8f;
+                    const float lz          = ((float)z - 0.5f) * 0.84f;
+                    d.position              = summa_spitball_vec3(lx, ly, lz);
+                    cluster_a[idx]          = summa_spitball_world_create_body(world, &d);
+                    d.position              = summa_spitball_vec3(30.0f + lx, ly, lz);
+                    cluster_b[idx]          = summa_spitball_world_create_body(world, &d);
+                    idx++;
+                }
+            }
+        }
+
+        for (int step = 0; step < 240; step++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+        for (uint32_t i = 0u; i < 8u; i++) {
+            SUMMA_TEST_ASSERT(summa_spitball_body_is_sleeping(world, cluster_a[i]));
+            SUMMA_TEST_ASSERT(summa_spitball_body_is_sleeping(world, cluster_b[i]));
+        }
+
+        SummaSpitballBodyDesc imp = summa_spitball_body_desc_default();
+        imp.shape                 = box_shape;
+        imp.position              = summa_spitball_vec3(0.0f, 4.0f, 0.0f);
+        imp.linear_velocity       = summa_spitball_vec3(0.0f, -6.0f, 0.0f);
+        imp.mass                  = 5.0f;
+        summa_spitball_world_create_body(world, &imp);
+
+        for (int step = 0; step < 45; step++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+
+        bool any_a_awake = false;
+        for (uint32_t i = 0u; i < 8u; i++) {
+            if (!summa_spitball_body_is_sleeping(world, cluster_a[i])) {
+                any_a_awake = true;
+            }
+            SUMMA_TEST_ASSERT(summa_spitball_body_is_sleeping(world, cluster_b[i]));
+        }
+        SUMMA_TEST_ASSERT(any_a_awake);
+    }
+}
+
+void test_capsule_box_and_lazy_manifolds(void) {
+    SummaSpitballWorldConfig cfg = summa_spitball_world_config_default();
+    SCOPED_WORLD(world, summa_spitball_world_create(&cfg)) {
+        const SummaSpitballBodyId ground = add_ground_plane(world, 0.6f);
+
+        SummaSpitballBodyDesc db      = summa_spitball_body_desc_default();
+        db.shape                      = summa_spitball_shape_box(summa_spitball_vec3(0.5f, 0.5f, 0.5f));
+        db.position                   = summa_spitball_vec3(0.0f, 0.45f, 0.0f);
+        const SummaSpitballBodyId box = summa_spitball_world_create_body(world, &db);
+
+        SummaSpitballBodyDesc dc      = summa_spitball_body_desc_default();
+        dc.shape                      = summa_spitball_shape_capsule(0.4f, 0.6f);
+        dc.position                   = summa_spitball_vec3(3.0f, 0.95f, 0.0f);
+        const SummaSpitballBodyId cap = summa_spitball_world_create_body(world, &dc);
+
+        SummaSpitballBodyDesc ds      = summa_spitball_body_desc_default();
+        ds.shape                      = summa_spitball_shape_sphere(0.5f);
+        ds.position                   = summa_spitball_vec3(6.0f, 0.45f, 0.0f);
+        const SummaSpitballBodyId sph = summa_spitball_world_create_body(world, &ds);
+
+        /* Step 1: check lazy BEGIN events and lazy local anchors. */
+        summa_spitball_world_step(world, 1.0f / 60.0f);
+
+        size_t                           ev_count  = 0u;
+        const SummaSpitballContactEvent* evs       = summa_spitball_world_get_contact_events(world, &ev_count);
+        bool                             begin_box = false, begin_cap = false, begin_sph = false;
+        for (size_t e = 0u; e < ev_count; e++) {
+            if (evs[e].type != SUMMA_SPITBALL_EVENT_BEGIN) {
+                continue;
+            }
+            if (summa_spitball_body_id_eq(evs[e].body_a, box) || summa_spitball_body_id_eq(evs[e].body_b, box)) {
+                begin_box = true;
+            }
+            if (summa_spitball_body_id_eq(evs[e].body_a, cap) || summa_spitball_body_id_eq(evs[e].body_b, cap)) {
+                begin_cap = true;
+            }
+            if (summa_spitball_body_id_eq(evs[e].body_a, sph) || summa_spitball_body_id_eq(evs[e].body_b, sph)) {
+                begin_sph = true;
+            }
+        }
+        SUMMA_TEST_ASSERT(begin_box && begin_cap && begin_sph);
+
+        size_t                              m_count = 0u;
+        const SummaSpitballContactManifold* ms      = summa_spitball_world_get_manifolds(world, &m_count);
+        SUMMA_TEST_ASSERT(m_count >= 3u);
+        for (size_t i = 0u; i < m_count; i++) {
+            const SummaSpitballTransform xf_a = summa_spitball_body_get_transform(world, ms[i].body_a);
+            const SummaSpitballTransform xf_b = summa_spitball_body_get_transform(world, ms[i].body_b);
+            for (uint32_t pi = 0u; pi < ms[i].point_count; pi++) {
+                const SummaSpitballContactPoint pt = ms[i].points[pi];
+                const SummaSpitballVec3         wa = summa_spitball_transform_point(xf_a, pt.local_anchor_a);
+                const SummaSpitballVec3         wb = summa_spitball_transform_point(xf_b, pt.local_anchor_b);
+                SUMMA_TEST_ASSERT(summa_spitball_vec3_distance(wa, pt.world_point_a) < 1e-4f);
+                SUMMA_TEST_ASSERT(summa_spitball_vec3_distance(wb, pt.world_point_b) < 1e-4f);
+            }
+        }
+
+        /* Step 2: destroy capsule BEFORE querying events to test dirty-event sync guard on destroy_body. */
+        summa_spitball_world_step(world, 1.0f / 60.0f);
+        SUMMA_TEST_ASSERT(summa_spitball_world_destroy_body(world, cap));
+        evs           = summa_spitball_world_get_contact_events(world, &ev_count);
+        bool saw_stay = false;
+        for (size_t e = 0u; e < ev_count; e++) {
+            if (evs[e].type == SUMMA_SPITBALL_EVENT_STAY) {
+                saw_stay = true;
+                break;
+            }
+        }
+        SUMMA_TEST_ASSERT(saw_stay);
+
+        /* Step 3: lift sphere well above ground and verify END event for sphere-ground pair. */
+        summa_spitball_body_set_transform(world,
+                                          sph,
+                                          (SummaSpitballTransform){.position = summa_spitball_vec3(6.0f, 5.0f, 0.0f),
+                                                                   .rotation = summa_spitball_quat_identity()});
+        summa_spitball_body_set_linear_velocity(world, sph, summa_spitball_vec3_zero());
+        summa_spitball_world_step(world, 1.0f / 60.0f);
+        evs              = summa_spitball_world_get_contact_events(world, &ev_count);
+        bool saw_sph_end = false;
+        for (size_t e = 0u; e < ev_count; e++) {
+            if (evs[e].type != SUMMA_SPITBALL_EVENT_END) {
+                continue;
+            }
+            const bool pair_fwd =
+                summa_spitball_body_id_eq(evs[e].body_a, sph) && summa_spitball_body_id_eq(evs[e].body_b, ground);
+            const bool pair_rev =
+                summa_spitball_body_id_eq(evs[e].body_a, ground) && summa_spitball_body_id_eq(evs[e].body_b, sph);
+            if (pair_fwd || pair_rev) {
+                saw_sph_end = true;
+                break;
+            }
+        }
+        SUMMA_TEST_ASSERT(saw_sph_end);
+    }
+}
+
+void test_hull_pool_lifecycle(void) {
+    SummaSpitballWorldConfig cfg = summa_spitball_world_config_default();
+    SCOPED_WORLD(world, summa_spitball_world_create(&cfg)) {
+        add_ground_plane(world, 0.6f);
+
+        const SummaSpitballVec3 oct_verts[6] = {
+            summa_spitball_vec3(0.5f, 0.0f, 0.0f),
+            summa_spitball_vec3(-0.5f, 0.0f, 0.0f),
+            summa_spitball_vec3(0.0f, 0.5f, 0.0f),
+            summa_spitball_vec3(0.0f, -0.5f, 0.0f),
+            summa_spitball_vec3(0.0f, 0.0f, 0.5f),
+            summa_spitball_vec3(0.0f, 0.0f, -0.5f),
+        };
+        const SummaSpitballShape oct_shape = summa_spitball_shape_convex_hull(oct_verts, 6u);
+
+        for (int round = 0; round < 4; round++) {
+            SummaSpitballBodyId hulls[32] = {};
+            for (uint32_t i = 0u; i < 32u; i++) {
+                SummaSpitballBodyDesc d = summa_spitball_body_desc_default();
+                d.shape                 = oct_shape;
+                d.position = summa_spitball_vec3((float)(i % 8u) * 2.0f - 7.0f, 1.0f, (float)(i / 8u) * 2.0f - 3.0f);
+                hulls[i]   = summa_spitball_world_create_body(world, &d);
+            }
+            for (int step = 0; step < 10; step++) {
+                summa_spitball_world_step(world, 1.0f / 60.0f);
+            }
+            for (uint32_t i = 0u; i < 32u; i++) {
+                const SummaSpitballVec3 p = summa_spitball_body_get_position(world, hulls[i]);
+                SUMMA_TEST_ASSERT(isfinite(p.x) && isfinite(p.y) && isfinite(p.z));
+            }
+            for (uint32_t i = 0u; i < 32u; i += 2u) {
+                SUMMA_TEST_ASSERT(summa_spitball_world_destroy_body(world, hulls[i]));
+                hulls[i] = SUMMA_SPITBALL_INVALID_BODY_ID;
+            }
+            for (uint32_t i = 0u; i < 32u; i += 2u) {
+                SummaSpitballBodyDesc d = summa_spitball_body_desc_default();
+                d.shape                 = oct_shape;
+                d.position = summa_spitball_vec3((float)(i % 8u) * 2.0f - 7.0f, 2.0f, (float)(i / 8u) * 2.0f - 3.0f);
+                hulls[i]   = summa_spitball_world_create_body(world, &d);
+            }
+            for (int step = 0; step < 10; step++) {
+                summa_spitball_world_step(world, 1.0f / 60.0f);
+            }
+            for (uint32_t i = 0u; i < 32u; i++) {
+                const SummaSpitballVec3 p = summa_spitball_body_get_position(world, hulls[i]);
+                SUMMA_TEST_ASSERT(isfinite(p.x) && isfinite(p.y) && isfinite(p.z));
+                SUMMA_TEST_ASSERT(summa_spitball_world_destroy_body(world, hulls[i]));
+            }
+        }
+        SUMMA_TEST_ASSERT_EQ((size_t)1u, summa_spitball_world_body_count(world));
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("spitball", argc, argv);
     SUMMA_TEST_RUN(test_math_primitives);
@@ -901,5 +1304,10 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_axis_locks_and_filters);
     SUMMA_TEST_RUN(test_sensor_contact_events);
     SUMMA_TEST_RUN(test_spatial_queries);
+    SUMMA_TEST_RUN(test_box_box_sat_cases);
+    SUMMA_TEST_RUN(test_large_box_pile_and_stack);
+    SUMMA_TEST_RUN(test_sleeping_pile_localized_wake);
+    SUMMA_TEST_RUN(test_capsule_box_and_lazy_manifolds);
+    SUMMA_TEST_RUN(test_hull_pool_lifecycle);
     return summa_test_end();
 }
