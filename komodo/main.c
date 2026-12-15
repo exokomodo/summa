@@ -86,6 +86,7 @@ static void print_usage(void) {
     printf("  --dump-dron      Print DRON state snapshot to stdout\n");
     printf("  --record FILE    Record frame inputs to DRON file\n");
     printf("  --replay FILE    Replay frame inputs from DRON file\n");
+    printf("  --lib-path DIR   Add an R7RS .sld library search directory (repeatable)\n");
 }
 
 static bool load_paint_cartridge(KmCartridge* cart, char* err, size_t err_cap) {
@@ -129,16 +130,18 @@ int main(int argc, char** argv) {
         arg_start = 3;
     }
 
-    bool        headless     = false;
-    bool        dump_dron    = false;
-    uint64_t    seed         = 1;
-    int64_t     frames       = -1;
-    uint32_t    width        = 800;
-    uint32_t    height       = 600;
-    float       dt           = 1.0f / 60.0f;
-    const char* capture_path = nullptr;
-    const char* record_path  = nullptr;
-    const char* replay_path  = nullptr;
+    bool        headless       = false;
+    bool        dump_dron      = false;
+    uint64_t    seed           = 1;
+    int64_t     frames         = -1;
+    uint32_t    width          = 800;
+    uint32_t    height         = 600;
+    float       dt             = 1.0f / 60.0f;
+    const char* capture_path   = nullptr;
+    const char* record_path    = nullptr;
+    const char* replay_path    = nullptr;
+    const char* lib_paths[16]  = {};
+    size_t      lib_path_count = 0;
 
     for (int i = arg_start; i < argc; ++i) {
         if (strcmp(argv[i], "--headless") == 0) {
@@ -163,6 +166,12 @@ int main(int argc, char** argv) {
             replay_path = argv[++i];
         } else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc) {
             cart_path = argv[++i];
+        } else if (strcmp(argv[i], "--lib-path") == 0 && i + 1 < argc) {
+            if (lib_path_count < sizeof(lib_paths) / sizeof(lib_paths[0])) {
+                lib_paths[lib_path_count++] = argv[++i];
+            } else {
+                ++i;
+            }
         } else {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return 1;
@@ -194,6 +203,9 @@ int main(int argc, char** argv) {
     if (!cart) {
         km_engine_free(&engine);
         return 1;
+    }
+    for (size_t i = 0; i < lib_path_count; ++i) {
+        km_cartridge_add_library_path(cart, lib_paths[i]);
     }
 
     char err[256] = {0};

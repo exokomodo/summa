@@ -497,6 +497,42 @@ km_ffi_mouse_y(const SummaSchemeEnvironment env, const SummaList args, void* ud,
 }
 
 static SummaSchemeError
+km_ffi_mouse_dx(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    *out           = summa_make_scheme_floating((double)c->engine->input.mouse_dx);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_mouse_dy(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    *out           = summa_make_scheme_floating((double)c->engine->input.mouse_dy);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_scroll_y(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    *out           = summa_make_scheme_floating((double)c->engine->input.scroll_y);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_mods(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    *out           = summa_make_scheme_integer((int64_t)c->engine->input.mods);
+    return summa_success();
+}
+
+static SummaSchemeError
 km_ffi_mouse_down(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
     (void)env;
     KmCartridge* c   = ud;
@@ -523,6 +559,19 @@ km_ffi_mouse_pressed(const SummaSchemeEnvironment env, const SummaList args, voi
 }
 
 static SummaSchemeError
+km_ffi_mouse_released(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    int64_t      btn = 0;
+    if (args->length > 1 || (args->length == 1 && !km_scm_int(args->value[0], &btn))) {
+        return summa_make_error("km/mouse-released? expects ([button])");
+    }
+    bool v = (btn >= 0 && btn < KM_MOUSE_BUTTON_COUNT) ? c->engine->input.mouse_released[btn] : false;
+    *out   = summa_make_scheme_boolean(v);
+    return summa_success();
+}
+
+static SummaSchemeError
 km_ffi_key_down(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
     (void)env;
     KmCartridge* c    = ud;
@@ -544,6 +593,19 @@ km_ffi_key_pressed(const SummaSchemeEnvironment env, const SummaList args, void*
         return summa_make_error("km/key-pressed? expects keycode");
     }
     bool v = (code >= 0 && code < KM_KEY_COUNT) ? c->engine->input.keys_pressed[code] : false;
+    *out   = summa_make_scheme_boolean(v);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_key_released(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c    = ud;
+    int64_t      code = 0;
+    if (args->length != 1 || !km_scm_int(args->value[0], &code)) {
+        return summa_make_error("km/key-released? expects keycode");
+    }
+    bool v = (code >= 0 && code < KM_KEY_COUNT) ? c->engine->input.keys_released[code] : false;
     *out   = summa_make_scheme_boolean(v);
     return summa_success();
 }
@@ -602,6 +664,46 @@ km_ffi_circle(const SummaSchemeEnvironment env, const SummaList args, void* ud, 
         return summa_make_error("km/circle expects (cx cy radius r g b [a])");
     }
     km_draw_circle(&c->engine->draw, cx, cy, rad, col);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_circle_lines(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c  = ud;
+    float        cx = 0, cy = 0, rad = 0, thick = 1.0f;
+    KmColor      col = {0};
+    if (args->length < 7 || !km_scm_float(args->value[0], &cx) || !km_scm_float(args->value[1], &cy) ||
+        !km_scm_float(args->value[2], &rad) || !km_scm_float(args->value[3], &thick) ||
+        !km_scm_parse_color(args, 4, &col)) {
+        return summa_make_error("km/circle-lines expects (cx cy radius thick r g b [a])");
+    }
+    km_draw_circle_lines(&c->engine->draw, cx, cy, rad, thick, col);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_push_clip(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    float        x = 0, y = 0, w = 0, h = 0;
+    if (args->length != 4 || !km_scm_float(args->value[0], &x) || !km_scm_float(args->value[1], &y) ||
+        !km_scm_float(args->value[2], &w) || !km_scm_float(args->value[3], &h)) {
+        return summa_make_error("km/push-clip expects (x y w h)");
+    }
+    km_draw_push_clip(&c->engine->draw, (KmRect){x, y, w, h});
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_pop_clip(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    km_draw_pop_clip(&c->engine->draw);
     *out = summa_scheme_unspecified();
     return summa_success();
 }
@@ -1440,15 +1542,24 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/rand-range", km_ffi_rand_range},
         {"km/mouse-x", km_ffi_mouse_x},
         {"km/mouse-y", km_ffi_mouse_y},
+        {"km/mouse-dx", km_ffi_mouse_dx},
+        {"km/mouse-dy", km_ffi_mouse_dy},
+        {"km/scroll-y", km_ffi_scroll_y},
+        {"km/mods", km_ffi_mods},
         {"km/mouse-down?", km_ffi_mouse_down},
         {"km/mouse-pressed?", km_ffi_mouse_pressed},
+        {"km/mouse-released?", km_ffi_mouse_released},
         {"km/key-down?", km_ffi_key_down},
         {"km/key-pressed?", km_ffi_key_pressed},
+        {"km/key-released?", km_ffi_key_released},
         {"km/clear", km_ffi_clear},
         {"km/rect", km_ffi_rect},
         {"km/rect-lines", km_ffi_rect_lines},
         {"km/circle", km_ffi_circle},
+        {"km/circle-lines", km_ffi_circle_lines},
         {"km/line", km_ffi_line},
+        {"km/push-clip", km_ffi_push_clip},
+        {"km/pop-clip", km_ffi_pop_clip},
         {"km/text", km_ffi_text},
         {"km/ui-begin-panel", km_ffi_ui_begin_panel},
         {"km/ui-end-panel", km_ffi_ui_end_panel},
@@ -1537,6 +1648,68 @@ bool km_cartridge_define_native(KmCartridge* cart, const char* name, KmHostNativ
     SummaSchemeError err =
         summa_scheme_environment_define_native(cart->env, name, km_ffi_host_native_trampoline, node);
     return !err.had;
+}
+
+bool km_cartridge_add_library_path(KmCartridge* cart, const char* dir_path) {
+    if (!cart || !cart->env || !dir_path || !*dir_path)
+        return false;
+    summa_scheme_environment_add_library_path(cart->env, dir_path);
+    return true;
+}
+
+bool km_cartridge_register_library(KmCartridge*             cart,
+                                   const char* const*       lib_name_parts,
+                                   size_t                   part_count,
+                                   const KmHostNativeEntry* entries,
+                                   size_t                   entry_count) {
+    if (!cart || !cart->env || !lib_name_parts || part_count == 0 || (entry_count > 0 && !entries))
+        return false;
+    for (size_t i = 0; i < part_count; ++i) {
+        if (!lib_name_parts[i] || !*lib_name_parts[i])
+            return false;
+    }
+    for (size_t i = 0; i < entry_count; ++i) {
+        if (!entries[i].name || !*entries[i].name || !entries[i].fn)
+            return false;
+    }
+
+    SummaSchemeLibRegistry reg = summa_scheme_env_get_registry(cart->env);
+    if (!reg)
+        return false;
+
+    SummaSchemeValue norm_name = summa_make_scheme_null();
+    for (size_t i = part_count; i > 0; --i) {
+        norm_name = summa_scheme_pair_make(summa_make_scheme_symbol(lib_name_parts[i - 1u]), norm_name);
+    }
+
+    SummaSchemeEnvironment exports_env = summa_scheme_environment_make_with_capacity(nullptr, entry_count);
+    for (size_t i = 0; i < entry_count; ++i) {
+        KmHostNativeNode* node = calloc(1, sizeof(*node));
+        if (!node) {
+            summa_scheme_environment_release(exports_env);
+            summa_scheme_value_free(&norm_name);
+            return false;
+        }
+        node->cart         = cart;
+        node->fn           = entries[i].fn;
+        node->userdata     = entries[i].userdata;
+        node->next         = cart->host_natives;
+        cart->host_natives = node;
+
+        SummaSchemeError err =
+            summa_scheme_environment_define_native(exports_env, entries[i].name, km_ffi_host_native_trampoline, node);
+        if (err.had) {
+            summa_scheme_environment_release(exports_env);
+            summa_scheme_value_free(&norm_name);
+            return false;
+        }
+    }
+
+    exports_env->immutable = true;
+    summa_scheme_lib_registry_put(reg, &norm_name, exports_env, nullptr);
+    summa_scheme_environment_release(exports_env);
+    summa_scheme_value_free(&norm_name);
+    return true;
 }
 
 static bool km_call_optional_proc(
