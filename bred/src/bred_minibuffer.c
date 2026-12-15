@@ -274,7 +274,8 @@ static void bred_mb_history_move(BredEditor* ed, int dir) {
             snprintf(ed->mini_input, sizeof(ed->mini_input), "%.511s", ed->mini_hist_draft);
         }
     }
-    ed->mini_cursor = strlen(ed->mini_input);
+    ed->mini_cursor     = strlen(ed->mini_input);
+    ed->mini_select_all = false;
     bred_minibuffer_clear_candidates(ed);
 }
 
@@ -286,7 +287,8 @@ void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* i
     ed->mini_hist_pos      = -1;
     ed->mini_hist_draft[0] = '\0';
     snprintf(ed->mini_input, sizeof(ed->mini_input), "%.511s", initial ? initial : "");
-    ed->mini_cursor = strlen(ed->mini_input);
+    ed->mini_cursor     = strlen(ed->mini_input);
+    ed->mini_select_all = false;
 }
 
 static void bred_mb_complete_paths(BredEditor* ed, const char* prefix) {
@@ -362,6 +364,7 @@ static void bred_mb_complete_paths(BredEditor* ed, const char* prefix) {
 bool bred_minibuffer_complete(BredEditor* ed) {
     if (!ed || ed->mini_mode == BRED_MINI_NONE)
         return false;
+    ed->mini_select_all = false;
 
     if (bred_mini_is_fuzzy_popup(ed->mini_mode)) {
         if (ed->mini_cand_count == 0)
@@ -451,9 +454,10 @@ static void bred_mb_submit(BredEditor* ed) {
     }
     bred_mb_history_push(ed, mode, arg);
 
-    ed->mini_mode     = BRED_MINI_NONE;
-    ed->mini_input[0] = '\0';
-    ed->mini_cursor   = 0;
+    ed->mini_mode       = BRED_MINI_NONE;
+    ed->mini_input[0]   = '\0';
+    ed->mini_cursor     = 0;
+    ed->mini_select_all = false;
 
     if (mode == BRED_MINI_XREF_SELECT) {
         bred_minibuffer_clear_candidates(ed);
@@ -695,7 +699,64 @@ static bool bred_handle_qrepl_act(BredEditor* ed, const KmInputState* input, boo
     return true;
 }
 
-static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool ctrl, bool alt) {
+static bool bred_has_printable_input(const KmInputState* input) {
+    if (!input)
+        return false;
+    for (size_t i = 0; i < input->text_len; ++i) {
+        unsigned char ch = (unsigned char)input->text_input[i];
+        if (ch >= 32 && ch < 127)
+            return true;
+    }
+    return false;
+}
+
+static bool bred_mb_paste_clipboard(BredEditor* ed) {
+    if (!ed)
+        return false;
+    char*       clip = ed->engine ? km_engine_clipboard_get(ed->engine) : nullptr;
+    const char* src  = (clip && clip[0] != '\0') ? clip : bred_editor_kill_newest(ed);
+    if (!src || !*src) {
+        free(clip);
+        return false;
+    }
+
+    bool changed = false;
+    if (ed->mini_select_all) {
+        if (ed->mini_input[0] != '\0')
+            changed = true;
+        ed->mini_input[0]   = '\0';
+        ed->mini_cursor     = 0;
+        ed->mini_select_all = false;
+    }
+
+    size_t len = strlen(ed->mini_input);
+    if (ed->mini_cursor > len)
+        ed->mini_cursor = len;
+
+    bool pasted_any = false;
+    for (const char* p = src; *p && len + 1u < sizeof(ed->mini_input); ++p) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '\r' || ch == '\n') {
+            if (!pasted_any)
+                continue;
+            break;
+        }
+        if (ch == '\t')
+            ch = ' ';
+        if (ch >= 32 && ch < 127) {
+            memmove(
+                ed->mini_input + ed->mini_cursor + 1u, ed->mini_input + ed->mini_cursor, len - ed->mini_cursor + 1u);
+            ed->mini_input[ed->mini_cursor++] = (char)ch;
+            len++;
+            changed    = true;
+            pasted_any = true;
+        }
+    }
+    free(clip);
+    return changed;
+}
+
+static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool ctrl, bool alt, bool gui) {
     BredPane* ap = bred_editor_active_pane(ed);
     if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {
         if (ap) {
@@ -707,9 +768,10 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
             ap->ensure_cursor_visible = false;
             bred_editor_load_pane_cursor(ed);
         }
-        ed->mini_mode     = BRED_MINI_NONE;
-        ed->mini_input[0] = '\0';
-        ed->mini_cursor   = 0;
+        ed->mini_mode       = BRED_MINI_NONE;
+        ed->mini_input[0]   = '\0';
+        ed->mini_cursor     = 0;
+        ed->mini_select_all = false;
         snprintf(ed->echo, sizeof(ed->echo), "Quit");
         return true;
     }
@@ -717,14 +779,16 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
     if (input->keys_pressed[KM_KEY_ENTER]) {
         if (ed->mini_input[0])
             snprintf(ed->last_search, sizeof(ed->last_search), "%.511s", ed->mini_input);
-        ed->mini_mode     = BRED_MINI_NONE;
-        ed->mini_input[0] = '\0';
-        ed->mini_cursor   = 0;
+        ed->mini_mode       = BRED_MINI_NONE;
+        ed->mini_input[0]   = '\0';
+        ed->mini_cursor     = 0;
+        ed->mini_select_all = false;
         return true;
     }
 
-    if (ctrl && input->keys_pressed['s']) {
-        ed->mini_mode = BRED_MINI_ISEARCH_FWD;
+    if ((ctrl && input->keys_pressed['s']) || (gui && input->keys_pressed['f'])) {
+        ed->mini_mode       = BRED_MINI_ISEARCH_FWD;
+        ed->mini_select_all = false;
         if (!ed->mini_input[0] && ed->last_search[0]) {
             snprintf(ed->mini_input, sizeof(ed->mini_input), "%.511s", ed->last_search);
             ed->mini_cursor = strlen(ed->mini_input);
@@ -737,7 +801,8 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
         return true;
     }
     if (ctrl && input->keys_pressed['r']) {
-        ed->mini_mode = BRED_MINI_ISEARCH_BWD;
+        ed->mini_mode       = BRED_MINI_ISEARCH_BWD;
+        ed->mini_select_all = false;
         if (!ed->mini_input[0] && ed->last_search[0]) {
             snprintf(ed->mini_input, sizeof(ed->mini_input), "%.511s", ed->last_search);
             ed->mini_cursor = strlen(ed->mini_input);
@@ -750,15 +815,63 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
         return true;
     }
 
+    if (gui && input->keys_pressed['a']) {
+        if (ed->mini_input[0] != '\0') {
+            ed->mini_select_all = true;
+            ed->mini_cursor     = strlen(ed->mini_input);
+        }
+        return true;
+    }
+    if (gui && input->keys_pressed['c']) {
+        if (ed->mini_input[0] != '\0' && ed->engine)
+            km_engine_clipboard_set(ed->engine, ed->mini_input);
+        return true;
+    }
+
     bool   fwd     = (ed->mini_mode == BRED_MINI_ISEARCH_FWD);
     bool   changed = false;
     size_t len     = strlen(ed->mini_input);
-    if (input->keys_pressed[KM_KEY_BACKSPACE] && len > 0) {
-        ed->mini_input[--len] = '\0';
-        ed->mini_cursor       = len;
-        changed               = true;
+    if (gui && input->keys_pressed['x']) {
+        if (len > 0) {
+            if (ed->engine)
+                km_engine_clipboard_set(ed->engine, ed->mini_input);
+            ed->mini_input[0]   = '\0';
+            ed->mini_cursor     = 0;
+            ed->mini_select_all = false;
+            len                 = 0;
+            changed             = true;
+        } else {
+            return true;
+        }
+    } else if (gui && input->keys_pressed['v']) {
+        if (bred_mb_paste_clipboard(ed)) {
+            len     = strlen(ed->mini_input);
+            changed = true;
+        } else {
+            return true;
+        }
     }
-    if (!ctrl && !alt) {
+    if (input->keys_pressed[KM_KEY_BACKSPACE] && len > 0) {
+        if (ed->mini_select_all) {
+            ed->mini_input[0]   = '\0';
+            ed->mini_cursor     = 0;
+            ed->mini_select_all = false;
+            len                 = 0;
+            changed             = true;
+        } else {
+            ed->mini_input[--len] = '\0';
+            ed->mini_cursor       = len;
+            changed               = true;
+        }
+    }
+    if (!ctrl && !alt && !gui) {
+        if (ed->mini_select_all && bred_has_printable_input(input)) {
+            ed->mini_input[0]   = '\0';
+            ed->mini_cursor     = 0;
+            ed->mini_select_all = false;
+            len                 = 0;
+            changed             = true;
+        }
         for (size_t i = 0; i < input->text_len; ++i) {
             unsigned char ch = (unsigned char)input->text_input[i];
             if (ch >= 32 && ch < 127 && len + 1u < sizeof(ed->mini_input)) {
@@ -791,9 +904,10 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
 void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     bool ctrl = (input->mods & KM_MOD_CTRL) != 0;
     bool alt  = (input->mods & KM_MOD_ALT) != 0;
+    bool gui  = (input->mods & KM_MOD_GUI) != 0;
 
     if (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD) {
-        bred_handle_isearch(ed, input, ctrl, alt);
+        bred_handle_isearch(ed, input, ctrl, alt, gui);
         return;
     }
     if (ed->mini_mode == BRED_MINI_QREPL_ACT) {
@@ -802,9 +916,10 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     }
 
     if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {
-        ed->mini_mode     = BRED_MINI_NONE;
-        ed->mini_input[0] = '\0';
-        ed->mini_cursor   = 0;
+        ed->mini_mode       = BRED_MINI_NONE;
+        ed->mini_input[0]   = '\0';
+        ed->mini_cursor     = 0;
+        ed->mini_select_all = false;
         bred_minibuffer_clear_candidates(ed);
         bred_project_find_file_clear(ed);
         bred_xref_clear_selection(ed);
@@ -817,11 +932,11 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     if (ed->mini_mode == BRED_MINI_REG_POINT || ed->mini_mode == BRED_MINI_REG_JUMP ||
         ed->mini_mode == BRED_MINI_REG_COPY || ed->mini_mode == BRED_MINI_REG_INSERT) {
         char reg_key = 0;
-        if (!ctrl && !alt && input->text_len > 0) {
+        if (!ctrl && !alt && !gui && input->text_len > 0) {
             unsigned char ch = (unsigned char)input->text_input[0];
             if (ch >= 32 && ch < 127)
                 reg_key = (char)ch;
-        } else if (!ctrl && !alt) {
+        } else if (!ctrl && !alt && !gui) {
             for (int k = 32; k < 127; ++k) {
                 if (input->keys_pressed[k]) {
                     reg_key = (char)k;
@@ -883,6 +998,45 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     if (ed->mini_cursor > len)
         ed->mini_cursor = len;
 
+    if (gui && input->keys_pressed['a']) {
+        if (len > 0) {
+            ed->mini_select_all = true;
+            ed->mini_cursor     = len;
+        }
+        return;
+    }
+    if (gui && input->keys_pressed['c']) {
+        if (len > 0 && ed->engine)
+            km_engine_clipboard_set(ed->engine, ed->mini_input);
+        return;
+    }
+    if (gui && input->keys_pressed['x']) {
+        if (len > 0) {
+            if (ed->engine)
+                km_engine_clipboard_set(ed->engine, ed->mini_input);
+            ed->mini_input[0]   = '\0';
+            ed->mini_cursor     = 0;
+            ed->mini_select_all = false;
+            bred_mb_on_input_edited(ed);
+        }
+        return;
+    }
+    if (gui && input->keys_pressed['v']) {
+        if (bred_mb_paste_clipboard(ed))
+            bred_mb_on_input_edited(ed);
+        return;
+    }
+    if (gui && input->keys_pressed[KM_KEY_LEFT]) {
+        ed->mini_select_all = false;
+        ed->mini_cursor     = 0;
+        return;
+    }
+    if (gui && input->keys_pressed[KM_KEY_RIGHT]) {
+        ed->mini_select_all = false;
+        ed->mini_cursor     = len;
+        return;
+    }
+
     if (bred_mini_is_fuzzy_popup(ed->mini_mode)) {
         if (input->keys_pressed[KM_KEY_UP] || (alt && input->keys_pressed['p']) ||
             (ctrl && input->keys_pressed['p'])) {
@@ -914,41 +1068,64 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         return;
     }
     if (input->keys_pressed[KM_KEY_HOME] || (ctrl && input->keys_pressed['a'])) {
-        ed->mini_cursor = 0;
+        ed->mini_select_all = false;
+        ed->mini_cursor     = 0;
         return;
     }
     if (input->keys_pressed[KM_KEY_END] || (ctrl && input->keys_pressed['e'])) {
-        ed->mini_cursor = len;
+        ed->mini_select_all = false;
+        ed->mini_cursor     = len;
         return;
     }
     if (input->keys_pressed[KM_KEY_LEFT] || (ctrl && input->keys_pressed['b'])) {
+        ed->mini_select_all = false;
         if (ed->mini_cursor > 0)
             ed->mini_cursor--;
         return;
     }
     if (input->keys_pressed[KM_KEY_RIGHT] || (ctrl && input->keys_pressed['f'])) {
+        ed->mini_select_all = false;
         if (ed->mini_cursor < len)
             ed->mini_cursor++;
         return;
     }
     if (ctrl && input->keys_pressed['k']) {
+        ed->mini_select_all             = false;
         ed->mini_input[ed->mini_cursor] = '\0';
         bred_mb_on_input_edited(ed);
         return;
     }
-    if (input->keys_pressed[KM_KEY_BACKSPACE] && ed->mini_cursor > 0) {
-        memmove(ed->mini_input + ed->mini_cursor - 1u, ed->mini_input + ed->mini_cursor, len - ed->mini_cursor + 1u);
-        ed->mini_cursor--;
-        len--;
+    if (ed->mini_select_all && len > 0 &&
+        (input->keys_pressed[KM_KEY_BACKSPACE] || input->keys_pressed[KM_KEY_DELETE] ||
+         (ctrl && input->keys_pressed['d']))) {
+        ed->mini_input[0]   = '\0';
+        ed->mini_cursor     = 0;
+        ed->mini_select_all = false;
+        len                 = 0;
         bred_mb_on_input_edited(ed);
-    }
-    if ((input->keys_pressed[KM_KEY_DELETE] || (ctrl && input->keys_pressed['d'])) && ed->mini_cursor < len) {
-        memmove(ed->mini_input + ed->mini_cursor, ed->mini_input + ed->mini_cursor + 1u, len - ed->mini_cursor);
-        len--;
-        bred_mb_on_input_edited(ed);
+    } else {
+        if (input->keys_pressed[KM_KEY_BACKSPACE] && ed->mini_cursor > 0) {
+            memmove(
+                ed->mini_input + ed->mini_cursor - 1u, ed->mini_input + ed->mini_cursor, len - ed->mini_cursor + 1u);
+            ed->mini_cursor--;
+            len--;
+            bred_mb_on_input_edited(ed);
+        }
+        if ((input->keys_pressed[KM_KEY_DELETE] || (ctrl && input->keys_pressed['d'])) && ed->mini_cursor < len) {
+            memmove(ed->mini_input + ed->mini_cursor, ed->mini_input + ed->mini_cursor + 1u, len - ed->mini_cursor);
+            len--;
+            bred_mb_on_input_edited(ed);
+        }
     }
 
-    if (!ctrl && !alt) {
+    if (!ctrl && !alt && !gui) {
+        if (ed->mini_select_all && bred_has_printable_input(input)) {
+            ed->mini_input[0]   = '\0';
+            ed->mini_cursor     = 0;
+            ed->mini_select_all = false;
+            len                 = 0;
+            bred_mb_on_input_edited(ed);
+        }
         for (size_t i = 0; i < input->text_len; ++i) {
             unsigned char ch = (unsigned char)input->text_input[i];
             if (ch >= 32 && ch < 127 && len + 1u < sizeof(ed->mini_input)) {

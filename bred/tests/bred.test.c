@@ -3,6 +3,7 @@
 #include <bred/bred_buffer.h>
 #include <bred/bred_editor.h>
 #include <komodo/km_raster.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <summa/test/test.h>
@@ -2689,6 +2690,307 @@ static void test_r7rs_large_bred_extras_commands(void) {
     km_engine_free(&eng);
 }
 
+static void test_os_shortcuts_selection_and_minibuffer_clipboard(void) {
+    char tmp_dir[128]  = {};
+    char tmp_file[192] = {};
+    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/bred_os_test_%ld", (long)getpid());
+    snprintf(tmp_file, sizeof(tmp_file), "%s/note.txt", tmp_dir);
+    mkdir(tmp_dir, 0755);
+    write_test_file(tmp_file, "alpha beta gamma", 16u);
+
+    KmEngine eng = {};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    MockClipboard clip = {};
+    km_engine_set_clipboard_hooks(&eng, mock_clip_get, mock_clip_set, &clip);
+    BredEditor      ed   = {};
+    BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+    bred_editor_set_project_root(&ed, tmp_dir);
+
+    SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, tmp_file) != BRED_INVALID_IDX);
+    BredBuffer* buf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "alpha beta gamma") == 0);
+
+    /* Cmd-a + Cmd-c copies entire buffer */
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(ed.panes[0].mark_active);
+    send_key_step(&eng, &ed, 'c', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(!ed.panes[0].mark_active);
+    SUMMA_TEST_ASSERT(strcmp(clip.buf, "alpha beta gamma") == 0);
+
+    /* Active selection replacement by typing + atomic Cmd-z undo + Cmd-y / Cmd-S-z redo */
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    send_text_step(&eng, &ed, "hello world");
+    SUMMA_TEST_ASSERT(!ed.panes[0].mark_active);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "hello world") == 0);
+    send_key_step(&eng, &ed, 'z', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "alpha beta gamma") == 0);
+    send_key_step(&eng, &ed, 'y', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "hello world") == 0);
+    send_key_step(&eng, &ed, 'z', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "alpha beta gamma") == 0);
+    send_key_step(&eng, &ed, 'z', KM_MOD_GUI | KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "hello world") == 0);
+
+    /* Active selection replacement by Backspace, Delete, Cmd-v, and Cmd-x */
+    send_key_step(&eng, &ed, KM_KEY_LEFT, KM_MOD_GUI);
+    for (int i = 0; i < 6; ++i)
+        send_key_step(&eng, &ed, KM_KEY_RIGHT, KM_MOD_SHIFT);
+    send_key_step(&eng, &ed, KM_KEY_BACKSPACE, 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "world") == 0);
+    send_key_step(&eng, &ed, 'z', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "hello world") == 0);
+
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    send_key_step(&eng, &ed, KM_KEY_DELETE, 0);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "") == 0);
+    send_key_step(&eng, &ed, 'z', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "hello world") == 0);
+
+    snprintf(clip.buf, sizeof(clip.buf), "replaced");
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    send_key_step(&eng, &ed, 'v', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(!ed.panes[0].mark_active);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "replaced") == 0);
+    send_key_step(&eng, &ed, 'z', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "hello world") == 0);
+
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    send_key_step(&eng, &ed, 'x', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "") == 0);
+    SUMMA_TEST_ASSERT(strcmp(clip.buf, "hello world") == 0);
+
+    /* Type multi-line text, save with Cmd-s, and verify disk + navigation with Cmd-Arrows */
+    send_text_step(&eng, &ed, "first");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    send_text_step(&eng, &ed, "second");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    send_text_step(&eng, &ed, "third");
+    SUMMA_TEST_ASSERT(buf->dirty);
+    send_key_step(&eng, &ed, 's', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(!buf->dirty);
+
+    char  disk[64] = {};
+    FILE* f        = fopen(tmp_file, "rb");
+    SUMMA_TEST_ASSERT(f != nullptr);
+    if (f) {
+        size_t nr = fread(disk, 1u, sizeof(disk) - 1u, f);
+        disk[nr]  = '\0';
+        fclose(f);
+    }
+    SUMMA_TEST_ASSERT(strcmp(disk, "first\nsecond\nthird") == 0);
+
+    ed.panes[0].cursor_line = 1;
+    ed.panes[0].cursor_col  = 3;
+    bred_editor_load_pane_cursor(&ed);
+    send_key_step(&eng, &ed, KM_KEY_LEFT, KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, KM_KEY_RIGHT, KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(6u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, KM_KEY_UP, KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_col);
+    send_key_step(&eng, &ed, KM_KEY_DOWN, KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(5u, ed.panes[0].cursor_col);
+
+    /* Cmd-f, Cmd-o, Cmd-p, Cmd-w prompt open & cancel */
+    send_key_step(&eng, &ed, 'f', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_ISEARCH_FWD, ed.mini_mode);
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+
+    send_key_step(&eng, &ed, 'o', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_FIND_FILE, ed.mini_mode);
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+
+    send_key_step(&eng, &ed, 'p', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_PROJECT_FIND_FILE, ed.mini_mode);
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+
+    send_key_step(&eng, &ed, 'w', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_KILL_BUFFER, ed.mini_mode);
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+
+    /* Minibuffer Cmd-v, Cmd-c, Cmd-a, Cmd-x, Cmd-Left, Cmd-Right in M-x */
+    send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_MX, ed.mini_mode);
+    send_text_step(&eng, &ed, "foobar");
+    for (int i = 0; i < 3; ++i)
+        send_key_step(&eng, &ed, KM_KEY_LEFT, 0);
+    SUMMA_TEST_ASSERT_EQ(3u, ed.mini_cursor);
+    snprintf(clip.buf, sizeof(clip.buf), "XYZ");
+    send_key_step(&eng, &ed, 'v', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "fooXYZbar") == 0);
+    SUMMA_TEST_ASSERT_EQ(6u, ed.mini_cursor);
+    send_key_step(&eng, &ed, KM_KEY_LEFT, KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.mini_cursor);
+    send_key_step(&eng, &ed, KM_KEY_RIGHT, KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(9u, ed.mini_cursor);
+    send_key_step(&eng, &ed, 'c', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(clip.buf, "fooXYZbar") == 0);
+
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(ed.mini_select_all);
+    send_text_step(&eng, &ed, "new");
+    SUMMA_TEST_ASSERT(!ed.mini_select_all);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "new") == 0);
+
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    send_key_step(&eng, &ed, KM_KEY_BACKSPACE, 0);
+    SUMMA_TEST_ASSERT(!ed.mini_select_all);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "") == 0);
+
+    send_text_step(&eng, &ed, "old");
+    snprintf(clip.buf, sizeof(clip.buf), "\npasted\nignored");
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    send_key_step(&eng, &ed, 'v', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(!ed.mini_select_all);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "pasted") == 0);
+    send_key_step(&eng, &ed, 'x', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "") == 0);
+    SUMMA_TEST_ASSERT(strcmp(clip.buf, "pasted") == 0);
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+
+    /* Minibuffer Cmd-v / Cmd-c / Cmd-a / Cmd-x in isearch */
+    ed.panes[0].cursor_line = 0;
+    ed.panes[0].cursor_col  = 0;
+    bred_editor_load_pane_cursor(&ed);
+    snprintf(clip.buf, sizeof(clip.buf), "third");
+    send_key_step(&eng, &ed, 'f', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_ISEARCH_FWD, ed.mini_mode);
+    send_key_step(&eng, &ed, 'v', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "third") == 0);
+    SUMMA_TEST_ASSERT(ed.isearch_found);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
+    snprintf(clip.buf, sizeof(clip.buf), "stale");
+    send_key_step(&eng, &ed, 'c', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(clip.buf, "third") == 0);
+    send_key_step(&eng, &ed, 'a', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(ed.mini_select_all);
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, false);
+    send_key_step(&eng, &ed, 'x', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(strcmp(ed.mini_input, "") == 0);
+    SUMMA_TEST_ASSERT_EQ(0u, ed.panes[0].cursor_line);
+    send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+
+    /* Cmd-q exits cleanly when buffers are clean */
+    SUMMA_TEST_ASSERT(!ed.quit_requested);
+    send_key_step(&eng, &ed, 'q', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(ed.quit_requested);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+
+    remove(tmp_file);
+    rmdir(tmp_dir);
+}
+
+static void test_cmd_ctrl_zoom_and_dynamic_ttf_reload(void) {
+    KmEngine eng = {};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor      ed   = {};
+    BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+
+    /* Direct Cmd and Ctrl zoom chords in bitmap mode (including shifted + and _) */
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.0f) < 0.01f);
+    send_key_step(&eng, &ed, '=', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.25f) < 0.01f);
+    send_key_step(&eng, &ed, '=', KM_MOD_GUI | KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.50f) < 0.01f);
+    send_key_step(&eng, &ed, '+', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.75f) < 0.01f);
+    send_key_step(&eng, &ed, '-', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.50f) < 0.01f);
+    send_key_step(&eng, &ed, '-', KM_MOD_GUI | KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.25f) < 0.01f);
+    send_key_step(&eng, &ed, '0', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.0f) < 0.01f);
+
+    send_key_step(&eng, &ed, '=', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.25f) < 0.01f);
+    send_key_step(&eng, &ed, '=', KM_MOD_CTRL | KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.50f) < 0.01f);
+    send_key_step(&eng, &ed, '+', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.75f) < 0.01f);
+    send_key_step(&eng, &ed, '-', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.50f) < 0.01f);
+    send_key_step(&eng, &ed, '0', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.0f) < 0.01f);
+
+    /* C-_ (Ctrl+Shift+-) must remain undo, not zoom-out */
+    BredBuffer* buf = bred_editor_active_buffer(&ed);
+    send_text_step(&eng, &ed, "Q");
+    size_t q_len = buf->lines[buf->cursor_line].len;
+    send_key_step(&eng, &ed, '-', KM_MOD_CTRL | KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT_EQ(q_len - 1u, buf->lines[buf->cursor_line].len);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.0f) < 0.01f);
+
+    /* Dynamic TTF zoom reload */
+    SUMMA_TEST_ASSERT(bred_editor_load_font(&ed, &eng, "komodo/tests/data/test_mono.ttf", 16.0f));
+    SUMMA_TEST_ASSERT(ed.font_id != 0);
+    SUMMA_TEST_ASSERT(fabsf(ed.base_font_size - 16.0f) < 0.01f);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_size - 16.0f) < 0.01f);
+    SUMMA_TEST_ASSERT(strcmp(ed.font_path, "komodo/tests/data/test_mono.ttf") == 0);
+
+    send_key_step(&eng, &ed, '=', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.25f) < 0.01f);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_size - 18.0f) < 0.01f);
+    SUMMA_TEST_ASSERT(fabsf(ed.base_font_size - 16.0f) < 0.01f);
+    const KmFont* f18 = km_font_get(&eng.fonts, ed.font_id);
+    SUMMA_TEST_ASSERT(f18 != nullptr && fabsf(f18->pixel_height - 18.0f) < 0.01f);
+
+    send_key_step(&eng, &ed, '=', KM_MOD_CTRL | KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.50f) < 0.01f);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_size - 20.0f) < 0.01f);
+    SUMMA_TEST_ASSERT(fabsf(ed.base_font_size - 16.0f) < 0.01f);
+    const KmFont* f20 = km_font_get(&eng.fonts, ed.font_id);
+    SUMMA_TEST_ASSERT(f20 != nullptr && fabsf(f20->pixel_height - 20.0f) < 0.01f);
+
+    km_engine_begin_step(&eng, 0.016f);
+    bred_editor_render(&ed, &eng);
+    km_engine_end_step(&eng, true);
+    SUMMA_TEST_ASSERT(eng.draw.count > 10u);
+
+    send_key_step(&eng, &ed, '-', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_size - 18.0f) < 0.01f);
+    send_key_step(&eng, &ed, '-', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_size - 16.0f) < 0.01f);
+    send_key_step(&eng, &ed, '-', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_size - 14.0f) < 0.01f);
+    send_key_step(&eng, &ed, '0', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_scale - 2.0f) < 0.01f);
+    SUMMA_TEST_ASSERT(fabsf(ed.font_size - 16.0f) < 0.01f);
+
+    /* 40 alternating zoom reloads (> KM_MAX_FONTS = 32) leak zero font or texture slots */
+    for (int i = 0; i < 20; ++i) {
+        send_key_step(&eng, &ed, '=', KM_MOD_GUI);
+        SUMMA_TEST_ASSERT(ed.font_id != 0);
+        send_key_step(&eng, &ed, '-', KM_MOD_GUI);
+        SUMMA_TEST_ASSERT(ed.font_id != 0);
+    }
+    size_t live_fonts = 0;
+    for (uint32_t i = 0; i < KM_MAX_FONTS; ++i) {
+        if (eng.fonts.slots[i].in_use)
+            live_fonts++;
+    }
+    size_t live_textures = 0;
+    for (uint32_t i = 0; i < KM_MAX_TEXTURES; ++i) {
+        if (eng.textures.slots[i].in_use)
+            live_textures++;
+    }
+    SUMMA_TEST_ASSERT_EQ(1u, live_fonts);
+    SUMMA_TEST_ASSERT_EQ(1u, live_textures);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -2714,5 +3016,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_inline_diagnostics_overlays_and_navigation);
     SUMMA_TEST_RUN(test_dabbrev_occur_registers_and_smart_tab);
     SUMMA_TEST_RUN(test_r7rs_large_bred_extras_commands);
+    SUMMA_TEST_RUN(test_os_shortcuts_selection_and_minibuffer_clipboard);
+    SUMMA_TEST_RUN(test_cmd_ctrl_zoom_and_dynamic_ttf_reload);
     return summa_test_end();
 }

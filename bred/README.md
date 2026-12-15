@@ -7,7 +7,7 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
 
 - Multi-buffer line-array editor (`*scratch*`, `*messages*`, `*help*`, `*buffers*`, `*repl*`, `*dired*`,
   `*grep*`, `*compilation*`, file buffers) with delta undo/redo (`C-/`, `C-_`, `C-?`, `M-_`, `Cmd-z`,
-  `Cmd-S-z`) and pause/word coalescing.
+  `Cmd-S-z`, `Cmd-y`) and pause/word coalescing.
 - Directory browser (`C-x d` / `M-x dired`) with permissions/type/size formatting, navigation (`n`/`p`),
   open/descend (`RET`), parent (`^`), refresh (`g`), mkdir (`+`), and delete (`D` with confirmation), plus
   live fuzzy project file finder (`C-x p f` / `M-x project-find-file`) skipping `.git` and `bazel-*`.
@@ -25,17 +25,20 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
 - Language major modes and stateful multi-line syntax highlighting (Scheme, C/C23, Daybreak, DRON,
   Markdown, Bazel) with `show-paren-mode`, smart mode-aware `TAB` indentation (`indent-for-tab-command`),
   and dark/light themes (`M-x theme-toggle`).
-- Incremental search (`C-s`, `C-r`), clickable `*occur*` search (`M-s o` / `M-x occur`), query-replace
+- Incremental search (`C-s`, `C-r`, `Cmd-f`), clickable `*occur*` search (`M-s o` / `M-x occur`), query-replace
   (`M-%`), `M-g g` (`goto-line`), dynamic abbreviation completion (`M-/` `dabbrev-expand`), minibuffer Tab
-  completion and history, mark/region/32-entry kill ring (`C-SPC`, `C-w`, `M-w`, `C-y`, `M-y`, `M-;`,
-  OS clipboard), and mouse support (click, double/triple click, drag select, wheel hover scroll,
-  split divider drag).
+  completion, history, and OS clipboard shortcuts (`Cmd-c`/`v`/`x`/`a`), mark/region/32-entry kill ring
+  (`C-SPC`, `C-w`, `M-w`, `C-y`, `M-y`, `M-;`, OS clipboard, selection replacement on typing/delete/paste),
+  common OS shortcuts (`Cmd-c`/`v`/`x`/`a`/`s`/`z`/`y`/`f`/`o`/`p`/`w`/`q`, `Cmd-Arrows`), and mouse
+  support (click, double/triple click, drag select, wheel hover scroll, split divider drag).
 - Interactive `*repl*` buffer (`M-x repl`) and live Scheme customization loaded from disk
   (`bred/lisp/*.scm`, R7RS `.sld` libraries in `bred/lisp/` and `~/.bred/lib`, including `(bred core)`,
   `(bred helpers)`, and R7RS-large powered `(bred extras)` commands: `sort-lines`,
   `delete-duplicate-lines`, `count-words`, `regex-occur`).
-- Built-in bitmap font with zoom scaling (`C-x C-+/C--/C-0`) or optional TrueType font atlas via
-  `--font PATH --font-size N`.
+- Crisp system monospace TrueType font auto-loaded by default in windowed mode (override with
+  `--font PATH --font-size N` or opt out with `--bitmap-font`), built-in 5x7 bitmap font for headless mode,
+  and live zoom scaling with dynamic TTF rebaking (`Cmd-+`/`=`/`-`/`0`, `C-+`/`=`/`-`/`0`,
+  `C-x C-+/C--/C-0`).
 
 ## Quick Start
 
@@ -44,8 +47,9 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
 bazel run //bred:bred
 bazel run //bred:bred -- file.scm other.c
 
-# Launch with custom TrueType font
+# Launch with custom TrueType font or built-in bitmap font
 bazel run //bred:bred -- --font /System/Library/Fonts/Supplemental/Andale\ Mono.ttf --font-size 18
+bazel run //bred:bred -- --bitmap-font
 
 # Skip user init or load a custom init file
 bazel run //bred:bred -- -q --headless --split-right --eval "(fact 6)" --capture /tmp/bred.png
@@ -57,33 +61,37 @@ bazel test //bred/...
 
 ## Keybindings
 
-| Chord                                   | Command                        | Purpose                                  |
-| --------------------------------------- | ------------------------------ | ---------------------------------------- |
-| `C-h ?` / `F1`                          | `help-menu`                    | Open categorized help reference          |
-| `C-h b` / `k` / `f` / `a`               | `describe-*` / `apropos`       | Inspect bindings and commands            |
-| `C-x d`                                 | `dired`                        | Browse directory (`n`/`p`/`^`/`+`/`D`)   |
-| `C-x p f`                               | `project-find-file`            | Fuzzy find file under workspace root     |
-| `M-x grep`                              | `grep`                         | Search project text files into `*grep*`  |
-| `M-x compile`                           | `compile`                      | Run shell build command into buffer      |
-| ``C-x ` ``                              | `next-error`                   | Jump to next grep/compile diagnostic     |
-| `M-n` / `M-p`                           | `next-error-in-file` / `prev`  | Cycle inline diagnostics cleanly         |
-| `M-.` / `M-,`                           | `xref-find-definitions` / `pop`| Jump to symbol definition and return     |
-| `C-c i` / `M-x imenu`                   | `imenu`                        | Fuzzy jump to symbol in current buffer   |
-| `M-/`                                   | `dabbrev-expand`               | Cycle completions across open buffers    |
-| `M-s o` / `M-x occur`                   | `occur`                        | List clickable line matches in `*occur*` |
-| `TAB`                                   | `indent-for-tab-command`       | Smart indent (C/C23, Scheme, region)     |
-| `C-x r SPC` / `j` / `s` / `i`           | Register commands              | Save/jump point and copy/insert text     |
-| `C-x (` / `C-x )` / `C-x e`             | `kmacro-*`                     | Record, end, and replay macro (`C-u`)    |
-| `C-x r k` / `y` / `t`                   | `*-rectangle`                  | Kill, yank, or replace column text       |
-| `C-x C-e`                               | `eval-last-sexp`               | Evaluate Scheme s-expr before point      |
-| `M-x repl`                              | `repl`                         | Open interactive `*repl*` buffer         |
-| `M-x reload-init`                       | `reload-init`                  | Reload `bred/lisp/` and user init        |
-| `C-s` / `C-r`                           | `isearch-forward` / `backward` | Incremental search with highlights       |
-| `M-%`                                   | `query-replace`                | Interactive search & replace             |
-| `M-g g`                                 | `goto-line`                    | Jump to 1-based line number              |
-| `C-x 2` / `3` / `0` / `1` / `o`         | Split tree windows             | Split, close, or cycle panes             |
-| `C-SPC` / `C-w` / `M-w` / `C-y` / `M-y` | Mark & kill ring               | Select, cut/copy, yank & cycle           |
-| `C-/` / `C-?`                           | `undo` / `redo`                | Delta undo and redo                      |
+| Chord                                        | Command                        | Purpose                                    |
+| -------------------------------------------- | ------------------------------ | ------------------------------------------ |
+| `C-h ?` / `F1`                               | `help-menu`                    | Open categorized help reference            |
+| `C-h b` / `k` / `f` / `a`                    | `describe-*` / `apropos`       | Inspect bindings and commands              |
+| `C-x d`                                      | `dired`                        | Browse directory (`n`/`p`/`^`/`+`/`D`)     |
+| `C-x p f` / `Cmd-p`                          | `project-find-file`            | Fuzzy find file under workspace root       |
+| `M-x grep`                                   | `grep`                         | Search project text files into `*grep*`    |
+| `M-x compile`                                | `compile`                      | Run shell build command into buffer        |
+| ``C-x ` ``                                   | `next-error`                   | Jump to next grep/compile diagnostic       |
+| `M-n` / `M-p`                                | `next-error-in-file` / `prev`  | Cycle inline diagnostics cleanly           |
+| `M-.` / `M-,`                                | `xref-find-definitions` / `pop`| Jump to symbol definition and return       |
+| `C-c i` / `M-x imenu`                        | `imenu`                        | Fuzzy jump to symbol in current buffer     |
+| `M-/`                                        | `dabbrev-expand`               | Cycle completions across open buffers      |
+| `M-s o` / `M-x occur`                        | `occur`                        | List clickable line matches in `*occur*`   |
+| `TAB`                                        | `indent-for-tab-command`       | Smart indent (C/C23, Scheme, region)       |
+| `C-x r SPC` / `j` / `s` / `i`                | Register commands              | Save/jump point and copy/insert text       |
+| `C-x (` / `C-x )` / `C-x e`                  | `kmacro-*`                     | Record, end, and replay macro (`C-u`)      |
+| `C-x r k` / `y` / `t`                        | `*-rectangle`                  | Kill, yank, or replace column text         |
+| `C-x C-e`                                    | `eval-last-sexp`               | Evaluate Scheme s-expr before point        |
+| `M-x repl`                                   | `repl`                         | Open interactive `*repl*` buffer           |
+| `M-x reload-init`                            | `reload-init`                  | Reload `bred/lisp/` and user init          |
+| `C-s` / `C-r` / `Cmd-f`                      | `isearch-forward` / `backward` | Incremental search with highlights         |
+| `M-%`                                        | `query-replace`                | Interactive search & replace               |
+| `M-g g`                                      | `goto-line`                    | Jump to 1-based line number                |
+| `C-x 2` / `3` / `0` / `1` / `o`              | Split tree windows             | Split, close, or cycle panes               |
+| `C-SPC` / `C-w` / `M-w` / `C-y` / `M-y`      | Mark & kill ring               | Select, cut/copy, yank & cycle             |
+| `Cmd-a` / `Cmd-c` / `Cmd-x` / `Cmd-v`        | OS select / clipboard          | Select all, copy, cut, paste (also mini)   |
+| `Cmd-o` / `Cmd-s` / `Cmd-w` / `Cmd-q`        | File & buffer shortcuts        | Open file, save, kill buffer, quit Bred    |
+| `Cmd-Left` / `Right` / `Up` / `Down`         | OS navigation                  | Line start/end and buffer start/end        |
+| `C-/` / `C-?` / `Cmd-z` / `Cmd-S-z` / `Cmd-y`| `undo` / `redo`                | Delta undo and redo                        |
+| `Cmd-+`/`=`/`-`/`0`, `C-+`/`=`/`-`/`0`       | `text-scale-*`                 | Zoom font scale & rebake active TTF        |
 
 ## Disk Scheme Runtime & Customization
 

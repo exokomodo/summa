@@ -128,6 +128,7 @@ typedef struct BredEditor {
     BredMinibufferMode mini_mode;
     char               mini_input[BRED_PATH_CAP];
     size_t             mini_cursor;
+    bool               mini_select_all;
     BredMiniHistory    mini_history[BRED_MINI_MODE_COUNT];
     int                mini_hist_pos;
     char               mini_hist_draft[BRED_PATH_CAP];
@@ -279,6 +280,8 @@ typedef struct BredEditor {
     KmCartridge* scheme;
     KmFontId     font_id;
     float        font_size;
+    char         font_path[BRED_PATH_CAP];
+    float        base_font_size;
 } BredEditor;
 
 bool bred_editor_init(BredEditor* ed, KmEngine* engine);

@@ -584,7 +584,7 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         if (start + rows > ed->mini_cand_count)
             start = ed->mini_cand_count - rows;
 
-        const float row_h = 20.0f;
+        const float row_h = (ttf && ttf->line_height > 18.0f) ? (ttf->line_height + 4.0f) : 20.0f;
         float       top_y = h - echo_h - (float)rows * row_h;
         if (top_y < 0.0f)
             top_y = 0.0f;
@@ -608,7 +608,8 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
             bred_draw_str(ed, &engine->draw, row_buf, 8.0f, ry + 3.0f, 2.0f, th.fg);
         }
     } else if (ed->mini_mode != BRED_MINI_NONE && ed->mini_cand_count > 0) {
-        KmRect cand_r = {0.0f, h - echo_h - 22.0f, w, 22.0f};
+        const float cand_h = (ttf && ttf->line_height > 18.0f) ? (ttf->line_height + 4.0f) : 22.0f;
+        KmRect      cand_r = {0.0f, h - echo_h - cand_h, w, cand_h};
         km_draw_rect(&engine->draw, cand_r, th.modeline_inactive_bg);
         char   cbar[512];
         size_t pos = 0;
@@ -636,6 +637,14 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         char prompt[128];
         bool show_cursor = true;
         bred_format_mini_prompt(ed, prompt, sizeof(prompt), &show_cursor);
+        float p_px =
+            (ed->font_id != 0) ? bred_measure_n(ed, prompt, strlen(prompt), 12.0f) : (float)strlen(prompt) * 12.0f;
+        float glyph_h = (ttf && ttf->pixel_height > 4.0f) ? ttf->pixel_height : 16.0f;
+        if (ed->mini_select_all && ed->mini_mode != BRED_MINI_QREPL_ACT && ed->mini_input[0] != '\0') {
+            float sel_w = (ed->font_id != 0) ? bred_measure_n(ed, ed->mini_input, strlen(ed->mini_input), 12.0f)
+                                             : (float)strlen(ed->mini_input) * 12.0f;
+            km_draw_rect(&engine->draw, (KmRect){8.0f + p_px, echo_r.y + 4.0f, sel_w, glyph_h + 2.0f}, th.region_bg);
+        }
         char line[700];
         if (ed->mini_mode == BRED_MINI_QREPL_ACT) {
             snprintf(line, sizeof(line), "%.127s", prompt);
@@ -644,11 +653,10 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         }
         bred_draw_str(ed, &engine->draw, line, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
         if (show_cursor) {
-            float plen_px = (ed->font_id != 0) ? bred_measure_n(ed, prompt, strlen(prompt), 12.0f) +
-                                                     bred_measure_n(ed, ed->mini_input, ed->mini_cursor, 12.0f)
-                                               : (float)(strlen(prompt) + ed->mini_cursor) * 12.0f;
+            float plen_px = p_px + ((ed->font_id != 0) ? bred_measure_n(ed, ed->mini_input, ed->mini_cursor, 12.0f)
+                                                       : (float)ed->mini_cursor * 12.0f);
             float cx      = 8.0f + plen_px;
-            km_draw_rect(&engine->draw, (KmRect){cx, echo_r.y + 4.0f, 3.0f, 16.0f}, th.cursor_bg);
+            km_draw_rect(&engine->draw, (KmRect){cx, echo_r.y + 4.0f, 3.0f, glyph_h}, th.cursor_bg);
         }
     } else {
         bred_draw_str(ed, &engine->draw, ed->echo, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);

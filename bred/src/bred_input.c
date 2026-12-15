@@ -26,12 +26,30 @@ static size_t bred_pane_at_pos(const BredEditor* ed, float x, float y) {
     return BRED_INVALID_IDX;
 }
 
+static void
+bred_input_font_metrics(const BredEditor* ed, float* out_char_w, float* out_line_h, float* out_modeline_h) {
+    float         scale = (ed && ed->font_scale > 0.5f) ? ed->font_scale : 2.0f;
+    const KmFont* ttf =
+        (ed && ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
+    float char_w = ttf ? km_font_measure_text(&ed->engine->fonts, ed->font_id, " ").x : (6.0f * scale);
+    if (ttf && char_w < 4.0f)
+        char_w = 8.0f;
+    float line_h     = ttf ? (ttf->line_height > 4.0f ? ttf->line_height + 2.0f : 18.0f) : (9.0f * scale);
+    float modeline_h = line_h > 20.0f ? line_h + 4.0f : 22.0f;
+    if (out_char_w)
+        *out_char_w = char_w;
+    if (out_line_h)
+        *out_line_h = line_h;
+    if (out_modeline_h)
+        *out_modeline_h = modeline_h;
+}
+
 static float bred_pane_gutter_w(const BredEditor* ed, const BredPane* pane, const BredBuffer* buf) {
     if (pane->gutter_w > 0.0f)
         return pane->gutter_w;
-    float scale  = ed->font_scale > 0.5f ? ed->font_scale : 2.0f;
-    float char_w = 6.0f * scale;
-    int   digits = bred_input_digit_count(buf ? buf->line_count : 1u);
+    float char_w = 12.0f;
+    bred_input_font_metrics(ed, &char_w, nullptr, nullptr);
+    int digits = bred_input_digit_count(buf ? buf->line_count : 1u);
     if (digits < 3)
         digits = 3;
     return (float)(digits + 2) * char_w;
@@ -40,10 +58,10 @@ static float bred_pane_gutter_w(const BredEditor* ed, const BredPane* pane, cons
 static size_t bred_pane_vis_lines_est(const BredEditor* ed, const BredPane* pane) {
     if (pane->visible_lines > 0)
         return pane->visible_lines;
-    float scale      = ed->font_scale > 0.5f ? ed->font_scale : 2.0f;
-    float line_h     = 9.0f * scale;
+    float line_h     = 18.0f;
     float modeline_h = 22.0f;
-    float h          = pane->rect.h - modeline_h;
+    bred_input_font_metrics(ed, nullptr, &line_h, &modeline_h);
+    float h = pane->rect.h - modeline_h;
     if (h < line_h)
         h = line_h;
     size_t vis = (size_t)(h / line_h);
@@ -63,9 +81,9 @@ static void bred_hit_test_pane_pos(const BredEditor* ed,
         return;
     }
 
-    float scale    = ed->font_scale > 0.5f ? ed->font_scale : 2.0f;
-    float char_w   = 6.0f * scale;
-    float line_h   = 9.0f * scale;
+    float char_w = 12.0f;
+    float line_h = 18.0f;
+    bred_input_font_metrics(ed, &char_w, &line_h, nullptr);
     float gutter_w = bred_pane_gutter_w(ed, pane, buf);
     float text_x   = pane->rect.x + gutter_w + 8.0f;
     float text_y   = pane->rect.y + 4.0f;
@@ -121,6 +139,7 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
     float mx         = input->mouse_x;
     float my         = input->mouse_y;
     float modeline_h = 22.0f;
+    bred_input_font_metrics(ed, nullptr, nullptr, &modeline_h);
 
     if (ed->mouse_drag_divider) {
         if (input->mouse_down[KM_MOUSE_LEFT]) {
@@ -536,6 +555,23 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             ed->bell_triggered = true;
             return;
         }
+        bool has_printable = false;
+        for (size_t i = 0; i < input->text_len; ++i) {
+            unsigned char ch = (unsigned char)input->text_input[i];
+            if (ch >= 32 && ch < 127) {
+                has_printable = true;
+                break;
+            }
+        }
+        bool   replaced_group = false;
+        size_t l0 = 0, c0 = 0, l1 = 0, c1 = 0;
+        if (has_printable && ap && bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1) && !(l0 == l1 && c0 == c1)) {
+            bred_buffer_undo_begin_group(buf);
+            replaced_group = true;
+            bred_buffer_delete_range(buf, l0, c0, l1, c1, true);
+            ap->mark_active     = false;
+            ap->mark_from_shift = false;
+        }
         bool inserted = false;
         for (size_t i = 0; i < input->text_len; ++i) {
             unsigned char ch = (unsigned char)input->text_input[i];
@@ -544,6 +580,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
                     inserted = true;
             }
         }
+        if (replaced_group)
+            bred_buffer_undo_end_group(buf);
         if (inserted) {
             bred_uarg_reset(ed);
             ed->last_cmd_was_kill    = false;

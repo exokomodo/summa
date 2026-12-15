@@ -219,10 +219,11 @@ BredPane* bred_editor_active_pane(BredEditor* ed) {
 void bred_editor_ensure_layout(BredEditor* ed) {
     if (!ed || !ed->split_root)
         return;
-    float       w      = ed->engine ? (float)ed->engine->width : 900.0f;
-    float       h      = ed->engine ? (float)ed->engine->height : 600.0f;
-    const float echo_h = 24.0f;
-    KmRect      work   = {0.0f, 0.0f, w, h > echo_h ? h - echo_h : h};
+    float         w      = ed->engine ? (float)ed->engine->width : 900.0f;
+    float         h      = ed->engine ? (float)ed->engine->height : 600.0f;
+    const KmFont* ttf    = (ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
+    const float   echo_h = (ttf && ttf->line_height > 20.0f) ? ttf->line_height + 6.0f : 24.0f;
+    KmRect        work   = {0.0f, 0.0f, w, h > echo_h ? h - echo_h : h};
     bred_split_layout(ed->split_root, work, ed->panes, ed->pane_count);
 }
 
@@ -633,12 +634,29 @@ static bool bred_cmd_mark_whole_buffer(BredEditor* ed) {
     snprintf(ed->echo, sizeof(ed->echo), "Mark set whole buffer");
     return true;
 }
+static bool bred_delete_active_region(BredEditor* ed) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!ap || !buf || buf->read_only)
+        return false;
+    size_t l0 = 0, c0 = 0, l1 = 0, c1 = 0;
+    if (!bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1) || (l0 == l1 && c0 == c1))
+        return false;
+    bool ok             = bred_buffer_delete_range(buf, l0, c0, l1, c1, true);
+    ap->mark_active     = false;
+    ap->mark_from_shift = false;
+    if (ok)
+        bred_sync_active_pane_from_buf(ed);
+    return ok;
+}
 static bool bred_cmd_delete_char(BredEditor* ed) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (buf && buf->read_only) {
         snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
         return false;
     }
+    if (bred_delete_active_region(ed))
+        return true;
     bool ok = bred_buffer_delete_char(buf, true);
     bred_sync_active_pane_from_buf(ed);
     return ok;
@@ -649,6 +667,8 @@ static bool bred_cmd_backspace(BredEditor* ed) {
         snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
         return false;
     }
+    if (bred_delete_active_region(ed))
+        return true;
     bool ok = bred_buffer_backspace(buf, true);
     bred_sync_active_pane_from_buf(ed);
     return ok;
@@ -736,9 +756,18 @@ static bool bred_cmd_yank(BredEditor* ed) {
     const char* txt = bred_editor_kill_newest(ed);
     if (!txt)
         return false;
-    ed->yank_start_line = buf->cursor_line;
-    ed->yank_start_col  = buf->cursor_col;
-    bool ok             = bred_buffer_insert_text(buf, txt, strlen(txt), true);
+    size_t l0 = 0, c0 = 0, l1 = 0, c1 = 0;
+    bool   has_sel = bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1) && !(l0 == l1 && c0 == c1);
+    bool   ok      = false;
+    if (has_sel) {
+        ed->yank_start_line = l0;
+        ed->yank_start_col  = c0;
+        ok                  = bred_buffer_replace_range(buf, l0, c0, l1, c1, txt, strlen(txt), true);
+    } else {
+        ed->yank_start_line = buf->cursor_line;
+        ed->yank_start_col  = buf->cursor_col;
+        ok                  = bred_buffer_insert_text(buf, txt, strlen(txt), true);
+    }
     if (ok) {
         ed->yank_end_line     = buf->cursor_line;
         ed->yank_end_col      = buf->cursor_col;
@@ -861,12 +890,25 @@ static bool bred_cmd_comment_dwim(BredEditor* ed) {
     return true;
 }
 static bool bred_cmd_newline(BredEditor* ed) {
+    BredPane*   ap  = bred_editor_active_pane(ed);
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (buf && buf->read_only) {
         snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
         return false;
     }
-    bool ok = bred_buffer_newline_and_indent(buf, true);
+    size_t l0 = 0, c0 = 0, l1 = 0, c1 = 0;
+    bool   has_sel = ap && buf && bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1) && !(l0 == l1 && c0 == c1);
+    bool   ok      = false;
+    if (has_sel) {
+        bred_buffer_undo_begin_group(buf);
+        bred_buffer_delete_range(buf, l0, c0, l1, c1, true);
+        ap->mark_active     = false;
+        ap->mark_from_shift = false;
+        ok                  = bred_buffer_newline_and_indent(buf, true);
+        bred_buffer_undo_end_group(buf);
+    } else {
+        ok = bred_buffer_newline_and_indent(buf, true);
+    }
     bred_sync_active_pane_from_buf(ed);
     return ok;
 }
@@ -948,9 +990,11 @@ static size_t bred_effective_visible_lines(BredEditor* ed, BredPane* ap) {
     if (ap && ap->visible_lines > 0)
         return ap->visible_lines;
     bred_editor_ensure_layout(ed);
-    float scale  = ed->font_scale > 0.5f ? ed->font_scale : 2.0f;
-    float line_h = 9.0f * scale;
-    float h      = ap ? (ap->rect.h - 22.0f) : 550.0f;
+    float         scale  = ed->font_scale > 0.5f ? ed->font_scale : 2.0f;
+    const KmFont* ttf    = (ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
+    float         line_h = ttf ? (ttf->line_height > 4.0f ? ttf->line_height + 2.0f : 18.0f) : (9.0f * scale);
+    float         modeline_h = line_h > 20.0f ? line_h + 4.0f : 22.0f;
+    float         h          = ap ? (ap->rect.h - modeline_h) : 550.0f;
     if (h < line_h)
         h = line_h;
     size_t v = (size_t)(h / line_h);
@@ -995,25 +1039,54 @@ static bool bred_cmd_recenter(BredEditor* ed) {
     ed->recenter_cycle = (uint8_t)((ed->recenter_cycle + 1u) % 3u);
     return true;
 }
+static void bred_editor_reload_scaled_font(BredEditor* ed) {
+    if (!ed || !ed->engine || ed->font_path[0] == '\0' || ed->base_font_size <= 1.0f)
+        return;
+    float target = ed->base_font_size * (ed->font_scale / 2.0f);
+    if (target < 6.0f)
+        target = 6.0f;
+    if (target > 96.0f)
+        target = 96.0f;
+    KmFontId fid = km_font_load_ttf_file(&ed->engine->fonts, &ed->engine->textures, ed->font_path, target);
+    if (fid == 0)
+        return;
+    if (ed->font_id != 0) {
+        km_font_destroy(&ed->engine->fonts, &ed->engine->textures, ed->font_id);
+    }
+    ed->font_id   = fid;
+    ed->font_size = target;
+    bred_editor_ensure_layout(ed);
+}
+static void bred_echo_font_scale(BredEditor* ed) {
+    if (ed->font_id != 0) {
+        snprintf(
+            ed->echo, sizeof(ed->echo), "Font scale: %.2fx (%.0fpx)", (double)ed->font_scale, (double)ed->font_size);
+    } else {
+        snprintf(ed->echo, sizeof(ed->echo), "Font scale: %.2fx", (double)ed->font_scale);
+    }
+}
 static bool bred_cmd_text_scale_increase(BredEditor* ed) {
     if (ed->font_scale < 4.0f)
-        ed->font_scale += 0.5f;
+        ed->font_scale += 0.25f;
     if (ed->font_scale > 4.0f)
         ed->font_scale = 4.0f;
-    snprintf(ed->echo, sizeof(ed->echo), "Font scale: %.1fx", (double)ed->font_scale);
+    bred_editor_reload_scaled_font(ed);
+    bred_echo_font_scale(ed);
     return true;
 }
 static bool bred_cmd_text_scale_decrease(BredEditor* ed) {
     if (ed->font_scale > 1.0f)
-        ed->font_scale -= 0.5f;
+        ed->font_scale -= 0.25f;
     if (ed->font_scale < 1.0f)
         ed->font_scale = 1.0f;
-    snprintf(ed->echo, sizeof(ed->echo), "Font scale: %.1fx", (double)ed->font_scale);
+    bred_editor_reload_scaled_font(ed);
+    bred_echo_font_scale(ed);
     return true;
 }
 static bool bred_cmd_text_scale_reset(BredEditor* ed) {
     ed->font_scale = 2.0f;
-    snprintf(ed->echo, sizeof(ed->echo), "Font scale: 2.0x");
+    bred_editor_reload_scaled_font(ed);
+    bred_echo_font_scale(ed);
     return true;
 }
 static bool bred_cmd_toggle_word_wrap(BredEditor* ed) {
@@ -1409,6 +1482,7 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     ed->mini_mode           = BRED_MINI_NONE;
     ed->mini_input[0]       = '\0';
     ed->mini_cursor         = 0;
+    ed->mini_select_all     = false;
     bred_minibuffer_clear_candidates(ed);
     BredPane* ap = bred_editor_active_pane(ed);
     if (ap) {
@@ -1668,6 +1742,10 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"Up", "previous-line"},
         {"Home", "move-beginning-of-line"},
         {"End", "move-end-of-line"},
+        {"Cmd-Left", "move-beginning-of-line"},
+        {"Cmd-Right", "move-end-of-line"},
+        {"Cmd-Up", "beginning-of-buffer"},
+        {"Cmd-Down", "end-of-buffer"},
         {"S-Right", "shift-forward-char"},
         {"S-Left", "shift-backward-char"},
         {"S-Down", "shift-next-line"},
@@ -1713,20 +1791,26 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-?", "redo"},
         {"M-_", "redo"},
         {"Cmd-S-z", "redo"},
+        {"Cmd-y", "redo"},
         {"C-g", "keyboard-quit"},
         {"C-s", "isearch-forward"},
+        {"Cmd-f", "isearch-forward"},
         {"C-r", "isearch-backward"},
         {"M-%", "query-replace"},
         {"M-g g", "goto-line"},
         {"M-x", "execute-extended-command"},
         {"C-x C-e", "eval-last-sexp"},
         {"C-x C-s", "save-buffer"},
+        {"Cmd-s", "save-buffer"},
         {"C-x C-w", "write-file"},
         {"C-x C-q", "read-only-mode"},
         {"C-x C-c", "save-buffers-kill-terminal"},
+        {"Cmd-q", "save-buffers-kill-terminal"},
         {"C-x C-f", "find-file"},
+        {"Cmd-o", "find-file"},
         {"C-x d", "dired"},
         {"C-x p f", "project-find-file"},
+        {"Cmd-p", "project-find-file"},
         {"C-x `", "next-error"},
         {"C-u", "universal-argument"},
         {"C-x (", "kmacro-start-macro"},
@@ -1738,6 +1822,7 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-x C-b", "list-buffers"},
         {"C-x b", "switch-to-buffer"},
         {"C-x k", "kill-buffer"},
+        {"Cmd-w", "kill-buffer"},
         {"C-x 0", "delete-window"},
         {"C-x 1", "delete-other-windows"},
         {"C-x 2", "split-window-below"},
@@ -1751,6 +1836,15 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-x C-=", "text-scale-increase"},
         {"C-x C--", "text-scale-decrease"},
         {"C-x C-0", "text-scale-reset"},
+        {"Cmd-+", "text-scale-increase"},
+        {"Cmd-=", "text-scale-increase"},
+        {"Cmd--", "text-scale-decrease"},
+        {"Cmd-_", "text-scale-decrease"},
+        {"Cmd-0", "text-scale-reset"},
+        {"C-+", "text-scale-increase"},
+        {"C-=", "text-scale-increase"},
+        {"C--", "text-scale-decrease"},
+        {"C-0", "text-scale-reset"},
         {"C-h ?", "help-menu"},
         {"C-h h", "help-menu"},
         {"F1", "help-menu"},
@@ -1847,7 +1941,7 @@ bool bred_editor_init(BredEditor* ed, KmEngine* engine) {
 }
 
 bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_path, float pixel_height) {
-    if (!ed || !engine || !ttf_path || pixel_height <= 1.0f)
+    if (!ed || !engine || !ttf_path || !ttf_path[0] || pixel_height <= 1.0f)
         return false;
     KmFontId fid = km_font_load_ttf_file(&engine->fonts, &engine->textures, ttf_path, pixel_height);
     if (fid == 0)
@@ -1855,8 +1949,14 @@ bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_pat
     if (ed->font_id != 0) {
         km_font_destroy(&engine->fonts, &engine->textures, ed->font_id);
     }
-    ed->font_id   = fid;
-    ed->font_size = pixel_height;
+    ed->font_id        = fid;
+    ed->font_size      = pixel_height;
+    ed->base_font_size = pixel_height;
+    ed->font_scale     = 2.0f;
+    if (ttf_path != ed->font_path) {
+        snprintf(ed->font_path, sizeof(ed->font_path), "%.511s", ttf_path);
+    }
+    bred_editor_ensure_layout(ed);
     return true;
 }
 
