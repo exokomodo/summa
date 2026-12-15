@@ -548,6 +548,7 @@ size_t summa_scheme_gc_live_count(void);
 size_t summa_scheme_collect_cycles(void);
 
 void summa_scheme_environment_init_global(SummaSchemeEnvironment env);
+void summa_scheme_environment_add_library_path(SummaSchemeEnvironment env, const char* dir_path);
 
 #define summa_scheme_environment_make_empty() summa_scheme_environment_make(nullptr)
 
@@ -3666,6 +3667,12 @@ struct SummaSchemeLibRegistry_t {
     SummaSchemeLibEntry* entries;
     size_t               length;
     size_t               capacity;
+    char**               search_paths;
+    size_t               search_path_len;
+    size_t               search_path_cap;
+    SummaSchemeValue*    loading_names;
+    size_t               loading_len;
+    size_t               loading_cap;
 };
 
 struct SummaSchemeRecordDesc_t {
@@ -5797,6 +5804,49 @@ static void summa_scheme_lib_registry_destroy(void* payload) {
     r->entries  = nullptr;
     r->length   = 0;
     r->capacity = 0;
+    for (size_t i = 0; i < r->search_path_len; i++) {
+        free(r->search_paths[i]);
+    }
+    free(r->search_paths);
+    r->search_paths    = nullptr;
+    r->search_path_len = 0;
+    r->search_path_cap = 0;
+    for (size_t i = 0; i < r->loading_len; i++) {
+        summa_scheme_value_free(&r->loading_names[i]);
+    }
+    free(r->loading_names);
+    r->loading_names = nullptr;
+    r->loading_len   = 0;
+    r->loading_cap   = 0;
+}
+
+static void summa_scheme_lib_registry_add_path(SummaSchemeLibRegistry reg, const char* dir_path) {
+    if (!reg || !dir_path || !*dir_path) {
+        return;
+    }
+    size_t len = strlen(dir_path);
+    while (len > 1u && (dir_path[len - 1u] == '/'
+#ifdef _WIN32
+                        || dir_path[len - 1u] == '\\'
+#endif
+                        )) {
+        len--;
+    }
+    for (size_t i = 0; i < reg->search_path_len; i++) {
+        if (strlen(reg->search_paths[i]) == len && memcmp(reg->search_paths[i], dir_path, len) == 0) {
+            return;
+        }
+    }
+    if (reg->search_path_len == reg->search_path_cap) {
+        reg->search_path_cap = reg->search_path_cap ? reg->search_path_cap * 2u : 8u;
+        reg->search_paths    = realloc(reg->search_paths, reg->search_path_cap * sizeof(char*));
+        assert(reg->search_paths);
+    }
+    char* copy = malloc(len + 1u);
+    assert(copy);
+    memcpy(copy, dir_path, len);
+    copy[len]                                 = '\0';
+    reg->search_paths[reg->search_path_len++] = copy;
 }
 
 static SummaSchemeLibRegistry summa_scheme_lib_registry_create_default(void) {
@@ -5814,10 +5864,32 @@ static SummaSchemeLibRegistry summa_scheme_lib_registry_create_default(void) {
             summa_scheme_parameter_make(summa_make_scheme_port(out_p), false, summa_make_scheme_unspecified()),
         .std_err_param =
             summa_scheme_parameter_make(summa_make_scheme_port(err_p), false, summa_make_scheme_unspecified()),
-        .entries  = nullptr,
-        .length   = 0,
-        .capacity = 0,
     };
+#ifdef _WIN32
+    const char path_sep = ';';
+#else
+    const char path_sep = ':';
+#endif
+    const char* env_paths = getenv("SUMMA_SCHEME_LIBRARY_PATH");
+    if (env_paths && *env_paths) {
+        const char* cur = env_paths;
+        while (*cur) {
+            const char*  next    = strchr(cur, path_sep);
+            const size_t seg_len = next ? (size_t)(next - cur) : strlen(cur);
+            if (seg_len > 0u) {
+                char* seg = malloc(seg_len + 1u);
+                assert(seg);
+                memcpy(seg, cur, seg_len);
+                seg[seg_len] = '\0';
+                summa_scheme_lib_registry_add_path(r, seg);
+                free(seg);
+            }
+            if (!next) {
+                break;
+            }
+            cur = next + 1;
+        }
+    }
     summa_scheme_gc_register(&r->gc, SUMMA_GC_LIB_REGISTRY, r);
     return r;
 }
@@ -5834,6 +5906,11 @@ static SummaSchemeLibRegistry summa_scheme_env_get_registry(SummaSchemeEnvironme
         root->lib_registry = summa_scheme_lib_registry_create_default();
     }
     return root->lib_registry;
+}
+
+void summa_scheme_environment_add_library_path(SummaSchemeEnvironment env, const char* dir_path) {
+    const SummaSchemeLibRegistry reg = summa_scheme_env_get_registry(env);
+    summa_scheme_lib_registry_add_path(reg, dir_path);
 }
 
 static void summa_scheme_record_desc_destroy(void* payload) {
@@ -16001,7 +16078,9 @@ static SummaSchemeError summa_scheme_normalize_lib_name(const SummaSchemeValue* 
     for (size_t i = 0; !err.had && i < fv.length; i++) {
         const SummaSchemeValue* part   = fv.ptrs[i];
         const bool              ok_sym = (part->type == SummaSchemeSymbolType);
-        const bool              ok_int = (part->type == SummaSchemeIntegerType && part->value.integer.value >= 0);
+        const bool              ok_int =
+            (part->type == SummaSchemeIntegerType && part->value.integer.value >= 0) ||
+            (part->type == SummaSchemeBigIntType && !summa_bigint_is_negative(&part->value.bigint.value->value));
         if (!ok_sym && !ok_int) {
             err = summa_make_error("library name components must be symbols or non-negative exact integers");
         }
@@ -16062,6 +16141,151 @@ static const SummaSchemeStdLibSpec* summa_scheme_find_std_lib(const SummaSchemeV
     return nullptr;
 }
 
+static bool summa_scheme_is_abs_path(const char* p) {
+    if (!p || !*p) {
+        return false;
+    }
+    if (p[0] == '/') {
+        return true;
+    }
+#ifdef _WIN32
+    if (p[0] == '\\') {
+        return true;
+    }
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' &&
+        (p[2] == '/' || p[2] == '\\')) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+static char* summa_scheme_path_dir(const char* filepath) {
+    if (!filepath) {
+        return nullptr;
+    }
+    const char* last = strrchr(filepath, '/');
+#ifdef _WIN32
+    const char* bsep = strrchr(filepath, '\\');
+    if (bsep && (!last || bsep > last)) {
+        last = bsep;
+    }
+#endif
+    if (!last) {
+        return nullptr;
+    }
+    const size_t len = (last == filepath) ? 1u : (size_t)(last - filepath);
+    char*        dir = malloc(len + 1u);
+    assert(dir);
+    memcpy(dir, filepath, len);
+    dir[len] = '\0';
+    return dir;
+}
+
+static char* summa_scheme_resolve_rel_path(const char* base_dir, const char* path) {
+    if (!base_dir || !*base_dir || !path || !*path || summa_scheme_is_abs_path(path)) {
+        return nullptr;
+    }
+    const size_t blen    = strlen(base_dir);
+    const size_t plen    = strlen(path);
+    const bool   has_sep = (base_dir[blen - 1u] == '/'
+#ifdef _WIN32
+                          || base_dir[blen - 1u] == '\\'
+#endif
+    );
+    char* full = malloc(blen + (has_sep ? 0u : 1u) + plen + 1u);
+    assert(full);
+    memcpy(full, base_dir, blen);
+    size_t pos = blen;
+    if (!has_sep) {
+        full[pos++] = '/';
+    }
+    memcpy(full + pos, path, plen + 1u);
+    return full;
+}
+
+static char* summa_scheme_lib_find_sld_file(SummaSchemeLibRegistry reg, const SummaSchemeValue* stripped_name) {
+    if (!reg || reg->search_path_len == 0u || !stripped_name) {
+        return nullptr;
+    }
+    SummaSchemeFormView fv = {};
+    if (summa_scheme_flatten_list_view(stripped_name, &fv, nullptr, "lib", "lib").had || fv.length == 0u) {
+        summa_scheme_form_view_dispose(&fv);
+        return nullptr;
+    }
+    const size_t n     = fv.length;
+    char**       comps = calloc(n, sizeof(char*));
+    assert(comps);
+    bool   valid   = true;
+    size_t rel_len = 4u; /* ".sld" */
+    for (size_t i = 0; i < n; i++) {
+        const SummaSchemeValue* part = fv.ptrs[i];
+        char*                   seg  = nullptr;
+        if (part->type == SummaSchemeSymbolType) {
+            const SummaSchemeSymbolName sym = part->value.symbol.value;
+            if (!sym || sym->length == 0u || strlen(sym->value) != sym->length || strcmp(sym->value, ".") == 0 ||
+                strcmp(sym->value, "..") == 0 || strchr(sym->value, '/') != nullptr ||
+                strchr(sym->value, '\\') != nullptr) {
+                valid = false;
+                break;
+            }
+            seg = summa_scheme_cstr_dup(sym->value);
+        } else if (part->type == SummaSchemeIntegerType || part->type == SummaSchemeBigIntType) {
+            seg = summa_scheme_number_to_cstr(part, 10);
+        } else {
+            valid = false;
+            break;
+        }
+        if (!seg || !*seg) {
+            free(seg);
+            valid = false;
+            break;
+        }
+        comps[i] = seg;
+        rel_len += (i > 0u ? 1u : 0u) + strlen(seg);
+    }
+    summa_scheme_form_view_dispose(&fv);
+
+    char* found = nullptr;
+    if (valid) {
+        char* rel = malloc(rel_len + 1u);
+        assert(rel);
+        size_t pos = 0u;
+        for (size_t i = 0; i < n; i++) {
+            if (i > 0u) {
+                rel[pos++] = '/';
+            }
+            const size_t sl = strlen(comps[i]);
+            memcpy(rel + pos, comps[i], sl);
+            pos += sl;
+        }
+        memcpy(rel + pos, ".sld", 5u);
+        for (size_t i = 0; i < reg->search_path_len; i++) {
+            char* cand = summa_scheme_resolve_rel_path(reg->search_paths[i], rel);
+            if (!cand) {
+                continue;
+            }
+            FILE* fp = fopen(cand, "rb");
+            if (fp) {
+                fclose(fp);
+                found = cand;
+                break;
+            }
+            free(cand);
+        }
+        free(rel);
+    }
+    for (size_t i = 0; i < n; i++) {
+        free(comps[i]);
+    }
+    free(comps);
+    return found;
+}
+
+static SummaSchemeError summa_scheme_define_library_exec_at(const SummaSchemeEnvironment env,
+                                                            const SummaSchemeFormView*   fv,
+                                                            const char*                  base_dir);
+
 static SummaSchemeError summa_scheme_lib_resolve(SummaSchemeLibRegistry  reg,
                                                  const SummaSchemeValue* lib_name,
                                                  SummaSchemeEnvironment* out_exports) {
@@ -16079,10 +16303,81 @@ static SummaSchemeError summa_scheme_lib_resolve(SummaSchemeLibRegistry  reg,
     }
     const SummaSchemeStdLibSpec* spec = summa_scheme_find_std_lib(&stripped);
     if (!spec) {
+        for (size_t i = 0; reg && i < reg->loading_len; i++) {
+            if (summa_scheme_value_equals(&reg->loading_names[i], &stripped)) {
+                char desc[SUMMA_SCHEME_DESCRIPTION_LENGTH];
+                summa_scheme_describe(&stripped, desc, sizeof(desc));
+                summa_scheme_value_free(&stripped);
+                snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "import - circular library dependency: %s", desc);
+                return summa_make_error(ERROR_MESSAGE);
+            }
+        }
+        char* sld_path = summa_scheme_lib_find_sld_file(reg, &stripped);
+        if (!sld_path) {
+            char desc[SUMMA_SCHEME_DESCRIPTION_LENGTH];
+            summa_scheme_describe(&stripped, desc, sizeof(desc));
+            summa_scheme_value_free(&stripped);
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "import - unknown library: %s", desc);
+            return summa_make_error(ERROR_MESSAGE);
+        }
+
+        if (reg->loading_len == reg->loading_cap) {
+            reg->loading_cap   = reg->loading_cap ? reg->loading_cap * 2u : 8u;
+            reg->loading_names = realloc(reg->loading_names, reg->loading_cap * sizeof(SummaSchemeValue));
+            assert(reg->loading_names);
+        }
+        SummaSchemeValue load_copy = {};
+        summa_scheme_value_copy(&load_copy, &stripped);
+        reg->loading_names[reg->loading_len++] = load_copy;
+
+        SummaList_t forms = {};
+        summa_list_init_with_capacity(&forms, 0);
+        SummaSchemeError             lerr       = summa_scheme_read_file_datums(sld_path, false, &forms);
+        char*                        base_dir   = summa_scheme_path_dir(sld_path);
+        const SummaSchemeEnvironment loader_env = summa_scheme_environment_make(nullptr);
+        loader_env->lib_registry                = summa_scheme_rc_retain(reg);
+        if (!lerr.had && forms.length == 0u) {
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "import - empty library file: %.900s", sld_path);
+            lerr = summa_make_error(ERROR_MESSAGE);
+        }
+        for (size_t i = 0; !lerr.had && i < forms.length; i++) {
+            SummaSchemeFormView fv = {};
+            lerr                   = summa_scheme_flatten_list_view(
+                &forms.value[i], &fv, nullptr, "import - circular form", "import - expected (define-library ...)");
+            if (!lerr.had && (fv.length < 2u || fv.ptrs[0]->type != SummaSchemeSymbolType ||
+                              strcmp(fv.ptrs[0]->value.symbol.value->value, "define-library") != 0)) {
+                lerr = summa_make_error("import - library file must contain (define-library ...) forms");
+            }
+            if (!lerr.had) {
+                lerr = summa_scheme_define_library_exec_at(loader_env, &fv, base_dir);
+            }
+            summa_scheme_form_view_dispose(&fv);
+        }
+        summa_scheme_environment_release(loader_env);
+        summa_scheme_free_values(forms.value, forms.length);
+        summa_list_dispose(&forms);
+        free(base_dir);
+        free(sld_path);
+
+        if (reg->loading_len > 0u) {
+            reg->loading_len--;
+            summa_scheme_value_free(&reg->loading_names[reg->loading_len]);
+        }
+        if (lerr.had) {
+            summa_scheme_value_free(&stripped);
+            return lerr;
+        }
+        for (size_t i = 0; i < reg->length; i++) {
+            if (summa_scheme_value_equals(&reg->entries[i].name, &stripped)) {
+                summa_scheme_value_free(&stripped);
+                *out_exports = reg->entries[i].exports_env;
+                return summa_success();
+            }
+        }
         char desc[SUMMA_SCHEME_DESCRIPTION_LENGTH];
         summa_scheme_describe(&stripped, desc, sizeof(desc));
         summa_scheme_value_free(&stripped);
-        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "import - unknown library: %s", desc);
+        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "import - library file did not define %s", desc);
         return summa_make_error(ERROR_MESSAGE);
     }
     const SummaSchemeEnvironment exp_env = summa_scheme_environment_make_with_capacity(nullptr, spec->count);
@@ -16120,6 +16415,13 @@ static bool summa_scheme_lib_exists(SummaSchemeLibRegistry reg, const SummaSchem
     }
     if (!found && summa_scheme_find_std_lib(&stripped) != nullptr) {
         found = true;
+    }
+    if (!found) {
+        char* sld = summa_scheme_lib_find_sld_file(reg, &stripped);
+        if (sld) {
+            found = true;
+            free(sld);
+        }
     }
     summa_scheme_value_free(&stripped);
     return found;
@@ -16421,8 +16723,12 @@ static SummaSchemeError summa_scheme_select_cond_expand(const SummaSchemeEnviron
     return summa_make_error("cond-expand - no matching clause");
 }
 
-static SummaSchemeError summa_scheme_read_include_list(
-    const char* op_name, bool fold_case, const SummaSchemeFormView* fv, size_t start_idx, SummaList out_datums) {
+static SummaSchemeError summa_scheme_read_include_list(const char*                op_name,
+                                                       bool                       fold_case,
+                                                       const char*                base_dir,
+                                                       const SummaSchemeFormView* fv,
+                                                       size_t                     start_idx,
+                                                       SummaList                  out_datums) {
     if (fv->length <= start_idx) {
         snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "%s - expects at least one filename", op_name);
         return summa_make_error(ERROR_MESSAGE);
@@ -16435,7 +16741,17 @@ static SummaSchemeError summa_scheme_read_include_list(
             out_datums->length = 0;
             return perr;
         }
-        const SummaSchemeError rerr = summa_scheme_read_file_datums(path, fold_case, out_datums);
+        char*       resolved = summa_scheme_resolve_rel_path(base_dir, path);
+        const char* use_path = path;
+        if (resolved) {
+            FILE* fp = fopen(resolved, "rb");
+            if (fp) {
+                fclose(fp);
+                use_path = resolved;
+            }
+        }
+        const SummaSchemeError rerr = summa_scheme_read_file_datums(use_path, fold_case, out_datums);
+        free(resolved);
         if (rerr.had) {
             summa_scheme_free_values(out_datums->value, out_datums->length);
             out_datums->length = 0;
@@ -16457,6 +16773,7 @@ typedef struct {
 } SummaSchemeLibExportList;
 
 static SummaSchemeError summa_scheme_lib_collect_decls(SummaSchemeLibRegistry    reg,
+                                                       const char*               base_dir,
                                                        const SummaSchemeValue*   decl,
                                                        SummaSchemeLibExportList* exports,
                                                        SummaList                 import_sets,
@@ -16521,13 +16838,14 @@ static SummaSchemeError summa_scheme_lib_collect_decls(SummaSchemeLibRegistry   
             summa_list_push(body_forms, &cp);
         }
     } else if (strcmp(head, "include") == 0 || strcmp(head, "include-ci") == 0) {
-        err = summa_scheme_read_include_list(head, strcmp(head, "include-ci") == 0, &fv, 1u, body_forms);
+        err = summa_scheme_read_include_list(head, strcmp(head, "include-ci") == 0, base_dir, &fv, 1u, body_forms);
     } else if (strcmp(head, "include-library-declarations") == 0) {
         SummaList_t decls = {};
         summa_list_init_with_capacity(&decls, 0);
-        err = summa_scheme_read_include_list(head, false, &fv, 1u, &decls);
+        err = summa_scheme_read_include_list(head, false, base_dir, &fv, 1u, &decls);
         for (size_t i = 0; !err.had && i < decls.length; i++) {
-            err = summa_scheme_lib_collect_decls(reg, &decls.value[i], exports, import_sets, body_forms, depth + 1);
+            err = summa_scheme_lib_collect_decls(
+                reg, base_dir, &decls.value[i], exports, import_sets, body_forms, depth + 1);
         }
         summa_scheme_free_values(decls.value, decls.length);
         summa_list_dispose(&decls);
@@ -16536,7 +16854,8 @@ static SummaSchemeError summa_scheme_lib_collect_decls(SummaSchemeLibRegistry   
         summa_list_init_with_capacity(&subdecls, 0);
         err = summa_scheme_select_cond_expand(nullptr, reg, &fv, &subdecls);
         for (size_t i = 0; !err.had && i < subdecls.length; i++) {
-            err = summa_scheme_lib_collect_decls(reg, &subdecls.value[i], exports, import_sets, body_forms, depth + 1);
+            err = summa_scheme_lib_collect_decls(
+                reg, base_dir, &subdecls.value[i], exports, import_sets, body_forms, depth + 1);
         }
         summa_scheme_free_values(subdecls.value, subdecls.length);
         summa_list_dispose(&subdecls);
@@ -16571,8 +16890,9 @@ static SummaSchemeError summa_scheme_apply_import_sets(SummaSchemeEnvironment  t
     return summa_success();
 }
 
-static SummaSchemeError summa_scheme_define_library_exec(const SummaSchemeEnvironment env,
-                                                         const SummaSchemeFormView*   fv) {
+static SummaSchemeError summa_scheme_define_library_exec_at(const SummaSchemeEnvironment env,
+                                                            const SummaSchemeFormView*   fv,
+                                                            const char*                  base_dir) {
     if (fv->length < 2u) {
         return summa_make_error("define-library - expects (define-library name declaration ...)");
     }
@@ -16589,7 +16909,7 @@ static SummaSchemeError summa_scheme_define_library_exec(const SummaSchemeEnviro
     summa_list_init_with_capacity(&body_forms, 0);
 
     for (size_t i = 2; !err.had && i < fv->length; i++) {
-        err = summa_scheme_lib_collect_decls(reg, fv->ptrs[i], &exports, &import_sets, &body_forms, 0);
+        err = summa_scheme_lib_collect_decls(reg, base_dir, fv->ptrs[i], &exports, &import_sets, &body_forms, 0);
     }
 
     const SummaSchemeEnvironment body_env = summa_scheme_environment_make(nullptr);
@@ -16632,6 +16952,11 @@ static SummaSchemeError summa_scheme_define_library_exec(const SummaSchemeEnviro
     summa_list_dispose(&body_forms);
     summa_scheme_value_free(&norm_name);
     return err;
+}
+
+static SummaSchemeError summa_scheme_define_library_exec(const SummaSchemeEnvironment env,
+                                                         const SummaSchemeFormView*   fv) {
+    return summa_scheme_define_library_exec_at(env, fv, nullptr);
 }
 
 #pragma endregion Standard Libraries, Features, Include, and Modules
@@ -17429,7 +17754,8 @@ static SummaSchemeError summa_scheme_enter_body(const SummaSchemeEnvironment env
             const char* op_name = (sid == (int)SUMMA_SYNTAX_INCLUDE_CI) ? "include-ci" : "include";
             SummaList_t datums  = {};
             summa_list_init_with_capacity(&datums, 0);
-            err = summa_scheme_read_include_list(op_name, sid == (int)SUMMA_SYNTAX_INCLUDE_CI, &fv, 1u, &datums);
+            err = summa_scheme_read_include_list(
+                op_name, sid == (int)SUMMA_SYNTAX_INCLUDE_CI, nullptr, &fv, 1u, &datums);
             if (!err.had) {
                 summa_scheme_splice_body_work(&work, pos, datums.value, nullptr, datums.length);
                 pos = 0;
@@ -20389,7 +20715,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     const char* op_name = ci ? "include-ci" : "include";
                     SummaList_t datums  = {};
                     summa_list_init_with_capacity(&datums, 0);
-                    result_err = summa_scheme_read_include_list(op_name, ci, &fv, 1u, &datums);
+                    result_err = summa_scheme_read_include_list(op_name, ci, nullptr, &fv, 1u, &datums);
                     summa_scheme_form_view_dispose(&fv);
                     if (!result_err.had) {
                         if (datums.length == 0) {
