@@ -671,10 +671,32 @@
             (spitflat-body-set-material! world2 b default-fric default-rest)))
         (spitflat-world-bodies world2))))
 
+;; ── UI Theme State ────────────────────────────────────────────────────────────
+
+(define ui-theme-presets '("amber" "midnight" "blueprint" "paper" "forest" "high-contrast"))
+(define ui-theme-idx 0)
+(define ui-border-rgb '(108 78 44 255))
+(define ui-banner-rgb '(246 226 196 245))
+
+(define (apply-ui-theme!)
+  (let ((pname (list-ref ui-theme-presets ui-theme-idx)))
+    (km/ui-set-theme! (list (cons 'preset pname)
+                            (cons 'font-scale 1.45)
+                            (cons 'widget-padding-x 5.0)))
+    (let* ((th (km/ui-get-theme))
+           (b-entry (assq 'panel-border th))
+           (a-entry (assq 'accent th)))
+      (when (and b-entry (list? (cdr b-entry)))
+        (set! ui-border-rgb (cdr b-entry)))
+      (when (and a-entry (list? (cdr a-entry)))
+        (let ((ac (cdr a-entry)))
+          (set! ui-banner-rgb (list (car ac) (cadr ac) (list-ref ac 2) 240)))))))
+
 ;; ── Lifecycle Init ────────────────────────────────────────────────────────────
 
 (define (km-init)
   (refresh-viewport!)
+  (apply-ui-theme!)
   (let ((imode (guard (e (#t "3d")) (sandbox/initial-mode)))
         (ipreset (guard (e (#t "")) (sandbox/initial-preset))))
     (when (equal? imode "2d")
@@ -1645,7 +1667,8 @@
         (draw-scene-3d)
         (draw-scene-2d))
     (km/pop-clip)
-    (km/rect-lines *view-x* *view-y* vw vh 1.5 60 72 95 255)
+    (km/rect-lines *view-x* *view-y* vw vh 1.5
+                   (car ui-border-rgb) (cadr ui-border-rgb) (list-ref ui-border-rgb 2) (list-ref ui-border-rgb 3))
 
     ;; Top viewport banner
     (km/text (string-append
@@ -1653,7 +1676,8 @@
                "  |  Preset: " (if (eq? mode '3d) preset3 preset2)
                "  |  Tool: " (symbol->string tool)
                (if paused "  [PAUSED]" ""))
-             (+ *view-x* 12.0) (+ *view-y* 10.0) 2.0 212 225 248 245)
+             (+ *view-x* 12.0) (+ *view-y* 10.0) 2.0
+             (car ui-banner-rgb) (cadr ui-banner-rgb) (list-ref ui-banner-rgb 2) (list-ref ui-banner-rgb 3))
 
     ;; Control panel
     (when (km/ui-begin-panel "PHYSICS SANDBOX" *panel-x* *panel-y* *panel-w* (- h 16.0))
@@ -1749,6 +1773,12 @@
       (km/ui-row 18.0 2)
       (set! dbg-contacts (km/ui-checkbox "d-cnt" "Contacts" dbg-contacts))
       (set! dbg-sleep (km/ui-checkbox "d-slp" "Sleep" dbg-sleep))
+
+      (km/ui-row 19.0 1)
+      (when (km/ui-button "theme-cycle"
+                          (string-append "Theme: " (list-ref ui-theme-presets ui-theme-idx)))
+        (set! ui-theme-idx (modulo (+ ui-theme-idx 1) (length ui-theme-presets)))
+        (apply-ui-theme!))
 
       (km/ui-row 14.0 1)
       (let ((nb (if (equal? mode '3d) (spitball-world-body-count world3) (spitflat-world-body-count world2)))
