@@ -1,0 +1,255 @@
+# Summa Scheme vs. Chez Scheme 10.4.1 Benchmark Assessment
+
+## 1. Environment & Methodology
+
+All measurements were collected live on the same machine under idle desktop load:
+
+- **Hardware**: Apple M2 Pro (12 CPU cores, 16 GiB RAM)
+- **Operating System**: macOS 26.6.2 (Build 25G83, `arm64-apple-darwin25.6.0`)
+- **C Compiler & Build**: Apple clang 21.0.0 (`clang-2100.3.34.2`), `-std=c2x`, Bazel 9.2.0 (`--config=release`, `-c opt`
+  with `NDEBUG`)
+- **Peer Engine**: Chez Scheme `10.4.1` (`/opt/homebrew/bin/chez`), measured at both `--optimize-level 2` and
+  `--optimize-level 3`
+- **Harness**: [`benchmarks/scheme/main.c`](./main.c) (`--suite all --json -r 5`) driven by
+  [`benchmarks/scheme/compare_chez.py`](./compare_chez.py)
+
+Reproduce locally:
+
+```sh
+bazel build --config=release //benchmarks:scheme
+python3 benchmarks/scheme/compare_chez.py
+```
+
+### Timing & Verification Protocol
+
+1. **Exact program parity**: Each of the 23 cases (13 micro + 10 portable R7RS/R6RS macro benchmarks) is generated once
+   by `//benchmarks:scheme --dump-case NAME` using only core Scheme primitives (`define`, `lambda`, `let`, `let*`,
+   `letrec`, `if`, `cond`, `begin`, `quote`, `cons`/`car`/`cdr`, `make-vector`/`vector-ref`/`vector-set!`, exact
+   integer arithmetic). Both engines execute identical Scheme source.
+2. **Steady-state isolation (`eval_ms`)**: Setup `define` forms are read and evaluated first; `summa/scheme` times only
+   `summa_scheme_evaluate` on the final expression (`eval_ms`), and Chez Scheme wraps the final expression in
+   `(__summa_bench_thunk)` timed via `(current-time 'time-monotonic)`.
+3. **Auto-calibration**: Chez Scheme repeats each thunk `K` times until a single sample lasts `>= 20.0 ms`, runs one
+   warmup sample, and records the minimum of 5 runs (`best of 5`). `summa/scheme` runs 5 iterations per case (with
+   pre-warmed symbol interning) and reports the fastest run.
+4. **Correctness & leak gates**: Every run verifies `net_allocs == 0` in `summa/scheme` and exact printed
+   return-value equality across `summa/scheme`, Chez `-O2`, and Chez `-O3` on all 23 cases.
+
+---
+
+## 2. Measured Results
+
+### Cold Startup (`(+ 1 2)` -> `3`)
+
+| Target                              | Min (ms) | Median (ms) | Mean (ms) | Notes     |
+| :---------------------------------- | -------: | ----------: | --------: | :-------- |
+| summa/scheme (in-process embed)     |   0.0150 |           - |         - | best of 5 |
+| summa/scheme (CLI `--eval`)         |    3.298 |       3.648 |     3.630 | 15 runs   |
+| Chez Scheme 10.4.1 (`-O2 --script`) |   37.820 |      39.903 |    39.722 | 15 runs   |
+| Chez Scheme 10.4.1 (`-O3 --script`) |   38.231 |      40.911 |    40.718 | 15 runs   |
+
+`summa/scheme` starts **~11x faster** as a standalone CLI process (`3.648 ms` vs `39.903 ms` / `40.911 ms` median) and
+initializes an isolated global interpreter environment, parses, evaluates, and tears down `(+ 1 2)` in **15.0
+microseconds** (`0.0150 ms`) in-process.
+
+### Micro-Benchmark Suite (13 cases)
+
+| Case                 |  Calls | Summa Eval (ms) | Chez -O2 (ms) | Chez -O3 (ms) | Ratio -O2 | Ratio -O3 | Allocs/call | Bytes/call |      Result |
+| :------------------- | -----: | --------------: | ------------: | ------------: | --------: | --------: | ----------: | ---------: | ----------: |
+| call/tail-loop       | 200000 |        212.1260 |        0.2607 |        0.2602 |    813.8x |    815.2x |       14.00 |     2360.8 | 20000100000 |
+| call/nullary         | 400000 |        301.1999 |        0.4040 |        0.4041 |    745.6x |    745.3x |        9.00 |     1532.4 |      200000 |
+| call/ternary         | 400000 |        327.3041 |        0.4124 |        0.4106 |    793.7x |    797.2x |       10.00 |     1820.4 |      200000 |
+| args/list-thread-1   | 100000 |        150.7280 |        0.1436 |        0.1294 |   1049.7x |   1165.2x |       20.01 |     3385.8 |      100000 |
+| args/list-thread-16  | 100000 |        151.5741 |        0.1436 |        0.1293 |   1055.6x |   1172.2x |       20.01 |     3385.8 |      100000 |
+| args/list-thread-128 | 100000 |        153.1050 |        0.1436 |        0.1294 |   1066.3x |   1183.5x |       20.01 |     3386.3 |      100000 |
+| args/list-walk-32    | 136000 |        234.1380 |        0.1555 |        0.1189 |   1505.3x |   1968.5x |       19.36 |     2934.2 |         528 |
+| args/list-walk-256   | 129000 |        225.7900 |        0.1507 |        0.1184 |   1498.7x |   1907.4x |       19.92 |     3007.4 |       32896 |
+| lookup/chain-1       | 100000 |         84.4080 |        0.1043 |        0.1044 |    809.4x |    808.7x |       14.01 |     2361.1 |      100000 |
+| lookup/chain-32      | 100000 |        122.5750 |        0.1043 |        0.1045 |   1175.4x |   1172.7x |       14.01 |     2362.6 |      100000 |
+| lookup/globals-8     | 100000 |        120.4240 |        0.1435 |        0.1293 |    839.2x |    931.4x |       14.01 |     2361.8 |      800000 |
+| lookup/globals-256   | 100000 |        141.5880 |        0.1435 |        0.1292 |    986.6x |   1095.6x |       14.02 |     2366.5 |    25600000 |
+| symbols/wide-frame   | 200000 |        289.8080 |        0.6715 |        0.6696 |    431.6x |    432.8x |       21.00 |     3873.0 |          36 |
+
+### Macro-Benchmark Suite (10 cases)
+
+| Case              |  Calls | Summa Eval (ms) | Chez -O2 (ms) | Chez -O3 (ms) | Ratio -O2 | Ratio -O3 | Allocs/call | Bytes/call |      Result |
+| :---------------- | -----: | --------------: | ------------: | ------------: | --------: | --------: | ----------: | ---------: | ----------: |
+| macro/tail-sum    | 200000 |        216.4679 |        0.2598 |        0.2601 |    833.1x |    832.1x |       14.00 |     2360.8 | 20000100000 |
+| macro/fib         | 392835 |        397.5360 |        0.6868 |        0.6857 |    578.8x |    579.7x |       14.00 |     2292.4 |      121393 |
+| macro/tak         | 318051 |        379.0781 |        0.4760 |        0.4764 |    796.4x |    795.7x |       16.25 |     2964.6 |           7 |
+| macro/ack         | 172233 |        212.9431 |        0.2317 |        0.2316 |    919.0x |    919.5x |       16.00 |     2713.2 |         509 |
+| macro/deriv       |  31801 |         55.7249 |        0.0498 |        0.0489 |   1119.5x |   1139.0x |       17.41 |     2727.6 |          43 |
+| macro/diviter     |  10301 |         23.6580 |        0.0197 |        0.0193 |   1200.2x |   1222.7x |       26.86 |     4089.9 |         100 |
+| macro/divrec      |  10201 |         22.8958 |        0.0249 |        0.0250 |    917.8x |    916.5x |       27.08 |     3933.0 |         100 |
+| macro/nqueens     |  62080 |        163.2509 |        0.1553 |        0.1482 |   1051.0x |   1101.3x |       34.08 |     5718.6 |          92 |
+| macro/sieve       |   5065 |          8.1499 |        0.0091 |        0.0066 |    898.3x |   1232.7x |       16.61 |     3485.4 |         303 |
+| macro/closure-map |  40201 |         45.0830 |        0.0549 |        0.0486 |    821.7x |    928.3x |       13.86 |     2220.5 |     4234800 |
+
+### Aggregate Geometric Mean Slowdown (`summa eval_ms / Chez`)
+
+| Suite | Cases | Geomean vs -O2 | Geomean vs -O3 |
+| :---- | ----: | -------------: | -------------: |
+| micro |    13 |         938.2x |        1016.1x |
+| macro |    10 |         897.1x |         945.0x |
+| all   |    23 |         920.1x |         984.6x |
+
+---
+
+## 3. Architectural Root-Cause Analysis
+
+The ~900x–1,000x steady-state gap between `summa/scheme` and Chez Scheme 10.4.1 comes from seven compounding design
+choices in [`include/summa/scheme/scheme.h`](../../include/summa/scheme/scheme.h). Every struct size and line
+reference below was directly measured against the repository headers.
+
+### 3.1 Per-Call Heap Allocation Explosion (Exact `call/tail-loop` Breakdown)
+
+Even a pure integer tail loop (`call/tail-loop`: `(loop (- i 1) (+ acc i))`) performs **14.00 `malloc` calls and
+2,360.8 bytes** per user procedure call. Inspecting `summa_scheme_eval_cek` (`scheme.h:20064-23397`),
+`summa_scheme_procedure_frame_impl` (`scheme.h:17888-17958`), and `summa_scheme_value_copy` (`scheme.h:4805-4924`)
+accounts for all 14 allocations and 2,360 bytes per iteration:
+
+| Step in One `loop` Iteration | Mechanism in `scheme.h`                           | Allocs |    Bytes |
+| :--------------------------- | :------------------------------------------------ | -----: | -------: |
+| Call frame `env`             | `RefCount_t` (16 B) + `SummaSchemeEnvironment_t`  |      1 |      120 |
+| `env->bindings.value`        | 2 × `SummaSchemeBinding` (104 B each)             |      1 |      208 |
+| `if` continuation frame      | `SUMMA_CONT_IF` (`RefCount_t` 16 B + 408 B)       |      1 |      424 |
+| Builtin `=` binding copy     | `summa_scheme_symbol_list_copy` (32 B + 8×16 B)   |      2 |      160 |
+| `(= i 0)` `call_args`        | 2 × `SummaSchemeValue` (88 B each)                |      1 |      176 |
+| `loop` call continuation     | `SUMMA_CONT_CALL` (`RefCount_t` 16 B + 408 B)     |      1 |      424 |
+| `loop` `cf->list0`           | 2 × `SummaSchemeValue` (88 B each)                |      1 |      176 |
+| Builtin `-` binding copy     | `summa_scheme_symbol_list_copy` (32 B + 8×16 B)   |      2 |      160 |
+| `(- i 1)` `call_args`        | 2 × `SummaSchemeValue` (88 B each)                |      1 |      176 |
+| Builtin `+` binding copy     | `summa_scheme_symbol_list_copy` (32 B + 8×16 B)   |      2 |      160 |
+| `(+ acc i)` `call_args`      | 2 × `SummaSchemeValue` (88 B each)                |      1 |      176 |
+| **Total per iteration**      | **All 14 allocations freed within the same step** | **14** | **2360** |
+
+In `call/nullary` (`(+ acc (unit))`), leaving the atom fast-path causes `SUMMA_CONT_CALL` (`scheme.h:22110`) to copy
+`f->a` into `cur_proc`, performing a *second* `summa_scheme_symbol_list_copy` on `+` (+2 allocs / +160 B), while reusing
+`f->list0` as `call_args` (-1 alloc / -176 B). Across 2 calls per outer loop (`loop` + `unit`), this matches the
+measured `9.00 allocs/call` and `1,532.4 B/call`; adding 3 bindings in `call/ternary` adds `call_args[3]` (264 B) +
+`bindings[3]` (312 B) = 576 B / 2 = `+288.0 B/call` (`1,820.4 B/call`).
+
+### 3.2 Smoking Gun: Copying Empty Parameter Lists on Every Builtin Reference
+
+`summa_scheme_environment_init_global` (`scheme.h:6252-6257`) populates all 295 builtin procedures using:
+
+```c
+summa_make_scheme_procedure(name, summa_symbol_list_make_empty(), nullptr)
+```
+
+Because `summa_symbol_list_make_empty()` allocates a non-null `SummaSchemeSymbolList` with default capacity 8
+(`include/summa/array/array.h:242-245`) and leaves `body_counted = false` (`scheme.h:327`), every single variable
+lookup of `+`, `-`, `=`, `car`, `cdr`, etc. executes `summa_scheme_value_copy` (`scheme.h:4867-4870`), calling
+`summa_scheme_symbol_list_copy` (`scheme.h:4776-4785`). That allocates and immediately discards a 32-byte header and a
+128-byte element array—**6 of the 14 allocations (42.9%)** in `call/tail-loop` and `macro/tail-sum`!
+
+### 3.3 Oversized Inline Value Representation
+
+`SummaSchemeValue` (`scheme.h:493-496`) embeds `SummaSchemeProcedure` (11 fields, **80 B**, `scheme.h:305-317`) and
+`SummaSchemeSyntax` (**48 B**, `scheme.h:428-436`) directly inside `SummaSchemeValueUnion`, inflating every tagged
+value in the system regardless of type:
+
+- `sizeof(SummaSchemeValue)` = **88 bytes** (even an integer or boolean takes 88 B).
+- `sizeof(SummaSchemeBinding)` = **104 bytes** (`name` + `mark` + 88 B inline value).
+- `sizeof(struct SummaSchemePair_t)` + `RefCount_t` = **240 bytes** per cons cell (vs. **16 bytes** in Chez Scheme on
+  64-bit platforms—a **15x memory density penalty** visible in `macro/nqueens` at `5,718.6 B/call` and `macro/diviter`
+  at `4,089.9 B/call`).
+- `sizeof(struct SummaSchemeContFrame_t)` + `RefCount_t` = **424 bytes** per CEK continuation frame, embedding three
+  32-byte `SummaList_t` structs and two 88-byte `SummaSchemeValue` slots (`scheme.h:3571-3590`).
+
+### 3.4 Heap-Allocated Continuation Frames & Uncached Call Buffers
+
+Every non-tail subexpression (`if`, compound application, `let`) calls `summa_scheme_cont_frame_make`
+(`scheme.h:6024-6050`), hitting `malloc` for 424 B, acquiring five refcounted pointers (`env`, `next`, `winds`,
+`params`, `handlers`), and doubly-linking the frame into `SUMMA_SCHEME_GC_REGISTRY` (`scheme.h:4400-4415`). Similarly,
+the atom fast-path (`scheme.h:21827`) calls `summa_list_init_with_capacity(&call_args, ...)` per builtin application
+instead of reusing a stack buffer (`SummaSchemeValue inline_args[8]`).
+
+### 3.5 Repeated Linear Scans Per AST Evaluation
+
+With no bytecode compilation or AST pre-pass, every single expression evaluation repeats four O(N) traversals:
+
+1. **Double environment lookup per call**: `summa_scheme_eval_cek` calls `summa_scheme_resolve_syntax_id`
+   (`scheme.h:20427`, `15296-15320`) on the call head—walking the lexical chain and all **341 entries** of the global
+   frame (`295` builtins + `43` syntax keywords + `3` ports) to discover it is not syntax—and then immediately calls
+   `summa_scheme_eval_atom` (`scheme.h:21807`) to repeat the exact same walk (`lookup/chain-1` `84.4 ms` ->
+   `lookup/chain-32` `122.6 ms`, `+45%`; `lookup/globals-8` `120.4 ms` -> `lookup/globals-256` `141.6 ms`).
+2. **Floyd cycle check on every call form**: `summa_scheme_proper_list_check` (`scheme.h:21798`, `18095-18125`) runs
+   slow/fast cycle detection on every `(fn arg ...)` AST node on every iteration, followed by a second walk checking if
+   operands are atoms (`scheme.h:21819-21825`).
+3. **Linear builtin & intrinsic dispatch**: `summa_scheme_cek_intrinsic_lookup` (`scheme.h:15329-15336`) scans 28 names
+   (`SUMMA_SCHEME_CEK_INTRINSIC_NAMES`, `scheme.h:15230-15259`), then `summa_scheme_procedure_dispatch_global`
+   (`scheme.h:13998-14009`) scans the 295-entry `SUMMA_SCHEME_BUILTINS[]` table by pointer equality (`vector-ref` sits
+   at index 141, `cons`/`car`/`cdr` at 159–161, `null?`/`pair?` at 207–208).
+4. **Body re-scan on every procedure entry**: `summa_scheme_enter_body` (`scheme.h:18575-18590`) calls
+   `summa_scheme_form_starts_with_body_head` on every user call to check if the first expression is an internal `define`
+   or macro, triggering another `summa_scheme_resolve_syntax_id` walk when the body begins with a compound form.
+
+### 3.6 RefCount Overhead, Cycle-Collector Registration & Global Churn
+
+Every heap container starts with a 16-byte `struct RefCount_t` (`include/summa/ref_count/ref_count.h:38-52`, using a
+non-atomic `size_t count` by default unless `SUMMA_REF_COUNT_THREADSAFE` is defined), while every environment frame,
+cons cell, and continuation frame additionally embeds a 48-byte `SummaSchemeGCNode` (`scheme.h:94-101`) and registers
+in the global doubly-linked `SUMMA_SCHEME_GC_REGISTRY` (`scheme.h:4390-4434`). When live GC nodes hit
+`SUMMA_SCHEME_GC_THRESHOLD` (minimum 256, `scheme.h:4394`), `summa_scheme_collect_cycles` (`scheme.h:6182-6235`) runs a
+stop-the-world trial-deletion pass across all live nodes—and allocates two temporary worklists (`worklist` and
+`condemned`) on each cycle.
+
+### 3.7 Contrast: Why Chez Scheme 10.4.1 Is ~900x Faster (and Where Summa Wins)
+
+- **Chez Scheme 10.4.1** compiles Scheme expressions through its Nanopass compiler directly to AArch64 machine code:
+  fixnums live unboxed in 64-bit registers (`fixnum` tag bits), `(car x)` / `(cdr x)` compile to single-instruction
+  pointer loads (turning `args/list-walk-32` into a **1,968.5x** gap under `-O3`), closures capture flat lexical
+  display vectors, continuations live on a contiguous native stack with lazy heap capture only on `call/cc`, and pairs
+  allocate out of a bump-pointer nursery without per-object `malloc`/`free`.
+- **Where `summa/scheme` wins**: Chez's compiler and 3.5+ MB boot image incur a ~40 ms CLI startup cost, whereas
+  `summa/scheme` compiles in a single zero-dependency C23 header, starts up in **3.6 ms CLI / 15 us in-process**, and
+  leaves zero external dependencies or GC state outside a `SummaSchemeEnvironment`.
+
+---
+
+## 4. Prioritized Optimization Roadmap (Single-Header Zero-Dep C23)
+
+Each tier preserves `include/summa/scheme/scheme.h`'s single-header, zero-dependency, C23 design and fast cold startup.
+
+### Tier 1 — Immediate Wins (~2.5x–4x Expected Speedup, Minimal Refactor)
+
+1. **Eliminate builtin `SummaSchemeSymbolList` copies**: Leave `bindings = nullptr` (and `body_counted = true` or a
+   `builtin_id` field) on the 295 builtins in `summa_scheme_environment_init_global`. Removes **6 of 14 allocs/call**
+   (480 B/call) in `call/tail-loop` immediately with ~5 lines changed.
+2. **Inline stack buffer for `call_args` & `SUMMA_CONT_CALL`**: Use a fixed inline `SummaSchemeValue args[8]` buffer
+   inside `summa_scheme_eval_cek` and `SummaSchemeContFrame_t` (falling back to heap only for `argc > 8`). Eliminates
+   4 more `malloc`/`free` calls per iteration (`call_args` for `=`, `-`, `+`, plus `cf->list0` for `loop` = 704 B/call).
+3. **Combined `resolve_head` + O(1) builtin/syntax dispatch**: Store syntax/builtin dispatch IDs directly or merge
+   `summa_scheme_resolve_syntax_id` + `summa_scheme_eval_atom` into a single lookup, replacing the 295-entry linear
+   scan in `summa_scheme_procedure_dispatch_global` with a direct `builtin_id` table jump (`BUILTINS[proc.builtin_id].fn`).
+4. **Tail-recursive evaluator frame reuse & stack-local CEK frames**: Reuse the caller's `env` storage or a small
+   bump-arena / free-list for `SummaSchemeContFrame_t` and short-lived `SummaSchemeEnvironment_t` nodes (bypassing
+   `malloc`/`free` and `SUMMA_SCHEME_GC_REGISTRY` registration for transient frames unless `call/cc` captures them).
+
+### Tier 2 — Value & Representation Overhaul (~10x–20x Cumulative Speedup)
+
+1. **Compact 16-byte NaN-boxed or tagged `SummaSchemeValue`**: Move `SummaSchemeProcedure` (80 B) and
+   `SummaSchemeSyntax` (48 B) out of the value union onto heap/pool structs. Shrinking `SummaSchemeValue` from **88 B to
+   16 B** shrinks `SummaSchemeBinding` (`104 B` -> `32 B`), `SummaSchemePair_t` (`240 B` -> `<= 80 B`, or `24 B` under
+   tracing GC), and `call_args` cache footprint by **5.5x**.
+2. **Direct hash-indexed global table & `O(1)` syntax caching**: Index the global environment by `SummaSchemeSymbolName`
+   hash (`name->hash` is already computed at intern time in `scheme.h:264`) so `lookup/globals-256` matches
+   `lookup/globals-8` regardless of how many R7RS libraries are loaded.
+3. **Immutable AST annotation pass on `read` / first eval**: Pre-validate proper lists once per AST node and annotate
+   `define`/`lambda`/`if`/`let` forms so `summa_scheme_proper_list_check` and `summa_scheme_enter_body` do not re-walk
+   immutable source pairs on every call.
+
+### Tier 3 — Lexical-Addressed Bytecode VM (~50x–150x Cumulative Speedup)
+
+1. **Single-pass AST -> compact bytecode compiler**: Lower parsed S-expressions once per `lambda`/top-level form into a
+   flat array of 32-bit bytecode instructions (`LOAD_LOCAL depth,slot`, `LOAD_GLOBAL idx`, `TAIL_CALL`, `CALL_BUILTIN`,
+   `FIXNUM_ADD`, `JZ`). Eliminates all runtime `strcmp`/symbol-pointer scans (`lookup/chain-32` becomes a 1-instruction
+   indexed load), runtime AST traversal, and `SummaSchemeFormView` flattening.
+2. **Contiguous C value stack + lazy continuation capture**: Execute calls on a contiguous `SummaSchemeValue stack[]`
+   with frame pointers; heap-copy stack slices only when `call/cc` is invoked. Pairs with a compact mark-sweep or
+   nursery allocator for cons cells (`16–24 B/pair`), collapsing per-call `malloc` count from **14–34 down to 0** on
+   arithmetic/closure loops.
+3. **Cold-startup tradeoff**: Keep the compiler single-pass in ~1,000–1,500 lines of C with no SSA/nanopass optimizer so
+   `summa/scheme` preserves its **~15 us** in-process embed startup and single-header zero-dependency footprint while
+   closing the steady-state gap by roughly two orders of magnitude.
