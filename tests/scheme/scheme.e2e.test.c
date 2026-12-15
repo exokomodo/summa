@@ -113,7 +113,19 @@ void test_scheme_e2e_evaluates_a_string_literal() {
 /* The escape is translated on the way in and rendered back out as the byte it
  * denotes -- the reader's work showing up at the far end of the pipeline. */
 void test_scheme_e2e_evaluates_a_string_with_escapes() {
-    assert_program_prints("\"a\\tb\"", "\"a\tb\"");
+    assert_program_prints("\"a\\tb\"", "\"a\\tb\"");
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue       result = {};
+        const SummaSchemeError err    = summa_scheme_eval_cstr(env, "\"a\\tb\"", &result);
+        SUMMA_TEST_ASSERT(!err.had);
+        if (!err.had) {
+            SUMMA_TEST_SCOPED_FILE(f) {
+                SUMMA_TEST_ASSERT(!summa_scheme_display(result, f.file).had);
+                SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "a\tb");
+            }
+        }
+        summa_scheme_value_free(&result);
+    }
 }
 
 #pragma endregion literals
@@ -134,10 +146,13 @@ void test_scheme_e2e_adds_nested_results() {
     assert_program_prints("(+ (+ 1 2) (+ 3 4))", "10");
 }
 
-/* An integer and a floating operand give a floating result. The `%f` spelling
- * is print's convention, pinned by the print suite. */
+/* An integer and a floating operand give a floating result. */
 void test_scheme_e2e_mixes_integers_and_floats() {
-    assert_program_prints("(+ 1 2.5)", "3.500000");
+    assert_program_prints("(+ 1 2.5)", "3.5");
+}
+
+void test_scheme_e2e_fold_case_persists_across_forms() {
+    assert_program_prints("#!fold-case (define FOO 42) foo", "42");
 }
 
 #pragma endregion arithmetic
@@ -347,6 +362,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_e2e_adds_a_variable_number_of_arguments);
     SUMMA_TEST_RUN(test_scheme_e2e_adds_nested_results);
     SUMMA_TEST_RUN(test_scheme_e2e_mixes_integers_and_floats);
+    SUMMA_TEST_RUN(test_scheme_e2e_fold_case_persists_across_forms);
 
     SUMMA_TEST_RUN(test_scheme_e2e_defines_and_reads_back_a_variable);
     SUMMA_TEST_RUN(test_scheme_e2e_carries_bindings_across_expressions);

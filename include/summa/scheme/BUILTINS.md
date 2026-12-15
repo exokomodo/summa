@@ -1,160 +1,124 @@
-# Builtins — the upfront set
+# Summa Scheme — R7RS-Small Compliance Reference
 
-The minimum surface needed for a usable, Turing-complete Scheme. Everything here
-is a target list, not a status report — see [Current state](#current-state).
-
-Two categories, and the split is not cosmetic. `summa_scheme_evaluate` evaluates
-*every* operand via `summa_scheme_evaluate_arguments` before it calls
-`summa_scheme_procedure_dispatch`. Anything that must leave an operand
-unevaluated cannot live in `procedure_dispatch` — it has to be intercepted
-earlier, in the `SummaSchemeListType` case of `summa_scheme_evaluate`, ahead of
-the `summa_scheme_environment_get` lookup.
+This document summarizes the special forms, builtins, runtime architecture, and
+all 16 R7RS-small standard libraries implemented in
+[scheme.h](file:///Users/jamesaorson/github.com/exokomodo/summa/include/summa/scheme/scheme.h).
 
 ---
 
-## Special forms — implemented
+## R7RS-small Compliance Overview
 
-Dispatched from `summa_scheme_evaluate` through `SUMMA_SCHEME_SPECIAL_FORMS`,
-ahead of the binding lookup. None of them reach `procedure_dispatch`.
+`include/summa/scheme/scheme.h` implements a single-header, zero-dependency
+C23 R7RS-small Scheme runtime built on:
 
-| Form            | Why it can't be a procedure          |
-| --------------- | ------------------------------------ |
-| `quote`         | must not evaluate its operand        |
-| `if`            | must evaluate exactly one branch     |
-| `define`        | binds a name; operand 1 unevaluated  |
-| `lambda`        | body unevaluated until called        |
-| `set!`          | target unevaluated                   |
-| `begin`         | sequencing; matters once `set!` does |
-| `define-syntax` | macro transformer (`syntax-rules`)   |
+- **Trampolined CEK evaluator** (`summa_scheme_eval_cek`): full proper tail
+  calls, first-class multi-shot continuations (`call/cc`,
+  `call-with-current-continuation`), `dynamic-wind`, multiple return values
+  (`values`, `call-with-values`, `let-values`, `let*-values`, `define-values`),
+  exception handlers and restarts (`with-exception-handler`, `raise`,
+  `raise-continuable`, `guard`, `error`, `error-object*`, `read-error?`,
+  `file-error?`), dynamic parameters (`make-parameter`, `parameterize`), SRFI-45
+  promises (`delay`, `delay-force`, `force`, `make-promise`, `promise?`), and
+  generative records (`define-record-type`).
+- **Hygienic macro system**: `define-syntax`, `let-syntax`, `letrec-syntax`,
+  `syntax-rules`, `syntax-error`, and internal `define-syntax`, powered by
+  refcounted `SummaSchemeSynIdType` syntactic identifiers (`def_env`, 64-bit
+  splitmix mark chain, `fallback_id`) with zero symbol-table interning on macro
+  expansion, custom/disabled ellipses, `(... ...)` escaping, and vector/dotted
+  ellipsis patterns and templates.
+- **Full numeric tower & R7RS reader/printer**: arbitrary-sign exact integers
+  and normalized exact rationals, IEEE-754 inexact reals (`+inf.0`, `-inf.0`,
+  `+nan.0`), exact and inexact rectangular/polar complex numbers (`a+bi`, `@`),
+  exact/inexact contagion, exact-preserving round-trip floating formatting, radix
+  and `#e`/`#i` prefixes, `#!fold-case`/`#!no-fold-case`, datum labels
+  (`#n=`/`#n#`), and cycle-aware `write` / `write-shared` / `write-simple` /
+  `display`.
+- **Mutable pairs & UTF-8 containers**: heap-allocated `cons` cells with
+  `set-car!`/`set-cdr!`, full Unicode UTF-8 characters and strings (`char*`,
+  `string*`, UTF-8 conversions), vectors, bytevectors, and cycle-aware
+  `equal?`.
+- **Unified Bacchus trial-deletion cycle collector**: tracks all cyclic graphs
+  across pairs, closures, environments, CEK continuations/frames, records,
+  promises, syntactic identifiers, ports, and the per-root-env `lib_registry`.
+- **ISO C23 I/O, system context, and modules**: textual & binary file/memory
+  ports, `(scheme read)`, `(scheme write)`, `(scheme file)`, `(scheme load)`,
+  `(scheme time)`, `(scheme process-context)`, `(features)`, `cond-expand`,
+  `include`/`include-ci`, `define-library`, `import` (`only`, `except`,
+  `prefix`, `rename`), `eval`, `environment`, `interaction-environment`,
+  `scheme-report-environment`, and `null-environment`.
 
-`lambda` + `if` + `define` alone is Turing-complete. `define-syntax` /
-`syntax-rules` supports literal matching, `_` wildcards, `...` ellipses, and
-hygienic alpha-renaming of macro-introduced binders (`lambda`, `let`, `let*`,
-`letrec`, and internal `define`). The derived convenience forms below stay in
-the special-forms table for direct zero-expansion execution:
+### Standard Libraries (All 16 R7RS-Small Libraries)
 
-### Derivable
+| Library                    | Highlights                                                    |
+| -------------------------- | ------------------------------------------------------------- |
+| `(scheme base)`            | Core syntax, lists, vectors, bytevectors, UTF-8 strings, I/O  |
+| `(scheme case-lambda)`     | `case-lambda` multi-arity dispatch                            |
+| `(scheme char)`            | Unicode case predicates, case folding, `digit-value`          |
+| `(scheme complex)`         | `make-rectangular`, `make-polar`, `real-part`, `imag-part`    |
+| `(scheme cxr)`             | All 24 three- and four-level `c[ad]{3,4}r` accessors          |
+| `(scheme eval)`            | `eval`, `environment` (immutable evaluation environments)     |
+| `(scheme file)`            | `open-*-file`, `call-with-*-file`, `with-*-file`, `delete`    |
+| `(scheme inexact)`         | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log`     |
+| `(scheme lazy)`            | `delay`, `delay-force`, `force`, `make-promise`, `promise?`   |
+| `(scheme load)`            | `load` (`filename [env-spec]`)                                |
+| `(scheme process-context)` | `command-line`, `exit`, `emergency-exit`, env variables       |
+| `(scheme r5rs)`            | Full R5RS environment bindings plus `exact->inexact` / back   |
+| `(scheme read)`            | `read` (`[port]`) with datum labels and `#!fold-case`         |
+| `(scheme repl)`            | `interaction-environment`                                     |
+| `(scheme time)`            | `current-second`, `current-jiffy`, `jiffies-per-second`       |
+| `(scheme write)`           | `display`, `write`, `write-shared`, `write-simple` (`[port]`) |
 
-`let` · `let*` · `letrec` · `cond` · `and` · `or` · `when` · `unless`
+---
 
-Each is a macro over `lambda`/`if`, and each is an evaluator case here only
-because there is no `define-syntax` yet. They sit below the line in the table so
-it stays obvious which six are load-bearing.
+## Special forms
 
-`and` and `or` return the operand that decided them rather than a boolean, and
-stop evaluating once the answer is known — which is why neither is a builtin.
+Dispatched in `summa_scheme_eval_cek` (and spliced in `summa_scheme_enter_body`
+where body definitions are allowed) via `SummaSchemeBuiltinFormId`:
+
+| Form                       | Role                                                     |
+| -------------------------- | -------------------------------------------------------- |
+| `quote`                    | Returns stripped datum unevaluated                       |
+| `quasiquote`               | Template substitution (`unquote`, `unquote-splicing`)    |
+| `if`                       | Conditional branching (1 or 2 branches)                  |
+| `define`                   | Value or procedure definition (respecting immutability)  |
+| `define-values`            | Multiple-value binding (`(define-values formals expr)`)  |
+| `set!`                     | Lexically scoped assignment (rejected on immutable envs) |
+| `lambda` / `case-lambda`   | Lexical closures, rest parameters, multi-clause arities  |
+| `begin`                    | Sequential evaluation and internal definition splicing   |
+| `let` / `let*` / `letrec*` | Local bindings (`let`, named `let`, `let*`, `letrec*`)   |
+| `letrec` / `let*-values`   | Mutual recursion and multi-value lexical bindings        |
+| `cond` / `case`            | Multi-branch conditionals (`else`, `=>` receiver)        |
+| `and` / `or` / `when`      | Short-circuit boolean and conditional control (`unless`) |
+| `do`                       | Iterative loop construct with step updates               |
+| `delay` / `delay-force`    | Lazy SRFI-45 promises                                    |
+| `parameterize`             | Dynamic binding of parameter objects across CEK frames   |
+| `guard`                    | Structured exception handling with re-raise semantics    |
+| `define-record-type`       | Generative record types, constructors, predicates, slots |
+| `define-syntax`            | Top-level/internal hygienic `syntax-rules` transformer   |
+| `let-syntax` / `letrec-*`  | Scoped local hygienic syntax transformers                |
+| `syntax-error`             | Compile/expansion-time syntax error signaling            |
+| `cond-expand`              | Feature-gated conditional form/declaration expansion     |
+| `include` / `include-ci`   | Compile-time textual file inclusion and case folding     |
+| `define-library`           | Isolated R7RS module compilation (`export`, `import`)    |
+| `import`                   | Imports bindings (`only`, `except`, `prefix`, `rename`)  |
+
+Auxiliary syntax keywords (`else`, `=>`, `_`, `...`, `unquote`,
+`unquote-splicing`) resolve hygienically alongside `define-syntax`.
 
 ---
 
 ## Procedures
 
-Arithmetic, comparison, the string accessors and the list procedures exist; the
-equality and predicate families do not. Adding one is a function of type
-`SummaSchemeBuiltinFn` plus a row in `SUMMA_SCHEME_BUILTINS`; the global
-environment binds a procedure per row at startup and dispatch finds it by the
-same name, so there is nothing else to register. `summa_scheme_require_arity`,
-`summa_scheme_require_min_arity`, `summa_scheme_require_type`,
-`summa_scheme_require_arity_of_type`, `summa_scheme_require_nonempty_list`,
-`summa_scheme_require_numbers`, `summa_scheme_has_floating` and
-`summa_scheme_number_to_double` are already there as the shared argument
-checking.
-
-### Pairs and lists — implemented
-
-Unbounded data structure — what makes the language usable rather than merely
-complete.
-
-`cons` · `car` · `cdr` · `list` · `length` · `append` · `list-ref` · `reverse` · `null?` · `pair?`
-
-All four constructors copy: `summa_scheme_apply` releases the argument list the
-instant dispatch returns, so anything handed back still pointing into it is
-freed memory. `summa_scheme_value_copy` takes a reference, which is what makes
-that correct — and is why a builtin building a result out of its arguments still
-has to go through it rather than aliasing the list.
-
-`cons` takes a list as its second argument or errors, and the message names why:
-`(cons 1 2)` is an improper pair, which a dynamic array has no way to be.
-Answering `(1 2)` instead would be a different value wearing the same name.
-Prepending therefore builds a list of length n+1 rather than a cell pointing at
-the old one, so a list head nests — `(cons '(1) '(2))` is `((1) 2)`, not
-`(1 2)`.
-
-`car` and `cdr` share one checker: one operand, a list, and not the empty one.
-`(car '())` is an error, but `(cdr '(1))` is `()` — an exhausted tail is the
-value a recursion stops on, not a mistake. `cdr` builds a new list, so no two
-values ever observe the same tail — which is now the load-bearing half of why
-sharing a payload is safe. See
-[`set-car!` and `set-cdr!` have nothing to mutate](#set-car-and-set-cdr-have-nothing-to-mutate).
-
-`(list)` is `()`. `null?` is true for the empty list alone — `#()` is an empty
-*vector*, a distinct type, and is not null — and `pair?` is its complement over
-lists: true from one element up, false for `()` and for every other type.
-Neither is an error on a non-list.
-
-A list value can carry a null `SummaList` handle as readily as a zero-length
-one, so `summa_scheme_list_length` reads both as empty rather than one of them
-as a segfault.
-
-`set-car!` and `set-cdr!` are **not** on this list. See the gotcha below.
-
-### Equality — implemented
-
-`eq?` · `eqv?` · `equal?`
-
-`eq?` and `eqv?` compare value/pointer identity (keeping exact `integer` and
-inexact `floating` distinct per R7RS), while `equal?` compares structural
-equality via `summa_scheme_value_equals`.
-
-### Type predicates — implemented
-
-One per arm of `SummaSchemeValueType`, plus numeric predicates:
-
-`boolean?` · `char?` · `number?` · `integer?` · `real?` · `string?` · `symbol?` · `vector?` · `list?` · `procedure?`
-
-### Arithmetic — implemented
-
-`+` · `-` · `*` · `/` · `=` · `<` · `>` · `<=` · `>=` · `quotient` · `remainder` · `modulo` · `zero?`
-
-`+`, `-` and `*` are variadic and split on `summa_scheme_has_floating`: one
-inexact operand makes the result inexact. `(-)` is an error — there is no
-identity to return — while `(+)` is 0 and `(*)` is 1.
-
-The five comparisons chain the R7RS way, so `(< 1 2 3)` is #t, and require two
-operands: a one-operand comparison is vacuously true and almost certainly a
-typo. Two integers are compared as integers rather than through `double`, so
-magnitudes past 2^53 still order.
-
-`quotient`, `remainder` and `modulo` take exactly two *integers*. R7RS admits
-integral floats there, but `SummaSchemeValue` tracks no exactness, so an
-integral float is indistinguishable from one that merely rounded to look
-integral — rejecting is the honest answer until there is a tower to consult.
-`remainder` truncates toward zero and takes the dividend's sign; `modulo` takes
-the divisor's. A zero divisor is an error, and so is `INT64_MIN / -1`, whose
-answer is not representable and which C leaves undefined rather than wrapping.
-
-`/` promotes exact integer divisions that have a remainder or inexact operand to
-`floating` while keeping evenly divided integer arguments as `integer`.
-
-### Booleans — implemented
-
-`not`
-
-### Strings, characters & conversions — implemented
-
-`string-length` · `string-ref` · `string-append` · `substring` · `string=?` · `char->integer` · `integer->char` ·
-`number->string` · `string->number` · `symbol->string` · `string->symbol`
-
-`string-ref` names both the index and the length when the index is out of range,
-and `char->integer` goes through `unsigned char` so a byte past 127 does not
-come back negative.
-
-### I/O — implemented
-
-`display` · `newline`
-
-Both write to the stream installed with `summa_scheme_set_output(FILE*)`
-(defaulting to `stdout` when null). `summa_scheme_display` renders strings raw
-and characters as glyphs.
+Builtins live in `SUMMA_SCHEME_BUILTINS[]`, default port parameters
+(`current-input-port`, `current-output-port`, `current-error-port`) bind in
+`summa_scheme_environment_init_global`, and control/effectful intrinsics
+(`call/cc`, `dynamic-wind`, `call-with-values`, `apply`, `map`, `for-each`,
+`vector-map`, `vector-for-each`, `string-map`, `string-for-each`, `member`,
+`assoc`, `force`, `make-parameter`, `with-exception-handler`, `raise`,
+`raise-continuable`, `error`, `call-with-port`, `call-with-input-file`,
+`call-with-output-file`, `with-input-from-file`, `with-output-to-file`, `eval`,
+`load`, `exit`, `emergency-exit`) execute directly in `summa_scheme_eval_cek`
+so continuations, dynamic winds, exceptions, and tail calls compose uniformly.
 
 ---
 
@@ -425,82 +389,39 @@ the predicate names should not imply a tower that isn't there.
 
 ## Current state
 
-**Done.** All fourteen special forms, dispatched through
-`SUMMA_SCHEME_SPECIAL_FORMS`. User-defined procedures, with lexically scoped
-closures and arity checking. Application from either operator position — a bound
-name (`(f 1)`) or an expression (`((lambda (x) x) 1)`), both routed through
-`summa_scheme_apply`. Counted payloads, which is what lets values outlive the
-frame that produced them without being walked to get there.
-`summa_scheme_read`, so a program can be written as source rather than built as
-values.
-
-Twenty-three builtins: the arithmetic, comparison, boolean, string and list sets
-above, plus `procedure?`. Recursion has a numeric base case now, which is what
-the euler suites were waiting on.
+**Done.** Full **R7RS-small compliance** across all 16 standard libraries, the
+trampolined CEK evaluator (`summa_scheme_eval_cek`), hygienic `syntax-rules`
+macros with syntactic identifiers (`SummaSchemeSynIdType`), mutable cons-cell
+pairs, exact rational + complex + shortest round-trip IEEE-754 numbers,
+Unicode UTF-8 strings and bytevectors, file/memory ports and I/O, system/time
+contexts, `cond-expand`/`include`/`load`/`eval`, and `define-library`/`import`.
 
 Environment lifetime is settled: reference counted frames, closures that own
-what they captured, and a trial-deletion collector for the cycles that
-counting cannot reclaim. Covered by
-`tests/scheme/scheme.special_forms.test.c`, `tests/scheme/scheme.builtins.test.c`
-and `tests/scheme/scheme.lifetime.test.c`.
+what they captured, and a unified Bacchus trial-deletion cycle collector
+covering pairs, closures, counted bodies, CEK continuations, records,
+promises, syntactic identifiers, ports, and the per-root-env `lib_registry`.
+Covered across the full `tests/scheme/` suite (`scheme.numbers`,
+`scheme.containers`, `scheme.r7rs_control`, `scheme.macros`,
+`scheme.r7rs_libraries`, `scheme.lifetime`, `scheme.tail_calls`, and Euler
+suites 1–10).
 
-Proper tail calls, through the trampoline in `summa_scheme_evaluate_inner`. Nine
-of the ten euler suites run and pass; a tail loop iterating a million deep is
-ordinary now, where the old ceiling was 998.
+Proper tail calls run through the CEK trampoline rather than C recursion: a
+tail loop iterating a million deep runs with flat environment allocation count.
 
-Symbols, binding names and procedure names are interned, so a name is a pointer
-compare and costs one allocation for the life of the process rather than one per
-binding per call. See
-[A name is a pointer](#a-name-is-a-pointer-and-the-table-that-makes-it-one).
-`tests/scheme/scheme.symbols.test.c` is where the table's behaviour is pinned.
+Symbols, binding names and procedure names are interned in a process-wide
+table (`SummaSchemeSymbolName`), so comparing names is a pointer check while
+macro hygiene uses `uint64_t` marks on `SummaSchemeSynIdType` with zero symbol
+interning during macro expansion.
 
 A call frame's two arrays are sized to the call rather than to
-`SUMMA_ARRAY_DEFAULT_CAPACITY`. The arity is known before either exists — the
-operator's position in the form gives the argument count, and the arity check
-gives the binding count — so both are one exact allocation, and a call that
-binds nothing allocates no element storage at all. See
-[A frame is the size of its call](#a-frame-is-the-size-of-its-call).
+`SUMMA_ARRAY_DEFAULT_CAPACITY`. Arguments move into frames and reference-counted
+payloads copy by retain without walking deep lists.
 
-An argument is **moved** into the frame rather than copied into it, and the two
-array headers a call used to allocate are now fields of things that were being
-allocated anyway. A call is three allocations where it was eight, and binding a
-list no longer walks it. See
-[An argument is moved into the frame](#an-argument-is-moved-into-the-frame).
+### Historical Architecture & Performance Notes
 
-A value is copied by **retaining** it. A list, a vector and a string carry a
-reference-counted payload, so naming one costs a counter increment rather than a
-walk, and the last thing that scaled with the size of a value rather than the
-number of calls is gone. See
-[A value is copied by retaining it](#a-value-is-copied-by-retaining-it).
-
-**Not done.** `/`, the equality procedures, the remaining type predicates,
-`display` and `newline`.
-
-The remaining structural gap is not depth any more, it is *speed*, and euler
-problem 10 is where it shows: roughly 10^8 Scheme-level calls, each one
-mallocing a frame and finding both the procedure and each parameter by walking a
-linked chain of environments. That case is left un-run for exactly that reason.
-
-All three of the obvious buys have had their measurement now, and they did not
-agree. Interning was worth about half of every case. Arguments moved rather than
-copied is worth a quarter to two fifths, and the allocations that went with it
-were worth more than the copy. A binding lookup that is not a linear scan was
-built, measured and taken back out; see
-[The binding lookup is still a scan](#the-binding-lookup-is-still-a-scan-and-the-measurement-is-why).
-The *other* copy — a variable reference duplicating the value it names — was the
-fourth, and the largest of the four on the cases it touched; it is gone, and
-what is left is not a copy at all. See
-[A value is copied by retaining it](#a-value-is-copied-by-retaining-it).
-
-That measurement exists. `benchmarks/scheme` is a set of programs written to
-isolate one cost each, printing wall time, allocations and bytes per call; it is
-built by the ordinary build and run by hand (`make benchmark`), never by
-`bazel test`, because a benchmark asserts nothing and a CI run should not pay for
-one. Every case comes in a pair or a series, since the reading that travels
-between machines is the *ratio* between two of them. What it says about the
-evaluator as it stands, Release, on an M-series Mac, with the columns to its left
-being what it said before interning, before frames were right-sized, and before
-arguments were moved:
+The measurements and notes below document the earlier baseline architecture and
+measurement series leading up to the R7RS-small runtime (`benchmarks/scheme`,
+Release, M-series Mac):
 
 | Reading                                        | Before interning               | Interned                       | Right-sized                       | Arguments moved                   | Now                                       |
 | ---------------------------------------------- | ------------------------------ | ------------------------------ | --------------------------------- | --------------------------------- | ----------------------------------------- |

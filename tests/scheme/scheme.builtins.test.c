@@ -104,8 +104,8 @@ void test_scheme_builtins_subtract_folds_left() {
 
 /* One inexact operand makes the result inexact, negation included. */
 void test_scheme_builtins_subtract_mixes_integers_and_floats() {
-    assert_prints("(- 2.5)", "-2.500000");
-    assert_prints("(- 10 2.5)", "7.500000");
+    assert_prints("(- 2.5)", "-2.5");
+    assert_prints("(- 10 2.5)", "7.5");
 }
 
 /* No identity to hand back, so R7RS makes it an error rather than 0. */
@@ -135,7 +135,7 @@ void test_scheme_builtins_multiply_of_nothing_is_one() {
 }
 
 void test_scheme_builtins_multiply_mixes_integers_and_floats() {
-    assert_prints("(* 2 1.5)", "3.000000");
+    assert_prints("(* 2 1.5)", "3.0");
 }
 
 void test_scheme_builtins_multiply_rejects_non_numbers() {
@@ -201,7 +201,7 @@ void test_scheme_builtins_comparisons_require_two_arguments() {
 }
 
 void test_scheme_builtins_comparisons_reject_non_numbers() {
-    assert_fails_with("(< 1 \"x\")", "< - expects numeric arguments");
+    assert_fails_with("(< 1 \"x\")", "< - expects real arguments");
     assert_fails_with("(= #t #t)", "= - expects numeric arguments");
 }
 
@@ -246,11 +246,11 @@ void test_scheme_builtins_integer_division_takes_exactly_two_arguments() {
     assert_fails_with("(modulo)", "modulo - expects 2 argument(s), got 0");
 }
 
-/* Floats are rejected outright rather than truncated: there is no exactness
- * tracking to tell an integral float from one that rounded to look integral. */
-void test_scheme_builtins_integer_division_rejects_floats() {
-    assert_fails_with("(quotient 7.0 2)", "quotient - argument 1 must be integer, got floating");
-    assert_fails_with("(modulo 7 2.0)", "modulo - argument 2 must be integer, got floating");
+void test_scheme_builtins_integer_division_rejects_non_integers() {
+    assert_prints("(quotient 7.0 2)", "3.0");
+    assert_prints("(modulo 7 2.0)", "1.0");
+    assert_fails_with("(quotient 7.5 2)", "quotient - argument 1 must be integer, got floating");
+    assert_fails_with("(modulo 7 2.5)", "modulo - argument 2 must be integer, got floating");
     assert_fails_with("(remainder \"x\" 2)", "remainder - argument 1 must be integer, got string");
 }
 
@@ -381,13 +381,13 @@ void test_scheme_builtins_cons_nests_a_list_head() {
     assert_prints("(cons '() '())", "(())");
 }
 
-/* Lists are dynamic arrays, so an improper pair has nothing to be. Saying so
- * beats quietly answering `(1 2)`, which is a different value. */
-void test_scheme_builtins_cons_rejects_an_improper_pair() {
-    assert_fails_with("(cons 1 2)", "cons - argument 2 must be list, got integer (there are no improper pairs)");
-    assert_fails_with("(cons 1 \"x\")", "cons - argument 2 must be list, got string (there are no improper pairs)");
-    /* An empty vector is not an empty list, so it is not a tail either. */
-    assert_fails_with("(cons 1 #())", "cons - argument 2 must be list, got vector (there are no improper pairs)");
+/* Proper pairs hold arbitrary cdr values, including atoms (dotted pairs). */
+void test_scheme_builtins_cons_builds_dotted_pairs() {
+    assert_prints("(cons 1 2)", "(1 . 2)");
+    assert_prints("(cons 1 \"x\")", "(1 . \"x\")");
+    /* An empty vector is not an empty list, so it prints as a dotted tail. */
+    assert_prints("(cons 1 #())", "(1 . #())");
+    assert_prints("(list (pair? (cons 1 2)) (list? (cons 1 2)))", "(#t #f)");
 }
 
 void test_scheme_builtins_cons_takes_exactly_two_arguments() {
@@ -423,10 +423,10 @@ void test_scheme_builtins_car_and_cdr_reject_the_empty_list() {
 void test_scheme_builtins_car_and_cdr_take_one_list() {
     assert_fails_with("(car)", "car - expects 1 argument(s), got 0");
     assert_fails_with("(cdr '(1) '(2))", "cdr - expects 1 argument(s), got 2");
-    assert_fails_with("(car 1)", "car - argument 1 must be list, got integer");
-    assert_fails_with("(cdr \"ab\")", "cdr - argument 1 must be list, got string");
-    /* Again the vector: a different type, not a list with elements in it. */
-    assert_fails_with("(car #(1 2))", "car - argument 1 must be list, got vector");
+    assert_fails_with("(car 1)", "car - argument 1 must be pair, got integer");
+    assert_fails_with("(cdr \"ab\")", "cdr - argument 1 must be pair, got string");
+    /* Again the vector: a different type, not a pair. */
+    assert_fails_with("(car #(1 2))", "car - argument 1 must be pair, got vector");
 }
 
 /* Variadic down to zero, and every operand deep-copied on the way in. */
@@ -566,9 +566,9 @@ void test_scheme_builtins_equality_family(void) {
 
 void test_scheme_builtins_divide(void) {
     assert_prints("(/ 10 2)", "5");
-    assert_prints("(/ 10 4)", "2.500000");
-    assert_prints("(/ 10 2.0)", "5.000000");
-    assert_prints("(/ 4)", "0.250000");
+    assert_prints("(/ 10 4)", "5/2");
+    assert_prints("(/ 10 2.0)", "5.0");
+    assert_prints("(/ 4)", "1/4");
     assert_prints("(/ -1)", "-1");
     assert_prints("(/ 24 2 3)", "4");
     assert_fails_with("(/)", "/ - expects at least 1 argument(s), got 0");
@@ -589,8 +589,9 @@ void test_scheme_builtins_display_and_newline(void) {
             SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "hi 42\n");
         }
     }
-    assert_fails_with("(display)", "display - expects 1 argument(s), got 0");
-    assert_fails_with("(newline 1)", "newline - expects 0 argument(s), got 1");
+    assert_fails_with("(display)", "display - expects 1 to 2 argument(s), got 0");
+    assert_fails_with("(newline 1)", "newline - argument 1 must be port, got integer");
+    assert_fails_with("(newline 1 2)", "newline - expects 0 to 1 argument(s), got 2");
 }
 
 void test_scheme_builtins_strings_chars_and_conversions(void) {
@@ -604,14 +605,19 @@ void test_scheme_builtins_strings_chars_and_conversions(void) {
     assert_prints("(list (number->string 42) (number->string -3.5))", "(\"42\" \"-3.5\")");
     assert_prints("(list (string->number \"42\") (string->number \"-3.5\") (string->number \"bad\") "
                   "(string->number \"\"))",
-                  "(42 -3.500000 #f #f)");
+                  "(42 -3.5 #f #f)");
     assert_prints("(symbol->string 'komodo)", "\"komodo\"");
     assert_prints("(string->symbol \"komodo\")", "komodo");
 
     assert_fails_with("(string-append \"a\" 1)", "string-append - argument 2 must be string, got integer");
     assert_fails_with("(substring \"abc\" 2 1)", "substring - invalid range [2, 1) for a string of length 3");
     assert_fails_with("(substring \"abc\" 0 5)", "substring - invalid range [0, 5) for a string of length 3");
-    assert_fails_with("(integer->char 200)", "integer->char - code point 200 is out of ASCII range");
+    assert_prints("(integer->char 200)", "#\\È");
+    assert_fails_with("(integer->char #xD800)",
+                      "integer->char - code point 55296 is not a valid Unicode scalar value");
+    assert_fails_with("(integer->char #x110000)",
+                      "integer->char - code point 1114112 is not a valid Unicode scalar value");
+    assert_fails_with("(integer->char -1)", "integer->char - code point -1 is not a valid Unicode scalar value");
     assert_fails_with("(string=? \"a\")", "string=? - expects at least 2 argument(s), got 1");
 }
 
@@ -619,13 +625,55 @@ void test_scheme_builtins_list_utilities(void) {
     assert_prints("(list (length '()) (length '(10 20 30)))", "(0 3)");
     assert_prints("(append)", "()");
     assert_prints("(append '(1 2) '() '(3 4))", "(1 2 3 4)");
+    assert_prints("(append '(1) 2)", "(1 . 2)");
     assert_prints("(list-ref '(a b c) 1)", "b");
     assert_prints("(list (reverse '()) (reverse '(1 2 3)))", "(() (3 2 1))");
 
     assert_fails_with("(length 1)", "length - argument 1 must be list, got integer");
-    assert_fails_with("(append '(1) 2)", "append - argument 2 must be list, got integer");
+    assert_fails_with("(append 2 '(1))", "append - argument 1 must be list, got integer");
     assert_fails_with("(list-ref '(a b) 2)", "list-ref - index 2 is out of range for a list of length 2");
     assert_fails_with("(reverse \"abc\")", "reverse - argument 1 must be list, got string");
+}
+
+void test_scheme_builtins_m1_pairs_lists_and_cycles(void) {
+    assert_prints("(make-list 4 'a)", "(a a a a)");
+    assert_prints("(make-list 3)", "(#<unspecified> #<unspecified> #<unspecified>)");
+    assert_prints("(list-tail '(a b c d) 2)", "(c d)");
+    assert_prints("(let ((x (list 'a 'b 'c))) (list-set! x 1 'z) x)", "(a z c)");
+    assert_prints("(let ((x '(1 2 . 3))) (list-copy x))", "(1 2 . 3)");
+
+    assert_prints("(list (list? '(1 2)) (list? '()) (list? '(1 . 2)))", "(#t #t #f)");
+    assert_prints("(let ((x (list 1 2))) (set-cdr! (cdr x) x) (list? x))", "#f");
+
+    assert_prints("(let ((x (list 1 2))) (set-car! x 9) (set-cdr! x 8) x)", "(9 . 8)");
+    assert_prints("(let ((tree '((a b) (c d)))) (list (caar tree) (cdar tree) (cadr tree) (cadadr tree)))",
+                  "(a (b) (c d) d)");
+    assert_prints("(list (memq 'b '(a b c)) (memv 2 '(1 2 3)) (member \"x\" '(\"a\" \"x\" \"b\")))",
+                  "((b c) (2 3) (\"x\" \"b\"))");
+    assert_prints("(list (assq 'b '((a 1) (b 2))) (assv 2 '((1 a) (2 b))) (assoc '(1) '(((0) x) ((1) y))))",
+                  "((b 2) (2 b) ((1) y))");
+
+    /* Cycle-safe equal? on self-referential lists. */
+    assert_prints("(let ((a (list 1)) (b (list 1))) (set-cdr! a a) (set-cdr! b b) (equal? a b))", "#t");
+    assert_prints("(let ((a (list 1)) (b (list 2))) (set-cdr! a a) (set-cdr! b b) (equal? a b))", "#f");
+
+    /* Cycle & sharing printing: write vs write-shared vs write-simple. */
+    SCOPED_GLOBAL_ENV(env) {
+        SUMMA_TEST_SCOPED_FILE(f) {
+            summa_scheme_set_output(f.file);
+            SummaSchemeValue       res = {};
+            const SummaSchemeError err = summa_scheme_eval_cstr(
+                env,
+                "(let ((x (list 1))) (set-cdr! x x) (write x))"
+                "(newline)"
+                "(let ((x (list 1))) (let ((p (cons x x))) (write-shared p) (newline) (write-simple p)))",
+                &res);
+            summa_scheme_set_output(nullptr);
+            SUMMA_TEST_ASSERT(!err.had);
+            summa_scheme_value_free(&res);
+            SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "#0=(1 . #0#)\n(#0=(1) . #0#)\n((1) 1)");
+        }
+    }
 }
 
 #pragma endregion composition
@@ -658,7 +706,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_builtins_modulo_takes_the_sign_of_the_divisor);
     SUMMA_TEST_RUN(test_scheme_builtins_modulo_and_remainder_agree_when_evenly_divided);
     SUMMA_TEST_RUN(test_scheme_builtins_integer_division_takes_exactly_two_arguments);
-    SUMMA_TEST_RUN(test_scheme_builtins_integer_division_rejects_floats);
+    SUMMA_TEST_RUN(test_scheme_builtins_integer_division_rejects_non_integers);
     SUMMA_TEST_RUN(test_scheme_builtins_integer_division_by_zero_is_an_error);
     SUMMA_TEST_RUN(test_scheme_builtins_integer_division_overflow_is_an_error);
 
@@ -678,7 +726,7 @@ int main(int argc, char** argv) {
 
     SUMMA_TEST_RUN(test_scheme_builtins_cons_prepends_to_a_list);
     SUMMA_TEST_RUN(test_scheme_builtins_cons_nests_a_list_head);
-    SUMMA_TEST_RUN(test_scheme_builtins_cons_rejects_an_improper_pair);
+    SUMMA_TEST_RUN(test_scheme_builtins_cons_builds_dotted_pairs);
     SUMMA_TEST_RUN(test_scheme_builtins_cons_takes_exactly_two_arguments);
     SUMMA_TEST_RUN(test_scheme_builtins_car_gives_the_first_element);
     SUMMA_TEST_RUN(test_scheme_builtins_cdr_gives_the_rest);
@@ -700,6 +748,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_builtins_display_and_newline);
     SUMMA_TEST_RUN(test_scheme_builtins_strings_chars_and_conversions);
     SUMMA_TEST_RUN(test_scheme_builtins_list_utilities);
+    SUMMA_TEST_RUN(test_scheme_builtins_m1_pairs_lists_and_cycles);
 
     return summa_test_end();
 }

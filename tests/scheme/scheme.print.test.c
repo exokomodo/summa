@@ -12,6 +12,7 @@
 #include <stdlib.h>
 
 #define SCOPED_LIST(var, init) SUMMA_TEST_SCOPED_VALUE(SummaList, var, init, summa_scheme_list_release)
+#define SCOPED_VALUE(var, init) SUMMA_TEST_SCOPED_VALUE(SummaSchemeValue, var, init, free_scheme_value)
 
 /* A procedure's body is the one list inside a value that is not counted, so it
  * is built and released the plain way -- and shallowly, because the values in
@@ -55,30 +56,43 @@ void test_scheme_print_boolean() {
  * prefix -- the bare glyph is `display`. */
 void test_scheme_print_character() {
     for (unsigned int i = 0; i < 128; i++) {
-        const char c = (char)i;
-        /* The three the reader spells by name are the three whose glyph would
-         * not survive the round trip. */
-        if (c == ' ' || c == '\n' || c == '\t') {
+        if (i < 0x20 || i == ' ' || i == 0x7F) {
             continue;
         }
-        char expected[4] = {'#', '\\', c, '\0'};
+        char expected[4] = {'#', '\\', (char)i, '\0'};
         SUMMA_TEST_SCOPED_FILE(f) {
-            const SummaSchemeValue value = summa_make_scheme_character(c);
+            const SummaSchemeValue value = summa_make_scheme_character(i);
             const SummaSchemeError error = summa_scheme_print(value, f.file);
             SUMMA_TEST_ASSERT(!error.had);
             SUMMA_TEST_ASSERT_FILE_EQ_STR(f, expected);
         }
     }
+    SUMMA_TEST_SCOPED_FILE(f_ctl) {
+        const SummaSchemeError error = summa_scheme_print(summa_make_scheme_character(0x01u), f_ctl.file);
+        SUMMA_TEST_ASSERT(!error.had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_ctl, "#\\x1");
+    }
+    SUMMA_TEST_SCOPED_FILE(f_uni) {
+        const SummaSchemeError error = summa_scheme_print(summa_make_scheme_character(0x03BBu), f_uni.file);
+        SUMMA_TEST_ASSERT(!error.had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_uni, "#\\λ");
+    }
 }
 
-void test_scheme_print_character_names_the_three_the_reader_knows() {
+void test_scheme_print_character_names_the_r7rs_named_chars() {
     const struct {
-        char        character;
+        uint32_t    character;
         const char* written;
     } cases[] = {
-        {' ', "#\\space"},
-        {'\n', "#\\newline"},
+        {0x00u, "#\\null"},
+        {0x07u, "#\\alarm"},
+        {0x08u, "#\\backspace"},
         {'\t', "#\\tab"},
+        {'\n', "#\\newline"},
+        {'\r', "#\\return"},
+        {0x1Bu, "#\\escape"},
+        {' ', "#\\space"},
+        {0x7Fu, "#\\delete"},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         SUMMA_TEST_SCOPED_FILE(f) {
@@ -113,9 +127,7 @@ void test_scheme_print_character_inside_a_list() {
     };
     SUMMA_TEST_SCOPED_FILE(written)
     SUMMA_TEST_SCOPED_FILE(displayed)
-    SCOPED_LIST(list, summa_scheme_list_make(values, sizeof(values) / sizeof(values[0]))) {
-        const SummaSchemeValue value = summa_make_scheme_list(list);
-
+    SCOPED_VALUE(value, summa_scheme_list_from_array(values, sizeof(values) / sizeof(values[0]))) {
         SUMMA_TEST_ASSERT(!summa_scheme_print(value, written.file).had);
         SUMMA_TEST_ASSERT_FILE_EQ_STR(written, "(#\\a #\\space)");
 
@@ -129,15 +141,45 @@ void test_scheme_print_character_inside_a_list() {
 
 void test_scheme_print_floating() {
     summa_test_random_seed();
-    char str[NUM_STR_LEN] = "\0";
-    for (int i = 0; i < NUM_RANDOM_CASES; i++) {
-        SUMMA_TEST_SCOPED_FILE(f) {
-            SummaSchemeValue value = summa_make_scheme_floating(
-                summa_test_random_double_between(-1 * 1000 * 1000 * 1000, 1 * 1000 * 1000 * 1000));
-            snprintf(str, sizeof(str), "%f", value.value.floating.value);
-            SummaSchemeError error = summa_scheme_print(value, f.file);
-            SUMMA_TEST_ASSERT(!error.had);
-            SUMMA_TEST_ASSERT_FILE_EQ_STR(f, str);
+    SUMMA_TEST_SCOPED_VALUE(
+        SummaSchemeEnvironment, env, summa_scheme_environment_make_empty(), summa_scheme_environment_free) {
+        const struct {
+            double      value;
+            const char* expected;
+        } fixed[] = {
+            {0.0, "0.0"},
+            {-0.0, "-0.0"},
+            {5.0, "5.0"},
+            {3.14, "3.14"},
+            {1.0 / 0.0, "+inf.0"},
+            {-1.0 / 0.0, "-inf.0"},
+            {0.0 / 0.0, "+nan.0"},
+        };
+        for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+            SUMMA_TEST_SCOPED_FILE(f) {
+                SummaSchemeError error = summa_scheme_print(summa_make_scheme_floating(fixed[i].value), f.file);
+                SUMMA_TEST_ASSERT(!error.had);
+                SUMMA_TEST_ASSERT_FILE_EQ_STR(f, fixed[i].expected);
+            }
+        }
+        /* Shortest round-trip property across random doubles: reading back the
+         * printed form reproduces the exact IEEE 754 bit pattern. */
+        for (int i = 0; i < NUM_RANDOM_CASES; i++) {
+            const double d = summa_test_random_double_between(-1e9, 1e9);
+            SUMMA_TEST_SCOPED_FILE(f) {
+                SummaSchemeError error = summa_scheme_print(summa_make_scheme_floating(d), f.file);
+                SUMMA_TEST_ASSERT(!error.had);
+                fflush(f.file);
+                rewind(f.file);
+                char buf[128] = {};
+                SUMMA_TEST_ASSERT_NOT_NULL(fgets(buf, sizeof(buf), f.file));
+                SummaSchemeValue parsed = {};
+                SummaSchemeError rerr   = summa_scheme_read(env, buf, nullptr, &parsed);
+                SUMMA_TEST_ASSERT(!rerr.had);
+                SUMMA_TEST_ASSERT_EQ(SummaSchemeFloatingType, parsed.type);
+                SUMMA_TEST_ASSERT(parsed.value.floating.value == d);
+                summa_scheme_value_free(&parsed);
+            }
         }
     }
 }
@@ -164,15 +206,31 @@ void test_scheme_print_list() {
         summa_make_scheme_boolean(true),
         summa_make_scheme_integer(420),
         summa_make_scheme_floating(3.14),
-        summa_make_scheme_list(summa_scheme_list_make_empty()),
+        summa_make_scheme_null(),
         summa_make_scheme_boolean(false),
     };
     SUMMA_TEST_SCOPED_FILE(f)
-    SCOPED_LIST(list, summa_scheme_list_make(values, sizeof(values) / sizeof(values[0]))) {
-        SummaSchemeValue value = summa_make_scheme_list(list);
+    SCOPED_VALUE(value, summa_scheme_list_from_array(values, sizeof(values) / sizeof(values[0]))) {
         SummaSchemeError error = summa_scheme_print(value, f.file);
         SUMMA_TEST_ASSERT(!error.had);
-        SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "(#t 420 3.140000 () #f)");
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "(#t 420 3.14 () #f)");
+    }
+}
+
+void test_scheme_print_dotted_and_cyclic_pairs() {
+    SUMMA_TEST_SCOPED_FILE(f_dot)
+    SCOPED_VALUE(dotted, summa_scheme_pair_make(summa_make_scheme_integer(1), summa_make_scheme_integer(2))) {
+        SUMMA_TEST_ASSERT(!summa_scheme_print(dotted, f_dot.file).had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_dot, "(1 . 2)");
+    }
+
+    SUMMA_TEST_SCOPED_FILE(f_cyc)
+    SCOPED_VALUE(cyclic, summa_scheme_pair_make(summa_make_scheme_symbol("a"), summa_make_scheme_null())) {
+        cyclic.value.pair->cdr = summa_make_scheme_pair(summa_scheme_pair_retain(cyclic.value.pair));
+        SUMMA_TEST_ASSERT(!summa_scheme_print(cyclic, f_cyc.file).had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_cyc, "#0=(a . #0#)");
+        cyclic.value.pair->cdr = summa_make_scheme_null();
+        summa_scheme_pair_release(cyclic.value.pair);
     }
 }
 
@@ -235,21 +293,52 @@ void test_scheme_print_vector() {
     }
 }
 
+void test_scheme_print_r7rs_bytevectors_rationals_complex_pipes() {
+    const uint8_t bytes[3] = {1, 2, 255};
+    SUMMA_TEST_SCOPED_FILE(f_bv)
+    SUMMA_TEST_SCOPED_VALUE(SummaSchemeBytevectorData,
+                            bv,
+                            summa_scheme_bytevector_make_from_bytes(bytes, 3),
+                            summa_scheme_bytevector_release) {
+        SUMMA_TEST_ASSERT(!summa_scheme_print(summa_make_scheme_bytevector(bv), f_bv.file).had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_bv, "#u8(1 2 255)");
+    }
+
+    SUMMA_TEST_SCOPED_FILE(f_rat) {
+        SUMMA_TEST_ASSERT(!summa_scheme_print(summa_make_scheme_rational_raw(-3, 4), f_rat.file).had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_rat, "-3/4");
+    }
+
+    SUMMA_TEST_SCOPED_FILE(f_cx) {
+        SummaSchemeReal re = {.is_exact = true, .as.exact = {.num = 1, .den = 2}};
+        SummaSchemeReal im = {.is_exact = true, .as.exact = {.num = -3, .den = 4}};
+        SUMMA_TEST_ASSERT(!summa_scheme_print(summa_make_scheme_complex(re, im), f_cx.file).had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_cx, "1/2-3/4i");
+    }
+
+    SUMMA_TEST_SCOPED_FILE(f_sym) {
+        SUMMA_TEST_ASSERT(!summa_scheme_print(summa_make_scheme_symbol("a b"), f_sym.file).had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f_sym, "|a b|");
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("scheme.print", argc, argv);
 
     SUMMA_TEST_RUN(test_scheme_print_boolean);
     SUMMA_TEST_RUN(test_scheme_print_character);
-    SUMMA_TEST_RUN(test_scheme_print_character_names_the_three_the_reader_knows);
+    SUMMA_TEST_RUN(test_scheme_print_character_names_the_r7rs_named_chars);
     SUMMA_TEST_RUN(test_scheme_display_character_is_the_glyph_itself);
     SUMMA_TEST_RUN(test_scheme_print_character_inside_a_list);
     SUMMA_TEST_RUN(test_scheme_print_floating);
     SUMMA_TEST_RUN(test_scheme_print_integer);
     SUMMA_TEST_RUN(test_scheme_print_list);
+    SUMMA_TEST_RUN(test_scheme_print_dotted_and_cyclic_pairs);
     SUMMA_TEST_RUN(test_scheme_print_procedure);
     SUMMA_TEST_RUN(test_scheme_print_string);
     SUMMA_TEST_RUN(test_scheme_print_symbol);
     SUMMA_TEST_RUN(test_scheme_print_vector);
+    SUMMA_TEST_RUN(test_scheme_print_r7rs_bytevectors_rationals_complex_pipes);
 
     return summa_test_end();
 }

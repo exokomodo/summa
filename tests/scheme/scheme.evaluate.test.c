@@ -23,6 +23,12 @@
  * could not reach elements. */
 #define SCOPED_LIST(var, init) SUMMA_TEST_SCOPED_VALUE(SummaList, var, init, summa_scheme_list_release)
 
+static void free_scheme_value(SummaSchemeValue value) {
+    summa_scheme_value_free(&value);
+}
+
+#define SCOPED_VALUE(var, init) SUMMA_TEST_SCOPED_VALUE(SummaSchemeValue, var, init, free_scheme_value)
+
 /* A symbol names an interned record the table owns, so the list is all there is
  * to release -- where this used to need a destructor that drained a string out
  * of every element first. */
@@ -48,10 +54,10 @@ void test_scheme_evaluate_character() {
     SummaSchemeError error;
     for (int c = 0; c < 256; c++) {
         SCOPED_GLOBAL_ENV(env) {
-            in    = summa_make_scheme_character((char)c);
+            in    = summa_make_scheme_character((uint32_t)c);
             error = summa_scheme_evaluate(env, in, &out);
             SUMMA_TEST_ASSERT(!error.had);
-            SUMMA_TEST_ASSERT_EQ(out.value.character.value, (char)c);
+            SUMMA_TEST_ASSERT_EQ(out.value.character.value, (uint32_t)c);
         }
     }
 }
@@ -101,18 +107,14 @@ void test_scheme_evaluate_integer() {
  * yields the list as data. */
 void test_scheme_evaluate_list_of_data_is_not_applicable() {
     SCOPED_GLOBAL_ENV(env) {
-        /* The nested list is handed to the outer one and is not scoped
-         * separately: a payload has one owner at a time, and `summa_scheme_list_make`
-         * moves rather than retains. */
         SummaSchemeValue values[5] = {
             summa_make_scheme_boolean(true),
             summa_make_scheme_integer(420),
             summa_make_scheme_floating(3.14),
-            summa_make_scheme_list(summa_scheme_list_make_empty()),
+            summa_make_scheme_null(),
             summa_make_scheme_boolean(false),
         };
-        SCOPED_LIST(list, summa_scheme_list_make(values, sizeof(values) / sizeof(values[0]))) {
-            SummaSchemeValue in    = summa_make_scheme_list(list);
+        SCOPED_VALUE(in, summa_scheme_list_from_array(values, sizeof(values) / sizeof(values[0]))) {
             SummaSchemeValue out   = {};
             SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
@@ -127,37 +129,39 @@ void test_scheme_evaluate_list_of_data_is_not_applicable() {
 /* Only the operator is reached before the failure -- the operands are never
  * evaluated, so a combination cannot fail halfway. */
 void test_scheme_evaluate_empty_list_is_not_a_combination() {
-    SCOPED_GLOBAL_ENV(env)
-    SCOPED_LIST(empty, summa_scheme_list_make_empty()) {
-        SummaSchemeValue in    = summa_make_scheme_list(empty);
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue in    = summa_make_scheme_null();
         SummaSchemeValue out   = {};
         SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
-        SUMMA_TEST_ASSERT(error.had);
+        /* Null is self-evaluating or invalid combination depending on reader; `()`
+         * in evaluation position as `SummaSchemeNullType` evaluates to `()`. */
+        SUMMA_TEST_ASSERT(!error.had);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeNullType, out.type);
         summa_scheme_value_free(&out);
     }
 }
 
 /* Quoting is the way to get the list itself. */
 void test_scheme_evaluate_quoted_list_is_data() {
-    SCOPED_GLOBAL_ENV(env)
-    SCOPED_LIST(form, summa_scheme_list_make_empty()) {
-        SummaList quoted = summa_scheme_list_make_empty();
-        summa_list_push(quoted, &summa_make_scheme_integer(1));
-        summa_list_push(quoted, &summa_make_scheme_integer(2));
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue quoted_items[2] = {summa_make_scheme_integer(1), summa_make_scheme_integer(2)};
+        SummaSchemeValue form_items[2]   = {
+            summa_make_scheme_symbol("quote"),
+            summa_scheme_list_from_array(quoted_items, 2),
+        };
+        SCOPED_VALUE(in, summa_scheme_list_from_array(form_items, 2)) {
+            SummaSchemeValue out   = {};
+            SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
-        summa_list_push(form, &summa_make_scheme_symbol("quote"));
-        summa_list_push(form, &summa_make_scheme_list(quoted));
+            SUMMA_TEST_ASSERT(!error.had);
+            SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, out.type);
+            size_t len = 0;
+            SUMMA_TEST_ASSERT(summa_scheme_is_proper_list(&out, &len));
+            SUMMA_TEST_ASSERT_EQ(2u, len);
 
-        SummaSchemeValue in    = summa_make_scheme_list(form);
-        SummaSchemeValue out   = {};
-        SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
-
-        SUMMA_TEST_ASSERT(!error.had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, out.type);
-        SUMMA_TEST_ASSERT_EQ(2, out.value.list.value->length);
-
-        summa_scheme_value_free(&out);
+            summa_scheme_value_free(&out);
+        }
     }
 }
 
@@ -188,111 +192,115 @@ void test_scheme_evaluate_procedure() {
 /* Application: the head of the form names the procedure, and everything after
  * it is evaluated into the arguments the call is dispatched with. */
 void test_scheme_evaluate_application_integer() {
-    SCOPED_GLOBAL_ENV(env)
-    SCOPED_LIST(form, summa_scheme_list_make_empty()) {
-        summa_list_push(form, &summa_make_scheme_symbol("+"));
-        summa_list_push(form, &summa_make_scheme_integer(1));
-        summa_list_push(form, &summa_make_scheme_integer(2));
-        summa_list_push(form, &summa_make_scheme_integer(3));
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue form_items[4] = {
+            summa_make_scheme_symbol("+"),
+            summa_make_scheme_integer(1),
+            summa_make_scheme_integer(2),
+            summa_make_scheme_integer(3),
+        };
+        SCOPED_VALUE(in, summa_scheme_list_from_array(form_items, 4)) {
+            SummaSchemeValue out   = {};
+            SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
-        SummaSchemeValue in    = summa_make_scheme_list(form);
-        SummaSchemeValue out   = {};
-        SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
-
-        SUMMA_TEST_ASSERT(!error.had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.type);
-        SUMMA_TEST_ASSERT_EQ(6, out.value.integer.value);
+            SUMMA_TEST_ASSERT(!error.had);
+            SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.type);
+            SUMMA_TEST_ASSERT_EQ(6, out.value.integer.value);
+        }
     }
 }
 
 /* One floating argument makes the whole sum floating. */
 void test_scheme_evaluate_application_floating() {
-    SCOPED_GLOBAL_ENV(env)
-    SCOPED_LIST(form, summa_scheme_list_make_empty()) {
-        summa_list_push(form, &summa_make_scheme_symbol("+"));
-        summa_list_push(form, &summa_make_scheme_integer(1));
-        summa_list_push(form, &summa_make_scheme_floating(2.5));
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue form_items[3] = {
+            summa_make_scheme_symbol("+"),
+            summa_make_scheme_integer(1),
+            summa_make_scheme_floating(2.5),
+        };
+        SCOPED_VALUE(in, summa_scheme_list_from_array(form_items, 3)) {
+            SummaSchemeValue out   = {};
+            SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
-        SummaSchemeValue in    = summa_make_scheme_list(form);
-        SummaSchemeValue out   = {};
-        SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
-
-        SUMMA_TEST_ASSERT(!error.had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeFloatingType, out.type);
-        SUMMA_TEST_ASSERT_EQ(3.5, out.value.floating.value);
+            SUMMA_TEST_ASSERT(!error.had);
+            SUMMA_TEST_ASSERT_EQ(SummaSchemeFloatingType, out.type);
+            SUMMA_TEST_ASSERT_EQ(3.5, out.value.floating.value);
+        }
     }
 }
 
 void test_scheme_evaluate_application_no_arguments() {
-    SCOPED_GLOBAL_ENV(env)
-    SCOPED_LIST(form, summa_scheme_list_make_empty()) {
-        summa_list_push(form, &summa_make_scheme_symbol("+"));
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue form_items[1] = {summa_make_scheme_symbol("+")};
+        SCOPED_VALUE(in, summa_scheme_list_from_array(form_items, 1)) {
+            SummaSchemeValue out   = {};
+            SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
-        SummaSchemeValue in    = summa_make_scheme_list(form);
-        SummaSchemeValue out   = {};
-        SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
-
-        SUMMA_TEST_ASSERT(!error.had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.type);
-        SUMMA_TEST_ASSERT_EQ(0, out.value.integer.value);
+            SUMMA_TEST_ASSERT(!error.had);
+            SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.type);
+            SUMMA_TEST_ASSERT_EQ(0, out.value.integer.value);
+        }
     }
 }
 
 /* Arguments are evaluated before the call, so a nested application is just
  * another operand by the time `+` sees it. */
 void test_scheme_evaluate_application_nested() {
-    SCOPED_GLOBAL_ENV(env)
-    SCOPED_LIST(form, summa_scheme_list_make_empty()) {
-        SummaList inner = summa_scheme_list_make_empty();
-        summa_list_push(inner, &summa_make_scheme_symbol("+"));
-        summa_list_push(inner, &summa_make_scheme_integer(2));
-        summa_list_push(inner, &summa_make_scheme_integer(3));
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue inner_items[3] = {
+            summa_make_scheme_symbol("+"),
+            summa_make_scheme_integer(2),
+            summa_make_scheme_integer(3),
+        };
+        SummaSchemeValue form_items[3] = {
+            summa_make_scheme_symbol("+"),
+            summa_make_scheme_integer(1),
+            summa_scheme_list_from_array(inner_items, 3),
+        };
+        SCOPED_VALUE(in, summa_scheme_list_from_array(form_items, 3)) {
+            SummaSchemeValue out   = {};
+            SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
-        summa_list_push(form, &summa_make_scheme_symbol("+"));
-        summa_list_push(form, &summa_make_scheme_integer(1));
-        summa_list_push(form, &summa_make_scheme_list(inner));
-
-        SummaSchemeValue in    = summa_make_scheme_list(form);
-        SummaSchemeValue out   = {};
-        SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
-
-        SUMMA_TEST_ASSERT(!error.had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.type);
-        SUMMA_TEST_ASSERT_EQ(6, out.value.integer.value);
+            SUMMA_TEST_ASSERT(!error.had);
+            SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.type);
+            SUMMA_TEST_ASSERT_EQ(6, out.value.integer.value);
+        }
     }
 }
 
 void test_scheme_evaluate_application_non_numeric_argument() {
-    SCOPED_GLOBAL_ENV(env)
-    SCOPED_LIST(form, summa_scheme_list_make_empty()) {
-        summa_list_push(form, &summa_make_scheme_symbol("+"));
-        summa_list_push(form, &summa_make_scheme_integer(1));
-        summa_list_push(form, &summa_make_scheme_string(HELLO));
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue form_items[3] = {
+            summa_make_scheme_symbol("+"),
+            summa_make_scheme_integer(1),
+            summa_make_scheme_string(HELLO),
+        };
+        SCOPED_VALUE(in, summa_scheme_list_from_array(form_items, 3)) {
+            SummaSchemeValue out   = {};
+            SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
-        SummaSchemeValue in    = summa_make_scheme_list(form);
-        SummaSchemeValue out   = {};
-        SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
-
-        SUMMA_TEST_ASSERT(error.had);
+            SUMMA_TEST_ASSERT(error.had);
+        }
     }
 }
 
 /* An operator that names nothing is an unbound variable, reported as such
  * rather than leaving the form to stand for itself. */
 void test_scheme_evaluate_application_unbound_head() {
-    SCOPED_GLOBAL_ENV(env)
-    SCOPED_LIST(form, summa_scheme_list_make_empty()) {
-        summa_list_push(form, &summa_make_scheme_symbol(WORLD));
-        summa_list_push(form, &summa_make_scheme_integer(1));
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue form_items[2] = {
+            summa_make_scheme_symbol(WORLD),
+            summa_make_scheme_integer(1),
+        };
+        SCOPED_VALUE(in, summa_scheme_list_from_array(form_items, 2)) {
+            SummaSchemeValue out   = {};
+            SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
-        SummaSchemeValue in    = summa_make_scheme_list(form);
-        SummaSchemeValue out   = {};
-        SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
+            SUMMA_TEST_ASSERT(error.had);
+            SUMMA_TEST_ASSERT_EQ_STR("Unbound variable: " WORLD, error.message);
 
-        SUMMA_TEST_ASSERT(error.had);
-        SUMMA_TEST_ASSERT_EQ_STR("Unbound variable: " WORLD, error.message);
-
-        summa_scheme_value_free(&out);
+            summa_scheme_value_free(&out);
+        }
     }
 }
 

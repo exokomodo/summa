@@ -17,17 +17,13 @@
 /* No reader yet, so programs are built as values. These keep the forms close
  * enough to Scheme to read. */
 static SummaSchemeValue list_of(const SummaSchemeValue* values, size_t count) {
-    SummaList list = summa_scheme_list_make_empty();
-    for (size_t i = 0; i < count; i++) {
-        summa_list_push(list, (SummaSchemeValue*)&values[i]);
-    }
-    return summa_make_scheme_list(list);
+    return summa_scheme_list_from_array(values, count);
 }
 
 #define LIST(...)                                    \
     list_of((const SummaSchemeValue[]){__VA_ARGS__}, \
             sizeof((const SummaSchemeValue[]){__VA_ARGS__}) / sizeof(SummaSchemeValue))
-#define EMPTY_LIST() summa_make_scheme_list(summa_scheme_list_make_empty())
+#define EMPTY_LIST() summa_make_scheme_null()
 
 #define SYM(name) summa_make_scheme_symbol(name)
 #define INT(value) summa_make_scheme_integer(value)
@@ -78,10 +74,12 @@ void test_scheme_quote_leaves_its_operand_unevaluated() {
         SummaSchemeValue       out = {};
         const SummaSchemeError err = eval(env, LIST(SYM("quote"), LIST(SYM("+"), INT(1), INT(2))), &out);
 
+        size_t len = 0;
         SUMMA_TEST_ASSERT(!err.had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, out.type);
-        SUMMA_TEST_ASSERT_EQ(3, out.value.list.value->length);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeSymbolType, out.value.list.value->value[0].type);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, out.type);
+        SUMMA_TEST_ASSERT(summa_scheme_is_proper_list(&out, &len));
+        SUMMA_TEST_ASSERT_EQ(3u, len);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeSymbolType, out.value.pair->car.type);
         summa_scheme_value_free(&out);
     }
 }
@@ -93,7 +91,7 @@ void test_scheme_quote_accepts_a_form_that_would_not_evaluate() {
         const SummaSchemeError err = eval(env, LIST(SYM("quote"), POISON()), &out);
 
         SUMMA_TEST_ASSERT(!err.had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeListType, out.type);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemePairType, out.type);
         summa_scheme_value_free(&out);
     }
 }
@@ -512,6 +510,33 @@ void test_scheme_unless_runs_its_body_only_when_false() {
 
 #pragma endregion cond, and, or, when, unless
 
+void test_scheme_when_unless_dotted_rest_formals(void) {
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue out = {};
+        SummaSchemeError err = summa_scheme_eval_cstr(env, "((lambda args (length args)) 10 20 30)", &out);
+        SUMMA_TEST_ASSERT(!err.had);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.type);
+        SUMMA_TEST_ASSERT_EQ(3, out.value.integer.value);
+        summa_scheme_value_free(&out);
+
+        out = (SummaSchemeValue){};
+        err = summa_scheme_eval_cstr(env,
+                                     "(define (f a . rest) (+ a (car rest)))"
+                                     "(f 40 2 9)",
+                                     &out);
+        SUMMA_TEST_ASSERT(!err.had);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.type);
+        SUMMA_TEST_ASSERT_EQ(42, out.value.integer.value);
+        summa_scheme_value_free(&out);
+
+        out = (SummaSchemeValue){};
+        err = summa_scheme_eval_cstr(env, "((lambda (a . b) b) 1)", &out);
+        SUMMA_TEST_ASSERT(!err.had);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeNullType, out.type);
+        summa_scheme_value_free(&out);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("scheme.special_forms", argc, argv);
 
@@ -567,6 +592,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_or_with_no_operands_is_false);
     SUMMA_TEST_RUN(test_scheme_when_runs_its_body_only_when_true);
     SUMMA_TEST_RUN(test_scheme_unless_runs_its_body_only_when_false);
+    SUMMA_TEST_RUN(test_scheme_when_unless_dotted_rest_formals);
 
     return summa_test_end();
 }
