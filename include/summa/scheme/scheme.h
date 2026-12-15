@@ -15337,6 +15337,778 @@ static SummaSchemeCekIntrinsic summa_scheme_cek_intrinsic_lookup(SummaSchemeSymb
 
 #pragma region Standard Libraries, Features, Include, and Modules
 
+typedef struct {
+    const char* const* name_parts;
+    size_t             part_count;
+    const char* const* chunks;
+} SummaSchemeEmbeddedLib;
+
+#include <summa/scheme/r7rs_large_core.h>
+#include <summa/scheme/r7rs_large_red.h>
+#include <summa/scheme/r7rs_large_tangerine.h>
+
+static bool
+summa_scheme_extract_exact_bigint(const char* op_name, const SummaSchemeValue* val, size_t arg_idx, SummaBigInt out) {
+    if (val->type == SummaSchemeIntegerType) {
+        return summa_bigint_init_i64(out, val->value.integer.value), true;
+    }
+    if (val->type == SummaSchemeBigIntType) {
+        return summa_bigint_init_copy(out, &val->value.bigint.value->value);
+    }
+    snprintf(ERROR_MESSAGE,
+             ERROR_MESSAGE_LENGTH,
+             "%s - argument %zu must be exact integer, got %s",
+             op_name,
+             arg_idx + 1u,
+             summa_scheme_type_name(val->type));
+    return false;
+}
+
+static bool summa_scheme_twos_comp_mag(const SummaBigInt_t* x, SummaBigInt out_mag, bool* out_neg) {
+    summa_bigint_init(out_mag);
+    if (!x->negative) {
+        *out_neg = false;
+        return summa_bigint_set_copy(out_mag, x);
+    }
+    *out_neg = true;
+    if (!summa_bigint_set_copy(out_mag, x)) {
+        return false;
+    }
+    out_mag->negative = false;
+    SummaBigInt_t one = {};
+    summa_bigint_init_i64(&one, 1);
+    const bool ok = summa_bigint_sub(out_mag, out_mag, &one);
+    summa_bigint_dispose(&one);
+    return ok;
+}
+
+typedef enum {
+    SUMMA_BW_AND = 0,
+    SUMMA_BW_IOR,
+    SUMMA_BW_XOR,
+} SummaBitwiseBinOp;
+
+static SummaSchemeError summa_scheme_r7l_bitwise_binop(const char*       op_name,
+                                                       SummaBitwiseBinOp op,
+                                                       const SummaList   args,
+                                                       SummaSchemeValue* out) {
+    const SummaSchemeError aerr = summa_scheme_require_arity(op_name, args, 2);
+    if (aerr.had) {
+        return aerr;
+    }
+    if (args->value[0].type == SummaSchemeIntegerType && args->value[1].type == SummaSchemeIntegerType) {
+        const uint64_t ua = (uint64_t)args->value[0].value.integer.value;
+        const uint64_t ub = (uint64_t)args->value[1].value.integer.value;
+        const uint64_t ur = (op == SUMMA_BW_AND) ? (ua & ub) : (op == SUMMA_BW_IOR) ? (ua | ub) : (ua ^ ub);
+        *out              = summa_make_scheme_integer((int64_t)ur);
+        return summa_success();
+    }
+    SummaBigInt_t a = {}, b = {};
+    if (!summa_scheme_extract_exact_bigint(op_name, &args->value[0], 0u, &a)) {
+        summa_bigint_dispose(&a);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (!summa_scheme_extract_exact_bigint(op_name, &args->value[1], 1u, &b)) {
+        summa_bigint_dispose(&a);
+        summa_bigint_dispose(&b);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    SummaBigInt_t ma = {}, mb = {}, res = {};
+    bool          na = false, nb = false;
+    bool          ok = summa_scheme_twos_comp_mag(&a, &ma, &na) && summa_scheme_twos_comp_mag(&b, &mb, &nb);
+    summa_bigint_dispose(&a);
+    summa_bigint_dispose(&b);
+    if (!ok) {
+        summa_bigint_dispose(&ma);
+        summa_bigint_dispose(&mb);
+        return summa_make_error("out of memory");
+    }
+    const size_t nlimbs  = ma.length > mb.length ? ma.length : mb.length;
+    const bool   res_neg = (op == SUMMA_BW_AND) ? (na && nb) : (op == SUMMA_BW_IOR) ? (na || nb) : (na != nb);
+    summa_bigint_init(&res);
+    if (nlimbs > 0u) {
+        if (!summa_bigint_reserve(&res, nlimbs)) {
+            summa_bigint_dispose(&ma);
+            summa_bigint_dispose(&mb);
+            summa_bigint_dispose(&res);
+            return summa_make_error("out of memory");
+        }
+        for (size_t i = 0u; i < nlimbs; i++) {
+            const uint32_t wa = (i < ma.length ? ma.limbs[i] : 0u);
+            const uint32_t wb = (i < mb.length ? mb.limbs[i] : 0u);
+            const uint32_t ta = na ? ~wa : wa;
+            const uint32_t tb = nb ? ~wb : wb;
+            const uint32_t tw = (op == SUMMA_BW_AND) ? (ta & tb) : (op == SUMMA_BW_IOR) ? (ta | tb) : (ta ^ tb);
+            res.limbs[i]      = res_neg ? ~tw : tw;
+        }
+        res.length = nlimbs;
+        summa_bigint_trim(&res);
+    }
+    summa_bigint_dispose(&ma);
+    summa_bigint_dispose(&mb);
+    if (res_neg) {
+        SummaBigInt_t one = {};
+        summa_bigint_init_i64(&one, 1);
+        ok = summa_bigint_add(&res, &res, &one);
+        summa_bigint_dispose(&one);
+        if (!ok) {
+            summa_bigint_dispose(&res);
+            return summa_make_error("out of memory");
+        }
+        res.negative = !summa_bigint_is_zero(&res);
+    }
+    *out = summa_scheme_make_integer_move(&res);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_bitwise_not([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     [[maybe_unused]] void*                        ud,
+                                                     SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("%bitwise-not", args, 1);
+    if (err.had) {
+        return err;
+    }
+    if (args->value[0].type == SummaSchemeIntegerType) {
+        const int64_t v = args->value[0].value.integer.value;
+        if (v != INT64_MIN && v != INT64_MAX) {
+            *out = summa_make_scheme_integer(-v - 1);
+            return summa_success();
+        }
+    }
+    SummaBigInt_t a = {}, one = {};
+    if (!summa_scheme_extract_exact_bigint("%bitwise-not", &args->value[0], 0u, &a)) {
+        summa_bigint_dispose(&a);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    summa_bigint_init_i64(&one, 1);
+    const bool ok = summa_bigint_add(&a, &a, &one);
+    summa_bigint_dispose(&one);
+    if (!ok) {
+        summa_bigint_dispose(&a);
+        return summa_make_error("out of memory");
+    }
+    summa_bigint_negate(&a);
+    *out = summa_scheme_make_integer_move(&a);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_bitwise_and([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     [[maybe_unused]] void*                        ud,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_r7l_bitwise_binop("%bitwise-and", SUMMA_BW_AND, args, out);
+}
+
+static SummaSchemeError summa_scheme_r7l_bitwise_ior([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     [[maybe_unused]] void*                        ud,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_r7l_bitwise_binop("%bitwise-ior", SUMMA_BW_IOR, args, out);
+}
+
+static SummaSchemeError summa_scheme_r7l_bitwise_xor([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                     const SummaList                               args,
+                                                     [[maybe_unused]] void*                        ud,
+                                                     SummaSchemeValue*                             out) {
+    return summa_scheme_r7l_bitwise_binop("%bitwise-xor", SUMMA_BW_XOR, args, out);
+}
+
+static SummaSchemeError summa_scheme_r7l_arithmetic_shift([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                          const SummaList                               args,
+                                                          [[maybe_unused]] void*                        ud,
+                                                          SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("%arithmetic-shift", args, 2);
+    if (err.had) {
+        return err;
+    }
+    int64_t count = 0;
+    if (!summa_scheme_is_exact_number(&args->value[1]) || !summa_scheme_number_to_i64(&args->value[1], &count)) {
+        return summa_make_error("%arithmetic-shift - shift count must be an exact integer");
+    }
+    SummaBigInt_t a = {}, res = {};
+    if (!summa_scheme_extract_exact_bigint("%arithmetic-shift", &args->value[0], 0u, &a)) {
+        summa_bigint_dispose(&a);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    summa_bigint_init(&res);
+    if (count == 0) {
+        *out = summa_scheme_make_integer_move(&a);
+        return summa_success();
+    }
+    if (count > 0) {
+        if ((uint64_t)count > (uint64_t)SIZE_MAX / 2u) {
+            summa_bigint_dispose(&a);
+            return summa_make_error("%arithmetic-shift - shift count overflow");
+        }
+        const bool ok = summa_bigint_shl(&res, &a, (size_t)count);
+        summa_bigint_dispose(&a);
+        if (!ok) {
+            summa_bigint_dispose(&res);
+            return summa_make_error("out of memory");
+        }
+        *out = summa_scheme_make_integer_move(&res);
+        return summa_success();
+    }
+    const uint64_t rshift = (uint64_t)(-(count + 1)) + 1ULL;
+    if (!a.negative) {
+        const size_t bits = rshift > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)rshift;
+        const bool   ok   = summa_bigint_shr(&res, &a, bits);
+        summa_bigint_dispose(&a);
+        if (!ok) {
+            summa_bigint_dispose(&res);
+            return summa_make_error("out of memory");
+        }
+        *out = summa_scheme_make_integer_move(&res);
+        return summa_success();
+    }
+    SummaBigInt_t ma = {};
+    bool          na = false;
+    bool          ok = summa_scheme_twos_comp_mag(&a, &ma, &na);
+    summa_bigint_dispose(&a);
+    const size_t bits = rshift > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)rshift;
+    ok                = ok && summa_bigint_shr(&res, &ma, bits);
+    summa_bigint_dispose(&ma);
+    if (ok) {
+        SummaBigInt_t one = {};
+        summa_bigint_init_i64(&one, 1);
+        ok = summa_bigint_add(&res, &res, &one);
+        summa_bigint_dispose(&one);
+        res.negative = true;
+    }
+    if (!ok) {
+        summa_bigint_dispose(&res);
+        return summa_make_error("out of memory");
+    }
+    *out = summa_scheme_make_integer_move(&res);
+    return summa_success();
+}
+
+static uint64_t summa_scheme_popcount_limbs(const SummaBigInt_t* a) {
+    uint64_t total = 0u;
+    for (size_t i = 0u; i < a->length; i++) {
+        uint32_t w = a->limbs[i];
+        while (w != 0u) {
+            w &= (w - 1u);
+            total++;
+        }
+    }
+    return total;
+}
+
+static SummaSchemeError summa_scheme_r7l_bit_count([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                   const SummaList                               args,
+                                                   [[maybe_unused]] void*                        ud,
+                                                   SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("%bit-count", args, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaBigInt_t a = {}, m = {};
+    if (!summa_scheme_extract_exact_bigint("%bit-count", &args->value[0], 0u, &a)) {
+        summa_bigint_dispose(&a);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    bool       neg = false;
+    const bool ok  = summa_scheme_twos_comp_mag(&a, &m, &neg);
+    summa_bigint_dispose(&a);
+    if (!ok) {
+        summa_bigint_dispose(&m);
+        return summa_make_error("out of memory");
+    }
+    const uint64_t cnt = summa_scheme_popcount_limbs(&m);
+    summa_bigint_dispose(&m);
+    *out = summa_make_scheme_integer((int64_t)cnt);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_integer_length([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                        const SummaList                               args,
+                                                        [[maybe_unused]] void*                        ud,
+                                                        SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("%integer-length", args, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaBigInt_t a = {}, m = {};
+    if (!summa_scheme_extract_exact_bigint("%integer-length", &args->value[0], 0u, &a)) {
+        summa_bigint_dispose(&a);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    bool       neg = false;
+    const bool ok  = summa_scheme_twos_comp_mag(&a, &m, &neg);
+    summa_bigint_dispose(&a);
+    if (!ok) {
+        summa_bigint_dispose(&m);
+        return summa_make_error("out of memory");
+    }
+    const size_t bits = summa_bigint_bit_length(&m);
+    summa_bigint_dispose(&m);
+    *out = summa_make_scheme_integer((int64_t)bits);
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_first_set_bit([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                       const SummaList                               args,
+                                                       [[maybe_unused]] void*                        ud,
+                                                       SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("%first-set-bit", args, 1);
+    if (err.had) {
+        return err;
+    }
+    SummaBigInt_t a = {};
+    if (!summa_scheme_extract_exact_bigint("%first-set-bit", &args->value[0], 0u, &a)) {
+        summa_bigint_dispose(&a);
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    if (summa_bigint_is_zero(&a)) {
+        summa_bigint_dispose(&a);
+        *out = summa_make_scheme_integer(-1);
+        return summa_success();
+    }
+    size_t idx = 0u;
+    while (idx < a.length && a.limbs[idx] == 0u) {
+        idx++;
+    }
+    uint32_t w   = a.limbs[idx];
+    size_t   bit = idx * 32u;
+    while ((w & 1u) == 0u) {
+        w >>= 1u;
+        bit++;
+    }
+    summa_bigint_dispose(&a);
+    *out = summa_make_scheme_integer((int64_t)bit);
+    return summa_success();
+}
+
+static uint64_t summa_scheme_fnv_mix(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static uint64_t summa_scheme_fnv_bytes(uint64_t h, const void* ptr, size_t len) {
+    const uint8_t* p = (const uint8_t*)ptr;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t summa_scheme_hash_rec(const SummaSchemeValue* v, int depth) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!v || depth > 64) {
+        return summa_scheme_fnv_mix(h, 0x9e3779b97f4a7c15ULL);
+    }
+    h = summa_scheme_fnv_mix(h, (uint64_t)v->type);
+    switch (v->type) {
+    case SummaSchemeBooleanType:
+        return summa_scheme_fnv_mix(h, v->value.boolean.value ? 0xA5A5A5A5ULL : 0x5A5A5A5AULL);
+    case SummaSchemeNullType:
+    case SummaSchemeEofType:
+    case SummaSchemeUnspecifiedType:
+        return h;
+    case SummaSchemeCharacterType:
+        return summa_scheme_fnv_mix(h, (uint64_t)v->value.character.value);
+    case SummaSchemeStringType:
+        return v->value.string.value
+                   ? summa_scheme_fnv_bytes(h, v->value.string.value->value, v->value.string.value->length)
+                   : h;
+    case SummaSchemeSymbolType:
+        return v->value.symbol.value
+                   ? summa_scheme_fnv_bytes(h, v->value.symbol.value->value, strlen(v->value.symbol.value->value))
+                   : h;
+    case SummaSchemeIntegerType:
+    case SummaSchemeFloatingType:
+    case SummaSchemeRationalType:
+    case SummaSchemeBigIntType:
+    case SummaSchemeComplexType: {
+        double d = 0.0;
+        if (summa_scheme_number_to_double(v, &d) && isfinite(d)) {
+            if (d == 0.0) {
+                d = 0.0;
+            }
+            uint64_t bits = 0u;
+            memcpy(&bits, &d, sizeof(bits));
+            return summa_scheme_fnv_mix(h, bits);
+        }
+        char* s = summa_scheme_number_to_cstr(v, 10);
+        if (s) {
+            h = summa_scheme_fnv_bytes(h, s, strlen(s));
+            free(s);
+        }
+        return h;
+    }
+    case SummaSchemePairType:
+        if (v->value.pair) {
+            h = summa_scheme_fnv_mix(h, summa_scheme_hash_rec(&v->value.pair->car, depth + 1));
+            h = summa_scheme_fnv_mix(h, summa_scheme_hash_rec(&v->value.pair->cdr, depth + 1));
+        }
+        return h;
+    case SummaSchemeVectorType:
+        if (v->value.vector.value) {
+            const size_t n = v->value.vector.value->length;
+            h              = summa_scheme_fnv_mix(h, (uint64_t)n);
+            for (size_t i = 0u; i < n && i < 128u; i++) {
+                h = summa_scheme_fnv_mix(h, summa_scheme_hash_rec(&v->value.vector.value->value[i], depth + 1));
+            }
+        }
+        return h;
+    case SummaSchemeBytevectorType:
+        if (v->value.bytevector.value) {
+            const size_t n = v->value.bytevector.value->length;
+            h              = summa_scheme_fnv_mix(h, (uint64_t)n);
+            h              = summa_scheme_fnv_bytes(h, v->value.bytevector.value->data, n < 256u ? n : 256u);
+        }
+        return h;
+    default:
+        return summa_scheme_fnv_mix(h, 0xC0DEC0DEULL);
+    }
+}
+
+static SummaSchemeError summa_scheme_r7l_hash_value([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    [[maybe_unused]] void*                        ud,
+                                                    SummaSchemeValue*                             out) {
+    const SummaSchemeError err = summa_scheme_require_arity("%hash-value", args, 1);
+    if (err.had) {
+        return err;
+    }
+    const uint64_t h = summa_scheme_hash_rec(&args->value[0], 0);
+    *out             = summa_make_scheme_integer((int64_t)(h % 536870911ULL));
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_r7l_require_double(const char* op_name, const SummaSchemeValue* v, size_t idx, double* out) {
+    if (!summa_scheme_number_to_double(v, out)) {
+        snprintf(ERROR_MESSAGE,
+                 ERROR_MESSAGE_LENGTH,
+                 "%s - argument %zu must be real number, got %s",
+                 op_name,
+                 idx + 1u,
+                 summa_scheme_type_name(v->type));
+        return summa_make_error(ERROR_MESSAGE);
+    }
+    return summa_success();
+}
+
+#define SUMMA_DEF_FL1(cname_, opname_, fn_)                                             \
+    static SummaSchemeError cname_([[maybe_unused]] const SummaSchemeEnvironment env,   \
+                                   const SummaList                               args,  \
+                                   [[maybe_unused]] void*                        ud,    \
+                                   SummaSchemeValue*                             out) { \
+        SummaSchemeError err = summa_scheme_require_arity(opname_, args, 1);            \
+        if (err.had)                                                                    \
+            return err;                                                                 \
+        double x = 0.0;                                                                 \
+        err      = summa_scheme_r7l_require_double(opname_, &args->value[0], 0u, &x);   \
+        if (err.had)                                                                    \
+            return err;                                                                 \
+        *out = summa_make_scheme_floating(fn_(x));                                      \
+        return summa_success();                                                         \
+    }
+
+#define SUMMA_DEF_FL2(cname_, opname_, fn_)                                             \
+    static SummaSchemeError cname_([[maybe_unused]] const SummaSchemeEnvironment env,   \
+                                   const SummaList                               args,  \
+                                   [[maybe_unused]] void*                        ud,    \
+                                   SummaSchemeValue*                             out) { \
+        SummaSchemeError err = summa_scheme_require_arity(opname_, args, 2);            \
+        if (err.had)                                                                    \
+            return err;                                                                 \
+        double x = 0.0, y = 0.0;                                                        \
+        err = summa_scheme_r7l_require_double(opname_, &args->value[0], 0u, &x);        \
+        if (err.had)                                                                    \
+            return err;                                                                 \
+        err = summa_scheme_r7l_require_double(opname_, &args->value[1], 1u, &y);        \
+        if (err.had)                                                                    \
+            return err;                                                                 \
+        *out = summa_make_scheme_floating(fn_(x, y));                                   \
+        return summa_success();                                                         \
+    }
+
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_erf, "%fl-erf", erf)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_erfc, "%fl-erfc", erfc)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_gamma, "%fl-gamma", tgamma)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_expm1, "%fl-expm1", expm1)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_log1p, "%fl-log1p", log1p)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_cbrt, "%fl-cbrt", cbrt)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_sinh, "%fl-sinh", sinh)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_cosh, "%fl-cosh", cosh)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_tanh, "%fl-tanh", tanh)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_asinh, "%fl-asinh", asinh)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_acosh, "%fl-acosh", acosh)
+SUMMA_DEF_FL1(summa_scheme_r7l_fl_atanh, "%fl-atanh", atanh)
+SUMMA_DEF_FL2(summa_scheme_r7l_fl_copysign, "%fl-copysign", copysign)
+SUMMA_DEF_FL2(summa_scheme_r7l_fl_hypot, "%fl-hypot", hypot)
+SUMMA_DEF_FL2(summa_scheme_r7l_fl_nextafter, "%fl-nextafter", nextafter)
+
+static SummaSchemeError summa_scheme_r7l_fl_lgamma([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                   const SummaList                               args,
+                                                   [[maybe_unused]] void*                        ud,
+                                                   SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("%fl-lgamma", args, 1);
+    if (err.had) {
+        return err;
+    }
+    double x = 0.0;
+    err      = summa_scheme_r7l_require_double("%fl-lgamma", &args->value[0], 0u, &x);
+    if (err.had) {
+        return err;
+    }
+    const double lv = lgamma(x);
+    double       sg = 1.0;
+    if (isnan(x) || x > 0.0) {
+        sg = 1.0;
+    } else if (x == 0.0) {
+        sg = signbit(x) ? -1.0 : 1.0;
+    } else if (trunc(x) == x) {
+        sg = 1.0;
+    } else {
+        const double fl = floor(-x);
+        sg              = (fmod(fl, 2.0) == 0.0) ? -1.0 : 1.0;
+    }
+    *out = summa_scheme_pair_make(summa_make_scheme_floating(lv), summa_make_scheme_floating(sg));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_fl_fma([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                const SummaList                               args,
+                                                [[maybe_unused]] void*                        ud,
+                                                SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("%fl-fma", args, 3);
+    if (err.had) {
+        return err;
+    }
+    double x = 0.0, y = 0.0, z = 0.0;
+    err = summa_scheme_r7l_require_double("%fl-fma", &args->value[0], 0u, &x);
+    if (err.had)
+        return err;
+    err = summa_scheme_r7l_require_double("%fl-fma", &args->value[1], 1u, &y);
+    if (err.had)
+        return err;
+    err = summa_scheme_r7l_require_double("%fl-fma", &args->value[2], 2u, &z);
+    if (err.had)
+        return err;
+    *out = summa_make_scheme_floating(fma(x, y, z));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_fl_ldexp([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                  const SummaList                               args,
+                                                  [[maybe_unused]] void*                        ud,
+                                                  SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("%fl-ldexp", args, 2);
+    if (err.had) {
+        return err;
+    }
+    double  x = 0.0;
+    int64_t e = 0;
+    err       = summa_scheme_r7l_require_double("%fl-ldexp", &args->value[0], 0u, &x);
+    if (err.had)
+        return err;
+    if (!summa_scheme_number_to_i64(&args->value[1], &e)) {
+        return summa_make_error("%fl-ldexp - exponent must be exact integer");
+    }
+    int ie = (e > INT_MAX) ? INT_MAX : (e < INT_MIN) ? INT_MIN : (int)e;
+    *out   = summa_make_scheme_floating(ldexp(x, ie));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_fl_frexp([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                  const SummaList                               args,
+                                                  [[maybe_unused]] void*                        ud,
+                                                  SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("%fl-frexp", args, 1);
+    if (err.had) {
+        return err;
+    }
+    double x = 0.0;
+    err      = summa_scheme_r7l_require_double("%fl-frexp", &args->value[0], 0u, &x);
+    if (err.had)
+        return err;
+    int    exp  = 0;
+    double frac = frexp(x, &exp);
+    *out        = summa_scheme_pair_make(summa_make_scheme_floating(frac), summa_make_scheme_integer((int64_t)exp));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_fl_ilogb([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                  const SummaList                               args,
+                                                  [[maybe_unused]] void*                        ud,
+                                                  SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("%fl-ilogb", args, 1);
+    if (err.had) {
+        return err;
+    }
+    double x = 0.0;
+    err      = summa_scheme_r7l_require_double("%fl-ilogb", &args->value[0], 0u, &x);
+    if (err.had)
+        return err;
+    *out = summa_make_scheme_integer((int64_t)ilogb(x));
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_fl_remquo([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                   const SummaList                               args,
+                                                   [[maybe_unused]] void*                        ud,
+                                                   SummaSchemeValue*                             out) {
+    SummaSchemeError err = summa_scheme_require_arity("%fl-remquo", args, 2);
+    if (err.had) {
+        return err;
+    }
+    double x = 0.0, y = 0.0;
+    err = summa_scheme_r7l_require_double("%fl-remquo", &args->value[0], 0u, &x);
+    if (err.had)
+        return err;
+    err = summa_scheme_r7l_require_double("%fl-remquo", &args->value[1], 1u, &y);
+    if (err.had)
+        return err;
+    int          quo = 0;
+    const double rem = remquo(x, y, &quo);
+    *out = summa_scheme_pair_make(summa_make_scheme_floating(rem), summa_make_scheme_integer((int64_t)quo));
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_r7l_bv_float_get(const char* op_name, size_t width, const SummaList args, SummaSchemeValue* out) {
+    const SummaSchemeError err = summa_scheme_require_arity(op_name, args, 3);
+    if (err.had) {
+        return err;
+    }
+    if (args->value[0].type != SummaSchemeBytevectorType || !args->value[0].value.bytevector.value) {
+        return summa_make_error("bytevector float ref - expected bytevector");
+    }
+    int64_t idx = 0;
+    if (!summa_scheme_is_exact_number(&args->value[1]) || !summa_scheme_number_to_i64(&args->value[1], &idx) ||
+        idx < 0) {
+        return summa_make_error("bytevector float ref - invalid index");
+    }
+    const SummaSchemeBytevectorData bv = args->value[0].value.bytevector.value;
+    const size_t                    k  = (size_t)idx;
+    if (k > bv->length || bv->length - k < width) {
+        return summa_make_error("bytevector float ref - index out of bounds");
+    }
+    const bool     big_end = summa_scheme_truthy(&args->value[2]);
+    const uint16_t etest   = 1u;
+    const bool     host_le = (*((const uint8_t*)&etest) == 1u);
+    const bool     swap    = (big_end == host_le);
+    uint8_t        buf[8]  = {};
+    for (size_t i = 0u; i < width; i++) {
+        buf[i] = bv->data[k + (swap ? (width - 1u - i) : i)];
+    }
+    double val = 0.0;
+    if (width == 4u) {
+        float f = 0.0f;
+        memcpy(&f, buf, 4u);
+        val = (double)f;
+    } else {
+        memcpy(&val, buf, 8u);
+    }
+    *out = summa_make_scheme_floating(val);
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_scheme_r7l_bv_float_set(const char* op_name, size_t width, const SummaList args, SummaSchemeValue* out) {
+    SummaSchemeError err = summa_scheme_require_arity(op_name, args, 4);
+    if (err.had) {
+        return err;
+    }
+    if (args->value[0].type != SummaSchemeBytevectorType || !args->value[0].value.bytevector.value) {
+        return summa_make_error("bytevector float set! - expected bytevector");
+    }
+    int64_t idx = 0;
+    if (!summa_scheme_is_exact_number(&args->value[1]) || !summa_scheme_number_to_i64(&args->value[1], &idx) ||
+        idx < 0) {
+        return summa_make_error("bytevector float set! - invalid index");
+    }
+    double val = 0.0;
+    err        = summa_scheme_r7l_require_double(op_name, &args->value[2], 2u, &val);
+    if (err.had) {
+        return err;
+    }
+    const SummaSchemeBytevectorData bv = args->value[0].value.bytevector.value;
+    const size_t                    k  = (size_t)idx;
+    if (k > bv->length || bv->length - k < width) {
+        return summa_make_error("bytevector float set! - index out of bounds");
+    }
+    uint8_t buf[8] = {};
+    if (width == 4u) {
+        const float f = (float)val;
+        memcpy(buf, &f, 4u);
+    } else {
+        memcpy(buf, &val, 8u);
+    }
+    const bool     big_end = summa_scheme_truthy(&args->value[3]);
+    const uint16_t etest   = 1u;
+    const bool     host_le = (*((const uint8_t*)&etest) == 1u);
+    const bool     swap    = (big_end == host_le);
+    for (size_t i = 0u; i < width; i++) {
+        bv->data[k + (swap ? (width - 1u - i) : i)] = buf[i];
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError summa_scheme_r7l_bv_f32_ref([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    [[maybe_unused]] void*                        ud,
+                                                    SummaSchemeValue*                             out) {
+    return summa_scheme_r7l_bv_float_get("%bv-f32-ref", 4u, args, out);
+}
+
+static SummaSchemeError summa_scheme_r7l_bv_f32_set([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    [[maybe_unused]] void*                        ud,
+                                                    SummaSchemeValue*                             out) {
+    return summa_scheme_r7l_bv_float_set("%bv-f32-set!", 4u, args, out);
+}
+
+static SummaSchemeError summa_scheme_r7l_bv_f64_ref([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    [[maybe_unused]] void*                        ud,
+                                                    SummaSchemeValue*                             out) {
+    return summa_scheme_r7l_bv_float_get("%bv-f64-ref", 8u, args, out);
+}
+
+static SummaSchemeError summa_scheme_r7l_bv_f64_set([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                    const SummaList                               args,
+                                                    [[maybe_unused]] void*                        ud,
+                                                    SummaSchemeValue*                             out) {
+    return summa_scheme_r7l_bv_float_set("%bv-f64-set!", 8u, args, out);
+}
+
+static SummaSchemeError summa_scheme_read_cstr_datums(const char* src, bool fold_case, SummaList out_list) {
+    if (!src || !out_list) {
+        return summa_make_error("include - invalid argument");
+    }
+    SummaSchemeReadState rstate = {.fold_case = fold_case};
+    const char*          cursor = src;
+    SummaSchemeError     err    = summa_success();
+    while (*cursor && !err.had) {
+        err = summa_scheme_read_skip_atmosphere_ex(&cursor, &rstate, 0);
+        if (err.had || !*cursor) {
+            break;
+        }
+        SummaSchemeValue datum = {};
+        err                    = summa_scheme_read_with_state(cursor, &cursor, &rstate, &datum);
+        summa_scheme_read_state_clear_labels(&rstate, err.had);
+        if (!err.had) {
+            summa_list_push(out_list, &datum);
+        }
+    }
+    summa_scheme_read_state_dispose(&rstate, err.had);
+    if (err.had) {
+        summa_scheme_free_values(out_list->value, out_list->length);
+        out_list->length = 0;
+        return summa_make_read_error(err.message);
+    }
+    return summa_success();
+}
+
 static SummaSchemeError summa_scheme_read_file_datums(const char* path, bool fold_case, SummaList out_list) {
     if (!path || !out_list) {
         return summa_make_error("include - invalid argument");
@@ -15369,31 +16141,10 @@ static SummaSchemeError summa_scheme_read_file_datums(const char* path, bool fol
         return summa_make_file_error(ERROR_MESSAGE);
     }
     fclose(fp);
-    src[len] = '\0';
-
-    SummaSchemeReadState rstate = {.fold_case = fold_case};
-    const char*          cursor = src;
-    SummaSchemeError     err    = summa_success();
-    while (*cursor && !err.had) {
-        err = summa_scheme_read_skip_atmosphere_ex(&cursor, &rstate, 0);
-        if (err.had || !*cursor) {
-            break;
-        }
-        SummaSchemeValue datum = {};
-        err                    = summa_scheme_read_with_state(cursor, &cursor, &rstate, &datum);
-        summa_scheme_read_state_clear_labels(&rstate, err.had);
-        if (!err.had) {
-            summa_list_push(out_list, &datum);
-        }
-    }
-    summa_scheme_read_state_dispose(&rstate, err.had);
+    src[len]                   = '\0';
+    const SummaSchemeError err = summa_scheme_read_cstr_datums(src, fold_case, out_list);
     free(src);
-    if (err.had) {
-        summa_scheme_free_values(out_list->value, out_list->length);
-        out_list->length = 0;
-        return summa_make_read_error(err.message);
-    }
-    return summa_success();
+    return err;
 }
 
 static const char* const SUMMA_SCHEME_LIB_BASE_SYMS[] = {
@@ -16141,6 +16892,145 @@ static const SummaSchemeStdLibSpec* summa_scheme_find_std_lib(const SummaSchemeV
     return nullptr;
 }
 
+static bool summa_scheme_is_r7rs_large_internal_lib(const SummaSchemeValue* stripped_name) {
+    if (!stripped_name || stripped_name->type != SummaSchemePairType || !stripped_name->value.pair) {
+        return false;
+    }
+    const SummaSchemePair first = stripped_name->value.pair;
+    if (first->car.type != SummaSchemeSymbolType || strcmp(first->car.value.symbol.value->value, "summa") != 0 ||
+        first->cdr.type != SummaSchemePairType || !first->cdr.value.pair) {
+        return false;
+    }
+    const SummaSchemePair second = first->cdr.value.pair;
+    return second->cdr.type == SummaSchemeNullType && second->car.type == SummaSchemeSymbolType &&
+           strcmp(second->car.value.symbol.value->value, "r7rs-large-internal") == 0;
+}
+
+static const SummaSchemeEmbeddedLib* summa_scheme_match_embedded_table(const SummaSchemeValue*       stripped_name,
+                                                                       const SummaSchemeEmbeddedLib* table) {
+    if (!table) {
+        return nullptr;
+    }
+    for (size_t i = 0u; table[i].name_parts != nullptr; i++) {
+        const SummaSchemeValue* cur = stripped_name;
+        bool                    ok  = true;
+        for (size_t p = 0u; p < table[i].part_count; p++) {
+            if (!cur || cur->type != SummaSchemePairType || !cur->value.pair ||
+                cur->value.pair->car.type != SummaSchemeSymbolType ||
+                strcmp(cur->value.pair->car.value.symbol.value->value, table[i].name_parts[p]) != 0) {
+                ok = false;
+                break;
+            }
+            cur = &cur->value.pair->cdr;
+        }
+        if (ok && cur && cur->type == SummaSchemeNullType) {
+            return &table[i];
+        }
+    }
+    return nullptr;
+}
+
+static const SummaSchemeEmbeddedLib* summa_scheme_find_embedded_lib(const SummaSchemeValue* stripped_name) {
+    const SummaSchemeEmbeddedLib* found =
+        summa_scheme_match_embedded_table(stripped_name, SUMMA_SCHEME_R7RS_LARGE_CORE_LIBS);
+    if (found) {
+        return found;
+    }
+    found = summa_scheme_match_embedded_table(stripped_name, SUMMA_SCHEME_R7RS_LARGE_RED_LIBS);
+    if (found) {
+        return found;
+    }
+    return summa_scheme_match_embedded_table(stripped_name, SUMMA_SCHEME_R7RS_LARGE_TANGERINE_LIBS);
+}
+
+static char* summa_scheme_concat_embedded_chunks(const char* const* chunks) {
+    if (!chunks) {
+        return nullptr;
+    }
+    size_t total = 0u;
+    for (size_t i = 0u; chunks[i] != nullptr; i++) {
+        const size_t clen = strlen(chunks[i]);
+        if (clen > ((size_t)PTRDIFF_MAX) - total - 1u) {
+            return nullptr;
+        }
+        total += clen;
+    }
+    char* out = malloc(total + 1u);
+    if (!out) {
+        return nullptr;
+    }
+    size_t pos = 0u;
+    for (size_t i = 0u; chunks[i] != nullptr; i++) {
+        const size_t clen = strlen(chunks[i]);
+        if (clen > 0u) {
+            memcpy(out + pos, chunks[i], clen);
+            pos += clen;
+        }
+    }
+    out[pos] = '\0';
+    return out;
+}
+
+static SummaSchemeError summa_scheme_load_r7rs_large_internal_lib(SummaSchemeLibRegistry  reg,
+                                                                  const SummaSchemeValue* stripped,
+                                                                  SummaSchemeEnvironment* out_exports) {
+    typedef struct {
+        const char*         name;
+        SummaSchemeNativeFn fn;
+    } R7LNativeSpec;
+    static const R7LNativeSpec SPECS[] = {
+        {"%bitwise-not", summa_scheme_r7l_bitwise_not},
+        {"%bitwise-and", summa_scheme_r7l_bitwise_and},
+        {"%bitwise-ior", summa_scheme_r7l_bitwise_ior},
+        {"%bitwise-xor", summa_scheme_r7l_bitwise_xor},
+        {"%arithmetic-shift", summa_scheme_r7l_arithmetic_shift},
+        {"%bit-count", summa_scheme_r7l_bit_count},
+        {"%integer-length", summa_scheme_r7l_integer_length},
+        {"%first-set-bit", summa_scheme_r7l_first_set_bit},
+        {"%hash-value", summa_scheme_r7l_hash_value},
+        {"%fl-copysign", summa_scheme_r7l_fl_copysign},
+        {"%fl-fma", summa_scheme_r7l_fl_fma},
+        {"%fl-erf", summa_scheme_r7l_fl_erf},
+        {"%fl-erfc", summa_scheme_r7l_fl_erfc},
+        {"%fl-gamma", summa_scheme_r7l_fl_gamma},
+        {"%fl-lgamma", summa_scheme_r7l_fl_lgamma},
+        {"%fl-hypot", summa_scheme_r7l_fl_hypot},
+        {"%fl-expm1", summa_scheme_r7l_fl_expm1},
+        {"%fl-log1p", summa_scheme_r7l_fl_log1p},
+        {"%fl-cbrt", summa_scheme_r7l_fl_cbrt},
+        {"%fl-sinh", summa_scheme_r7l_fl_sinh},
+        {"%fl-cosh", summa_scheme_r7l_fl_cosh},
+        {"%fl-tanh", summa_scheme_r7l_fl_tanh},
+        {"%fl-asinh", summa_scheme_r7l_fl_asinh},
+        {"%fl-acosh", summa_scheme_r7l_fl_acosh},
+        {"%fl-atanh", summa_scheme_r7l_fl_atanh},
+        {"%fl-ldexp", summa_scheme_r7l_fl_ldexp},
+        {"%fl-frexp", summa_scheme_r7l_fl_frexp},
+        {"%fl-nextafter", summa_scheme_r7l_fl_nextafter},
+        {"%fl-ilogb", summa_scheme_r7l_fl_ilogb},
+        {"%fl-remquo", summa_scheme_r7l_fl_remquo},
+        {"%bv-f32-ref", summa_scheme_r7l_bv_f32_ref},
+        {"%bv-f32-set!", summa_scheme_r7l_bv_f32_set},
+        {"%bv-f64-ref", summa_scheme_r7l_bv_f64_ref},
+        {"%bv-f64-set!", summa_scheme_r7l_bv_f64_set},
+    };
+    const size_t                 ncnt    = sizeof(SPECS) / sizeof(SPECS[0]);
+    const SummaSchemeEnvironment exp_env = summa_scheme_environment_make_with_capacity(nullptr, ncnt);
+    for (size_t i = 0u; i < ncnt; i++) {
+        const SummaSchemeError nerr =
+            summa_scheme_environment_define_native(exp_env, SPECS[i].name, SPECS[i].fn, nullptr);
+        if (nerr.had) {
+            summa_scheme_environment_release(exp_env);
+            return nerr;
+        }
+    }
+    exp_env->immutable = true;
+    summa_scheme_lib_registry_put(reg, stripped, exp_env, nullptr);
+    summa_scheme_environment_release(exp_env);
+    *out_exports = reg->entries[reg->length - 1u].exports_env;
+    return summa_success();
+}
+
 static bool summa_scheme_is_abs_path(const char* p) {
     if (!p || !*p) {
         return false;
@@ -16301,6 +17191,11 @@ static SummaSchemeError summa_scheme_lib_resolve(SummaSchemeLibRegistry  reg,
             return summa_success();
         }
     }
+    if (summa_scheme_is_r7rs_large_internal_lib(&stripped)) {
+        const SummaSchemeError ierr = summa_scheme_load_r7rs_large_internal_lib(reg, &stripped, out_exports);
+        summa_scheme_value_free(&stripped);
+        return ierr;
+    }
     const SummaSchemeStdLibSpec* spec = summa_scheme_find_std_lib(&stripped);
     if (!spec) {
         for (size_t i = 0; reg && i < reg->loading_len; i++) {
@@ -16312,8 +17207,9 @@ static SummaSchemeError summa_scheme_lib_resolve(SummaSchemeLibRegistry  reg,
                 return summa_make_error(ERROR_MESSAGE);
             }
         }
-        char* sld_path = summa_scheme_lib_find_sld_file(reg, &stripped);
-        if (!sld_path) {
+        char*                         sld_path = summa_scheme_lib_find_sld_file(reg, &stripped);
+        const SummaSchemeEmbeddedLib* emb      = sld_path ? nullptr : summa_scheme_find_embedded_lib(&stripped);
+        if (!sld_path && !emb) {
             char desc[SUMMA_SCHEME_DESCRIPTION_LENGTH];
             summa_scheme_describe(&stripped, desc, sizeof(desc));
             summa_scheme_value_free(&stripped);
@@ -16332,12 +17228,27 @@ static SummaSchemeError summa_scheme_lib_resolve(SummaSchemeLibRegistry  reg,
 
         SummaList_t forms = {};
         summa_list_init_with_capacity(&forms, 0);
-        SummaSchemeError             lerr       = summa_scheme_read_file_datums(sld_path, false, &forms);
-        char*                        base_dir   = summa_scheme_path_dir(sld_path);
+        SummaSchemeError lerr     = summa_success();
+        char*            base_dir = nullptr;
+        if (sld_path) {
+            lerr     = summa_scheme_read_file_datums(sld_path, false, &forms);
+            base_dir = summa_scheme_path_dir(sld_path);
+        } else {
+            char* emb_src = summa_scheme_concat_embedded_chunks(emb->chunks);
+            if (!emb_src) {
+                lerr = summa_make_error("import - out of memory loading embedded library");
+            } else {
+                lerr = summa_scheme_read_cstr_datums(emb_src, false, &forms);
+                free(emb_src);
+            }
+        }
         const SummaSchemeEnvironment loader_env = summa_scheme_environment_make(nullptr);
         loader_env->lib_registry                = summa_scheme_rc_retain(reg);
         if (!lerr.had && forms.length == 0u) {
-            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "import - empty library file: %.900s", sld_path);
+            snprintf(ERROR_MESSAGE,
+                     ERROR_MESSAGE_LENGTH,
+                     "import - empty library file: %.900s",
+                     sld_path ? sld_path : "<embedded>");
             lerr = summa_make_error(ERROR_MESSAGE);
         }
         for (size_t i = 0; !lerr.had && i < forms.length; i++) {
@@ -16413,7 +17324,9 @@ static bool summa_scheme_lib_exists(SummaSchemeLibRegistry reg, const SummaSchem
             break;
         }
     }
-    if (!found && summa_scheme_find_std_lib(&stripped) != nullptr) {
+    if (!found &&
+        (summa_scheme_is_r7rs_large_internal_lib(&stripped) || summa_scheme_find_std_lib(&stripped) != nullptr ||
+         summa_scheme_find_embedded_lib(&stripped) != nullptr)) {
         found = true;
     }
     if (!found) {
