@@ -475,6 +475,48 @@ static void test_library_paths_and_host_libraries(void) {
     rmdir(tmp_root);
 }
 
+static void test_triangle_scheme_binding_and_clip(void) {
+    static const char* SRC = "(define (km-draw)\n"
+                             "  (km/clear 10 15 20 255)\n"
+                             "  (km/triangle 10.0 10.0 50.0 10.0 10.0 50.0 220 60 80)\n"
+                             "  (km/push-clip 70.0 70.0 24.0 24.0)\n"
+                             "  (km/triangle 60.0 60.0 120.0 60.0 60.0 120.0 50 180 240 255)\n"
+                             "  (km/pop-clip))\n";
+
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 128, 128, 3));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    char err[256] = {0};
+    char out[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_cstr(cart, SRC, err, sizeof(err)));
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, true, err, sizeof(err)));
+
+    KmColor tri_in = km_fb_get_pixel(&eng.fb, 18, 18);
+    SUMMA_TEST_ASSERT_EQ(220u, tri_in.r);
+    SUMMA_TEST_ASSERT_EQ(60u, tri_in.g);
+    SUMMA_TEST_ASSERT_EQ(80u, tri_in.b);
+
+    KmColor tri_out = km_fb_get_pixel(&eng.fb, 45, 45);
+    SUMMA_TEST_ASSERT_EQ(10u, tri_out.r);
+    SUMMA_TEST_ASSERT_EQ(15u, tri_out.g);
+
+    KmColor clip_in = km_fb_get_pixel(&eng.fb, 76, 76);
+    SUMMA_TEST_ASSERT_EQ(50u, clip_in.r);
+    SUMMA_TEST_ASSERT_EQ(180u, clip_in.g);
+    SUMMA_TEST_ASSERT_EQ(240u, clip_in.b);
+
+    KmColor clip_out = km_fb_get_pixel(&eng.fb, 65, 65);
+    SUMMA_TEST_ASSERT_EQ(10u, clip_out.r);
+    SUMMA_TEST_ASSERT_EQ(15u, clip_out.g);
+
+    SUMMA_TEST_ASSERT(!km_cartridge_eval(cart, "(km/triangle 0 0 1 1)", out, sizeof(out), err, sizeof(err)));
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_scheme", argc, argv);
     SUMMA_TEST_RUN(test_deterministic_seeded_replay);
@@ -485,5 +527,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_typed_host_natives_and_large_host_call);
     SUMMA_TEST_RUN(test_canvas_input_and_clip_draw_bindings);
     SUMMA_TEST_RUN(test_library_paths_and_host_libraries);
+    SUMMA_TEST_RUN(test_triangle_scheme_binding_and_clip);
     return summa_test_end();
 }

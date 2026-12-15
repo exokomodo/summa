@@ -103,6 +103,79 @@ static void km_raster_circle(
     }
 }
 
+static void km_raster_triangle(
+    KmFramebuffer* fb, KmClipBox clip, float x0, float y0, float x1, float y1, float x2, float y2, KmColor color) {
+    if (color.a == 0 || clip.x0 >= clip.x1 || clip.y0 >= clip.y1)
+        return;
+    float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (!(area <= -1e-6f || area >= 1e-6f))
+        return;
+    if (area < 0.0f) {
+        float tx = x1;
+        float ty = y1;
+        x1       = x2;
+        y1       = y2;
+        x2       = tx;
+        y2       = ty;
+    }
+
+    float min_x = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+    float max_x = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+    float min_y = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
+    float max_y = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+
+    float fclip_x0 = (float)clip.x0;
+    float fclip_y0 = (float)clip.y0;
+    float fclip_x1 = (float)clip.x1;
+    float fclip_y1 = (float)clip.y1;
+    if (!(max_x > fclip_x0 && min_x < fclip_x1 && max_y > fclip_y0 && min_y < fclip_y1))
+        return;
+    if (min_x < fclip_x0)
+        min_x = fclip_x0;
+    if (min_y < fclip_y0)
+        min_y = fclip_y0;
+    if (max_x > fclip_x1)
+        max_x = fclip_x1;
+    if (max_y > fclip_y1)
+        max_y = fclip_y1;
+
+    int ix0 = km_clamp_int((int)floorf(min_x), clip.x0, clip.x1);
+    int iy0 = km_clamp_int((int)floorf(min_y), clip.y0, clip.y1);
+    int ix1 = km_clamp_int((int)ceilf(max_x), clip.x0, clip.x1);
+    int iy1 = km_clamp_int((int)ceilf(max_y), clip.y0, clip.y1);
+    if (ix0 >= ix1 || iy0 >= iy1)
+        return;
+
+    bool  tl0  = (y2 < y1) || (y2 == y1 && x2 > x1);
+    bool  tl1  = (y0 < y2) || (y0 == y2 && x0 > x2);
+    bool  tl2  = (y1 < y0) || (y1 == y0 && x1 > x0);
+    float dx12 = y1 - y2;
+    float dx20 = y2 - y0;
+    float dx01 = y0 - y1;
+    float px0  = (float)ix0 + 0.5f;
+
+    for (int y = iy0; y < iy1; ++y) {
+        float py      = (float)y + 0.5f;
+        float w0      = (x2 - x1) * (py - y1) - (y2 - y1) * (px0 - x1);
+        float w1      = (x0 - x2) * (py - y2) - (y0 - y2) * (px0 - x2);
+        float w2      = (x1 - x0) * (py - y0) - (y1 - y0) * (px0 - x0);
+        bool  entered = false;
+        for (int x = ix0; x < ix1; ++x) {
+            bool inside =
+                (tl0 ? w0 >= 0.0f : w0 > 0.0f) && (tl1 ? w1 >= 0.0f : w1 > 0.0f) && (tl2 ? w2 >= 0.0f : w2 > 0.0f);
+            if (inside) {
+                km_blend_pixel(fb, x, y, color);
+                entered = true;
+            } else if (entered) {
+                break;
+            }
+            w0 += dx12;
+            w1 += dx20;
+            w2 += dx01;
+        }
+    }
+}
+
 static void km_raster_line(
     KmFramebuffer* fb, KmClipBox clip, float x0f, float y0f, float x1f, float y1f, float thickness, KmColor color) {
     float r = thickness * 0.5f;
@@ -412,6 +485,17 @@ void km_raster_draw_list_ex(KmFramebuffer*        fb,
                              cmd->as.circle.filled,
                              cmd->as.circle.thickness,
                              cmd->color);
+            break;
+        case KM_CMD_TRIANGLE:
+            km_raster_triangle(fb,
+                               clip,
+                               cmd->as.triangle.x0,
+                               cmd->as.triangle.y0,
+                               cmd->as.triangle.x1,
+                               cmd->as.triangle.y1,
+                               cmd->as.triangle.x2,
+                               cmd->as.triangle.y2,
+                               cmd->color);
             break;
         case KM_CMD_SPRITE: {
             const KmTexture* tex = km_texture_get(textures, cmd->as.sprite.texture);

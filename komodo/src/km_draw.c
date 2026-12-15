@@ -125,6 +125,18 @@ void km_draw_circle_lines(KmDrawList* dl, float cx, float cy, float radius, floa
     km_draw_push_cmd(dl, cmd);
 }
 
+void km_draw_triangle(KmDrawList* dl, float x0, float y0, float x1, float y1, float x2, float y2, KmColor color) {
+    float area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (!(area2 <= -1e-6f || area2 >= 1e-6f))
+        return;
+    KmDrawCmd cmd = {
+        .kind        = KM_CMD_TRIANGLE,
+        .color       = color,
+        .as.triangle = {.x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2},
+    };
+    km_draw_push_cmd(dl, cmd);
+}
+
 void km_draw_text_n(KmDrawList* dl, const char* text, size_t len, float x, float y, float scale, KmColor color) {
     if (!dl || !text || len == 0 || scale <= 0.0f)
         return;

@@ -165,6 +165,53 @@ static void test_replay_dron_determinism(void) {
     km_engine_free(&eng2);
 }
 
+static void test_draw_triangle_winding_alpha_and_clip(void) {
+    KmFramebuffer fb = {0};
+    SUMMA_TEST_ASSERT(km_fb_init(&fb, 64, 64));
+
+    KmDrawList dl = {0};
+    km_draw_init(&dl);
+    km_clear(&dl, km_color_rgb(10, 20, 30));
+
+    /* CW triangle in screen coords */
+    km_draw_triangle(&dl, 4.0f, 4.0f, 24.0f, 4.0f, 4.0f, 24.0f, km_color_rgb(200, 40, 50));
+    /* CCW triangle in screen coords */
+    km_draw_triangle(&dl, 30.0f, 4.0f, 30.0f, 24.0f, 50.0f, 4.0f, km_color_rgb(40, 210, 80));
+    /* Semi-transparent triangle blended over background */
+    km_draw_triangle(&dl, 4.0f, 32.0f, 24.0f, 32.0f, 4.0f, 52.0f, km_color_rgba(255, 255, 255, 128));
+    /* Clipped triangle */
+    km_draw_push_clip(&dl, (KmRect){34.0f, 34.0f, 16.0f, 16.0f});
+    km_draw_triangle(&dl, 28.0f, 28.0f, 60.0f, 28.0f, 28.0f, 60.0f, km_color_rgb(60, 140, 250));
+    km_draw_pop_clip(&dl);
+    /* Degenerate collinear triangle should be ignored cleanly */
+    km_draw_triangle(&dl, 0.0f, 0.0f, 10.0f, 10.0f, 20.0f, 20.0f, km_color_rgb(255, 0, 255));
+
+    km_raster_draw_list(&fb, &dl);
+
+    KmColor cw_in = km_fb_get_pixel(&fb, 8, 8);
+    SUMMA_TEST_ASSERT_EQ(200u, cw_in.r);
+    SUMMA_TEST_ASSERT_EQ(40u, cw_in.g);
+    KmColor cw_out = km_fb_get_pixel(&fb, 20, 20);
+    SUMMA_TEST_ASSERT_EQ(10u, cw_out.r);
+
+    KmColor ccw_in = km_fb_get_pixel(&fb, 34, 8);
+    SUMMA_TEST_ASSERT_EQ(210u, ccw_in.g);
+    KmColor ccw_out = km_fb_get_pixel(&fb, 46, 20);
+    SUMMA_TEST_ASSERT_EQ(10u, ccw_out.r);
+
+    KmColor blend_in = km_fb_get_pixel(&fb, 8, 36);
+    SUMMA_TEST_ASSERT(blend_in.r > 120u && blend_in.r < 150u);
+    SUMMA_TEST_ASSERT(blend_in.b > 130u && blend_in.b < 160u);
+
+    KmColor clip_in  = km_fb_get_pixel(&fb, 36, 36);
+    KmColor clip_out = km_fb_get_pixel(&fb, 30, 30);
+    SUMMA_TEST_ASSERT_EQ(250u, clip_in.b);
+    SUMMA_TEST_ASSERT_EQ(10u, clip_out.r);
+
+    km_draw_free(&dl);
+    km_fb_free(&fb);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_core", argc, argv);
     SUMMA_TEST_RUN(test_rng_determinism);
@@ -172,5 +219,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_png_encode_structure);
     SUMMA_TEST_RUN(test_engine_step_and_dron_snapshot);
     SUMMA_TEST_RUN(test_replay_dron_determinism);
+    SUMMA_TEST_RUN(test_draw_triangle_winding_alpha_and_clip);
     return summa_test_end();
 }
