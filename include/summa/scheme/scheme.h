@@ -11512,10 +11512,10 @@ static void summa_scheme_port_unget_byte(SummaSchemePort p, uint8_t b) {
 
 static SummaSchemeError
 summa_scheme_port_read_char_raw(SummaSchemePort p, bool peek, uint32_t* out_cp, bool* out_eof) {
-    *out_eof                = false;
-    const size_t saved_pos  = p->pos;
-    const size_t saved_plen = p->peek_len;
-    uint8_t      saved_pbuf[4];
+    *out_eof                   = false;
+    const size_t saved_pos     = p->pos;
+    const size_t saved_plen    = p->peek_len;
+    uint8_t      saved_pbuf[4] = {};
     if (p->kind == SUMMA_PORT_MEMORY && peek) {
         memcpy(saved_pbuf, p->peek_buf, sizeof(saved_pbuf));
     }
@@ -12415,7 +12415,7 @@ summa_scheme_builtin_read(const SummaSchemeEnvironment env, const SummaList args
         return summa_scheme_port_read_nonseekable_datum(p, out);
     }
 
-    uint8_t      prefix[4];
+    uint8_t      prefix[4]  = {};
     const size_t prefix_len = p->peek_len;
     for (size_t i = 0; i < prefix_len; i++) {
         prefix[i] = p->peek_buf[p->peek_len - 1u - i];
@@ -18050,9 +18050,10 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
         SUMMA_SCHEME_EXIT_CODE = 0;
     }
 
-    SummaSchemeValue cur_proc  = summa_make_scheme_unspecified();
-    SummaList_t      call_args = {.element_size = sizeof(SummaSchemeValue)};
-    bool             do_apply  = false;
+    SummaSchemeValue cur_proc      = summa_make_scheme_unspecified();
+    SummaList_t      call_args     = {.element_size = sizeof(SummaSchemeValue)};
+    bool             do_apply      = false;
+    bool             noncont_raise = true;
 
     if (entry_proc) {
         const SummaSchemeValue src_proc = {.type = SummaSchemeProcedureType, .value.procedure = *entry_proc};
@@ -21320,16 +21321,16 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             cur_val = (SummaSchemeValue){.type = SummaSchemeErrorObjType, .value.error_obj = eo};
         }
     raise_val_noncont_label:
+        noncont_raise = true;
+        goto raise_val_dispatch_label;
+    raise_val_noncont_false_label:
+        noncont_raise = false;
+    raise_val_dispatch_label:
+        if (!handlers) {
+            result_err = summa_scheme_format_uncaught_error(&cur_val);
+            goto cleanup_exit;
+        }
         {
-            bool noncont_raise = true;
-            if (0) {
-            raise_val_noncont_false_label:
-                noncont_raise = false;
-            }
-            if (!handlers) {
-                result_err = summa_scheme_format_uncaught_error(&cur_val);
-                goto cleanup_exit;
-            }
             const SummaSchemeHandlerNode top = handlers;
             SummaSchemeValue             hp  = {};
             summa_scheme_value_copy(&hp, &top->handler);
