@@ -168,24 +168,28 @@ void test_scheme_evaluate_quoted_list_is_data() {
 /* A procedure value is self-evaluating: applying one needs a call site to
  * supply the arguments, which a bare value is not. */
 void test_scheme_evaluate_procedure() {
-    SCOPED_GLOBAL_ENV(env)
-    SCOPED_SYMBOL_LIST(body_proc_bindings, summa_symbol_list_make_empty()) {
-        summa_symbol_list_push(body_proc_bindings, &(SummaSchemeSymbol){.value = summa_scheme_symbol_intern("x")});
-        summa_symbol_list_push(body_proc_bindings, &(SummaSchemeSymbol){.value = summa_scheme_symbol_intern("y")});
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeSymbolList body_proc_bindings = summa_symbol_list_make_empty();
+        summa_symbol_list_push(body_proc_bindings,
+                               &(SummaSchemeMarkedSymbol){.value = summa_scheme_symbol_intern("x")});
+        summa_symbol_list_push(body_proc_bindings,
+                               &(SummaSchemeMarkedSymbol){.value = summa_scheme_symbol_intern("y")});
 
-        SummaSchemeValue in =
-            summa_make_scheme_procedure(summa_scheme_symbol_intern("+"), body_proc_bindings, nullptr);
-        SummaSchemeValue out   = {};
-        SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
+        /* `summa_make_scheme_procedure` takes ownership of `body_proc_bindings`,
+         * so releasing `in` frees the list once with zero leaks. */
+        SCOPED_VALUE(in, summa_make_scheme_procedure(summa_scheme_symbol_intern("+"), body_proc_bindings, nullptr)) {
+            SCOPED_VALUE(out, summa_scheme_unspecified()) {
+                SummaSchemeError error = summa_scheme_evaluate(env, in, &out);
 
-        SUMMA_TEST_ASSERT(!error.had);
-        SUMMA_TEST_ASSERT_EQ(SummaSchemeProcedureType, out.type);
-        SUMMA_TEST_ASSERT(summa_scheme_value_equals(&in, &out));
-        /* The copy owns its own binding list -- the names inside it are the
-         * intern table's and are shared -- so releasing it cannot disturb the
-         * original. */
-        SUMMA_TEST_ASSERT_NEQ(in.value.procedure.bindings, out.value.procedure.bindings);
-        summa_scheme_value_free(&out);
+                SUMMA_TEST_ASSERT(!error.had);
+                SUMMA_TEST_ASSERT_EQ(SummaSchemeProcedureType, out.type);
+                SUMMA_TEST_ASSERT(summa_scheme_value_equals(&in, &out));
+                /* Shared refcounted procedure: `out` retains the same handle,
+                 * and freeing `out` leaves `in` and its bindings intact. */
+                SUMMA_TEST_ASSERT_EQ(in.value.procedure, out.value.procedure);
+            }
+            SUMMA_TEST_ASSERT_EQ(2u, in.value.procedure->bindings->length);
+        }
     }
 }
 

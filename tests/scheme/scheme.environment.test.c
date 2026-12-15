@@ -276,7 +276,7 @@ void test_environment_call_frame_is_sized_to_the_arity() {
         SUMMA_TEST_ASSERT_MSG(!err.had, err.message);
         if (!err.had) {
             SUMMA_TEST_ASSERT_EQ(SummaSchemeProcedureType, closure.type);
-            const SummaSchemeEnvironment frame = closure.value.procedure.closure;
+            const SummaSchemeEnvironment frame = closure.value.procedure->closure;
             SUMMA_TEST_ASSERT_NOT_NULL(frame);
             if (frame) {
                 SUMMA_TEST_ASSERT_EQ(2u, frame->bindings.length);
@@ -294,7 +294,7 @@ void test_environment_nullary_call_frame_holds_no_binding_storage() {
         const SummaSchemeError err     = evaluate_source(global, "((lambda () (lambda () 1)))", &closure);
         SUMMA_TEST_ASSERT_MSG(!err.had, err.message);
         if (!err.had) {
-            const SummaSchemeEnvironment frame = closure.value.procedure.closure;
+            const SummaSchemeEnvironment frame = closure.value.procedure->closure;
             SUMMA_TEST_ASSERT_NOT_NULL(frame);
             if (frame) {
                 SUMMA_TEST_ASSERT_EQ(0u, frame->bindings.capacity);
@@ -316,7 +316,7 @@ void test_environment_call_frame_grows_for_an_internal_define() {
             evaluate_source(global, "((lambda (a) (define b 7) (lambda () (+ a b))) 1)", &closure);
         SUMMA_TEST_ASSERT_MSG(!err.had, err.message);
         if (!err.had) {
-            const SummaSchemeEnvironment frame = closure.value.procedure.closure;
+            const SummaSchemeEnvironment frame = closure.value.procedure->closure;
             SUMMA_TEST_ASSERT_NOT_NULL(frame);
             if (frame) {
                 SUMMA_TEST_ASSERT_EQ(2u, frame->bindings.length);
@@ -337,7 +337,7 @@ void test_environment_let_frame_is_sized_to_its_clauses() {
         const SummaSchemeError err     = evaluate_source(global, "(let ((a 1) (b 2) (c 3)) (lambda () a))", &closure);
         SUMMA_TEST_ASSERT_MSG(!err.had, err.message);
         if (!err.had) {
-            const SummaSchemeEnvironment frame = closure.value.procedure.closure;
+            const SummaSchemeEnvironment frame = closure.value.procedure->closure;
             SUMMA_TEST_ASSERT_NOT_NULL(frame);
             if (frame) {
                 SUMMA_TEST_ASSERT_EQ(3u, frame->bindings.length);
@@ -358,7 +358,7 @@ void test_environment_wide_call_frame_costs_no_doubling() {
             global, "((lambda (a b c d e f g h i j) (lambda () (+ a j))) 1 2 3 4 5 6 7 8 9 10)", &closure);
         SUMMA_TEST_ASSERT_MSG(!err.had, err.message);
         if (!err.had) {
-            const SummaSchemeEnvironment frame = closure.value.procedure.closure;
+            const SummaSchemeEnvironment frame = closure.value.procedure->closure;
             SUMMA_TEST_ASSERT_NOT_NULL(frame);
             if (frame) {
                 SUMMA_TEST_ASSERT_EQ(10u, frame->bindings.length);

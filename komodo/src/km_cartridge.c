@@ -250,12 +250,13 @@ static void km_format_scm_val_rec(const SummaSchemeValue* v, KmStrAcc* acc, int 
     }
     case SummaSchemeProcedureType:
         km_acc_append(acc, "#<procedure:");
-        km_acc_append(acc, v->value.procedure.name ? v->value.procedure.name->value : "lambda");
+        km_acc_append(acc,
+                      (v->value.procedure && v->value.procedure->name) ? v->value.procedure->name->value : "lambda");
         km_acc_append(acc, ">");
         break;
     case SummaSchemeSyntaxType:
         km_acc_append(acc, "#<syntax:");
-        km_acc_append(acc, v->value.syntax.name ? v->value.syntax.name->value : "syntax-rules");
+        km_acc_append(acc, (v->value.syntax && v->value.syntax->name) ? v->value.syntax->name->value : "syntax-rules");
         km_acc_append(acc, ">");
         break;
     case SummaSchemeSynIdType:

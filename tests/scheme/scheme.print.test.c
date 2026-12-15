@@ -236,24 +236,25 @@ void test_scheme_print_dotted_and_cyclic_pairs() {
 
 void test_scheme_print_procedure() {
     // TODO: Finish
-    SCOPED_SYMBOL_LIST(def_bindings, summa_symbol_list_make_empty())
-    SCOPED_BODY(def_body, summa_list_make_empty())
-    SCOPED_SYMBOL_LIST(body_proc_bindings, summa_symbol_list_make_empty()) {
-        SummaSchemeValue def = summa_make_scheme_procedure(summa_scheme_symbol_intern("add2"), def_bindings, def_body);
+    SummaSchemeSymbolList def_bindings       = summa_symbol_list_make_empty();
+    SummaList             def_body           = summa_list_make_empty();
+    SummaSchemeSymbolList body_proc_bindings = summa_symbol_list_make_empty();
 
-        summa_symbol_list_push(def_bindings, &(SummaSchemeSymbol){.value = summa_scheme_symbol_intern("x")});
-        summa_symbol_list_push(def_bindings, &(SummaSchemeSymbol){.value = summa_scheme_symbol_intern("y")});
+    summa_symbol_list_push(def_bindings, &(SummaSchemeMarkedSymbol){.value = summa_scheme_symbol_intern("x")});
+    summa_symbol_list_push(def_bindings, &(SummaSchemeMarkedSymbol){.value = summa_scheme_symbol_intern("y")});
 
-        summa_symbol_list_push(body_proc_bindings, &(SummaSchemeSymbol){.value = summa_scheme_symbol_intern("x")});
-        summa_symbol_list_push(body_proc_bindings, &(SummaSchemeSymbol){.value = summa_scheme_symbol_intern("y")});
-        summa_list_push(def_body,
-                        &summa_make_scheme_procedure(summa_scheme_symbol_intern("+"), body_proc_bindings, nullptr));
+    summa_symbol_list_push(body_proc_bindings, &(SummaSchemeMarkedSymbol){.value = summa_scheme_symbol_intern("x")});
+    summa_symbol_list_push(body_proc_bindings, &(SummaSchemeMarkedSymbol){.value = summa_scheme_symbol_intern("y")});
+    SummaSchemeValue inner = summa_make_scheme_procedure(summa_scheme_symbol_intern("+"), body_proc_bindings, nullptr);
+    summa_list_push(def_body, &inner);
 
-        SUMMA_TEST_SCOPED_FILE(f) {
-            SummaSchemeError error = summa_scheme_print(def, f.file);
-            SUMMA_TEST_ASSERT(!error.had);
-            SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "#<procedure add2 (x y)>");
-        }
+    /* `summa_make_scheme_procedure` takes ownership of `def_bindings` and
+     * `def_body` (including `inner`), so scoping `def` frees the tree. */
+    SCOPED_VALUE(def, summa_make_scheme_procedure(summa_scheme_symbol_intern("add2"), def_bindings, def_body))
+    SUMMA_TEST_SCOPED_FILE(f) {
+        SummaSchemeError error = summa_scheme_print(def, f.file);
+        SUMMA_TEST_ASSERT(!error.had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "#<procedure add2 (x y)>");
     }
 }
 
