@@ -1,5 +1,6 @@
 #include <komodo/km_cartridge.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,7 +64,7 @@ static bool km_scm_float(SummaSchemeValue v, float* out) {
 
 static bool km_scm_u8(SummaSchemeValue v, uint8_t* out) {
     double d = 0.0;
-    if (!km_scm_num(v, &d))
+    if (!km_scm_num(v, &d) || !isfinite(d))
         return false;
     if (d <= 0.0) {
         *out = 0;
@@ -875,6 +876,374 @@ km_ffi_ui_pointer_over(const SummaSchemeEnvironment env, const SummaList args, v
     return summa_success();
 }
 
+typedef struct {
+    const char* name;
+    size_t      offset;
+} KmThemeColorField;
+
+static const KmThemeColorField KM_THEME_COLOR_FIELDS[] = {
+    {"panel-bg", offsetof(KmUiTheme, panel_bg)},
+    {"panel-border", offsetof(KmUiTheme, panel_border)},
+    {"header-bg", offsetof(KmUiTheme, header_bg)},
+    {"header-text", offsetof(KmUiTheme, header_text)},
+    {"widget-bg", offsetof(KmUiTheme, widget_bg)},
+    {"widget-hover", offsetof(KmUiTheme, widget_hover)},
+    {"widget-active", offsetof(KmUiTheme, widget_active)},
+    {"widget-border", offsetof(KmUiTheme, widget_border)},
+    {"widget-hover-border", offsetof(KmUiTheme, widget_hover_border)},
+    {"accent", offsetof(KmUiTheme, accent)},
+    {"slider-fill", offsetof(KmUiTheme, slider_fill)},
+    {"input-bg", offsetof(KmUiTheme, input_bg)},
+    {"swatch-selected-border", offsetof(KmUiTheme, swatch_selected_border)},
+    {"text", offsetof(KmUiTheme, text)},
+    {"muted-text", offsetof(KmUiTheme, muted_text)},
+};
+
+typedef struct {
+    const char* name;
+    size_t      offset;
+} KmThemeFloatField;
+
+static const KmThemeFloatField KM_THEME_FLOAT_FIELDS[] = {
+    {"font-scale", offsetof(KmUiTheme, font_scale)},
+    {"padding", offsetof(KmUiTheme, padding)},
+    {"spacing", offsetof(KmUiTheme, spacing)},
+    {"header-height", offsetof(KmUiTheme, header_height)},
+    {"border-width", offsetof(KmUiTheme, border_width)},
+    {"widget-padding-x", offsetof(KmUiTheme, widget_padding_x)},
+};
+
+static int km_hex_nibble(char ch) {
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+
+static bool km_parse_hex_byte(const char* p, uint8_t* out) {
+    int hi = km_hex_nibble(p[0]);
+    int lo = km_hex_nibble(p[1]);
+    if (hi < 0 || lo < 0)
+        return false;
+    *out = (uint8_t)((hi << 4) | lo);
+    return true;
+}
+
+static bool km_scm_parse_theme_color(SummaSchemeValue v, KmColor* out) {
+    if (v.type == SummaSchemeStringType && v.value.string.value && v.value.string.value->value) {
+        const char* s = v.value.string.value->value;
+        size_t      n = strlen(s);
+        if ((n != 7u && n != 9u) || s[0] != '#')
+            return false;
+        uint8_t r = 0, g = 0, b = 0, a = 255;
+        if (!km_parse_hex_byte(s + 1, &r) || !km_parse_hex_byte(s + 3, &g) || !km_parse_hex_byte(s + 5, &b))
+            return false;
+        if (n == 9u && !km_parse_hex_byte(s + 7, &a))
+            return false;
+        *out = km_color_rgba(r, g, b, a);
+        return true;
+    }
+
+    size_t len = 0u;
+    if (!summa_scheme_is_proper_list(&v, &len) || (len != 3u && len != 4u))
+        return false;
+    uint8_t                 rgba[4] = {0, 0, 0, 255};
+    const SummaSchemeValue* cur     = &v;
+    for (size_t i = 0u; i < len; ++i) {
+        if (!km_scm_u8(cur->value.pair->car, &rgba[i]))
+            return false;
+        cur = &cur->value.pair->cdr;
+    }
+    *out = km_color_rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+    return true;
+}
+
+static SummaSchemeValue km_scm_make_color_list(KmColor col) {
+    SummaSchemeValue items[4] = {
+        summa_make_scheme_integer((int64_t)col.r),
+        summa_make_scheme_integer((int64_t)col.g),
+        summa_make_scheme_integer((int64_t)col.b),
+        summa_make_scheme_integer((int64_t)col.a),
+    };
+    return summa_scheme_list_from_array(items, 4u);
+}
+
+static SummaSchemeValue km_scm_make_alist_entry(const char* key, SummaSchemeValue val) {
+    return summa_scheme_pair_make(summa_make_scheme_symbol(key), val);
+}
+
+static bool
+km_scm_extract_alist_entry(const SummaSchemeValue* pair_val, const char** out_key, SummaSchemeValue* out_val) {
+    if (!pair_val || pair_val->type != SummaSchemePairType || !pair_val->value.pair)
+        return false;
+    const char* key = km_scm_cstr(pair_val->value.pair->car);
+    if (!key || !*key)
+        return false;
+    if (key[0] == ':')
+        key++;
+    if (!*key)
+        return false;
+    const SummaSchemeValue* cdr = &pair_val->value.pair->cdr;
+    if (cdr->type == SummaSchemePairType && cdr->value.pair && cdr->value.pair->cdr.type == SummaSchemeNullType) {
+        *out_val = cdr->value.pair->car;
+    } else {
+        *out_val = *cdr;
+    }
+    *out_key = key;
+    return true;
+}
+
+static SummaSchemeError
+km_scm_apply_theme_alist(KmCartridge* c, const char* fn_name, SummaSchemeValue alist, KmUiTheme* io_theme) {
+    if (!summa_scheme_is_proper_list(&alist, nullptr)) {
+        snprintf(c->last_host_err, sizeof(c->last_host_err), "%.32s: expected theme alist", fn_name);
+        return summa_make_error(c->last_host_err);
+    }
+
+    /* Pass 1: validate entries and apply `preset` first so explicit overrides win. */
+    for (const SummaSchemeValue* cur = &alist; cur->type == SummaSchemePairType && cur->value.pair;
+         cur                         = &cur->value.pair->cdr) {
+        const char*      key = nullptr;
+        SummaSchemeValue val = {0};
+        if (!km_scm_extract_alist_entry(&cur->value.pair->car, &key, &val)) {
+            snprintf(c->last_host_err, sizeof(c->last_host_err), "%.32s: invalid theme alist entry", fn_name);
+            return summa_make_error(c->last_host_err);
+        }
+        if (strcmp(key, "preset") == 0) {
+            const char* pname = km_scm_cstr(val);
+            if (!pname || !km_ui_theme_preset(pname, io_theme)) {
+                snprintf(c->last_host_err,
+                         sizeof(c->last_host_err),
+                         "%.32s: unknown preset '%.48s'",
+                         fn_name,
+                         pname ? pname : "<non-string>");
+                return summa_make_error(c->last_host_err);
+            }
+        }
+    }
+
+    /* Pass 2: apply individual field overrides. */
+    for (const SummaSchemeValue* cur = &alist; cur->type == SummaSchemePairType && cur->value.pair;
+         cur                         = &cur->value.pair->cdr) {
+        const char*      key = nullptr;
+        SummaSchemeValue val = {0};
+        km_scm_extract_alist_entry(&cur->value.pair->car, &key, &val);
+        if (strcmp(key, "preset") == 0)
+            continue;
+
+        bool matched = false;
+        for (size_t i = 0u; i < sizeof(KM_THEME_COLOR_FIELDS) / sizeof(KM_THEME_COLOR_FIELDS[0]); ++i) {
+            if (strcmp(key, KM_THEME_COLOR_FIELDS[i].name) == 0) {
+                KmColor col = {0};
+                if (!km_scm_parse_theme_color(val, &col)) {
+                    snprintf(
+                        c->last_host_err, sizeof(c->last_host_err), "%.32s: invalid color for '%.48s'", fn_name, key);
+                    return summa_make_error(c->last_host_err);
+                }
+                *(KmColor*)((char*)io_theme + KM_THEME_COLOR_FIELDS[i].offset) = col;
+                matched                                                        = true;
+                break;
+            }
+        }
+        if (matched)
+            continue;
+
+        for (size_t i = 0u; i < sizeof(KM_THEME_FLOAT_FIELDS) / sizeof(KM_THEME_FLOAT_FIELDS[0]); ++i) {
+            if (strcmp(key, KM_THEME_FLOAT_FIELDS[i].name) == 0) {
+                float fv = 0.0f;
+                if (!km_scm_float(val, &fv) || !isfinite(fv)) {
+                    snprintf(
+                        c->last_host_err, sizeof(c->last_host_err), "%.32s: invalid number for '%.48s'", fn_name, key);
+                    return summa_make_error(c->last_host_err);
+                }
+                *(float*)((char*)io_theme + KM_THEME_FLOAT_FIELDS[i].offset) = fv;
+                matched                                                      = true;
+                break;
+            }
+        }
+        if (matched)
+            continue;
+
+        if (strcmp(key, "font-id") == 0) {
+            int64_t fid = 0;
+            if (!km_scm_int(val, &fid) || fid < 0 || fid > (int64_t)UINT32_MAX) {
+                snprintf(c->last_host_err, sizeof(c->last_host_err), "%.32s: invalid font-id", fn_name);
+                return summa_make_error(c->last_host_err);
+            }
+            io_theme->font_id = (KmFontId)fid;
+            continue;
+        }
+        if (strcmp(key, "ellipsis") == 0) {
+            if (val.type != SummaSchemeBooleanType) {
+                snprintf(c->last_host_err, sizeof(c->last_host_err), "%.32s: ellipsis expects boolean", fn_name);
+                return summa_make_error(c->last_host_err);
+            }
+            io_theme->enable_ellipsis = val.value.boolean.value;
+            continue;
+        }
+
+        snprintf(c->last_host_err, sizeof(c->last_host_err), "%.32s: unknown theme key '%.48s'", fn_name, key);
+        return summa_make_error(c->last_host_err);
+    }
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_theme_presets(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)ud;
+    if (args->length != 0u)
+        return summa_make_error("km/ui-theme-presets expects 0 arguments");
+    size_t n = km_ui_theme_preset_count();
+    if (n == 0u) {
+        *out = summa_make_scheme_null();
+        return summa_success();
+    }
+    SummaSchemeValue* items = calloc(n, sizeof(*items));
+    if (!items)
+        return summa_make_error("km/ui-theme-presets: out of memory");
+    for (size_t i = 0u; i < n; ++i) {
+        const char* name = km_ui_theme_preset_name(i);
+        items[i]         = summa_make_scheme_string(name ? name : "");
+    }
+    *out = summa_scheme_list_from_array(items, n);
+    free(items);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_theme_preset(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c    = ud;
+    const char*  name = args->length == 1u ? km_scm_cstr(args->value[0]) : nullptr;
+    if (!name)
+        return summa_make_error("km/ui-theme-preset! expects (name)");
+    *out = summa_make_scheme_boolean(km_ui_set_theme_preset(&c->engine->ui, name));
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_set_theme(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    if (args->length != 1u)
+        return summa_make_error("km/ui-set-theme! expects (alist-or-preset)");
+    if (args->value[0].type == SummaSchemeStringType || args->value[0].type == SummaSchemeSymbolType) {
+        const char* pname = km_scm_cstr(args->value[0]);
+        *out              = summa_make_scheme_boolean(pname && km_ui_set_theme_preset(&c->engine->ui, pname));
+        return summa_success();
+    }
+    KmUiTheme        next = km_ui_get_theme(&c->engine->ui);
+    SummaSchemeError err  = km_scm_apply_theme_alist(c, "km/ui-set-theme!", args->value[0], &next);
+    if (err.had)
+        return err;
+    km_ui_set_theme(&c->engine->ui, next);
+    *out = summa_make_scheme_boolean(true);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_push_theme(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    if (args->length > 1u)
+        return summa_make_error("km/ui-push-theme! expects ([preset-name-or-alist])");
+    if (args->length == 0u) {
+        *out = summa_make_scheme_boolean(km_ui_push_theme(&c->engine->ui, km_ui_get_theme(&c->engine->ui)));
+        return summa_success();
+    }
+    if (args->value[0].type == SummaSchemeStringType || args->value[0].type == SummaSchemeSymbolType) {
+        const char* pname = km_scm_cstr(args->value[0]);
+        KmUiTheme   next  = {0};
+        if (!pname || !km_ui_theme_preset(pname, &next)) {
+            *out = summa_make_scheme_boolean(false);
+            return summa_success();
+        }
+        *out = summa_make_scheme_boolean(km_ui_push_theme(&c->engine->ui, next));
+        return summa_success();
+    }
+    KmUiTheme        next = km_ui_get_theme(&c->engine->ui);
+    SummaSchemeError err  = km_scm_apply_theme_alist(c, "km/ui-push-theme!", args->value[0], &next);
+    if (err.had)
+        return err;
+    *out = summa_make_scheme_boolean(km_ui_push_theme(&c->engine->ui, next));
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_pop_theme(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    if (args->length != 0u)
+        return summa_make_error("km/ui-pop-theme! expects 0 arguments");
+    *out = summa_make_scheme_boolean(km_ui_pop_theme(&c->engine->ui));
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_get_theme(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    if (args->length != 0u)
+        return summa_make_error("km/ui-get-theme expects 0 arguments");
+    KmUiTheme        t           = km_ui_get_theme(&c->engine->ui);
+    SummaSchemeValue entries[23] = {0};
+    size_t           idx         = 0u;
+    for (size_t i = 0u; i < sizeof(KM_THEME_COLOR_FIELDS) / sizeof(KM_THEME_COLOR_FIELDS[0]); ++i) {
+        KmColor col    = *(const KmColor*)((const char*)&t + KM_THEME_COLOR_FIELDS[i].offset);
+        entries[idx++] = km_scm_make_alist_entry(KM_THEME_COLOR_FIELDS[i].name, km_scm_make_color_list(col));
+    }
+    for (size_t i = 0u; i < sizeof(KM_THEME_FLOAT_FIELDS) / sizeof(KM_THEME_FLOAT_FIELDS[0]); ++i) {
+        float fv = *(const float*)((const char*)&t + KM_THEME_FLOAT_FIELDS[i].offset);
+        entries[idx++] =
+            km_scm_make_alist_entry(KM_THEME_FLOAT_FIELDS[i].name, summa_make_scheme_floating((double)fv));
+    }
+    entries[idx++] = km_scm_make_alist_entry("font-id", summa_make_scheme_integer((int64_t)t.font_id));
+    entries[idx++] = km_scm_make_alist_entry("ellipsis", summa_make_scheme_boolean(t.enable_ellipsis));
+    *out           = summa_scheme_list_from_array(entries, idx);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_measure_text(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    const char*  s = args->length == 1u ? km_scm_cstr(args->value[0]) : nullptr;
+    if (!s)
+        return summa_make_error("km/ui-measure-text expects (str)");
+    KmVec2           m   = km_ui_measure_text(&c->engine->ui, s);
+    SummaSchemeValue v[] = {
+        summa_make_scheme_floating((double)m.x),
+        summa_make_scheme_floating((double)m.y),
+    };
+    *out = summa_scheme_list_from_array(v, 2u);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_fit_text(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c     = ud;
+    const char*  s     = args->length >= 1u ? km_scm_cstr(args->value[0]) : nullptr;
+    float        max_w = 0.0f;
+    if (!s || args->length != 2u || !km_scm_float(args->value[1], &max_w))
+        return summa_make_error("km/ui-fit-text expects (str max-width)");
+    char   stack_buf[512];
+    size_t need     = strlen(s) + 8u;
+    char*  heap_buf = need > sizeof(stack_buf) ? malloc(need) : nullptr;
+    if (need > sizeof(stack_buf) && !heap_buf)
+        return summa_make_error("km/ui-fit-text: out of memory");
+    char*  buf = heap_buf ? heap_buf : stack_buf;
+    size_t cap = heap_buf ? need : sizeof(stack_buf);
+    km_ui_fit_text(&c->engine->ui, s, max_w, buf, cap);
+    *out = summa_make_scheme_string(buf);
+    free(heap_buf);
+    return summa_success();
+}
+
 static SummaSchemeError
 km_ffi_compile_spirv(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
     (void)env;
@@ -1588,6 +1957,14 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/ui-slider", km_ffi_ui_slider},
         {"km/ui-swatch", km_ffi_ui_swatch},
         {"km/ui-pointer-over?", km_ffi_ui_pointer_over},
+        {"km/ui-theme-presets", km_ffi_ui_theme_presets},
+        {"km/ui-theme-preset!", km_ffi_ui_theme_preset},
+        {"km/ui-set-theme!", km_ffi_ui_set_theme},
+        {"km/ui-push-theme!", km_ffi_ui_push_theme},
+        {"km/ui-pop-theme!", km_ffi_ui_pop_theme},
+        {"km/ui-get-theme", km_ffi_ui_get_theme},
+        {"km/ui-measure-text", km_ffi_ui_measure_text},
+        {"km/ui-fit-text", km_ffi_ui_fit_text},
         {"km/compile-spirv", km_ffi_compile_spirv},
         {"km/compile-msl", km_ffi_compile_msl},
         {"km/set-shader!", km_ffi_set_shader},
