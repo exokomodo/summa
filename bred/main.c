@@ -17,6 +17,7 @@ static void print_usage(void) {
     printf("  --eval EXPR      Evaluate Scheme expression at startup\n");
     printf("  --font PATH      Optional TrueType (.ttf) font file\n");
     printf("  --font-size F    TrueType font height in px (default: 16)\n");
+    printf("  --bitmap-font    Use built-in 5x7 bitmap font instead of default system TTF\n");
     printf("  --split-right    Start split side-by-side (C-x 3; alias: --split-v)\n");
     printf("  --split-below    Start split stacked top/bottom (C-x 2; alias: --split-h)\n");
     printf("  --width W        Window/framebuffer width (default: 900)\n");
@@ -25,8 +26,24 @@ static void print_usage(void) {
     printf("  --capture FILE   Write final rasterized frame to PNG\n");
 }
 
+static void bred_load_default_system_font(BredEditor* ed, KmEngine* engine, float font_size) {
+    static const char* const SYSTEM_FONTS[] = {
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Monaco.ttf",
+        "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    };
+    for (size_t i = 0; i < sizeof(SYSTEM_FONTS) / sizeof(SYSTEM_FONTS[0]); ++i) {
+        if (bred_editor_load_font(ed, engine, SYSTEM_FONTS[i], font_size))
+            return;
+    }
+}
+
 int main(int argc, char** argv) {
     bool            headless     = false;
+    bool            bitmap_font  = false;
     bool            split_side   = false;
     bool            split_stack  = false;
     uint32_t        width        = 900;
@@ -70,6 +87,8 @@ int main(int argc, char** argv) {
             font_path = argv[++i];
         } else if (!end_opts && strcmp(argv[i], "--font-size") == 0 && i + 1 < argc) {
             font_size = strtof(argv[++i], nullptr);
+        } else if (!end_opts && strcmp(argv[i], "--bitmap-font") == 0) {
+            bitmap_font = true;
         } else if (!end_opts && strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
             capture_path = argv[++i];
         } else if (!end_opts && strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
@@ -103,10 +122,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (font_path && !bred_editor_load_font(&ed, &engine, font_path, font_size)) {
-        fprintf(stderr, "Warning: failed to load TTF font: %s\n", font_path);
-    }
-
     size_t first_idx = BRED_INVALID_IDX;
     for (size_t i = 0; i < file_count; ++i) {
         size_t opened = bred_editor_open_file(&ed, files[i]);
@@ -128,6 +143,9 @@ int main(int argc, char** argv) {
 
     int exit_code = 0;
     if (headless) {
+        if (!bitmap_font && font_path && !bred_editor_load_font(&ed, &engine, font_path, font_size)) {
+            fprintf(stderr, "Warning: failed to load TTF font: %s\n", font_path);
+        }
         if (frames <= 0)
             frames = 1;
         for (int64_t f = 0; f < frames; ++f) {
@@ -148,6 +166,15 @@ int main(int argc, char** argv) {
             exit_code = 1;
         } else {
             km_sdl3_attach_clipboard(&engine);
+            if (!bitmap_font) {
+                if (font_path) {
+                    if (!bred_editor_load_font(&ed, &engine, font_path, font_size)) {
+                        fprintf(stderr, "Warning: failed to load TTF font: %s\n", font_path);
+                    }
+                } else {
+                    bred_load_default_system_font(&ed, &engine, font_size);
+                }
+            }
             int64_t f = 0;
             while (!engine.quit_requested && !ed.quit_requested && (frames < 0 || f < frames)) {
                 km_window_poll(win, &engine);

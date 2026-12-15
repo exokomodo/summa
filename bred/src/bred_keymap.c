@@ -317,6 +317,9 @@ static bool bred_stroke_matches_shifted(BredKeyStroke bound, int key, uint32_t m
         if ((mods & KM_MOD_SHIFT) && bred_shifted_symbol(key) == bound.key && (bound.mods & KM_MOD_SHIFT) == 0)
             return true;
     }
+    if ((bound.mods & KM_MOD_SHIFT) != 0 && bred_shifted_symbol(bound.key) == key) {
+        return true;
+    }
     return false;
 }
 
