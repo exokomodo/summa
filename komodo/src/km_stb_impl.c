@@ -65,7 +65,7 @@ bool km_stb_bake_ttf_ascii(const uint8_t*   ttf_bytes,
         *out_line_gap = (float)gap * scale;
 
     uint32_t dim = pixel_height <= 22.0f ? 256u : (pixel_height <= 48.0f ? 512u : 1024u);
-    while (dim <= 2048u) {
+    while (dim <= 4096u) {
         uint8_t* alpha = calloc((size_t)dim * (size_t)dim, 1u);
         if (!alpha)
             return false;

@@ -21,7 +21,7 @@ typedef struct {
     size_t      first;
     size_t      count;
     bool        has_clip;
-    SDL_Rect    clip;
+    KmRect      clip;
     KmTextureId texture_id;
 } KmGpuBatch;
 
@@ -40,6 +40,30 @@ typedef struct {
     uint32_t        height;
     uint64_t        version;
 } KmGpuTexEntry;
+
+enum {
+    KM_DEFAULT_FONT_CACHE_CAP = 16,
+};
+
+enum {
+    KM_GPU_TEX_DEFAULT_BASE = 0x80000000u,
+};
+
+typedef struct {
+    bool            in_use;
+    uint32_t        scale_q;
+    uint32_t        dpr_q;
+    float           scale;
+    float           dpr;
+    float           cap_height;
+    float           ascent;
+    uint32_t        atlas_w;
+    uint32_t        atlas_h;
+    KmGlyph         glyphs[96];
+    uint8_t*        pending_rgba;
+    SDL_GPUTexture* gpu_tex;
+    uint64_t        last_used_frame;
+} KmDefaultFontSlot;
 
 struct KmWindow {
     SDL_Window*              window;
@@ -60,6 +84,11 @@ struct KmWindow {
     bool                     frag_has_samplers;
     SDL_AudioStream*         audio_stream;
     KmTessellator            tess;
+    float                    pixel_scale;
+    uint64_t                 present_frame;
+    uint8_t*                 default_ttf_bytes;
+    size_t                   default_ttf_len;
+    KmDefaultFontSlot        default_fonts[KM_DEFAULT_FONT_CACHE_CAP];
 };
 
 static const char* KM_DEFAULT_VERT_SCM = "(shader :vertex\n"
@@ -78,9 +107,195 @@ static const char* KM_DEFAULT_FRAG_SCM = "(shader :fragment\n"
                                          "  (body\n"
                                          "    (set! frag-color (* (sample tex v-uv) v-color))))";
 
+static const char* const KM_SYS_MONO_FONT_PATHS[] = {
+    "/System/Library/Fonts/SFNSMono.ttf",
+    "/System/Library/Fonts/Monaco.ttf",
+    "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+};
+
 static void km_sdl_set_err(char* err_buf, size_t err_cap, const char* msg) {
     if (err_buf && err_cap > 0)
         snprintf(err_buf, err_cap, "%s", msg ? msg : "SDL3 error");
+}
+
+static float km_snap_px(float v, float dpr) {
+    return floorf(v * dpr + 0.5f) / dpr;
+}
+
+static bool km_text_is_ascii_printable(const char* s, size_t len) {
+    if (!s)
+        return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n')
+            continue;
+        if (c < 32u || c > 126u)
+            return false;
+    }
+    return true;
+}
+
+static void km_window_load_default_ttf(KmWindow* win) {
+    if (!win)
+        return;
+    for (size_t i = 0; i < sizeof(KM_SYS_MONO_FONT_PATHS) / sizeof(KM_SYS_MONO_FONT_PATHS[0]); ++i) {
+        FILE* f = fopen(KM_SYS_MONO_FONT_PATHS[i], "rb");
+        if (!f)
+            continue;
+        if (fseek(f, 0, SEEK_END) != 0) {
+            fclose(f);
+            continue;
+        }
+        long sz = ftell(f);
+        if (sz <= 12 || sz > 16L * 1024L * 1024L || fseek(f, 0, SEEK_SET) != 0) {
+            fclose(f);
+            continue;
+        }
+        uint8_t* bytes = malloc((size_t)sz);
+        if (!bytes) {
+            fclose(f);
+            continue;
+        }
+        size_t n = fread(bytes, 1u, (size_t)sz, f);
+        fclose(f);
+        if (n != (size_t)sz) {
+            free(bytes);
+            continue;
+        }
+        win->default_ttf_bytes = bytes;
+        win->default_ttf_len   = n;
+        break;
+    }
+}
+
+static int km_window_get_default_font(KmWindow* win, float scale, float dpr) {
+    if (!win || !win->gpu || !win->default_ttf_bytes || win->default_ttf_len == 0u)
+        return -1;
+    if (!(scale >= 0.25f && scale <= 16.0f) || !(dpr >= 0.5f && dpr <= 4.0f) || !isfinite(scale) || !isfinite(dpr))
+        return -1;
+    uint32_t sq = (uint32_t)floorf(scale * 16.0f + 0.5f);
+    uint32_t dq = (uint32_t)floorf(dpr * 16.0f + 0.5f);
+    if (sq == 0u || dq == 0u)
+        return -1;
+
+    int      free_idx     = -1;
+    int      evict_idx    = -1;
+    uint64_t oldest_frame = UINT64_MAX;
+    for (int i = 0; i < KM_DEFAULT_FONT_CACHE_CAP; ++i) {
+        KmDefaultFontSlot* s = &win->default_fonts[i];
+        if (s->in_use) {
+            if (s->scale_q == sq && s->dpr_q == dq) {
+                s->last_used_frame = win->present_frame;
+                return i;
+            }
+            if (s->last_used_frame < win->present_frame && s->last_used_frame < oldest_frame) {
+                oldest_frame = s->last_used_frame;
+                evict_idx    = i;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    int idx = free_idx >= 0 ? free_idx : evict_idx;
+    if (idx < 0)
+        return -1;
+
+    float    q_scale    = (float)sq / 16.0f;
+    float    q_dpr      = (float)dq / 16.0f;
+    uint8_t* rgba       = nullptr;
+    uint32_t aw         = 0u;
+    uint32_t ah         = 0u;
+    float    asc        = 0.0f;
+    KmGlyph  glyphs[96] = {0};
+    float    phys_h     = 10.25f * q_scale * q_dpr;
+    if (!km_ttf_bake_ascii_rgba(
+            win->default_ttf_bytes, win->default_ttf_len, phys_h, &rgba, &aw, &ah, &asc, nullptr, nullptr, glyphs)) {
+        return -1;
+    }
+
+    float adv_m  = glyphs['M' - 32].xadvance / q_dpr;
+    float cap_h0 = -(glyphs['H' - 32].yoff / q_dpr);
+    float shrink = 1.0f;
+    if (adv_m > 5.95f * q_scale) {
+        float s_w = (5.85f * q_scale) / adv_m;
+        if (s_w < shrink)
+            shrink = s_w;
+    }
+    if (cap_h0 > 6.95f * q_scale) {
+        float s_h = (6.65f * q_scale) / cap_h0;
+        if (s_h < shrink)
+            shrink = s_h;
+    }
+    if (shrink < 1.0f) {
+        phys_h *= shrink;
+        free(rgba);
+        rgba = nullptr;
+        if (!km_ttf_bake_ascii_rgba(win->default_ttf_bytes,
+                                    win->default_ttf_len,
+                                    phys_h,
+                                    &rgba,
+                                    &aw,
+                                    &ah,
+                                    &asc,
+                                    nullptr,
+                                    nullptr,
+                                    glyphs)) {
+            return -1;
+        }
+    }
+
+    SDL_GPUTexture* gpu_tex = SDL_CreateGPUTexture(win->gpu,
+                                                   &(SDL_GPUTextureCreateInfo){
+                                                       .type                 = SDL_GPU_TEXTURETYPE_2D,
+                                                       .format               = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                                       .usage                = SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                                                       .width                = aw,
+                                                       .height               = ah,
+                                                       .layer_count_or_depth = 1,
+                                                       .num_levels           = 1,
+                                                       .sample_count         = SDL_GPU_SAMPLECOUNT_1,
+                                                   });
+    if (!gpu_tex) {
+        free(rgba);
+        return -1;
+    }
+
+    KmDefaultFontSlot* slot = &win->default_fonts[idx];
+    if (slot->in_use) {
+        if (slot->gpu_tex)
+            SDL_ReleaseGPUTexture(win->gpu, slot->gpu_tex);
+        free(slot->pending_rgba);
+        memset(slot, 0, sizeof(*slot));
+    }
+
+    float inv = 1.0f / q_dpr;
+    for (int i = 0; i < 96; ++i) {
+        glyphs[i].xoff *= inv;
+        glyphs[i].yoff *= inv;
+        glyphs[i].xadvance *= inv;
+    }
+    float cap_h = -glyphs['H' - 32].yoff;
+    if (!(cap_h > 0.0f))
+        cap_h = (asc * inv) * 0.72f;
+
+    slot->in_use     = true;
+    slot->scale_q    = sq;
+    slot->dpr_q      = dq;
+    slot->scale      = q_scale;
+    slot->dpr        = q_dpr;
+    slot->cap_height = cap_h;
+    slot->ascent     = asc * inv;
+    slot->atlas_w    = aw;
+    slot->atlas_h    = ah;
+    memcpy(slot->glyphs, glyphs, sizeof(slot->glyphs));
+    slot->pending_rgba    = rgba;
+    slot->gpu_tex         = gpu_tex;
+    slot->last_used_frame = win->present_frame;
+    return idx;
 }
 
 static bool km_tess_push_tri(KmTessellator* t, KmGpuVertex a, KmGpuVertex b, KmGpuVertex c) {
@@ -126,7 +341,7 @@ km_tess_push_quad(KmTessellator* t, float x0, float y0, float x1, float y1, floa
     km_tess_push_quad_uv(t, x0, y0, x1, y1, 0.5f, 0.5f, 0.5f, 0.5f, r, g, b, a);
 }
 
-static void km_tess_begin_batch(KmTessellator* t, bool has_clip, SDL_Rect clip, KmTextureId texture_id) {
+static void km_tess_begin_batch(KmTessellator* t, bool has_clip, KmRect clip, KmTextureId texture_id) {
     if (t->batch_count > 0) {
         KmGpuBatch* prev = &t->batches[t->batch_count - 1u];
         prev->count      = t->vert_count - prev->first;
@@ -157,7 +372,7 @@ static void km_tess_begin_batch(KmTessellator* t, bool has_clip, SDL_Rect clip, 
 
 static void km_tess_ensure_tex(KmTessellator* t, KmTextureId texture_id) {
     if (t->batch_count == 0) {
-        km_tess_begin_batch(t, false, (SDL_Rect){0, 0, 0, 0}, texture_id);
+        km_tess_begin_batch(t, false, (KmRect){0.0f, 0.0f, 0.0f, 0.0f}, texture_id);
         return;
     }
     KmGpuBatch* cur = &t->batches[t->batch_count - 1u];
@@ -200,6 +415,11 @@ static void km_tess_sprite_quad(KmTessellator*   t,
         v1        = tmp;
     }
 
+    if (rotation == 0.0f) {
+        km_tess_push_quad_uv(t, dst.x, dst.y, dst.x + dst.w, dst.y + dst.h, u0, v0, u1, v1, r, g, b, a);
+        return;
+    }
+
     float cx = dst.x + dst.w * 0.5f;
     float cy = dst.y + dst.h * 0.5f;
     float hw = dst.w * 0.5f;
@@ -229,7 +449,7 @@ static void km_tess_sprite_quad(KmTessellator*   t,
     km_tess_push_tri(t, vtx[0], vtx[2], vtx[3]);
 }
 
-static void km_tess_cmd(KmTessellator* t, const KmEngine* eng, const KmDrawCmd* cmd) {
+static void km_tess_cmd(KmWindow* win, KmTessellator* t, const KmEngine* eng, const KmDrawCmd* cmd, float dpr) {
     const KmDrawList* dl = &eng->draw;
     float             r  = (float)cmd->color.r / 255.0f;
     float             g  = (float)cmd->color.g / 255.0f;
@@ -239,36 +459,64 @@ static void km_tess_cmd(KmTessellator* t, const KmEngine* eng, const KmDrawCmd* 
     case KM_CMD_CLEAR:
         break;
     case KM_CMD_CLIP: {
-        SDL_Rect cr = {(int)floorf(cmd->as.clip.rect.x),
-                       (int)floorf(cmd->as.clip.rect.y),
-                       (int)ceilf(cmd->as.clip.rect.w),
-                       (int)ceilf(cmd->as.clip.rect.h)};
-        if (cr.w < 0)
-            cr.w = 0;
-        if (cr.h < 0)
-            cr.h = 0;
         KmTextureId cur_tex = t->batch_count > 0 ? t->batches[t->batch_count - 1u].texture_id : 0u;
-        km_tess_begin_batch(t, cmd->as.clip.enabled, cr, cur_tex);
+        km_tess_begin_batch(t, cmd->as.clip.enabled, cmd->as.clip.rect, cur_tex);
         break;
     }
     case KM_CMD_RECT: {
         km_tess_ensure_tex(t, 0u);
         KmRect rc = cmd->as.rect.rect;
+        float  x0 = km_snap_px(rc.x, dpr);
+        float  y0 = km_snap_px(rc.y, dpr);
+        float  x1 = km_snap_px(rc.x + rc.w, dpr);
+        float  y1 = km_snap_px(rc.y + rc.h, dpr);
         if (cmd->as.rect.filled) {
-            km_tess_push_quad(t, rc.x, rc.y, rc.x + rc.w, rc.y + rc.h, r, g, b, a);
+            if (rc.w > 0.0f && x1 <= x0)
+                x1 = x0 + 1.0f / dpr;
+            if (rc.h > 0.0f && y1 <= y0)
+                y1 = y0 + 1.0f / dpr;
+            km_tess_push_quad(t, x0, y0, x1, y1, r, g, b, a);
         } else {
-            float th = cmd->as.rect.thickness;
-            km_tess_push_quad(t, rc.x, rc.y, rc.x + rc.w, rc.y + th, r, g, b, a);
-            km_tess_push_quad(t, rc.x, rc.y + rc.h - th, rc.x + rc.w, rc.y + rc.h, r, g, b, a);
-            km_tess_push_quad(t, rc.x, rc.y + th, rc.x + th, rc.y + rc.h - th, r, g, b, a);
-            km_tess_push_quad(t, rc.x + rc.w - th, rc.y + th, rc.x + rc.w, rc.y + rc.h - th, r, g, b, a);
+            float th = km_snap_px(cmd->as.rect.thickness, dpr);
+            if (th < 1.0f / dpr)
+                th = 1.0f / dpr;
+            if (x1 <= x0 || y1 <= y0)
+                break;
+            if (th * 2.0f >= (x1 - x0) || th * 2.0f >= (y1 - y0)) {
+                km_tess_push_quad(t, x0, y0, x1, y1, r, g, b, a);
+            } else {
+                km_tess_push_quad(t, x0, y0, x1, y0 + th, r, g, b, a);
+                km_tess_push_quad(t, x0, y1 - th, x1, y1, r, g, b, a);
+                km_tess_push_quad(t, x0, y0 + th, x0 + th, y1 - th, r, g, b, a);
+                km_tess_push_quad(t, x1 - th, y0 + th, x1, y1 - th, r, g, b, a);
+            }
         }
         break;
     }
     case KM_CMD_LINE: {
         km_tess_ensure_tex(t, 0u);
-        float dx  = cmd->as.line.x1 - cmd->as.line.x0;
-        float dy  = cmd->as.line.y1 - cmd->as.line.y0;
+        float dx = cmd->as.line.x1 - cmd->as.line.x0;
+        float dy = cmd->as.line.y1 - cmd->as.line.y0;
+        if (fabsf(dy) < 1e-4f && fabsf(dx) >= 1e-4f) {
+            float x0 = km_snap_px(cmd->as.line.x0 < cmd->as.line.x1 ? cmd->as.line.x0 : cmd->as.line.x1, dpr);
+            float x1 = km_snap_px(cmd->as.line.x0 > cmd->as.line.x1 ? cmd->as.line.x0 : cmd->as.line.x1, dpr);
+            float th = km_snap_px(cmd->as.line.thickness, dpr);
+            if (th < 1.0f / dpr)
+                th = 1.0f / dpr;
+            float y0 = km_snap_px(cmd->as.line.y0 - th * 0.5f, dpr);
+            km_tess_push_quad(t, x0, y0, x1, y0 + th, r, g, b, a);
+            break;
+        }
+        if (fabsf(dx) < 1e-4f && fabsf(dy) >= 1e-4f) {
+            float y0 = km_snap_px(cmd->as.line.y0 < cmd->as.line.y1 ? cmd->as.line.y0 : cmd->as.line.y1, dpr);
+            float y1 = km_snap_px(cmd->as.line.y0 > cmd->as.line.y1 ? cmd->as.line.y0 : cmd->as.line.y1, dpr);
+            float th = km_snap_px(cmd->as.line.thickness, dpr);
+            if (th < 1.0f / dpr)
+                th = 1.0f / dpr;
+            float x0 = km_snap_px(cmd->as.line.x0 - th * 0.5f, dpr);
+            km_tess_push_quad(t, x0, y0, x0 + th, y1, r, g, b, a);
+            break;
+        }
         float len = sqrtf(dx * dx + dy * dy);
         if (len < 1e-4f)
             break;
@@ -344,8 +592,9 @@ static void km_tess_cmd(KmTessellator* t, const KmEngine* eng, const KmDrawCmd* 
             const KmTexture* atlas = f ? km_texture_get(&eng->textures, f->atlas_tex) : nullptr;
             if (!f || !atlas)
                 break;
-            float px = cmd->as.text.x;
-            float by = cmd->as.text.y + f->ascent;
+            float inv_rs = (f->raster_scale > 0.0f) ? (1.0f / f->raster_scale) : 1.0f;
+            float px     = cmd->as.text.x;
+            float by     = cmd->as.text.y + f->ascent;
             for (size_t i = 0; i < cmd->as.text.len; ++i) {
                 unsigned char uc = (unsigned char)s[i];
                 if (uc == '\n') {
@@ -358,11 +607,15 @@ static void km_tess_cmd(KmTessellator* t, const KmEngine* eng, const KmDrawCmd* 
                 float          gw = gl->x1 - gl->x0;
                 float          gh = gl->y1 - gl->y0;
                 if (gw > 0.0f && gh > 0.0f) {
+                    float gx = km_snap_px(px + gl->xoff, dpr);
+                    float gy = km_snap_px(by + gl->yoff, dpr);
+                    float dw = gw * inv_rs;
+                    float dh = gh * inv_rs;
                     km_tess_sprite_quad(t,
                                         atlas,
                                         f->atlas_tex,
                                         (KmRect){gl->x0, gl->y0, gw, gh},
-                                        (KmRect){px + gl->xoff, by + gl->yoff, gw, gh},
+                                        (KmRect){gx, gy, dw, dh},
                                         0.0f,
                                         false,
                                         false,
@@ -374,26 +627,77 @@ static void km_tess_cmd(KmTessellator* t, const KmEngine* eng, const KmDrawCmd* 
                 px += gl->xadvance;
             }
         } else {
+            if (win->frag_has_samplers && win->default_ttf_bytes && km_text_is_ascii_printable(s, cmd->as.text.len)) {
+                int slot_idx = km_window_get_default_font(win, cmd->as.text.scale, dpr);
+                if (slot_idx >= 0) {
+                    const KmDefaultFontSlot* df           = &win->default_fonts[slot_idx];
+                    KmTextureId              batch_tex    = KM_GPU_TEX_DEFAULT_BASE + (KmTextureId)slot_idx;
+                    float                    scale        = cmd->as.text.scale;
+                    float                    cell_w       = 6.0f * scale;
+                    float                    line_step    = 9.0f * scale;
+                    float                    baseline_off = (7.0f * scale + df->cap_height) * 0.5f;
+                    float                    inv_dpr      = 1.0f / df->dpr;
+                    float                    cx           = cmd->as.text.x;
+                    float                    by           = cmd->as.text.y + baseline_off;
+                    for (size_t i = 0; i < cmd->as.text.len; ++i) {
+                        unsigned char uc = (unsigned char)s[i];
+                        if (uc == '\n') {
+                            cx = cmd->as.text.x;
+                            by += line_step;
+                            continue;
+                        }
+                        const KmGlyph* gl = &df->glyphs[uc - 32u];
+                        float          gw = gl->x1 - gl->x0;
+                        float          gh = gl->y1 - gl->y0;
+                        if (gw > 0.0f && gh > 0.0f) {
+                            float x_pad = (5.0f * scale - gl->xadvance) * 0.5f;
+                            float gx    = km_snap_px(cx + x_pad + gl->xoff, dpr);
+                            float gy    = km_snap_px(by + gl->yoff, dpr);
+                            float dw    = gw * inv_dpr;
+                            float dh    = gh * inv_dpr;
+                            km_tess_ensure_tex(t, batch_tex);
+                            km_tess_push_quad_uv(t,
+                                                 gx,
+                                                 gy,
+                                                 gx + dw,
+                                                 gy + dh,
+                                                 gl->x0 / (float)df->atlas_w,
+                                                 gl->y0 / (float)df->atlas_h,
+                                                 gl->x1 / (float)df->atlas_w,
+                                                 gl->y1 / (float)df->atlas_h,
+                                                 r,
+                                                 g,
+                                                 b,
+                                                 a);
+                        }
+                        cx += cell_w;
+                    }
+                    break;
+                }
+            }
             km_tess_ensure_tex(t, 0u);
             float scale = cmd->as.text.scale;
-            float cx    = cmd->as.text.x;
-            float cy    = cmd->as.text.y;
+            float cx    = km_snap_px(cmd->as.text.x, dpr);
+            float cy    = km_snap_px(cmd->as.text.y, dpr);
+            float x0    = cx;
             for (size_t i = 0; i < cmd->as.text.len; ++i) {
                 if (s[i] == '\n') {
-                    cx = cmd->as.text.x;
-                    cy += 9.0f * scale;
+                    cx = x0;
+                    cy = km_snap_px(cy + 9.0f * scale, dpr);
                     continue;
                 }
                 for (int row = 0; row < 7; ++row) {
                     for (int col = 0; col < 5; ++col) {
                         if (km_font_pixel(s[i], col, row)) {
-                            float px = cx + (float)col * scale;
-                            float py = cy + (float)row * scale;
-                            km_tess_push_quad(t, px, py, px + scale, py + scale, r, g, b, a);
+                            float px0 = km_snap_px(cx + (float)col * scale, dpr);
+                            float py0 = km_snap_px(cy + (float)row * scale, dpr);
+                            float px1 = km_snap_px(cx + (float)(col + 1) * scale, dpr);
+                            float py1 = km_snap_px(cy + (float)(row + 1) * scale, dpr);
+                            km_tess_push_quad(t, px0, py0, px1, py1, r, g, b, a);
                         }
                     }
                 }
-                cx += 6.0f * scale;
+                cx = km_snap_px(cx + 6.0f * scale, dpr);
             }
         }
         break;
@@ -465,12 +769,16 @@ KmWindow* km_window_open(const char* title, uint32_t width, uint32_t height, cha
     if (!win)
         return nullptr;
 
-    win->window = SDL_CreateWindow(title ? title : "komodo", (int)width, (int)height, SDL_WINDOW_RESIZABLE);
+    win->window = SDL_CreateWindow(
+        title ? title : "komodo", (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!win->window) {
         km_sdl_set_err(err_buf, err_cap, SDL_GetError());
         km_window_close(win);
         return nullptr;
     }
+    float density    = SDL_GetWindowPixelDensity(win->window);
+    win->pixel_scale = (density > 0.0f && isfinite(density)) ? density : 1.0f;
+    km_window_load_default_ttf(win);
 
     win->gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_SPIRV, false, nullptr);
     if (!win->gpu) {
@@ -549,6 +857,12 @@ void km_window_close(KmWindow* win) {
     }
     if (win->gpu) {
         SDL_WaitForGPUIdle(win->gpu);
+        for (int i = 0; i < KM_DEFAULT_FONT_CACHE_CAP; ++i) {
+            if (win->default_fonts[i].gpu_tex) {
+                SDL_ReleaseGPUTexture(win->gpu, win->default_fonts[i].gpu_tex);
+                win->default_fonts[i].gpu_tex = nullptr;
+            }
+        }
         for (uint32_t i = 0; i < KM_MAX_TEXTURES; ++i) {
             if (win->gpu_textures[i].gpu_tex)
                 SDL_ReleaseGPUTexture(win->gpu, win->gpu_textures[i].gpu_tex);
@@ -571,6 +885,12 @@ void km_window_close(KmWindow* win) {
             SDL_ReleaseWindowFromGPUDevice(win->gpu, win->window);
         SDL_DestroyGPUDevice(win->gpu);
     }
+    for (int i = 0; i < KM_DEFAULT_FONT_CACHE_CAP; ++i) {
+        free(win->default_fonts[i].pending_rgba);
+        win->default_fonts[i].pending_rgba = nullptr;
+    }
+    free(win->default_ttf_bytes);
+    win->default_ttf_bytes = nullptr;
     if (win->window)
         SDL_DestroyWindow(win->window);
     free(win->tess.verts);
@@ -715,9 +1035,35 @@ static int km_translate_sdl_key(SDL_Keycode sym) {
         return KM_KEY_F11;
     case SDLK_F12:
         return KM_KEY_F12;
+    case SDLK_KP_PLUS:
+        return '+';
+    case SDLK_KP_MINUS:
+        return '-';
+    case SDLK_KP_0:
+        return '0';
     default:
         return -1;
     }
+}
+
+static void km_window_sync_metrics(KmWindow* win, KmEngine* eng) {
+    if (!win || !win->window || !eng)
+        return;
+    int lw = 0, lh = 0;
+    int pw = 0, ph = 0;
+    SDL_GetWindowSize(win->window, &lw, &lh);
+    SDL_GetWindowSizeInPixels(win->window, &pw, &ph);
+    float density = SDL_GetWindowPixelDensity(win->window);
+    float scale   = (lw > 0 && lh > 0 && pw > 0 && ph > 0) ? ((float)pw / (float)lw) : density;
+    if (!(scale > 0.0f && isfinite(scale))) {
+        scale = (density > 0.0f && isfinite(density)) ? density : 1.0f;
+    }
+    if (lw > 0 && lh > 0 && ((uint32_t)lw != eng->width || (uint32_t)lh != eng->height)) {
+        km_engine_resize(eng, (uint32_t)lw, (uint32_t)lh);
+    }
+    win->pixel_scale = scale;
+    eng->pixel_scale = scale;
+    km_font_store_set_pixel_scale(&eng->fonts, &eng->textures, scale);
 }
 
 static uint32_t km_translate_sdl_mods(SDL_Keymod m) {
@@ -746,6 +1092,9 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
             if (ev.window.data1 > 0 && ev.window.data2 > 0) {
                 km_engine_resize(eng, (uint32_t)ev.window.data1, (uint32_t)ev.window.data2);
             }
+            break;
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
             break;
         case SDL_EVENT_MOUSE_MOTION:
             eng->input.mouse_dx += ev.motion.xrel;
@@ -798,6 +1147,7 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
         }
     }
 
+    km_window_sync_metrics(win, eng);
     if (win->audio_stream) {
         const int target_bytes = 2048 * 2 * (int)sizeof(float);
         while (SDL_GetAudioStreamQueued(win->audio_stream) < target_bytes) {
@@ -813,20 +1163,48 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
     if (!win || !win->gpu || !win->pipeline || !eng)
         return false;
 
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(win->gpu);
+    if (!cmd) {
+        km_sdl_set_err(err_buf, err_cap, SDL_GetError());
+        return false;
+    }
+
+    SDL_GPUTexture* swapchain = nullptr;
+    Uint32          swap_w = 0, swap_h = 0;
+    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, win->window, &swapchain, &swap_w, &swap_h)) {
+        km_sdl_set_err(err_buf, err_cap, SDL_GetError());
+        SDL_SubmitGPUCommandBuffer(cmd);
+        return false;
+    }
+    if (!swapchain || swap_w == 0 || swap_h == 0) {
+        SDL_SubmitGPUCommandBuffer(cmd);
+        return true;
+    }
+
+    win->present_frame++;
+    float w       = (float)(eng->width ? eng->width : swap_w);
+    float h       = (float)(eng->height ? eng->height : swap_h);
+    float scale_x = (float)swap_w / w;
+    float scale_y = (float)swap_h / h;
+    float dpr = (scale_x > 0.0f && isfinite(scale_x)) ? scale_x : (eng->pixel_scale > 0.0f ? eng->pixel_scale : 1.0f);
+    if (dpr < 0.5f || !isfinite(dpr))
+        dpr = 1.0f;
+    win->pixel_scale = dpr;
+
     win->tess.vert_count  = 0;
     win->tess.batch_count = 0;
-    km_tess_begin_batch(&win->tess, false, (SDL_Rect){0, 0, 0, 0}, 0u);
+    km_tess_begin_batch(&win->tess, false, (KmRect){0.0f, 0.0f, 0.0f, 0.0f}, 0u);
 
     SDL_FColor clear = {0.07f, 0.08f, 0.11f, 1.0f};
     for (size_t i = 0; i < eng->draw.count; ++i) {
-        const KmDrawCmd* cmd = &eng->draw.cmds[i];
-        if (cmd->kind == KM_CMD_CLEAR) {
-            clear = (SDL_FColor){(float)cmd->color.r / 255.0f,
-                                 (float)cmd->color.g / 255.0f,
-                                 (float)cmd->color.b / 255.0f,
-                                 (float)cmd->color.a / 255.0f};
+        const KmDrawCmd* dcmd = &eng->draw.cmds[i];
+        if (dcmd->kind == KM_CMD_CLEAR) {
+            clear = (SDL_FColor){(float)dcmd->color.r / 255.0f,
+                                 (float)dcmd->color.g / 255.0f,
+                                 (float)dcmd->color.b / 255.0f,
+                                 (float)dcmd->color.a / 255.0f};
         } else {
-            km_tess_cmd(&win->tess, eng, cmd);
+            km_tess_cmd(win, &win->tess, eng, dcmd, dpr);
         }
     }
     if (win->tess.batch_count > 0) {
@@ -835,8 +1213,9 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
     }
 
     /* Compute dirty textures to upload */
-    Uint32 tex_upload_bytes             = win->white_uploaded ? 0u : 4u;
-    bool   dirty_slots[KM_MAX_TEXTURES] = {0};
+    Uint32 tex_upload_bytes                         = win->white_uploaded ? 0u : 4u;
+    bool   dirty_slots[KM_MAX_TEXTURES]             = {0};
+    bool   dirty_default[KM_DEFAULT_FONT_CACHE_CAP] = {0};
     for (uint32_t i = 0; i < KM_MAX_TEXTURES; ++i) {
         const KmTexture* src = &eng->textures.slots[i];
         KmGpuTexEntry*   dst = &win->gpu_textures[i];
@@ -871,23 +1250,12 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
             }
         }
     }
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(win->gpu);
-    if (!cmd) {
-        km_sdl_set_err(err_buf, err_cap, SDL_GetError());
-        return false;
-    }
-
-    SDL_GPUTexture* swapchain = nullptr;
-    Uint32          swap_w = 0, swap_h = 0;
-    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, win->window, &swapchain, &swap_w, &swap_h)) {
-        km_sdl_set_err(err_buf, err_cap, SDL_GetError());
-        SDL_SubmitGPUCommandBuffer(cmd);
-        return false;
-    }
-    if (!swapchain || swap_w == 0 || swap_h == 0) {
-        SDL_SubmitGPUCommandBuffer(cmd);
-        return true;
+    for (int i = 0; i < KM_DEFAULT_FONT_CACHE_CAP; ++i) {
+        const KmDefaultFontSlot* df = &win->default_fonts[i];
+        if (df->in_use && df->gpu_tex && df->pending_rgba) {
+            dirty_default[i] = true;
+            tex_upload_bytes += df->atlas_w * df->atlas_h * 4u;
+        }
     }
 
     Uint32 need_bytes = (Uint32)(win->tess.vert_count * sizeof(KmGpuVertex));
@@ -936,6 +1304,14 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
                     const KmTexture* src = &eng->textures.slots[i];
                     Uint32           sz  = src->width * src->height * 4u;
                     memcpy(tex_mapped + off, src->pixels, sz);
+                    off += sz;
+                }
+                for (int i = 0; i < KM_DEFAULT_FONT_CACHE_CAP; ++i) {
+                    if (!dirty_default[i])
+                        continue;
+                    const KmDefaultFontSlot* df = &win->default_fonts[i];
+                    Uint32                   sz = df->atlas_w * df->atlas_h * 4u;
+                    memcpy(tex_mapped + off, df->pending_rgba, sz);
                     off += sz;
                 }
                 SDL_UnmapGPUTransferBuffer(win->gpu, win->tex_transfer_buf);
@@ -1003,6 +1379,28 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
                     off += src->width * src->height * 4u;
                     dst->version = src->version;
                 }
+                for (int i = 0; i < KM_DEFAULT_FONT_CACHE_CAP; ++i) {
+                    if (!dirty_default[i])
+                        continue;
+                    KmDefaultFontSlot* df = &win->default_fonts[i];
+                    SDL_UploadToGPUTexture(copy,
+                                           &(SDL_GPUTextureTransferInfo){
+                                               .transfer_buffer = win->tex_transfer_buf,
+                                               .offset          = off,
+                                               .pixels_per_row  = df->atlas_w,
+                                               .rows_per_layer  = df->atlas_h,
+                                           },
+                                           &(SDL_GPUTextureRegion){
+                                               .texture = df->gpu_tex,
+                                               .w       = df->atlas_w,
+                                               .h       = df->atlas_h,
+                                               .d       = 1u,
+                                           },
+                                           true);
+                    off += df->atlas_w * df->atlas_h * 4u;
+                    free(df->pending_rgba);
+                    df->pending_rgba = nullptr;
+                }
             }
             SDL_EndGPUCopyPass(copy);
         }
@@ -1016,9 +1414,8 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
     };
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color_target, 1, nullptr);
     SDL_BindGPUGraphicsPipeline(pass, win->pipeline);
+    SDL_SetGPUViewport(pass, &(SDL_GPUViewport){0.0f, 0.0f, (float)swap_w, (float)swap_h, 0.0f, 1.0f});
 
-    float w       = (float)(eng->width ? eng->width : swap_w);
-    float h       = (float)(eng->height ? eng->height : swap_h);
     float mvp[16] = {
         2.0f / w,
         0.0f,
@@ -1059,29 +1456,24 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
             if (batch->count == 0)
                 continue;
             if (batch->has_clip) {
-                SDL_Rect r = batch->clip;
-                if (r.x < 0) {
-                    r.w += r.x;
-                    r.x = 0;
-                }
-                if (r.y < 0) {
-                    r.h += r.y;
-                    r.y = 0;
-                }
-                if (r.w > (int)swap_w - r.x)
-                    r.w = (int)swap_w - r.x;
-                if (r.h > (int)swap_h - r.y)
-                    r.h = (int)swap_h - r.y;
-                if (r.w <= 0 || r.h <= 0)
+                KmIntRect sc = {0};
+                if (!km_scale_scissor_rect(batch->clip, scale_x, scale_y, swap_w, swap_h, &sc))
                     continue;
-                SDL_SetGPUScissor(pass, &r);
+                SDL_SetGPUScissor(pass, &(SDL_Rect){sc.x, sc.y, sc.w, sc.h});
             } else {
                 SDL_SetGPUScissor(pass, &(SDL_Rect){0, 0, (int)swap_w, (int)swap_h});
             }
             if (win->frag_has_samplers) {
                 SDL_GPUTexture* bind_tex = win->white_tex;
                 SDL_GPUSampler* bind_smp = win->nearest_sampler;
-                if (batch->texture_id > 0u && batch->texture_id <= KM_MAX_TEXTURES) {
+                if (batch->texture_id >= KM_GPU_TEX_DEFAULT_BASE) {
+                    uint32_t df_idx = batch->texture_id - KM_GPU_TEX_DEFAULT_BASE;
+                    if (df_idx < (uint32_t)KM_DEFAULT_FONT_CACHE_CAP && win->default_fonts[df_idx].in_use &&
+                        win->default_fonts[df_idx].gpu_tex) {
+                        bind_tex = win->default_fonts[df_idx].gpu_tex;
+                        bind_smp = win->nearest_sampler;
+                    }
+                } else if (batch->texture_id > 0u && batch->texture_id <= KM_MAX_TEXTURES) {
                     const KmTexture*     src = km_texture_get(&eng->textures, batch->texture_id);
                     const KmGpuTexEntry* ent = &win->gpu_textures[batch->texture_id - 1u];
                     if (src && ent->gpu_tex) {
