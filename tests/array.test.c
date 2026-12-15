@@ -1,13 +1,17 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <summa/test/test.h>
 
+#include <summa/array/array.h>
 #define SUMMA_ARRAY_IMPLEMENTATION
 #include <summa/array/array.h>
 
 #include <stdint.h>
 #include <stdlib.h>
 
+SUMMA_ARRAY_GENERATE_TYPE(TestIntArray, test_int_array, int)
+
 #define SCOPED_ARRAY(var, init) SUMMA_TEST_SCOPED_VALUE(SummaArray, var, init, summa_array_free)
+#define SCOPED_INT_ARRAY(var, init) SUMMA_TEST_SCOPED_VALUE(TestIntArray, var, init, summa_test_int_array_free)
 
 void test_array_make() {
     int vals[3] = {1, 2, 3};
@@ -478,6 +482,57 @@ void test_array_contains_element_wider_than_pointer() {
     }
 }
 
+void test_generated_type_operations_do_not_alias() {
+    int initial[3] = {10, 20, 30};
+    SCOPED_INT_ARRAY(made, summa_test_int_array_make(initial, 3)) {
+        SUMMA_TEST_ASSERT_EQ(3u, made->length);
+        SUMMA_TEST_ASSERT_EQ(sizeof(int), made->element_size);
+        SUMMA_TEST_ASSERT_EQ(20, made->value[1]);
+
+        int    needle = 20;
+        size_t idx    = 0;
+        SUMMA_TEST_ASSERT(summa_test_int_array_contains(made, &needle));
+        SUMMA_TEST_ASSERT(summa_test_int_array_index_of(made, &needle, &idx));
+        SUMMA_TEST_ASSERT_EQ(1u, idx);
+
+        int replacement = 99;
+        summa_test_int_array_set_at(made, 1, &replacement);
+        SUMMA_TEST_ASSERT_EQ(99, made->value[1]);
+        summa_test_int_array_remove_at(made, 0);
+        SUMMA_TEST_ASSERT_EQ(2u, made->length);
+        SUMMA_TEST_ASSERT_EQ(99, made->value[0]);
+    }
+
+    SCOPED_INT_ARRAY(dest, summa_test_int_array_make_empty())
+    SCOPED_INT_ARRAY(src, summa_test_int_array_make_with_capacity(0)) {
+        for (int i = 0; i < 20; i++) {
+            size_t before = src->length;
+            summa_test_int_array_push(src, &i);
+            /* Regression guard for strict aliasing (#46): generated push
+             * must update src->length cleanly without compiler reordering. */
+            SUMMA_TEST_ASSERT_EQ(before + 1, src->length);
+        }
+        SUMMA_TEST_ASSERT_EQ(20u, src->length);
+        summa_test_int_array_reserve(dest, 32);
+        SUMMA_TEST_ASSERT(dest->capacity >= 32u);
+        summa_test_int_array_copy(dest, src);
+        SUMMA_TEST_ASSERT_EQ(20u, dest->length);
+        SUMMA_TEST_ASSERT_EQ(19, dest->value[19]);
+        summa_test_int_array_clear(dest);
+        SUMMA_TEST_ASSERT_EQ(0u, dest->length);
+    }
+
+    TestIntArray_t embedded = {};
+    summa_test_int_array_init_with_capacity(&embedded, 4);
+    int v = 42;
+    summa_test_int_array_push(&embedded, &v);
+    SUMMA_TEST_ASSERT_EQ(1u, embedded.length);
+    SUMMA_TEST_ASSERT_EQ(42, embedded.value[0]);
+    summa_test_int_array_dispose(&embedded);
+    SUMMA_TEST_ASSERT_NULL(embedded.value);
+    SUMMA_TEST_ASSERT_EQ(0u, embedded.length);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("array", argc, argv);
     SUMMA_TEST_RUN(test_array_make);
@@ -516,5 +571,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_array_contains_checks_first_and_last_elements);
     SUMMA_TEST_RUN(test_array_contains_ignores_elements_past_length);
     SUMMA_TEST_RUN(test_array_contains_element_wider_than_pointer);
+    SUMMA_TEST_RUN(test_generated_type_operations_do_not_alias);
     return summa_test_end();
 }
