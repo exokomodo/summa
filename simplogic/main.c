@@ -9,6 +9,7 @@
 typedef struct {
     const char* default_preset;
     const char* default_save_path;
+    const char* default_rom_path;
 } SimplogicHostConfig;
 
 static void print_usage(void) {
@@ -21,9 +22,11 @@ static void print_usage(void) {
     printf("  --height H         Viewport height (default: 760)\n");
     printf("  --dt F             Fixed timestep in seconds (default: 0.016667)\n");
     printf("  --capture FILE     Write final rasterized frame to PNG\n");
-    printf("  --preset NAME      Initial preset (half-adder, mux4, decoder24, sr-latch, repeater-oscillator)\n");
+    printf("  --preset NAME      Initial preset (half-adder, mux4, decoder24, sr-latch, repeater-oscillator, "
+           "16bit-computer)\n");
     printf("  --cartridge FILE   Override path to cartridge main.scm\n");
     printf("  --save-path FILE   Default circuit save/load path (default: circuit.logic)\n");
+    printf("  --rom-path FILE    Default binary ROM path (default: program.bin)\n");
     printf("  --lib-path DIR     Add an R7RS .sld library search directory (repeatable)\n");
     printf("  --dump-dron        Print final DRON state snapshot to stdout\n");
 }
@@ -151,6 +154,56 @@ host_read_file(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err
     return true;
 }
 
+static bool host_read_binary_file(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 1 || argv[0].kind != KM_HOST_STRING) {
+        snprintf(err_buf, err_cap, "simplogic/read-binary-file expects (path)");
+        return false;
+    }
+    FILE* f = fopen(argv[0].as.string, "rb");
+    if (!f) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        *out = km_host_bool(false);
+        return true;
+    }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        *out = km_host_bool(false);
+        return true;
+    }
+    if (sz == 0) {
+        fclose(f);
+        *out = km_host_list_new(0);
+        return true;
+    }
+    uint8_t* buf = malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        snprintf(err_buf, err_cap, "simplogic/read-binary-file out of memory");
+        return false;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    KmHostValue lv = km_host_list_new(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (!km_host_list_push(&lv, km_host_int((int64_t)buf[i]))) {
+            free(buf);
+            km_host_value_free(&lv);
+            snprintf(err_buf, err_cap, "simplogic/read-binary-file out of memory");
+            return false;
+        }
+    }
+    free(buf);
+    *out = lv;
+    return true;
+}
+
 static bool host_default_preset(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
     (void)argc;
@@ -173,6 +226,17 @@ static bool host_default_save_path(
     return true;
 }
 
+static bool host_default_rom_path(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    const SimplogicHostConfig* cfg = userdata;
+    *out = km_host_string_dup(cfg && cfg->default_rom_path ? cfg->default_rom_path : "program.bin");
+    return true;
+}
+
 int main(int argc, char** argv) {
     bool        headless       = false;
     bool        dump_dron      = false;
@@ -184,6 +248,7 @@ int main(int argc, char** argv) {
     const char* cart_override  = nullptr;
     const char* preset_name    = "half-adder";
     const char* save_path      = "circuit.logic";
+    const char* rom_path       = "program.bin";
     const char* lib_paths[16]  = {};
     size_t      lib_path_count = 0;
 
@@ -211,6 +276,8 @@ int main(int argc, char** argv) {
             cart_override = argv[++i];
         } else if (strcmp(argv[i], "--save-path") == 0 && i + 1 < argc) {
             save_path = argv[++i];
+        } else if (strcmp(argv[i], "--rom-path") == 0 && i + 1 < argc) {
+            rom_path = argv[++i];
         } else if (strcmp(argv[i], "--lib-path") == 0 && i + 1 < argc) {
             if (lib_path_count < sizeof(lib_paths) / sizeof(lib_paths[0])) {
                 lib_paths[lib_path_count++] = argv[++i];
@@ -246,11 +313,14 @@ int main(int argc, char** argv) {
     SimplogicHostConfig cfg = {
         .default_preset    = preset_name,
         .default_save_path = save_path,
+        .default_rom_path  = rom_path,
     };
     km_cartridge_define_native(cart, "simplogic/write-file", host_write_file, nullptr);
     km_cartridge_define_native(cart, "simplogic/read-file", host_read_file, nullptr);
+    km_cartridge_define_native(cart, "simplogic/read-binary-file", host_read_binary_file, nullptr);
     km_cartridge_define_native(cart, "simplogic/default-preset", host_default_preset, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-save-path", host_default_save_path, &cfg);
+    km_cartridge_define_native(cart, "simplogic/default-rom-path", host_default_rom_path, &cfg);
 
     char err[256] = {};
     if (!km_cartridge_load_file(cart, resolved_cart, err, sizeof(err))) {

@@ -10,9 +10,16 @@
 #include <unistd.h>
 
 typedef struct {
-    KmEngine     eng;
-    KmCartridge* cart;
-    bool         ok;
+    const char* preset;
+    const char* save_path;
+    const char* rom_path;
+} SimplogicTestConfig;
+
+typedef struct {
+    KmEngine            eng;
+    KmCartridge*        cart;
+    SimplogicTestConfig cfg;
+    bool                ok;
 } SimplogicTestHarness;
 
 typedef SimplogicTestHarness* SimplogicTestHarnessPtr;
@@ -119,14 +126,64 @@ test_read_file(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err
     return true;
 }
 
+static bool test_read_binary_file(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 1 || argv[0].kind != KM_HOST_STRING) {
+        snprintf(err_buf, err_cap, "simplogic/read-binary-file expects (path)");
+        return false;
+    }
+    FILE* f = fopen(argv[0].as.string, "rb");
+    if (!f) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        *out = km_host_bool(false);
+        return true;
+    }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        *out = km_host_bool(false);
+        return true;
+    }
+    if (sz == 0) {
+        fclose(f);
+        *out = km_host_list_new(0);
+        return true;
+    }
+    uint8_t* buf = malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        snprintf(err_buf, err_cap, "simplogic/read-binary-file out of memory");
+        return false;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    KmHostValue lv = km_host_list_new(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (!km_host_list_push(&lv, km_host_int((int64_t)buf[i]))) {
+            free(buf);
+            km_host_value_free(&lv);
+            snprintf(err_buf, err_cap, "simplogic/read-binary-file out of memory");
+            return false;
+        }
+    }
+    free(buf);
+    *out = lv;
+    return true;
+}
+
 static bool test_default_preset(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
     (void)argc;
     (void)argv;
     (void)err_buf;
     (void)err_cap;
-    (void)userdata;
-    *out = km_host_string_dup("half-adder");
+    const SimplogicTestConfig* cfg = userdata;
+    *out                           = km_host_string_dup(cfg && cfg->preset ? cfg->preset : "half-adder");
     return true;
 }
 
@@ -136,12 +193,24 @@ static bool test_default_save_path(
     (void)argv;
     (void)err_buf;
     (void)err_cap;
-    const char* path = userdata ? (const char*)userdata : "circuit.logic";
-    *out             = km_host_string_dup(path);
+    const SimplogicTestConfig* cfg = userdata;
+    *out                           = km_host_string_dup(cfg && cfg->save_path ? cfg->save_path : "circuit.logic");
     return true;
 }
 
-static SimplogicTestHarness* harness_make(uint32_t w, uint32_t h, const char* save_path) {
+static bool test_default_rom_path(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    const SimplogicTestConfig* cfg = userdata;
+    *out                           = km_host_string_dup(cfg && cfg->rom_path ? cfg->rom_path : "program.bin");
+    return true;
+}
+
+static SimplogicTestHarness*
+harness_make_ex(uint32_t w, uint32_t h, const char* preset, const char* save_path, const char* rom_path) {
     SimplogicTestHarness* hns = calloc(1, sizeof(*hns));
     if (!hns)
         return nullptr;
@@ -155,13 +224,22 @@ static SimplogicTestHarness* harness_make(uint32_t w, uint32_t h, const char* sa
         free(hns);
         return nullptr;
     }
+    hns->cfg.preset    = preset ? preset : "half-adder";
+    hns->cfg.save_path = save_path ? save_path : "circuit.logic";
+    hns->cfg.rom_path  = rom_path ? rom_path : "program.bin";
     test_register_libs(hns->cart);
     km_cartridge_define_native(hns->cart, "simplogic/write-file", test_write_file, nullptr);
     km_cartridge_define_native(hns->cart, "simplogic/read-file", test_read_file, nullptr);
-    km_cartridge_define_native(hns->cart, "simplogic/default-preset", test_default_preset, nullptr);
-    km_cartridge_define_native(hns->cart, "simplogic/default-save-path", test_default_save_path, (void*)save_path);
+    km_cartridge_define_native(hns->cart, "simplogic/read-binary-file", test_read_binary_file, nullptr);
+    km_cartridge_define_native(hns->cart, "simplogic/default-preset", test_default_preset, &hns->cfg);
+    km_cartridge_define_native(hns->cart, "simplogic/default-save-path", test_default_save_path, &hns->cfg);
+    km_cartridge_define_native(hns->cart, "simplogic/default-rom-path", test_default_rom_path, &hns->cfg);
     hns->ok = true;
     return hns;
+}
+
+static SimplogicTestHarness* harness_make(uint32_t w, uint32_t h, const char* save_path) {
+    return harness_make_ex(w, h, "half-adder", save_path, "program.bin");
 }
 
 static void harness_free(SimplogicTestHarness* hns) {
@@ -174,6 +252,10 @@ static void harness_free(SimplogicTestHarness* hns) {
 
 #define SCOPED_HARNESS(var, w, h, save_path) \
     SUMMA_TEST_SCOPED_VALUE(SimplogicTestHarnessPtr, var, harness_make((w), (h), (save_path)), harness_free)
+
+#define SCOPED_HARNESS_EX(var, w, h, preset, save_path, rom_path) \
+    SUMMA_TEST_SCOPED_VALUE(                                      \
+        SimplogicTestHarnessPtr, var, harness_make_ex((w), (h), (preset), (save_path), (rom_path)), harness_free)
 
 static void eval_expect(KmCartridge* cart, const char* expr, const char* expected) {
     char out[4096] = {};
@@ -794,6 +876,324 @@ static void test_cartridge_headless_interaction_and_png(void) {
     remove(png_path);
 }
 
+static void test_rom_gate_and_binary_loading(void) {
+    char bin_path[128] = {};
+    snprintf(bin_path, sizeof(bin_path), "/tmp/simplogic_rom_%ld.bin", (long)getpid());
+    remove(bin_path);
+    FILE* bf = fopen(bin_path, "wb");
+    SUMMA_TEST_ASSERT(bf != nullptr);
+    if (bf) {
+        const uint8_t prog[] = {0x05, 0x20, 0x0A, 0x00, 0xF0, 0x80};
+        SUMMA_TEST_ASSERT(fwrite(prog, 1, sizeof(prog), bf) == sizeof(prog));
+        fclose(bf);
+    }
+
+    SCOPED_HARNESS(h, 128, 128, nullptr) {
+        SUMMA_TEST_ASSERT(h != nullptr && h->ok);
+        char err[256] = {};
+        SUMMA_TEST_ASSERT(
+            km_cartridge_load_cstr(h->cart, "(import (scheme base) (simplogic kernel))", err, sizeof(err)));
+
+        /* 1. ROM metadata, words, bytes (LE/BE), and binary string loader */
+        eval_expect(h->cart,
+                    "(let* ((c (make-circuit))\n"
+                    "       (rom (circuit-add-node! c 'ROM 100 100)))\n"
+                    "  (and (memq 'ROM (all-node-kinds))\n"
+                    "       (= (length (node-kind-input-names 'ROM)) 8)\n"
+                    "       (= (length (node-kind-output-names 'ROM)) 16)\n"
+                    "       (= (node-kind-default-delay 'ROM) 0)\n"
+                    "       (= (circuit-rom-size c rom) 256)\n"
+                    "       (= (circuit-rom-load-words! c rom (list #xA55A #x1234 #xFFFF -1 65537.9)) 5)\n"
+                    "       (= (circuit-rom-read-word c rom 0) #xA55A)\n"
+                    "       (= (circuit-rom-read-word c rom 1) #x1234)\n"
+                    "       (= (circuit-rom-read-word c rom 2) #xFFFF)\n"
+                    "       (= (circuit-rom-read-word c rom 3) #xFFFF)\n"
+                    "       (= (circuit-rom-read-word c rom 4) 1)\n"
+                    "       (= (circuit-rom-read-word c rom 5) 0)\n"
+                    "       (let ((copy (circuit-rom-words c rom)))\n"
+                    "         (vector-set! copy 0 0)\n"
+                    "         (= (circuit-rom-read-word c rom 0) #xA55A))\n"
+                    "       (= (circuit-rom-load-words! c rom #(#x0007 #xCAFE)) 2)\n"
+                    "       (= (circuit-rom-read-word c rom 0) #x0007)\n"
+                    "       (= (circuit-rom-read-word c rom 1) #xCAFE)\n"
+                    "       (= (circuit-rom-read-word c rom 2) 0)\n"
+                    "       (= (circuit-rom-load-bytes! c rom #u8(#x05 #x20 #x0A #x00 #xFF)) 3)\n"
+                    "       (= (circuit-rom-read-word c rom 0) #x2005)\n"
+                    "       (= (circuit-rom-read-word c rom 1) #x000A)\n"
+                    "       (= (circuit-rom-read-word c rom 2) #x00FF)\n"
+                    "       (= (circuit-rom-read-word c rom 3) 0)\n"
+                    "       (= (circuit-rom-load-bytes! c rom '(#x20 #x05 #xAB) 'big) 2)\n"
+                    "       (= (circuit-rom-read-word c rom 0) #x2005)\n"
+                    "       (= (circuit-rom-read-word c rom 1) #xAB00)\n"
+                    "       (= (circuit-rom-load-bytes! c rom #(#x34 #x12) 'little) 1)\n"
+                    "       (= (circuit-rom-read-word c rom 0) #x1234)\n"
+                    "       (= (circuit-rom-load-binary-string!\n"
+                    "            c rom\n"
+                    "            \"# Program header\\n0x2005, 000A ; add 10\\n0b1000_0000_1111_0000 # "
+                    "OR\\n0000000000000001\\n1000\\n\")\n"
+                    "          5)\n"
+                    "       (= (circuit-rom-read-word c rom 0) #x2005)\n"
+                    "       (= (circuit-rom-read-word c rom 1) #x000A)\n"
+                    "       (= (circuit-rom-read-word c rom 2) #x80F0)\n"
+                    "       (= (circuit-rom-read-word c rom 3) #x0001)\n"
+                    "       (= (circuit-rom-read-word c rom 4) #x1000)\n"
+                    "       (= (circuit-rom-read-word c rom 5) 0)\n"
+                    "       (not (circuit-rom-load-binary-string! c rom \"0x2005 ZZZZ\"))\n"
+                    "       (= (circuit-rom-read-word c rom 0) #x2005)))",
+                    "#t");
+
+        /* 2. Dynamic addressing across A0..A7 -> D0..D15, ROM tick delay, Undo/Redo, and S-expr roundtrip */
+        eval_expect(h->cart,
+                    "(let* ((c (make-circuit))\n"
+                    "       (addrs (let loop ((i 0) (acc '()))\n"
+                    "                (if (= i 8) (reverse acc)\n"
+                    "                    (loop (+ i 1) (cons (circuit-add-node! c 'INPUT 0 (* i 20)) acc)))))\n"
+                    "       (rom (circuit-add-node! c 'ROM 120 0))\n"
+                    "       (mem (make-vector 256 0)))\n"
+                    "  (define (set-addr! a)\n"
+                    "    (let loop ((i 0) (v a) (xs addrs))\n"
+                    "      (when (pair? xs)\n"
+                    "        (circuit-set-input! c (car xs) (= (modulo v 2) 1))\n"
+                    "        (loop (+ i 1) (quotient v 2) (cdr xs)))))\n"
+                    "  (define (rom-out-u16 circ nid)\n"
+                    "    (let loop ((i 0) (acc 0) (bit 1))\n"
+                    "      (if (= i 16) acc\n"
+                    "          (loop (+ i 1) (if (circuit-node-output circ nid i) (+ acc bit) acc) (* bit 2)))))\n"
+                    "  (let loop ((i 0) (xs addrs))\n"
+                    "    (when (pair? xs)\n"
+                    "      (circuit-add-wire! c (car xs) 0 rom i)\n"
+                    "      (loop (+ i 1) (cdr xs))))\n"
+                    "  (vector-set! mem 1 #xA501)\n"
+                    "  (vector-set! mem 42 #xDEAD)\n"
+                    "  (vector-set! mem 255 #xBEEF)\n"
+                    "  (circuit-rom-load-words! c rom mem)\n"
+                    "  (let ((a0 (rom-out-u16 c rom)))\n"
+                    "    (set-addr! 1)\n"
+                    "    (let ((a1 (rom-out-u16 c rom)))\n"
+                    "      (set-addr! 42)\n"
+                    "      (let ((a42 (rom-out-u16 c rom)))\n"
+                    "        (set-addr! 255)\n"
+                    "        (let ((a255 (rom-out-u16 c rom)))\n"
+                    "          ;; Test tick delay = 2 on ROM node\n"
+                    "          (circuit-set-node-delay! c rom 2)\n"
+                    "          (set-addr! 42)\n"
+                    "          (let ((d0 (rom-out-u16 c rom)))\n"
+                    "            (circuit-tick! c)\n"
+                    "            (let ((d1 (rom-out-u16 c rom)))\n"
+                    "              (circuit-tick! c)\n"
+                    "              (let ((d2 (rom-out-u16 c rom)))\n"
+                    "                (circuit-set-node-delay! c rom 0)\n"
+                    "                ;; Test Undo/Redo & S-expr serialization\n"
+                    "                (circuit-push-undo! c)\n"
+                    "                (circuit-rom-load-words! c rom '(1 2 3))\n"
+                    "                (let ((edited (rom-out-u16 c rom)))\n"
+                    "                  (circuit-undo! c)\n"
+                    "                  (let ((undone (rom-out-u16 c rom)))\n"
+                    "                    (circuit-redo! c)\n"
+                    "                    (let ((redone (rom-out-u16 c rom)))\n"
+                    "                      (circuit-undo! c)\n"
+                    "                      (let* ((s (circuit->string c))\n"
+                    "                             (c2 (string->circuit s)))\n"
+                    "                        (and (= a0 0) (= a1 #xA501) (= a42 #xDEAD) (= a255 #xBEEF)\n"
+                    "                             (= d0 #xBEEF) (= d1 #xBEEF) (= d2 #xDEAD)\n"
+                    "                             (= edited 0) (= undone #xDEAD) (= redone 0)\n"
+                    "                             c2\n"
+                    "                             (= (circuit-rom-read-word c2 rom 42) #xDEAD)\n"
+                    "                             (= (circuit-rom-read-word c2 rom 255) #xBEEF)\n"
+                    "                             (= (rom-out-u16 c2 rom) #xDEAD))))))))))))))",
+                    "#t");
+
+        /* 3. Host binary file loader via simplogic/read-binary-file */
+        char expr[512] = {};
+        snprintf(expr,
+                 sizeof(expr),
+                 "(let* ((c (make-circuit))\n"
+                 "       (rom (circuit-add-node! c 'ROM 0 0))\n"
+                 "       (bs (simplogic/read-binary-file \"%s\")))\n"
+                 "  (and (not (simplogic/read-binary-file \"/tmp/simplogic_missing_rom_file.bin\"))\n"
+                 "       (equal? bs '(5 32 10 0 240 128))\n"
+                 "       (= (circuit-rom-load-bytes! c rom bs) 3)\n"
+                 "       (= (circuit-rom-read-word c rom 0) #x2005)\n"
+                 "       (= (circuit-rom-read-word c rom 1) #x000A)\n"
+                 "       (= (circuit-rom-read-word c rom 2) #x80F0)))",
+                 bin_path);
+        eval_expect(h->cart, expr, "#t");
+    }
+
+    remove(bin_path);
+}
+
+static void test_16bit_computer_preset(void) {
+    SCOPED_HARNESS(h, 128, 128, nullptr) {
+        SUMMA_TEST_ASSERT(h != nullptr && h->ok);
+        char err[256] = {};
+        SUMMA_TEST_ASSERT(km_cartridge_load_cstr(
+            h->cart, "(import (scheme base) (simplogic kernel) (simplogic routing))", err, sizeof(err)));
+
+        /* 1. Step through full demo program, HALT freeze, RESET recovery, and orthogonal wire check */
+        eval_expect(
+            h->cart,
+            "(let* ((c (preset-16bit-computer)))\n"
+            "  (define (find-lbl lbl)\n"
+            "    (let loop ((ns (circuit-nodes c)))\n"
+            "      (cond ((null? ns) (error \"missing label\" lbl))\n"
+            "            ((string=? (node-label (car ns)) lbl) (car ns))\n"
+            "            (else (loop (cdr ns))))))\n"
+            "  (define (out? lbl)\n"
+            "    (circuit-node-output c (node-id (find-lbl lbl))))\n"
+            "  (define (read-bits prefix cnt)\n"
+            "    (let loop ((i 0) (acc 0) (bit 1))\n"
+            "      (if (= i cnt) acc\n"
+            "          (loop (+ i 1)\n"
+            "                (if (out? (string-append prefix (number->string i))) (+ acc bit) acc)\n"
+            "                (* bit 2)))))\n"
+            "  (define (all-ortho?)\n"
+            "    (let loop ((ws (circuit-wires c)))\n"
+            "      (cond ((null? ws) #t)\n"
+            "            ((wire-strictly-orthogonal? (wire-points (car ws))) (loop (cdr ws)))\n"
+            "            (else #f))))\n"
+            "  (let ((rst (node-id (find-lbl \"RESET\")))\n"
+            "        (ortho (all-ortho?))\n"
+            "        (init-ok (and (not (circuit-oscillating? c))\n"
+            "                      (= (read-bits \"PC\" 4) 0)\n"
+            "                      (= (read-bits \"OUT\" 16) 0)\n"
+            "                      (out? \"ZERO\")\n"
+            "                      (not (out? \"SIGN\"))\n"
+            "                      (not (out? \"COUT\"))\n"
+            "                      (not (out? \"HALT\"))\n"
+            "                      (out? \"OP:ADD\")\n"
+            "                      (not (out? \"OP:AND\"))\n"
+            "                      (not (out? \"OP:OR\"))\n"
+            "                      (not (out? \"OP:XOR\")))))\n"
+            "    (circuit-tick-n! c 2)\n"
+            "    (let ((s1 (and (= (read-bits \"PC\" 4) 1) (= (read-bits \"OUT\" 16) #x0005) (out? \"OP:ADD\"))))\n"
+            "      (circuit-tick-n! c 2)\n"
+            "      (let ((s2 (and (= (read-bits \"PC\" 4) 2) (= (read-bits \"OUT\" 16) #x000F) (out? \"OP:OR\"))))\n"
+            "        (circuit-tick-n! c 2)\n"
+            "        (let ((s3 (and (= (read-bits \"PC\" 4) 3) (= (read-bits \"OUT\" 16) #x00FF) (out? "
+            "\"OP:ADD\"))))\n"
+            "          (circuit-tick-n! c 2)\n"
+            "          (let ((s4 (and (= (read-bits \"PC\" 4) 4) (= (read-bits \"OUT\" 16) #x0100) (out? "
+            "\"OP:XOR\"))))\n"
+            "            (circuit-tick-n! c 2)\n"
+            "            (let ((s5 (and (= (read-bits \"PC\" 4) 5) (= (read-bits \"OUT\" 16) #x0055) (out? "
+            "\"OP:AND\"))))\n"
+            "              (circuit-tick-n! c 2)\n"
+            "              (let ((s6 (and (= (read-bits \"PC\" 4) 6) (= (read-bits \"OUT\" 16) #x0005) (out? "
+            "\"OP:ADD\"))))\n"
+            "                (circuit-tick-n! c 2)\n"
+            "                (let ((s7 (and (= (read-bits \"PC\" 4) 7)\n"
+            "                               (= (read-bits \"OUT\" 16) #x1004)\n"
+            "                               (out? \"HALT\")\n"
+            "                               (not (out? \"ZERO\"))\n"
+            "                               (not (out? \"SIGN\")))))\n"
+            "                  (circuit-tick-n! c 6)\n"
+            "                  (let ((halted-ok (and (= (read-bits \"PC\" 4) 7)\n"
+            "                                        (= (read-bits \"OUT\" 16) #x1004)\n"
+            "                                        (out? \"HALT\"))))\n"
+            "                    (circuit-set-input! c rst #t)\n"
+            "                    (circuit-tick-n! c 2)\n"
+            "                    (let ((rst-ok (and (= (read-bits \"PC\" 4) 0)\n"
+            "                                       (= (read-bits \"OUT\" 16) 0)\n"
+            "                                       (out? \"ZERO\")\n"
+            "                                       (not (out? \"SIGN\"))\n"
+            "                                       (not (out? \"HALT\")))))\n"
+            "                      (circuit-set-input! c rst #f)\n"
+            "                      (circuit-tick-n! c 2)\n"
+            "                      (and ortho init-ok s1 s2 s3 s4 s5 s6 s7 halted-ok rst-ok\n"
+            "                           (= (read-bits \"PC\" 4) 1)\n"
+            "                           (= (read-bits \"OUT\" 16) #x0005)\n"
+            "                           (not (circuit-oscillating? c))))))))))))))",
+            "#t");
+
+        /* 2. 16-bit unsigned carry-out overflow (0xFFFF + 1 -> 0x0000) */
+        eval_expect(h->cart,
+                    "(let* ((c (preset-16bit-computer)))\n"
+                    "  (define (find-lbl lbl)\n"
+                    "    (let loop ((ns (circuit-nodes c)))\n"
+                    "      (if (string=? (node-label (car ns)) lbl) (car ns) (loop (cdr ns)))))\n"
+                    "  (define (out? lbl) (circuit-node-output c (node-id (find-lbl lbl))))\n"
+                    "  (define (read-bits prefix cnt)\n"
+                    "    (let loop ((i 0) (acc 0) (bit 1))\n"
+                    "      (if (= i cnt) acc\n"
+                    "          (loop (+ i 1) (if (out? (string-append prefix (number->string i))) (+ acc bit) acc) (* "
+                    "bit 2)))))\n"
+                    "  (let ((rom (node-id (find-lbl \"PROG-ROM\")))\n"
+                    "        (prog (append (let loop ((k 0) (acc '()))\n"
+                    "                        (if (= k 14) acc (loop (+ k 1) (cons #x0800 acc))))\n"
+                    "                      '(#x0FFF #x0001))))\n"
+                    "    (circuit-rom-load-words! c rom prog)\n"
+                    "    (circuit-tick-n! c 32)\n"
+                    "    (let ((mid-ok (and (= (read-bits \"PC\" 4) 0)\n"
+                    "                       (= (read-bits \"OUT\" 16) #x8000)\n"
+                    "                       (out? \"SIGN\")\n"
+                    "                       (not (out? \"ZERO\")))))\n"
+                    "      (circuit-tick-n! c 30)\n"
+                    "      (let ((max-ok (and (= (read-bits \"PC\" 4) 15)\n"
+                    "                         (= (read-bits \"OUT\" 16) #xFFFF)\n"
+                    "                         (out? \"SIGN\")\n"
+                    "                         (out? \"COUT\"))))\n"
+                    "        (circuit-tick-n! c 2)\n"
+                    "        (and mid-ok max-ok\n"
+                    "             (= (read-bits \"PC\" 4) 0)\n"
+                    "             (= (read-bits \"OUT\" 16) 0)\n"
+                    "             (out? \"ZERO\")\n"
+                    "             (not (out? \"SIGN\"))\n"
+                    "             (not (out? \"COUT\"))\n"
+                    "             (not (circuit-oscillating? c)))))))",
+                    "#t");
+    }
+
+    /* 3. Headless cartridge stepping with --preset 16bit-computer */
+    char cart_path[512] = {};
+    SUMMA_TEST_ASSERT(test_resolve_cartridge(cart_path, sizeof(cart_path)));
+    SCOPED_HARNESS_EX(hc, 1200, 760, "16bit-computer", nullptr, nullptr) {
+        SUMMA_TEST_ASSERT(hc != nullptr && hc->ok);
+        char err[256] = {};
+        if (!km_cartridge_load_file(hc->cart, cart_path, err, sizeof(err))) {
+            fprintf(stderr, "load cartridge failed: %s\n", err);
+            SUMMA_TEST_ASSERT(false);
+        } else {
+            for (int f = 0; f < 16; ++f) {
+                bool rasterize = (f == 15);
+                SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 0.25f, rasterize, err, sizeof(err)));
+            }
+            const SummaDron* st_preset = km_engine_get_state(&hc->eng, "preset");
+            const SummaDron* st_play   = km_engine_get_state(&hc->eng, "playing");
+            const SummaDron* st_ortho  = km_engine_get_state(&hc->eng, "all-wires-orthogonal");
+            const SummaDron* st_osc    = km_engine_get_state(&hc->eng, "oscillating");
+            const SummaDron* st_ticks  = km_engine_get_state(&hc->eng, "ticks");
+            const SummaDron* st_nodes  = km_engine_get_state(&hc->eng, "nodes");
+            SUMMA_TEST_ASSERT(st_preset != nullptr && st_play != nullptr && st_ortho != nullptr && st_osc != nullptr &&
+                              st_ticks != nullptr && st_nodes != nullptr);
+            if (!st_preset || !st_play || !st_ortho || !st_osc || !st_ticks || !st_nodes) {
+                continue;
+            }
+            SUMMA_TEST_ASSERT(st_preset->type == SummaDronString &&
+                              st_preset->as.slice.len == strlen("16bit-computer") &&
+                              memcmp(st_preset->as.slice.data, "16bit-computer", st_preset->as.slice.len) == 0);
+            SUMMA_TEST_ASSERT(st_play->as.boolean);
+            SUMMA_TEST_ASSERT(st_ortho->as.boolean);
+            SUMMA_TEST_ASSERT(!st_osc->as.boolean);
+            SUMMA_TEST_ASSERT(st_ticks->as.integer >= 14);
+            SUMMA_TEST_ASSERT(st_nodes->as.integer > 200);
+
+            KmColor c0   = km_fb_get_pixel(&hc->eng.fb, 185, 12);
+            bool    diff = false;
+            for (uint32_t y = 40; y < 720 && !diff; y += 12) {
+                for (uint32_t x = 220; x < 940; x += 12) {
+                    KmColor cp = km_fb_get_pixel(&hc->eng.fb, x, y);
+                    if (cp.r != c0.r || cp.g != c0.g || cp.b != c0.b) {
+                        diff = true;
+                        break;
+                    }
+                }
+            }
+            SUMMA_TEST_ASSERT(diff);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("simplogic", argc, argv);
     SUMMA_TEST_RUN(test_kernel_basic_gates_truth_tables);
@@ -804,5 +1204,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_kernel_undo_redo_and_sexp_roundtrip);
     SUMMA_TEST_RUN(test_routing_strictly_orthogonal_and_handles);
     SUMMA_TEST_RUN(test_cartridge_headless_interaction_and_png);
+    SUMMA_TEST_RUN(test_rom_gate_and_binary_loading);
+    SUMMA_TEST_RUN(test_16bit_computer_preset);
     return summa_test_end();
 }

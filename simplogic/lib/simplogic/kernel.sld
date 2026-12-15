@@ -102,7 +102,16 @@
     preset-mux4
     preset-decoder24
     preset-sr-latch
-    preset-repeater-oscillator)
+    preset-repeater-oscillator
+    preset-16bit-computer
+
+    ;; ROM API
+    circuit-rom-load-words!
+    circuit-rom-load-bytes!
+    circuit-rom-load-binary-string!
+    circuit-rom-read-word
+    circuit-rom-words
+    circuit-rom-size)
 
   (import (scheme base)
           (scheme write)
@@ -112,10 +121,11 @@
     ;; ── Constants & Metadata ──────────────────────────────────────────────────
 
     (define *max-undo-depth* 64)
-    (define *zero-delay-iter-cap* 64)
+    (define *zero-delay-iter-cap* 128)
+    (define *rom-size* 256)
 
     (define (all-node-kinds)
-      '(INPUT CLOCK OUTPUT DELAY NOT BUFFER AND OR NAND NOR XOR XNOR MUX2 MUX4 DEC2 DEC3))
+      '(INPUT CLOCK OUTPUT DELAY NOT BUFFER AND OR NAND NOR XOR XNOR MUX2 MUX4 DEC2 DEC3 ROM))
 
     (define (node-kind-valid? kind)
       (and (memq kind (all-node-kinds)) #t))
@@ -131,6 +141,7 @@
         ((MUX4) '("D0" "D1" "D2" "D3" "S0" "S1"))
         ((DEC2) '("A0" "A1" "EN"))
         ((DEC3) '("A0" "A1" "A2" "EN"))
+        ((ROM) '("A0" "A1" "A2" "A3" "A4" "A5" "A6" "A7"))
         (else '())))
 
     (define (node-kind-output-names kind)
@@ -142,6 +153,8 @@
         ((NOT BUFFER AND OR NAND NOR XOR XNOR MUX2 MUX4) '("Y"))
         ((DEC2) '("Y0" "Y1" "Y2" "Y3"))
         ((DEC3) '("Y0" "Y1" "Y2" "Y3" "Y4" "Y5" "Y6" "Y7"))
+        ((ROM) '("D0" "D1" "D2" "D3" "D4" "D5" "D6" "D7"
+                 "D8" "D9" "D10" "D11" "D12" "D13" "D14" "D15"))
         (else '())))
 
     (define (node-kind-input-count kind)
@@ -152,7 +165,7 @@
 
     (define (node-kind-default-delay kind)
       (case kind
-        ((INPUT CLOCK OUTPUT) 0)
+        ((INPUT CLOCK OUTPUT ROM) 0)
         ((DELAY) 2)
         (else 1)))
 
@@ -295,6 +308,20 @@
     (define (exact->inexact-or-num v)
       (if (number? v) (inexact v) 0.0))
 
+    (define (to-exact-int n)
+      (cond ((exact-integer? n) n)
+            ((number? n) (exact (floor (inexact n))))
+            (else 0)))
+
+    (define (mask-u16 n)
+      (modulo (to-exact-int n) 65536))
+
+    (define (mask-u8 n)
+      (modulo (to-exact-int n) 256))
+
+    (define (make-rom-mem)
+      (make-vector *rom-size* 0))
+
     (define (alloc-id! c)
       (let ((id (c-next-id c)))
         (c-set-next-id! c (+ id 1))
@@ -311,6 +338,22 @@
         (cond ((null? xs) #f)
               ((= (wire-id (car xs)) id) (car xs))
               (else (loop (cdr xs))))))
+
+    (define (build-node-table c)
+      (let* ((sz (+ (c-next-id c) 1))
+             (tbl (make-vector sz #f)))
+        (for-each
+          (lambda (n)
+            (let ((id (node-id n)))
+              (when (and (>= id 0) (< id sz))
+                (vector-set! tbl id n))))
+          (c-nodes c))
+        tbl))
+
+    (define (table-ref-node tbl id)
+      (if (and (>= id 0) (< id (vector-length tbl)))
+          (vector-ref tbl id)
+          #f))
 
     ;; ── Combinational Evaluation ──────────────────────────────────────────────
 
@@ -361,24 +404,32 @@
            (when en
              (vector-set! v idx #t))
            v))
+        ((ROM)
+         (let* ((mem (if (and (vector? state) (= (vector-length state) *rom-size*))
+                         state
+                         (make-rom-mem)))
+                (addr (+ (if (vector-ref inputs 0) 1 0)
+                         (if (vector-ref inputs 1) 2 0)
+                         (if (vector-ref inputs 2) 4 0)
+                         (if (vector-ref inputs 3) 8 0)
+                         (if (vector-ref inputs 4) 16 0)
+                         (if (vector-ref inputs 5) 32 0)
+                         (if (vector-ref inputs 6) 64 0)
+                         (if (vector-ref inputs 7) 128 0)))
+                (word (mask-u16 (vector-ref mem addr)))
+                (v (make-vector 16 #f)))
+           (let loop ((i 0) (w word))
+             (when (< i 16)
+               (vector-set! v i (= (modulo w 2) 1))
+               (loop (+ i 1) (quotient w 2))))
+           v))
         (else (vector))))
 
-    (define (reset-all-node-inputs! c)
-      (for-each
-        (lambda (n)
-          (let* ((ins (node-inputs n))
-                 (len (vector-length ins)))
-            (let loop ((i 0))
-              (when (< i len)
-                (vector-set! ins i #f)
-                (loop (+ i 1))))))
-        (c-nodes c)))
-
-    (define (apply-wires-to-inputs! c)
+    (define (apply-wires-to-inputs-with-table! c tbl)
       (for-each
         (lambda (w)
-          (let ((src (circuit-find-node c (wire-from-node w)))
-                (dst (circuit-find-node c (wire-to-node w))))
+          (let ((src (table-ref-node tbl (wire-from-node w)))
+                (dst (table-ref-node tbl (wire-to-node w))))
             (when (and src dst)
               (let ((src-outs (node-outputs src))
                     (dst-ins (node-inputs dst))
@@ -391,38 +442,127 @@
                   (vector-set! dst-ins tp (if (wire-signal w) #t #f)))))))
         (c-wires c)))
 
-    (define (propagate-zero-delay! c)
-      (let ((tick (c-tick c)))
-        (let loop ((pass 0))
-          (reset-all-node-inputs! c)
-          (apply-wires-to-inputs! c)
-          (let ((changed #f))
-            (for-each
-              (lambda (n)
-                (let ((kind (node-kind n))
-                      (d (node-delay n)))
-                  (when (and (= d 0) (not (eq? kind 'OUTPUT)))
-                    (let ((next-out
-                            (cond ((eq? kind 'INPUT)
-                                   (vector (if (node-state n) #t #f)))
-                                  ((eq? kind 'CLOCK)
-                                   (vector (clock-level tick (node-clock-period n))))
-                                  (else
-                                   (eval-node-comb kind (node-inputs n) (node-state n)
-                                                   tick (node-clock-period n))))))
-                      (unless (bool-vector=? next-out (node-outputs n))
-                        (node-set-outputs! n next-out)
-                        (set! changed #t))))))
-              (c-nodes c))
-            (cond ((not changed)
-                   ;; Refresh inputs one final time after all zero-delay outputs settled
-                   (reset-all-node-inputs! c)
-                   (apply-wires-to-inputs! c)
+    (define (apply-wires-to-inputs! c)
+      (apply-wires-to-inputs-with-table! c (build-node-table c)))
+
+    (define (eval-zero-node-in-place! n tick)
+      (let* ((kind (node-kind n))
+             (ins (node-inputs n))
+             (outs (node-outputs n)))
+        (case kind
+          ((INPUT CLOCK NOT BUFFER DELAY AND OR NAND NOR XOR XNOR MUX2 MUX4)
+           (let ((val
+                   (case kind
+                     ((INPUT) (if (node-state n) #t #f))
+                     ((CLOCK) (clock-level tick (node-clock-period n)))
+                     ((NOT) (not (vector-ref ins 0)))
+                     ((BUFFER DELAY) (vector-ref ins 0))
+                     ((AND) (and (vector-ref ins 0) (vector-ref ins 1)))
+                     ((OR) (or (vector-ref ins 0) (vector-ref ins 1)))
+                     ((NAND) (not (and (vector-ref ins 0) (vector-ref ins 1))))
+                     ((NOR) (not (or (vector-ref ins 0) (vector-ref ins 1))))
+                     ((XOR) (not (boolean=? (vector-ref ins 0) (vector-ref ins 1))))
+                     ((XNOR) (boolean=? (vector-ref ins 0) (vector-ref ins 1)))
+                     ((MUX2) (if (vector-ref ins 2) (vector-ref ins 1) (vector-ref ins 0)))
+                     ((MUX4) (vector-ref ins (+ (if (vector-ref ins 4) 1 0)
+                                                (if (vector-ref ins 5) 2 0)))))))
+             (if (boolean=? val (vector-ref outs 0))
+                 #f
+                 (begin
+                   (vector-set! outs 0 val)
+                   #t))))
+          (else
+           (let ((next-out (eval-node-comb kind ins (node-state n) tick (node-clock-period n))))
+             (if (bool-vector=? next-out outs)
+                 #f
+                 (begin
+                   (node-set-outputs! n next-out)
+                   #t)))))))
+
+    (define (propagate-zero-delay-with-table! c tbl)
+      (let* ((tick (c-tick c))
+             (nodes (c-nodes c))
+             (cap (vector-length tbl))
+             (out-adj (make-vector cap '()))
+             ;; Step A: Reset all node inputs to #f and collect zero-delay nodes
+             (zero-nodes
+               (let loop ((ns nodes) (acc '()))
+                 (if (null? ns)
+                     (reverse acc)
+                     (let* ((n (car ns))
+                            (ins (node-inputs n))
+                            (len (vector-length ins)))
+                       (let rloop ((i 0))
+                         (when (< i len)
+                           (vector-set! ins i #f)
+                           (rloop (+ i 1))))
+                       (if (and (= (node-delay n) 0) (not (eq? (node-kind n) 'OUTPUT)))
+                           (loop (cdr ns) (cons n acc))
+                           (loop (cdr ns) acc)))))))
+        ;; Step B: Seed inputs from current wire/output states & build outgoing zero-delay adjacency
+        (let loop-w ((ws (c-wires c)))
+          (when (pair? ws)
+            (let* ((w (car ws))
+                   (sid (wire-from-node w))
+                   (src (table-ref-node tbl sid))
+                   (dst (table-ref-node tbl (wire-to-node w))))
+              (when (and src dst)
+                (let ((src-outs (node-outputs src))
+                      (dst-ins (node-inputs dst))
+                      (fp (wire-from-pin w))
+                      (tp (wire-to-pin w)))
+                  (when (and (>= fp 0) (< fp (vector-length src-outs))
+                             (>= tp 0) (< tp (vector-length dst-ins)))
+                    (if (= (wire-delay w) 0)
+                        (let ((sig (vector-ref src-outs fp)))
+                          (wire-set-signal! w sig)
+                          (vector-set! dst-ins tp sig)
+                          (when (and (>= sid 0) (< sid cap))
+                            (vector-set! out-adj sid
+                                         (cons (vector w fp dst dst-ins tp)
+                                               (vector-ref out-adj sid)))))
+                        (vector-set! dst-ins tp (if (wire-signal w) #t #f)))))))
+            (loop-w (cdr ws))))
+
+        ;; Step C: Immediate-push dirty-worklist propagation
+        (let loop ((pass 0) (work zero-nodes))
+          (let ((seen (make-vector cap #f))
+                (next-dirty '()))
+            (let wloop ((cur work))
+              (when (pair? cur)
+                (let ((n (car cur)))
+                  (when (eval-zero-node-in-place! n tick)
+                    (let ((outs (node-outputs n))
+                          (nid (node-id n)))
+                      (when (and (>= nid 0) (< nid cap))
+                        (let aloop ((adj (vector-ref out-adj nid)))
+                          (when (pair? adj)
+                            (let* ((e (car adj))
+                                   (w (vector-ref e 0))
+                                   (fp (vector-ref e 1))
+                                   (dst (vector-ref e 2))
+                                   (dst-ins (vector-ref e 3))
+                                   (tp (vector-ref e 4))
+                                   (sig (vector-ref outs fp)))
+                              (wire-set-signal! w sig)
+                              (vector-set! dst-ins tp sig)
+                              (when (and (= (node-delay dst) 0)
+                                         (not (eq? (node-kind dst) 'OUTPUT)))
+                                (let ((did (node-id dst)))
+                                  (when (and (>= did 0) (< did cap) (not (vector-ref seen did)))
+                                    (vector-set! seen did #t)
+                                    (set! next-dirty (cons dst next-dirty))))))
+                            (aloop (cdr adj))))))))
+                (wloop (cdr cur))))
+            (cond ((null? next-dirty)
                    (c-set-osc! c #f))
                   ((>= pass *zero-delay-iter-cap*)
                    (c-set-osc! c #t))
                   (else
-                   (loop (+ pass 1))))))))
+                   (loop (+ pass 1) (reverse next-dirty))))))))
+
+    (define (propagate-zero-delay! c)
+      (propagate-zero-delay-with-table! c (build-node-table c)))
 
     ;; ── Circuit Editing ───────────────────────────────────────────────────────
 
@@ -433,6 +573,35 @@
       (c-set-tick! c 0)
       (c-set-osc! c #f))
 
+    (define (make-node-obj id kind x y label delay period init-state)
+      (let* ((in-cnt (node-kind-input-count kind))
+             (out-cnt (node-kind-output-count kind))
+             (inputs (make-vector in-cnt #f))
+             (outputs (make-vector out-cnt #f))
+             (pipe-len (if (> delay 1) (- delay 1) 0))
+             (pipeline (make-vec-copies pipe-len outputs)))
+        (vector 'simplogic-node
+                id kind (inexact x) (inexact y)
+                label delay period init-state inputs outputs pipeline)))
+
+    (define (add-node-raw! c kind x y label delay period init-state)
+      (let* ((id (alloc-id! c))
+             (st (if (eq? kind 'ROM)
+                     (if (vector? init-state) init-state (make-rom-mem))
+                     init-state))
+             (n (make-node-obj id kind x y label delay period st)))
+        (c-set-nodes! c (cons n (c-nodes c)))
+        n))
+
+    (define (add-wire-raw! c src-node from-pin dst-node to-pin pts)
+      (let* ((id (alloc-id! c))
+             (sig (vector-ref (node-outputs src-node) from-pin))
+             (w (vector 'simplogic-wire
+                        id (node-id src-node) from-pin (node-id dst-node) to-pin
+                        0 sig '() pts)))
+        (c-set-wires! c (cons w (c-wires c)))
+        id))
+
     (define (circuit-add-node! c kind x y . rest)
       (unless (node-kind-valid? kind)
         (error "simplogic: unknown node kind" kind))
@@ -441,16 +610,8 @@
                         (car rest)
                         (node-kind-default-label kind)))
              (delay (node-kind-default-delay kind))
-             (period 4)
-             (in-cnt (node-kind-input-count kind))
-             (out-cnt (node-kind-output-count kind))
-             (inputs (make-vector in-cnt #f))
-             (outputs (make-vector out-cnt #f))
-             (pipe-len (if (> delay 1) (- delay 1) 0))
-             (pipeline (make-vec-copies pipe-len outputs))
-             (n (vector 'simplogic-node
-                        id kind (inexact x) (inexact y)
-                        label delay period #f inputs outputs pipeline)))
+             (init-state (if (eq? kind 'ROM) (make-rom-mem) #f))
+             (n (make-node-obj id kind x y label delay 4 init-state)))
         (c-set-nodes! c (append (c-nodes c) (list n)))
         (propagate-zero-delay! c)
         id))
@@ -659,6 +820,206 @@
     (define (circuit-wire-to-pin c id)
       (let ((w (circuit-find-wire c id))) (if w (wire-to-pin w) 0)))
 
+    ;; ── ROM Memory API ────────────────────────────────────────────────────────
+
+    (define (circuit-rom-size c id)
+      (let ((n (circuit-find-node c id)))
+        (if (and n (eq? (node-kind n) 'ROM)) *rom-size* 0)))
+
+    (define (circuit-rom-words c id)
+      (let ((n (circuit-find-node c id)))
+        (if (and n (eq? (node-kind n) 'ROM) (vector? (node-state n)))
+            (let ((v (node-state n)))
+              (if (= (vector-length v) *rom-size*)
+                  (vector-copy v)
+                  (let ((res (make-rom-mem)))
+                    (let loop ((i 0) (lim (min *rom-size* (vector-length v))))
+                      (when (< i lim)
+                        (vector-set! res i (mask-u16 (vector-ref v i)))
+                        (loop (+ i 1) lim)))
+                    res)))
+            (make-rom-mem))))
+
+    (define (circuit-rom-read-word c id addr)
+      (let ((n (circuit-find-node c id)))
+        (if (and n (eq? (node-kind n) 'ROM) (vector? (node-state n)))
+            (let ((v (node-state n))
+                  (idx (modulo (to-exact-int addr) *rom-size*)))
+              (if (< idx (vector-length v))
+                  (mask-u16 (vector-ref v idx))
+                  0))
+            0)))
+
+    (define (rom-load-words-into-node! n words)
+      (let ((mem (make-rom-mem)))
+        (cond
+          ((vector? words)
+           (let ((lim (min *rom-size* (vector-length words))))
+             (let loop ((i 0))
+               (when (< i lim)
+                 (vector-set! mem i (mask-u16 (vector-ref words i)))
+                 (loop (+ i 1))))
+             (node-set-state! n mem)
+             lim))
+          ((list? words)
+           (let loop ((cur words) (i 0))
+             (if (or (null? cur) (>= i *rom-size*))
+                 (begin
+                   (node-set-state! n mem)
+                   i)
+                 (begin
+                   (vector-set! mem i (mask-u16 (car cur)))
+                   (loop (cdr cur) (+ i 1))))))
+          (else
+           (node-set-state! n mem)
+           0))))
+
+    (define (circuit-rom-load-words! c id words)
+      (let ((n (circuit-find-node c id)))
+        (if (and n (eq? (node-kind n) 'ROM) (or (list? words) (vector? words)))
+            (let ((cnt (rom-load-words-into-node! n words)))
+              (propagate-zero-delay! c)
+              cnt)
+            #f)))
+
+    (define (rom-endian-big? rest)
+      (and (pair? rest)
+           (let ((e (car rest)))
+             (or (eq? e 'big)
+                 (and (string? e) (string=? e "big"))))))
+
+    (define (circuit-rom-load-bytes! c id bytes . rest)
+      (let ((n (circuit-find-node c id))
+            (big? (rom-endian-big? rest))
+            (max-bytes (* *rom-size* 2)))
+        (if (not (and n (eq? (node-kind n) 'ROM)))
+            #f
+            (let ((words
+                    (cond
+                      ((bytevector? bytes)
+                       (let ((lim (min max-bytes (bytevector-length bytes))))
+                         (let loop ((i 0) (acc '()))
+                           (if (>= i lim)
+                               (reverse acc)
+                               (let* ((b0 (bytevector-u8-ref bytes i))
+                                      (b1 (if (< (+ i 1) lim) (bytevector-u8-ref bytes (+ i 1)) 0))
+                                      (w (if big? (+ (* b0 256) b1) (+ b0 (* b1 256)))))
+                                 (loop (+ i 2) (cons w acc)))))))
+                      ((vector? bytes)
+                       (let ((lim (min max-bytes (vector-length bytes))))
+                         (let loop ((i 0) (acc '()))
+                           (if (>= i lim)
+                               (reverse acc)
+                               (let* ((b0 (mask-u8 (vector-ref bytes i)))
+                                      (b1 (if (< (+ i 1) lim) (mask-u8 (vector-ref bytes (+ i 1))) 0))
+                                      (w (if big? (+ (* b0 256) b1) (+ b0 (* b1 256)))))
+                                 (loop (+ i 2) (cons w acc)))))))
+                      ((list? bytes)
+                       (let loop ((cur bytes) (cnt 0) (acc '()))
+                         (if (or (null? cur) (>= cnt max-bytes))
+                             (reverse acc)
+                             (let* ((b0 (mask-u8 (car cur)))
+                                    (has1 (and (pair? (cdr cur)) (< (+ cnt 1) max-bytes)))
+                                    (b1 (if has1 (mask-u8 (cadr cur)) 0))
+                                    (w (if big? (+ (* b0 256) b1) (+ b0 (* b1 256))))
+                                    (nxt (if has1 (cddr cur) '())))
+                               (loop nxt (+ cnt 2) (cons w acc))))))
+                      (else #f))))
+              (if words
+                  (circuit-rom-load-words! c id words)
+                  #f)))))
+
+    (define (hex-digit-val ch)
+      (let ((c (char->integer ch)))
+        (cond ((and (>= c 48) (<= c 57)) (- c 48))
+              ((and (>= c 65) (<= c 70)) (+ 10 (- c 65)))
+              ((and (>= c 97) (<= c 102)) (+ 10 (- c 97)))
+              (else #f))))
+
+    (define (parse-digits-radix str start radix)
+      (let ((len (string-length str)))
+        (let loop ((i start) (acc 0) (seen? #f))
+          (if (>= i len)
+              (if seen? (mask-u16 acc) #f)
+              (let ((ch (string-ref str i)))
+                (if (char=? ch #\_)
+                    (loop (+ i 1) acc seen?)
+                    (let ((d (hex-digit-val ch)))
+                      (if (and d (< d radix))
+                          (loop (+ i 1) (+ (* acc radix) d) #t)
+                          #f))))))))
+
+    (define (only-bin-chars? str start)
+      (let ((len (string-length str)))
+        (let loop ((i start) (cnt 0))
+          (if (>= i len)
+              (cons #t cnt)
+              (let ((ch (string-ref str i)))
+                (cond ((char=? ch #\_) (loop (+ i 1) cnt))
+                      ((or (char=? ch #\0) (char=? ch #\1)) (loop (+ i 1) (+ cnt 1)))
+                      (else (cons #f cnt))))))))
+
+    (define (parse-rom-word-token tok)
+      (let ((len (string-length tok)))
+        (if (= len 0)
+            #f
+            (cond
+              ((and (>= len 2)
+                    (char=? (string-ref tok 0) #\0)
+                    (or (char=? (string-ref tok 1) #\x)
+                        (char=? (string-ref tok 1) #\X)))
+               (parse-digits-radix tok 2 16))
+              ((and (>= len 2)
+                    (char=? (string-ref tok 0) #\0)
+                    (or (char=? (string-ref tok 1) #\b)
+                        (char=? (string-ref tok 1) #\B)))
+               (parse-digits-radix tok 2 2))
+              (else
+               (let ((bin-info (only-bin-chars? tok 0)))
+                 (if (and (car bin-info) (> (cdr bin-info) 4))
+                     (parse-digits-radix tok 0 2)
+                     (parse-digits-radix tok 0 16))))))))
+
+    (define (tokenize-rom-string str)
+      (let ((len (string-length str)))
+        (let loop ((i 0) (cur '()) (acc '()) (in-comment? #f))
+          (if (>= i len)
+              (reverse (if (pair? cur)
+                           (cons (list->string (reverse cur)) acc)
+                           acc))
+              (let* ((ch (string-ref str i))
+                     (code (char->integer ch)))
+                (cond
+                  (in-comment?
+                   (if (or (= code 10) (= code 13))
+                       (loop (+ i 1) '() acc #f)
+                       (loop (+ i 1) '() acc #t)))
+                  ((or (char=? ch #\#) (char=? ch #\;))
+                   (let ((next-acc (if (pair? cur)
+                                       (cons (list->string (reverse cur)) acc)
+                                       acc)))
+                     (loop (+ i 1) '() next-acc #t)))
+                  ((or (<= code 32) (char=? ch #\,))
+                   (let ((next-acc (if (pair? cur)
+                                       (cons (list->string (reverse cur)) acc)
+                                       acc)))
+                     (loop (+ i 1) '() next-acc #f)))
+                  (else
+                   (loop (+ i 1) (cons ch cur) acc #f))))))))
+
+    (define (circuit-rom-load-binary-string! c id str)
+      (let ((n (circuit-find-node c id)))
+        (if (not (and n (eq? (node-kind n) 'ROM) (string? str)))
+            #f
+            (let ((tokens (tokenize-rom-string str)))
+              (let loop ((ts tokens) (words '()))
+                (if (null? ts)
+                    (circuit-rom-load-words! c id (reverse words))
+                    (let ((w (parse-rom-word-token (car ts))))
+                      (if w
+                          (loop (cdr ts) (cons w words))
+                          #f))))))))
+
     ;; ── Discrete Synchronous Tick Engine ──────────────────────────────────────
 
     (define (push-node-pipeline! n sampled)
@@ -692,6 +1053,7 @@
 
     (define (circuit-tick! c)
       (let* ((next-tick (+ (c-tick c) 1))
+             (tbl (build-node-table c))
              ;; Phase 1: Sample all delayed nodes (non-CLOCK, non-OUTPUT) and delayed wires
              (node-samples
                (let loop ((ns (c-nodes c)) (acc '()))
@@ -712,7 +1074,7 @@
                      (reverse acc)
                      (let ((w (car ws)))
                        (if (>= (wire-delay w) 1)
-                           (let* ((src (circuit-find-node c (wire-from-node w)))
+                           (let* ((src (table-ref-node tbl (wire-from-node w)))
                                   (fp (wire-from-pin w))
                                   (sig (and src
                                             (>= fp 0)
@@ -733,7 +1095,7 @@
         (for-each (lambda (entry) (push-node-pipeline! (car entry) (cdr entry))) node-samples)
         (for-each (lambda (entry) (push-wire-pipeline! (car entry) (cdr entry))) wire-samples)
         ;; Phase 3: Zero-delay combinational settling
-        (propagate-zero-delay! c)
+        (propagate-zero-delay-with-table! c tbl)
         next-tick))
 
     (define (circuit-tick-n! c n)
@@ -792,6 +1154,36 @@
             (loop (cdr cur) (+ i 1))))
         v))
 
+    (define (rom-vec->trimmed-list v)
+      (if (not (vector? v))
+          '()
+          (let* ((len (min *rom-size* (vector-length v)))
+                 (last-nz
+                   (let loop ((i (- len 1)))
+                     (cond ((< i 0) -1)
+                           ((not (= (mask-u16 (vector-ref v i)) 0)) i)
+                           (else (loop (- i 1)))))))
+            (let loop ((i 0) (acc '()))
+              (if (> i last-nz)
+                  (reverse acc)
+                  (loop (+ i 1) (cons (mask-u16 (vector-ref v i)) acc)))))))
+
+    (define (sexp->rom-vec raw)
+      (let ((mem (make-rom-mem)))
+        (cond
+          ((list? raw)
+           (let loop ((cur raw) (i 0))
+             (when (and (pair? cur) (< i *rom-size*))
+               (vector-set! mem i (mask-u16 (car cur)))
+               (loop (cdr cur) (+ i 1)))))
+          ((vector? raw)
+           (let ((lim (min *rom-size* (vector-length raw))))
+             (let loop ((i 0))
+               (when (< i lim)
+                 (vector-set! mem i (mask-u16 (vector-ref raw i)))
+                 (loop (+ i 1)))))))
+        mem))
+
     (define (circuit->sexp c)
       (list 'simplogic-circuit
             (list 'version 1)
@@ -807,7 +1199,9 @@
                                (list 'label (node-label n))
                                (list 'delay (node-delay n))
                                (list 'clock-period (node-clock-period n))
-                               (list 'state (node-state n))
+                               (list 'state (if (eq? (node-kind n) 'ROM)
+                                                (rom-vec->trimmed-list (node-state n))
+                                                (node-state n)))
                                (list 'inputs (bool-vec->list (node-inputs n)))
                                (list 'outputs (bool-vec->list (node-outputs n)))
                                (list 'pipeline (map bool-vec->list (node-pipeline n)))))
@@ -860,7 +1254,10 @@
                                                    (if (string? l) l (node-kind-default-label kind))))
                                             (d (clamp-nonneg-int (sexp-field nf 'delay (node-kind-default-delay kind))))
                                             (cp (clamp-pos-int (sexp-field nf 'clock-period 4)))
-                                            (st (if (sexp-field nf 'state #f) #t #f))
+                                            (raw-st (sexp-field nf 'state #f))
+                                            (st (if (eq? kind 'ROM)
+                                                    (sexp->rom-vec raw-st)
+                                                    (if raw-st #t #f)))
                                             (in-cnt (node-kind-input-count kind))
                                             (out-cnt (node-kind-output-count kind))
                                             (ins (list->bool-vec (sexp-field nf 'inputs '()) in-cnt))
@@ -1076,4 +1473,283 @@
         (circuit-add-wire! c inv 0 tap1 0)
         (circuit-add-wire! c d1 0 tap2 0)
         (circuit-add-wire! c d3 0 out 0)
+        c))
+
+    (define (preset-node-dims kind)
+      (case kind
+        ((INPUT CLOCK OUTPUT DELAY NOT BUFFER) (cons 80.0 40.0))
+        ((AND OR NAND NOR XOR XNOR)            (cons 80.0 80.0))
+        ((MUX2)                                (cons 100.0 80.0))
+        ((MUX4)                                (cons 100.0 140.0))
+        ((DEC2)                                (cons 100.0 100.0))
+        ((DEC3)                                (cons 120.0 180.0))
+        ((ROM)                                 (cons 160.0 380.0))
+        (else                                  (cons 80.0 60.0))))
+
+    (define (preset-in-pin-world n idx)
+      (let ((k (node-kind n))
+            (x (node-x n))
+            (y (node-y n)))
+        (cons x
+              (+ y
+                 (case k
+                   ((OUTPUT DELAY NOT BUFFER) 20.0)
+                   ((AND OR NAND NOR XOR XNOR) (if (= idx 0) 20.0 60.0))
+                   ((MUX2 MUX4) (* (+ idx 1) 20.0))
+                   ((DEC2) (cond ((= idx 0) 20.0) ((= idx 1) 40.0) (else 80.0)))
+                   ((DEC3) (if (< idx 3) (* (+ idx 1) 20.0) 140.0))
+                   ((ROM) (+ 40.0 (* idx 20.0)))
+                   (else 20.0))))))
+
+    (define (preset-out-pin-world n idx)
+      (let* ((k (node-kind n))
+             (w (car (preset-node-dims k)))
+             (x (+ (node-x n) w))
+             (y (node-y n)))
+        (cons x
+              (+ y
+                 (case k
+                   ((INPUT CLOCK DELAY NOT BUFFER) 20.0)
+                   ((AND OR NAND NOR XOR XNOR MUX2) 40.0)
+                   ((MUX4) 80.0)
+                   ((DEC2 DEC3) (* (+ idx 1) 20.0))
+                   ((ROM) (+ 40.0 (* idx 20.0)))
+                   (else 20.0))))))
+
+    (define (preset-snap-20 v)
+      (inexact (* (round (/ (inexact v) 20.0)) 20.0)))
+
+    (define (preset-route-ortho x0 y0 x1 y1)
+      (let ((ax (inexact x0))
+            (ay (inexact y0))
+            (bx (inexact x1))
+            (by (inexact y1)))
+        (cond
+          ((and (<= (abs (- ay by)) 1e-4) (>= bx ax))
+           (list (cons ax ay) (cons bx by)))
+          ((> bx (+ ax 1e-4))
+           (let* ((raw-mid (* 0.5 (+ ax bx)))
+                  (snapped (preset-snap-20 raw-mid))
+                  (mid-x (if (and (>= snapped ax) (<= snapped bx)) snapped raw-mid)))
+             (cond ((<= (abs (- mid-x ax)) 1e-4)
+                    (list (cons ax ay) (cons ax by) (cons bx by)))
+                   ((<= (abs (- mid-x bx)) 1e-4)
+                    (list (cons ax ay) (cons bx ay) (cons bx by)))
+                   (else
+                    (list (cons ax ay)
+                          (cons mid-x ay)
+                          (cons mid-x by)
+                          (cons bx by))))))
+          (else
+           (let* ((stub 20.0)
+                  (rx (+ ax stub))
+                  (lx (- bx stub))
+                  (mid-y (if (> (abs (- ay by)) (* 2.0 stub))
+                             (preset-snap-20 (* 0.5 (+ ay by)))
+                             (preset-snap-20 (- (min ay by) (* 2.5 stub))))))
+             (list (cons ax ay)
+                   (cons rx ay)
+                   (cons rx mid-y)
+                   (cons lx mid-y)
+                   (cons lx by)
+                   (cons bx by)))))))
+
+    (define (preset-16bit-computer)
+      (let* ((c (make-circuit))
+             (wire! (lambda (src fp dst tp)
+                      (let ((p0 (preset-out-pin-world src fp))
+                            (p1 (preset-in-pin-world dst tp)))
+                        (add-wire-raw! c src fp dst tp
+                                       (preset-route-ortho (car p0) (cdr p0) (car p1) (cdr p1))))))
+
+             ;; ── Control Unit & Program ROM ──
+             (clk       (add-node-raw! c 'CLOCK 40.0 40.0 "CLK" 0 2 #f))
+             (run-in    (add-node-raw! c 'INPUT 40.0 100.0 "RUN" 0 4 #t))
+             (rst-in    (add-node-raw! c 'INPUT 40.0 160.0 "RESET" 0 4 #f))
+             (vcc       (add-node-raw! c 'NOT 40.0 220.0 "HIGH" 0 4 #f))
+             (not-rst   (add-node-raw! c 'NOT 180.0 160.0 "~RST" 0 4 #f))
+             (rom       (add-node-raw! c 'ROM 760.0 40.0 "PROG-ROM" 0 4 (make-rom-mem)))
+             (not-halt  (add-node-raw! c 'NOT 180.0 280.0 "~HALT" 0 4 #f))
+             (run-ok    (add-node-raw! c 'AND 320.0 100.0 "RUN&~H" 0 4 #f))
+             (step-gate (add-node-raw! c 'AND 460.0 40.0 "STEP" 0 4 #f))
+             (not-use-a (add-node-raw! c 'NOT 460.0 220.0 "~USE_A" 0 4 #f))
+             (halt-led  (add-node-raw! c 'OUTPUT 320.0 280.0 "HALT" 0 4 #f))
+
+             ;; ── Op Decoder ──
+             (op-dec    (add-node-raw! c 'DEC2 980.0 40.0 "OP-DEC" 0 4 #f))
+             (op-add    (add-node-raw! c 'OUTPUT 1140.0 20.0 "OP:ADD" 0 4 #f))
+             (op-and    (add-node-raw! c 'OUTPUT 1140.0 80.0 "OP:AND" 0 4 #f))
+             (op-or     (add-node-raw! c 'OUTPUT 1140.0 140.0 "OP:OR" 0 4 #f))
+             (op-xor    (add-node-raw! c 'OUTPUT 1140.0 200.0 "OP:XOR" 0 4 #f))
+
+             ;; ── 4-Bit Program Counter ──
+             (pc-regs   (make-vector 4 #f))
+             (acc-regs  (make-vector 16 #f))
+             (cout-vec  (make-vector 16 #f)))
+
+        ;; Pre-load demo program into PROG-ROM
+        (rom-load-words-into-node! rom '(#x2005 #x000A #x80F0 #x0001 #xC155 #x400F #x0FFF #x1000))
+
+        ;; Control wiring
+        (wire! rst-in 0 not-rst 0)
+        (wire! rom 12 not-halt 0)
+        (wire! rom 12 halt-led 0)
+        (wire! run-in 0 run-ok 0)
+        (wire! not-halt 0 run-ok 1)
+        (wire! clk 0 step-gate 0)
+        (wire! run-ok 0 step-gate 1)
+        (wire! rom 13 not-use-a 0)
+
+        ;; Op decoder wiring
+        (wire! rom 14 op-dec 0)
+        (wire! rom 15 op-dec 1)
+        (wire! vcc 0 op-dec 2)
+        (wire! op-dec 0 op-add 0)
+        (wire! op-dec 1 op-and 0)
+        (wire! op-dec 2 op-or 0)
+        (wire! op-dec 3 op-xor 0)
+
+        ;; PC bit slices k = 0..3
+        (let loop-pc ((k 0) (prev-c #f))
+          (when (< k 4)
+            (let* ((ry (+ 400.0 (* k 200.0)))
+                   (pc-r (add-node-raw! c 'DELAY 40.0 ry
+                                        (string-append "PC" (number->string k) "-R") 1 4 #f))
+                   (pc-mux (add-node-raw! c 'MUX2 320.0 ry
+                                          (string-append "PC-M" (number->string k)) 0 4 #f))
+                   (pc-nxt (add-node-raw! c 'AND 460.0 ry
+                                          (string-append "PC-N" (number->string k)) 0 4 #f))
+                   (pc-led (add-node-raw! c 'OUTPUT 600.0 ry
+                                          (string-append "PC" (number->string k)) 0 4 #f)))
+              (vector-set! pc-regs k pc-r)
+              (wire! pc-r 0 pc-mux 0)
+              (wire! step-gate 0 pc-mux 2)
+              (wire! pc-mux 0 pc-nxt 0)
+              (wire! not-rst 0 pc-nxt 1)
+              (wire! pc-nxt 0 pc-r 0)
+              (wire! pc-r 0 pc-led 0)
+              (wire! pc-r 0 rom k)
+              (cond
+                ((= k 0)
+                 (let ((inc0 (add-node-raw! c 'NOT 180.0 ry "PC0-INC" 0 4 #f)))
+                   (wire! pc-r 0 inc0 0)
+                   (wire! inc0 0 pc-mux 1)
+                   (loop-pc 1 pc-r)))
+                ((< k 3)
+                 (let ((inck (add-node-raw! c 'XOR 180.0 ry
+                                            (string-append "PC" (number->string k) "-INC") 0 4 #f))
+                       (ck   (add-node-raw! c 'AND 180.0 (+ ry 100.0)
+                                            (string-append "PC" (number->string k) "-C") 0 4 #f)))
+                   (wire! pc-r 0 inck 0)
+                   (wire! prev-c 0 inck 1)
+                   (wire! inck 0 pc-mux 1)
+                   (wire! pc-r 0 ck 0)
+                   (wire! prev-c 0 ck 1)
+                   (loop-pc (+ k 1) ck)))
+                (else
+                 (let ((inc3 (add-node-raw! c 'XOR 180.0 ry "PC3-INC" 0 4 #f)))
+                   (wire! pc-r 0 inc3 0)
+                   (wire! prev-c 0 inc3 1)
+                   (wire! inc3 0 pc-mux 1)))))))
+
+        ;; 16-bit ALU + Accumulator bit slices i = 0..15
+        (let loop-alu ((i 0))
+          (when (< i 16)
+            (let* ((sy (+ 40.0 (* i 200.0)))
+                   (istr (number->string i))
+                   (a-in     (add-node-raw! c 'AND 1320.0 (+ sy 40.0) (string-append "AIN" istr) 0 4 #f))
+                   (p-g      (add-node-raw! c 'XOR 1460.0 sy          (string-append "P" istr) 0 4 #f))
+                   (g-g      (add-node-raw! c 'AND 1460.0 (+ sy 100.0)(string-append "G" istr) 0 4 #f))
+                   (o-g      (add-node-raw! c 'OR  1600.0 (+ sy 100.0)(string-append "O" istr) 0 4 #f))
+                   (s-g      (add-node-raw! c 'XOR 1600.0 sy          (string-append "S" istr) 0 4 #f))
+                   (pc-g     (add-node-raw! c 'AND 1740.0 sy          (string-append "PC" istr) 0 4 #f))
+                   (cout-g   (add-node-raw! c 'OR  1740.0 (+ sy 100.0)(string-append "COUT" istr) 0 4 #f))
+                   (alu-g    (add-node-raw! c 'MUX4 1900.0 (+ sy 20.0)(string-append "ALU" istr) 0 4 #f))
+                   (mux-acc  (add-node-raw! c 'MUX2 2060.0 (+ sy 40.0)(string-append "MACC" istr) 0 4 #f))
+                   (next-acc (add-node-raw! c 'AND 2200.0 (+ sy 40.0) (string-append "NACC" istr) 0 4 #f))
+                   (acc-r    (add-node-raw! c 'DELAY 2340.0 (+ sy 60.0)(string-append "ACC" istr) 1 4 #f))
+                   (out-led  (add-node-raw! c 'OUTPUT 2480.0 (+ sy 60.0)(string-append "OUT" istr) 0 4 #f)))
+              (vector-set! acc-regs i acc-r)
+              (vector-set! cout-vec i cout-g)
+
+              (wire! acc-r 0 a-in 0)
+              (wire! not-use-a 0 a-in 1)
+
+              (wire! a-in 0 p-g 0)
+              (wire! a-in 0 g-g 0)
+              (wire! a-in 0 o-g 0)
+              (when (< i 12)
+                (wire! rom i p-g 1)
+                (wire! rom i g-g 1)
+                (wire! rom i o-g 1))
+
+              (wire! p-g 0 s-g 0)
+              (wire! p-g 0 pc-g 0)
+              (when (> i 0)
+                (let ((prev-cout (vector-ref cout-vec (- i 1))))
+                  (wire! prev-cout 0 s-g 1)
+                  (wire! prev-cout 0 pc-g 1)))
+
+              (wire! g-g 0 cout-g 0)
+              (wire! pc-g 0 cout-g 1)
+
+              (wire! s-g 0 alu-g 0)
+              (wire! g-g 0 alu-g 1)
+              (wire! o-g 0 alu-g 2)
+              (wire! p-g 0 alu-g 3)
+              (wire! rom 14 alu-g 4)
+              (wire! rom 15 alu-g 5)
+
+              (wire! acc-r 0 mux-acc 0)
+              (wire! alu-g 0 mux-acc 1)
+              (wire! step-gate 0 mux-acc 2)
+
+              (wire! mux-acc 0 next-acc 0)
+              (wire! not-rst 0 next-acc 1)
+
+              (wire! next-acc 0 acc-r 0)
+              (wire! acc-r 0 out-led 0)
+              (loop-alu (+ i 1)))))
+
+        ;; ── Flags Unit (ZERO tree, SIGN, COUT) ──
+        (let ((z1 (make-vector 8 #f))
+              (z2 (make-vector 4 #f))
+              (z3 (make-vector 2 #f)))
+          (let loop1 ((j 0))
+            (when (< j 8)
+              (let ((g (add-node-raw! c 'OR 2660.0 (+ 100.0 (* j 400.0))
+                                      (string-append "Z1-" (number->string j)) 0 4 #f)))
+                (vector-set! z1 j g)
+                (wire! (vector-ref acc-regs (* j 2)) 0 g 0)
+                (wire! (vector-ref acc-regs (+ (* j 2) 1)) 0 g 1))
+              (loop1 (+ j 1))))
+          (let loop2 ((j 0))
+            (when (< j 4)
+              (let ((g (add-node-raw! c 'OR 2800.0 (+ 300.0 (* j 800.0))
+                                      (string-append "Z2-" (number->string j)) 0 4 #f)))
+                (vector-set! z2 j g)
+                (wire! (vector-ref z1 (* j 2)) 0 g 0)
+                (wire! (vector-ref z1 (+ (* j 2) 1)) 0 g 1))
+              (loop2 (+ j 1))))
+          (let loop3 ((j 0))
+            (when (< j 2)
+              (let ((g (add-node-raw! c 'OR 2940.0 (+ 700.0 (* j 1600.0))
+                                      (string-append "Z3-" (number->string j)) 0 4 #f)))
+                (vector-set! z3 j g)
+                (wire! (vector-ref z2 (* j 2)) 0 g 0)
+                (wire! (vector-ref z2 (+ (* j 2) 1)) 0 g 1))
+              (loop3 (+ j 1))))
+          (let ((z-nor (add-node-raw! c 'NOR 3080.0 1540.0 "Z-NOR" 0 4 #f))
+                (z-led (add-node-raw! c 'OUTPUT 3220.0 1560.0 "ZERO" 0 4 #f))
+                (sign-led (add-node-raw! c 'OUTPUT 2660.0 3100.0 "SIGN" 0 4 #f))
+                (cout-led (add-node-raw! c 'OUTPUT 2660.0 3180.0 "COUT" 0 4 #f)))
+            (wire! (vector-ref z3 0) 0 z-nor 0)
+            (wire! (vector-ref z3 1) 0 z-nor 1)
+            (wire! z-nor 0 z-led 0)
+            (wire! (vector-ref acc-regs 15) 0 sign-led 0)
+            (wire! (vector-ref cout-vec 15) 0 cout-led 0)))
+
+        (c-set-nodes! c (reverse (c-nodes c)))
+        (c-set-wires! c (reverse (c-wires c)))
+        (propagate-zero-delay! c)
         c))))
