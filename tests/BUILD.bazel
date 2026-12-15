@@ -1,14 +1,19 @@
 load("@rules_cc//cc:defs.bzl", "cc_test")
 load("//:defs.bzl", "SUMMA_COPTS")
 
+TEST_DATA = {
+    "hot_reload": ["//tests/hot_reload_fixtures:fixtures"],
+}
+
 # Every *.test.c anywhere under tests/ becomes a test named after its file
 # (tests/array.test.c -> //tests:array, tests/scheme/euler/scheme.euler.001.test.c
-# -> //tests:scheme.euler.001). Drop a file in and it's picked up.
+# -> //tests:scheme.euler.001). Drop a file in it's picked up.
 [
     cc_test(
         name = src.split("/")[-1].removesuffix(".test.c"),
         srcs = [src] + glob(["**/*.h"]),
         copts = SUMMA_COPTS,
+        data = TEST_DATA.get(src.split("/")[-1].removesuffix(".test.c"), []),
         # Threaded cases use <threads.h> (glibc) or <pthread.h> (macOS).
         linkopts = ["-pthread"],
         deps = ["//:summa"],
