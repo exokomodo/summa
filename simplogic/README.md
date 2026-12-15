@@ -21,6 +21,7 @@ bazel run //simplogic -- --headless --frames 15 --preset repeater-oscillator --c
 | [kernel.sld](lib/simplogic/kernel.sld)       | Pure R7RS `(simplogic kernel)`: gates, RAM/ROM, tick engine, DRON & S-expr I/O |
 | [routing.sld](lib/simplogic/routing.sld)     | Pure R7RS `(simplogic routing)`: strictly 90-degree wire routing & handles     |
 | [main.scm](cartridges/simplogic/main.scm)    | Interactive Komodo cartridge: infinite pan/zoom canvas, palette, sim controls  |
+| [simplogic_canvas.c](src/simplogic_canvas.c) | Native C23 batch canvas renderer & spatial hit-tester                          |
 | [main.c](main.c)                             | Thin C23 Komodo/SDL3 host executable                                           |
 
 ## Supported Components

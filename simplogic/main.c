@@ -2,6 +2,7 @@
 #include <komodo/km_cartridge.h>
 #include <komodo/km_engine.h>
 #include <komodo/km_sdl3.h>
+#include <simplogic/simplogic_canvas.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -422,6 +423,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    SimplogicCanvasContext* canvas = simplogic_canvas_create(&engine);
+    if (!canvas || !simplogic_canvas_register(cart, canvas)) {
+        fprintf(stderr, "Failed to initialize simplogic canvas\n");
+        km_cartridge_destroy(cart);
+        simplogic_canvas_destroy(canvas);
+        km_engine_free(&engine);
+        return 1;
+    }
+
     register_lib_paths(cart, argc > 0 ? argv[0] : nullptr, lib_paths, lib_path_count);
 
     SimplogicHostConfig cfg = {
@@ -445,6 +455,7 @@ int main(int argc, char** argv) {
     if (!km_cartridge_load_file(cart, resolved_cart, err, sizeof(err))) {
         fprintf(stderr, "Failed to load %s: %s\n", resolved_cart, err);
         km_cartridge_destroy(cart);
+        simplogic_canvas_destroy(canvas);
         km_engine_free(&engine);
         return 1;
     }
@@ -513,6 +524,7 @@ int main(int argc, char** argv) {
     }
 
     km_cartridge_destroy(cart);
+    simplogic_canvas_destroy(canvas);
     km_engine_free(&engine);
     return exit_code;
 }

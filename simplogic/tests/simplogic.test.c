@@ -3,6 +3,7 @@
 #include <komodo/km_engine.h>
 #include <komodo/km_raster.h>
 #include <math.h>
+#include <simplogic/simplogic_canvas.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,10 +19,11 @@ typedef struct {
 } SimplogicTestConfig;
 
 typedef struct {
-    KmEngine            eng;
-    KmCartridge*        cart;
-    SimplogicTestConfig cfg;
-    bool                ok;
+    KmEngine                eng;
+    KmCartridge*            cart;
+    SimplogicCanvasContext* canvas;
+    SimplogicTestConfig     cfg;
+    bool                    ok;
 } SimplogicTestHarness;
 
 typedef SimplogicTestHarness* SimplogicTestHarnessPtr;
@@ -344,6 +346,14 @@ static SimplogicTestHarness* harness_make_full(
         free(hns);
         return nullptr;
     }
+    hns->canvas = simplogic_canvas_create(&hns->eng);
+    if (!hns->canvas || !simplogic_canvas_register(hns->cart, hns->canvas)) {
+        km_cartridge_destroy(hns->cart);
+        simplogic_canvas_destroy(hns->canvas);
+        km_engine_free(&hns->eng);
+        free(hns);
+        return nullptr;
+    }
     hns->cfg.preset    = preset ? preset : "half-adder";
     hns->cfg.save_path = save_path ? save_path : "sheet.dron";
     hns->cfg.part_path = part_path ? part_path : "part.dron";
@@ -376,6 +386,7 @@ static void harness_free(SimplogicTestHarness* hns) {
     if (!hns)
         return;
     km_cartridge_destroy(hns->cart);
+    simplogic_canvas_destroy(hns->canvas);
     km_engine_free(&hns->eng);
     free(hns);
 }
@@ -1657,6 +1668,205 @@ static void test_16bit_computer_preset(void) {
     }
 }
 
+static void test_canvas_renderer_hit_test_and_topology_cache(void) {
+    /* 1. Kernel version counters, O(1) lookups, connected wires, and cached orthogonality */
+    SCOPED_HARNESS(h, 128, 128, nullptr) {
+        SUMMA_TEST_ASSERT(h != nullptr && h->ok);
+        char err[256] = {};
+        SUMMA_TEST_ASSERT(km_cartridge_load_cstr(
+            h->cart, "(import (scheme base) (simplogic kernel) (simplogic routing))", err, sizeof(err)));
+
+        eval_expect(h->cart,
+                    "(let* ((c (make-circuit))\n"
+                    "       (tv0 (circuit-topology-version c))\n"
+                    "       (sv0 (circuit-state-version c))\n"
+                    "       (a (circuit-add-node! c 'INPUT 40.0 40.0 \"A\"))\n"
+                    "       (g (circuit-add-node! c 'NOT 200.0 40.0 \"N\"))\n"
+                    "       (o (circuit-add-node! c 'OUTPUT 360.0 40.0 \"O\"))\n"
+                    "       (w1 (circuit-add-wire! c a 0 g 0 '((120.0 . 60.0) (200.0 . 60.0))))\n"
+                    "       (w2 (circuit-add-wire! c g 0 o 0 '((280.0 . 60.0) (360.0 . 60.0))))\n"
+                    "       (tv1 (circuit-topology-version c))\n"
+                    "       (sv1 (circuit-state-version c)))\n"
+                    "  (circuit-set-node-delay! c g 0)\n"
+                    "  (circuit-set-input! c a #t)\n"
+                    "  (let ((tv-after-in (circuit-topology-version c))\n"
+                    "        (sv-after-in (circuit-state-version c))\n"
+                    "        (tv-base (circuit-topology-version c)))\n"
+                    "    (circuit-tick! c)\n"
+                    "    (let ((tv-after-tick (circuit-topology-version c))\n"
+                    "          (sv-after-tick (circuit-state-version c))\n"
+                    "          (o-val (circuit-node-output c o)))\n"
+                    "      (circuit-push-undo! c)\n"
+                    "      (circuit-move-node! c g 220.0 60.0)\n"
+                    "      (let ((tv-after-move (circuit-topology-version c))\n"
+                    "            (ortho-ok (circuit-all-wires-orthogonal? c)))\n"
+                    "        (circuit-set-wire-points! c w1 '((120.0 . 60.0) (210.0 . 90.0)))\n"
+                    "        (let ((ortho-bad (not (circuit-all-wires-orthogonal? c))))\n"
+                    "          (circuit-undo! c)\n"
+                    "          (let ((after-undo (and (circuit-all-wires-orthogonal? c)\n"
+                    "                                 (= (circuit-node-x c g) 200.0))))\n"
+                    "            (circuit-redo! c)\n"
+                    "            (let ((after-redo (= (circuit-node-x c g) 220.0)))\n"
+                    "              (and (= (circuit-state-version c) (circuit-version c))\n"
+                    "                   (> tv1 tv0)\n"
+                    "                   (> sv1 sv0)\n"
+                    "                   (= (circuit-node-count c) 3)\n"
+                    "                   (= (circuit-wire-count c) 2)\n"
+                    "                   (eq? (circuit-find-node c g) (list-ref (circuit-nodes c) 1))\n"
+                    "                   (eq? (circuit-find-wire c w2) (list-ref (circuit-wires c) 1))\n"
+                    "                   (= (length (circuit-node-connected-wires c g)) 2)\n"
+                    "                   (= tv-after-in tv-base)\n"
+                    "                   (> sv-after-in sv1)\n"
+                    "                   (= tv-after-tick tv-base)\n"
+                    "                   (> sv-after-tick sv-after-in)\n"
+                    "                   (not o-val)\n"
+                    "                   (> tv-after-move tv-base)\n"
+                    "                   ortho-ok ortho-bad after-undo after-redo))))))))",
+                    "#t");
+    }
+
+    /* 2. Native hit-test (modes 0..4), hover cache updates, delayed pipelines, and multi-preset rendering */
+    char cart_path[512] = {};
+    SUMMA_TEST_ASSERT(test_resolve_cartridge(cart_path, sizeof(cart_path)));
+    SCOPED_HARNESS_EX(hc, 1200, 760, "half-adder", nullptr, nullptr) {
+        SUMMA_TEST_ASSERT(hc != nullptr && hc->ok);
+        char err[256] = {};
+        char out[512] = {};
+        if (!km_cartridge_load_file(hc->cart, cart_path, err, sizeof(err))) {
+            fprintf(stderr, "load cartridge failed: %s\n", err);
+            SUMMA_TEST_ASSERT(false);
+        } else {
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
+            SUMMA_TEST_ASSERT_EQ(292, (int64_t)hc->eng.draw.count);
+
+            /* Verify C hit-test matches node, output pin, wire, handle, and combined mode 4 */
+            SUMMA_TEST_ASSERT(km_cartridge_eval(hc->cart,
+                                                "(let* ((n0 (car (circuit-nodes circuit)))\n"
+                                                "       (w0 (car (circuit-wires circuit)))\n"
+                                                "       (hs (wire-segment-handles (wire-points w0)))\n"
+                                                "       (h0 (list-ref hs 1))\n"
+                                                "       (nx (world->screen-x (+ (node-x n0) 40.0)))\n"
+                                                "       (ny (world->screen-y (+ (node-y n0) 20.0)))\n"
+                                                "       (px (world->screen-x (+ (node-x n0) 80.0)))\n"
+                                                "       (py (world->screen-y (+ (node-y n0) 20.0)))\n"
+                                                "       (hx (world->screen-x (list-ref h0 2)))\n"
+                                                "       (hy (world->screen-y (list-ref h0 3))))\n"
+                                                "  (list nx ny px py hx hy (node-id n0) (wire-id w0)))",
+                                                out,
+                                                sizeof(out),
+                                                err,
+                                                sizeof(err)));
+            double nx = 0.0, ny = 0.0, px = 0.0, py = 0.0, hx = 0.0, hy = 0.0;
+            long   n0_id = 0, w0_id = 0;
+            SUMMA_TEST_ASSERT(
+                sscanf(out, "(%lf %lf %lf %lf %lf %lf %ld %ld)", &nx, &ny, &px, &py, &hx, &hy, &n0_id, &w0_id) == 8);
+
+            char check_expr[1024] = {};
+            snprintf(check_expr,
+                     sizeof(check_expr),
+                     "(let* ((hn (hit-node-at %f %f))\n"
+                     "       (hp (hit-pin-at %f %f))\n"
+                     "       (hw (hit-wire-at %f %f))\n"
+                     "       (hh (hit-wire-handle-at %f %f))\n"
+                     "       (comb (simplogic/hit-test 4 %f %f (canvas-x) (canvas-y) cam-x cam-y cam-zoom -1)))\n"
+                     "  (and hn (= (node-id hn) %ld)\n"
+                     "       hp (= (list-ref hp 0) %ld) (eq? (list-ref hp 1) 'out) (= (list-ref hp 2) 0)\n"
+                     "       hw (= (wire-id hw) %ld)\n"
+                     "       hh (= (car hh) %ld)\n"
+                     "       (list? comb) (= (length comb) 3)\n"
+                     "       (= (list-ref comb 1) %ld)\n"
+                     "       (= (list-ref (list-ref comb 2) 0) %ld)))",
+                     nx,
+                     ny,
+                     px,
+                     py,
+                     hx,
+                     hy,
+                     hx,
+                     hy,
+                     hx,
+                     hy,
+                     n0_id,
+                     n0_id,
+                     w0_id,
+                     w0_id,
+                     w0_id,
+                     w0_id);
+            eval_expect(hc->cart, check_expr, "#t");
+
+            /* Hover cache: move mouse onto wire handle -> updates hover-wire-id & hover-handle */
+            km_engine_inject_mouse(&hc->eng, (float)hx, (float)hy, -1, false);
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+            eval_expect(hc->cart, "(and hover-wire-id hover-handle #t)", "#t");
+
+            /* Idle frame at same cursor/camera/topology preserves hover via cache */
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+            eval_expect(hc->cart, "(and hover-cache-valid? hover-wire-id hover-handle #t)", "#t");
+
+            /* Move cursor to empty canvas -> hover clears */
+            km_engine_inject_mouse(&hc->eng, 900.0f, 650.0f, -1, false);
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+            eval_expect(hc->cart, "(and (not hover-wire-id) (not hover-handle) (not hover-pin))", "#t");
+
+            /* Repeater oscillator with delayed node and delayed wire pipelines */
+            eval_expect(hc->cart,
+                        "(begin (load-preset-by-name! \"repeater-oscillator\")\n"
+                        "       (let ((w0 (wire-id (car (circuit-wires circuit)))))\n"
+                        "         (circuit-set-wire-delay! circuit w0 2))\n"
+                        "       #t)",
+                        "#t");
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 0.25f, true, err, sizeof(err)));
+            SUMMA_TEST_ASSERT(hc->eng.draw.count > 100u);
+
+            /* MUX4 and Decoder24 presets */
+            eval_expect(hc->cart, "(begin (load-preset-by-name! \"mux4\") #t)", "#t");
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
+            eval_expect(hc->cart, "(begin (load-preset-by-name! \"decoder24\") #t)", "#t");
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
+
+            /* 16-bit computer parity (3687 cmds on tick 0, 4369 cmds at frame 60 / tick 4) + RAM BIN/OCT/HEX */
+            eval_expect(hc->cart, "(begin (load-preset-by-name! \"16bit-computer\") #t)", "#t");
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
+            SUMMA_TEST_ASSERT_EQ(3687, (int64_t)hc->eng.draw.count);
+            for (int f = 1; f < 60; ++f) {
+                SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+            }
+            SUMMA_TEST_ASSERT_EQ(4369, (int64_t)hc->eng.draw.count);
+
+            eval_expect(hc->cart,
+                        "(begin (set! cam-zoom 1.0)\n"
+                        "       (set! cam-x 700.0)\n"
+                        "       (set! cam-y 0.0)\n"
+                        "       (let loop ((ns (circuit-nodes circuit)))\n"
+                        "         (when (pair? ns)\n"
+                        "           (if (eq? (node-kind (car ns)) 'RAM)\n"
+                        "               (circuit-mem-set-radix! circuit (node-id (car ns)) 'bin)\n"
+                        "               (loop (cdr ns)))))\n"
+                        "       #t)",
+                        "#t");
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
+            eval_expect(hc->cart,
+                        "(begin (let loop ((ns (circuit-nodes circuit)))\n"
+                        "         (when (pair? ns)\n"
+                        "           (if (eq? (node-kind (car ns)) 'RAM)\n"
+                        "               (circuit-mem-set-radix! circuit (node-id (car ns)) 'oct)\n"
+                        "               (loop (cdr ns)))))\n"
+                        "       #t)",
+                        "#t");
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
+            eval_expect(hc->cart,
+                        "(begin (let loop ((ns (circuit-nodes circuit)))\n"
+                        "         (when (pair? ns)\n"
+                        "           (if (eq? (node-kind (car ns)) 'RAM)\n"
+                        "               (circuit-mem-set-radix! circuit (node-id (car ns)) 'hex)\n"
+                        "               (loop (cdr ns)))))\n"
+                        "       #t)",
+                        "#t");
+            SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("simplogic", argc, argv);
     SUMMA_TEST_RUN(test_kernel_basic_gates_truth_tables);
@@ -1671,5 +1881,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_dron_sheet_roundtrip_and_c_validation);
     SUMMA_TEST_RUN(test_subset_extract_and_additive_part_merge);
     SUMMA_TEST_RUN(test_16bit_computer_preset);
+    SUMMA_TEST_RUN(test_canvas_renderer_hit_test_and_topology_cache);
     return summa_test_end();
 }
