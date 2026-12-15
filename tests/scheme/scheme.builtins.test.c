@@ -260,13 +260,11 @@ void test_scheme_builtins_integer_division_by_zero_is_an_error() {
     assert_fails_with("(modulo 1 0)", "modulo - division by zero");
 }
 
-/* INT64_MIN / -1 is +2^63, which no int64_t holds -- undefined behavior in C
- * and a UBSan trap in CI, so it has to be caught before the divide. */
-void test_scheme_builtins_integer_division_overflow_is_an_error() {
-    assert_fails_with("(quotient -9223372036854775808 -1)", "quotient - result is not representable");
-    assert_fails_with("(remainder -9223372036854775808 -1)", "remainder - result is not representable");
-    assert_fails_with("(modulo -9223372036854775808 -1)", "modulo - result is not representable");
-    /* The same dividend with any other divisor is ordinary. */
+/* INT64_MIN / -1 promotes cleanly to exact bignum 9223372036854775808. */
+void test_scheme_builtins_integer_division_overflow_promotes_to_bignum() {
+    assert_prints("(quotient -9223372036854775808 -1)", "9223372036854775808");
+    assert_prints("(remainder -9223372036854775808 -1)", "0");
+    assert_prints("(modulo -9223372036854775808 -1)", "0");
     assert_prints("(quotient -9223372036854775808 2)", "-4611686018427387904");
 }
 
@@ -708,7 +706,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_builtins_integer_division_takes_exactly_two_arguments);
     SUMMA_TEST_RUN(test_scheme_builtins_integer_division_rejects_non_integers);
     SUMMA_TEST_RUN(test_scheme_builtins_integer_division_by_zero_is_an_error);
-    SUMMA_TEST_RUN(test_scheme_builtins_integer_division_overflow_is_an_error);
+    SUMMA_TEST_RUN(test_scheme_builtins_integer_division_overflow_promotes_to_bignum);
 
     SUMMA_TEST_RUN(test_scheme_builtins_zero_tests_a_number);
     SUMMA_TEST_RUN(test_scheme_builtins_zero_takes_one_number);

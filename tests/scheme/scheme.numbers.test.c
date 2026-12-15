@@ -125,6 +125,40 @@ void test_scheme_numbers_complex_and_inexact(void) {
                   "(#t #t #t #t #t #t #t #t #t 0+1i)");
 }
 
+void test_scheme_numbers_bignums_and_exact_closed(void) {
+    assert_prints("(exact-integer? (expt 2 100))", "#t");
+    assert_prints("(integer? (expt 2 100))", "#t");
+    assert_prints("(rational? (expt 2 100))", "#t");
+    assert_prints("(real? (expt 2 100))", "#t");
+    assert_prints("(number? (expt 2 100))", "#t");
+    assert_prints("(number->string (expt 2 64))", "\"18446744073709551616\"");
+    assert_prints("(expt 2 100)", "1267650600228229401496703205376");
+    assert_prints("(- -9223372036854775808)", "9223372036854775808");
+    assert_prints("(abs -9223372036854775808)", "9223372036854775808");
+    assert_prints("(+ 9223372036854775807 1)", "9223372036854775808");
+    assert_prints("(- -9223372036854775808 1)", "-9223372036854775809");
+    assert_prints("(* 1000000000000 1000000000000)", "1000000000000000000000000");
+    assert_prints("(exact? 100000000000000000000/3)", "#t");
+    assert_prints("(+ 100000000000000000000/3 2/3)", "33333333333333333334");
+    assert_prints("(call-with-values (lambda () (exact-integer-sqrt (expt 10 40))) list)",
+                  "(100000000000000000000 0)");
+    assert_prints("(sqrt 400000000000000000000/9)", "20000000000/3");
+    assert_prints("(gcd (expt 2 100) (expt 2 90))", "1237940039285380274899124224");
+    assert_prints("(lcm (expt 2 70) (* 3 (expt 2 69)))", "3541774862152233910272");
+    assert_prints("(floor (/ (expt 10 30) 3))", "333333333333333333333333333333");
+    assert_prints("(ceiling (- (/ (expt 10 30) 3)))", "-333333333333333333333333333333");
+    assert_prints("(exact? (exact 1e100))", "#t");
+    assert_prints("(exact? (exact 1e-50))", "#t");
+    assert_prints("(< (abs (- (inexact (/ (expt 10 400) (* 3 (expt 10 400)))) (/ 1.0 3.0))) 1e-15)", "#t");
+    assert_prints("(= (+ 1000000000000000000000/3 (* 100000000000000000000 +1i)) "
+                  "(make-rectangular 1000000000000000000000/3 100000000000000000000))",
+                  "#t");
+    assert_prints("(list (expt -1 (expt 2 100)) (expt -1 (+ 1 (expt 2 100))))", "(1 -1)");
+    assert_prints("(cond-expand (exact-closed #t) (else #f))", "#t");
+    assert_prints("(real? -2.5+0i)", "#t");
+    assert_prints("(real? -2.5+0.0i)", "#f");
+}
+
 void test_scheme_numbers_string_conversions_and_errors(void) {
     assert_prints("(list (number->string 255 2) (number->string 255 8) "
                   "(number->string -255 16) (number->string 3/4 2))",
@@ -150,6 +184,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_numbers_rounding_and_rationalize);
     SUMMA_TEST_RUN(test_scheme_numbers_gcd_lcm_num_den_div_expt_square);
     SUMMA_TEST_RUN(test_scheme_numbers_complex_and_inexact);
+    SUMMA_TEST_RUN(test_scheme_numbers_bignums_and_exact_closed);
     SUMMA_TEST_RUN(test_scheme_numbers_string_conversions_and_errors);
     return summa_test_end();
 }

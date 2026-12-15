@@ -293,6 +293,10 @@ void test_scheme_print_vector() {
     }
 }
 
+static void free_scm_val(SummaSchemeValue v) {
+    summa_scheme_value_free(&v);
+}
+
 void test_scheme_print_r7rs_bytevectors_rationals_complex_pipes() {
     const uint8_t bytes[3] = {1, 2, 255};
     SUMMA_TEST_SCOPED_FILE(f_bv)
@@ -304,15 +308,15 @@ void test_scheme_print_r7rs_bytevectors_rationals_complex_pipes() {
         SUMMA_TEST_ASSERT_FILE_EQ_STR(f_bv, "#u8(1 2 255)");
     }
 
-    SUMMA_TEST_SCOPED_FILE(f_rat) {
-        SUMMA_TEST_ASSERT(!summa_scheme_print(summa_make_scheme_rational_raw(-3, 4), f_rat.file).had);
+    SUMMA_TEST_SCOPED_FILE(f_rat)
+    SUMMA_TEST_SCOPED_VALUE(SummaSchemeValue, rat, summa_scheme_make_rational_i64(-3, 4), free_scm_val) {
+        SUMMA_TEST_ASSERT(!summa_scheme_print(rat, f_rat.file).had);
         SUMMA_TEST_ASSERT_FILE_EQ_STR(f_rat, "-3/4");
     }
 
-    SUMMA_TEST_SCOPED_FILE(f_cx) {
-        SummaSchemeReal re = {.is_exact = true, .as.exact = {.num = 1, .den = 2}};
-        SummaSchemeReal im = {.is_exact = true, .as.exact = {.num = -3, .den = 4}};
-        SUMMA_TEST_ASSERT(!summa_scheme_print(summa_make_scheme_complex(re, im), f_cx.file).had);
+    SUMMA_TEST_SCOPED_FILE(f_cx)
+    SUMMA_TEST_SCOPED_VALUE(SummaSchemeValue, cx, summa_scheme_make_complex_i64(1, 2, -3, 4), free_scm_val) {
+        SUMMA_TEST_ASSERT(!summa_scheme_print(cx, f_cx.file).had);
         SUMMA_TEST_ASSERT_FILE_EQ_STR(f_cx, "1/2-3/4i");
     }
 
