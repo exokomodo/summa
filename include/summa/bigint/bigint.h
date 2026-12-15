@@ -101,13 +101,18 @@ static void summa_bigint_trim(SummaBigInt a) {
     }
 }
 
+#define SUMMA_BIGINT_MAX_LIMBS ((size_t)PTRDIFF_MAX / sizeof(uint32_t))
+
 static bool summa_bigint_reserve(SummaBigInt a, size_t min_cap) {
+    if (min_cap > SUMMA_BIGINT_MAX_LIMBS) {
+        return false;
+    }
     if (min_cap <= a->capacity) {
         return true;
     }
     size_t cap = a->capacity > 0u ? a->capacity : 4u;
     while (cap < min_cap) {
-        if (cap > SIZE_MAX / 2u) {
+        if (cap > SUMMA_BIGINT_MAX_LIMBS / 2u) {
             cap = min_cap;
             break;
         }
@@ -280,7 +285,7 @@ bool summa_bigint_set_copy(SummaBigInt dest, const SummaBigInt_t* src) {
         dest->negative = false;
         return true;
     }
-    if (!summa_bigint_reserve(dest, src->length)) {
+    if (src->length > SUMMA_BIGINT_MAX_LIMBS || !summa_bigint_reserve(dest, src->length)) {
         return false;
     }
     memcpy(dest->limbs, src->limbs, src->length * sizeof(uint32_t));
@@ -534,6 +539,9 @@ bool summa_bigint_mul(SummaBigInt out, const SummaBigInt_t* a, const SummaBigInt
     if (summa_bigint_is_zero(a) || summa_bigint_is_zero(b)) {
         return summa_bigint_set_u64(out, 0ULL);
     }
+    if (a->length > SUMMA_BIGINT_MAX_LIMBS || b->length > SUMMA_BIGINT_MAX_LIMBS - a->length) {
+        return false;
+    }
     SummaBigInt_t res = {};
     if (!summa_bigint_reserve(&res, a->length + b->length)) {
         return false;
@@ -598,6 +606,10 @@ bool summa_bigint_shl(SummaBigInt out, const SummaBigInt_t* a, size_t bits) {
     const size_t   word_shift = bits / 32u;
     const unsigned bit_shift  = (unsigned)(bits % 32u);
     const size_t   extra      = bit_shift > 0u ? 1u : 0u;
+    if (a->length > SUMMA_BIGINT_MAX_LIMBS || word_shift > SUMMA_BIGINT_MAX_LIMBS - a->length ||
+        extra > SUMMA_BIGINT_MAX_LIMBS - a->length - word_shift) {
+        return false;
+    }
 
     SummaBigInt_t res = {};
     if (!summa_bigint_reserve(&res, a->length + word_shift + extra)) {
@@ -639,7 +651,7 @@ bool summa_bigint_shr(SummaBigInt out, const SummaBigInt_t* a, size_t bits) {
     }
     const size_t  new_len = a->length - word_shift;
     SummaBigInt_t res     = {};
-    if (!summa_bigint_reserve(&res, new_len)) {
+    if (new_len > SUMMA_BIGINT_MAX_LIMBS || !summa_bigint_reserve(&res, new_len)) {
         return false;
     }
     if (bit_shift == 0u) {
