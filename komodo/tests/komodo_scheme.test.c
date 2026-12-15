@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <summa/test/test.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static uint64_t run_seeded_script(uint64_t seed) {
     static const char* SRC = "(define px 40.0)\n"
@@ -348,6 +350,131 @@ static void test_typed_host_natives_and_large_host_call(void) {
     km_engine_free(&eng);
 }
 
+static bool test_lib_host_add(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    int64_t bias = userdata ? *(const int64_t*)userdata : 0;
+    if (argc != 2 || argv[0].kind != KM_HOST_INT || argv[1].kind != KM_HOST_INT) {
+        snprintf(err_buf, err_cap, "host-add expects two ints");
+        return false;
+    }
+    *out = km_host_int(argv[0].as.integer + argv[1].as.integer + bias);
+    return true;
+}
+
+static void test_canvas_input_and_clip_draw_bindings(void) {
+    static const char* SRC = "(define cap-dx 0.0)\n"
+                             "(define cap-dy 0.0)\n"
+                             "(define cap-scroll 0.0)\n"
+                             "(define cap-mods 0)\n"
+                             "(define cap-mrel #f)\n"
+                             "(define cap-krel #f)\n"
+                             "(define (km-update dt)\n"
+                             "  (set! cap-dx (km/mouse-dx))\n"
+                             "  (set! cap-dy (km/mouse-dy))\n"
+                             "  (set! cap-scroll (km/scroll-y))\n"
+                             "  (set! cap-mods (km/mods))\n"
+                             "  (set! cap-mrel (km/mouse-released? 0))\n"
+                             "  (set! cap-krel (km/key-released? 65)))\n"
+                             "(define (km-draw)\n"
+                             "  (km/clear 10 10 10 255)\n"
+                             "  (km/push-clip 20.0 20.0 40.0 40.0)\n"
+                             "  (km/rect 0.0 0.0 120.0 120.0 200 40 40 255)\n"
+                             "  (km/pop-clip)\n"
+                             "  (km/circle-lines 90.0 90.0 16.0 2.0 40 220 80 255))\n";
+
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 128, 128, 1));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    char err[256] = {0};
+    char out[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_cstr(cart, SRC, err, sizeof(err)));
+
+    /* Frame 1: press mouse & key at (10, 20) */
+    km_engine_inject_mouse(&eng, 10.0f, 20.0f, KM_MOUSE_LEFT, true);
+    km_engine_inject_key(&eng, 65, true);
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, false, err, sizeof(err)));
+
+    /* Frame 2: move to (25, 35), release mouse & key, set scroll & mods before step */
+    km_engine_inject_mouse(&eng, 25.0f, 35.0f, KM_MOUSE_LEFT, false);
+    km_engine_inject_key(&eng, 65, false);
+    eng.input.scroll_y = 2.5f;
+    eng.input.mods     = KM_MOD_SHIFT | KM_MOD_CTRL;
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, true, err, sizeof(err)));
+
+    SUMMA_TEST_ASSERT(km_cartridge_eval(
+        cart, "(list cap-dx cap-dy cap-scroll cap-mods cap-mrel cap-krel)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("(15.0 15.0 2.5 3 #t #t)", out);
+
+    KmColor inside_clip  = km_fb_get_pixel(&eng.fb, 30, 30);
+    KmColor outside_clip = km_fb_get_pixel(&eng.fb, 10, 10);
+    KmColor ring_center  = km_fb_get_pixel(&eng.fb, 90, 90);
+    KmColor ring_edge    = km_fb_get_pixel(&eng.fb, 106, 90);
+    SUMMA_TEST_ASSERT(inside_clip.r > 180);
+    SUMMA_TEST_ASSERT(outside_clip.r < 30);
+    SUMMA_TEST_ASSERT(ring_center.g < 40);
+    SUMMA_TEST_ASSERT(ring_edge.g > 180);
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
+static void test_library_paths_and_host_libraries(void) {
+    char  root_dir[] = "/tmp/komodo_lib_test_XXXXXX";
+    char* tmp_root   = mkdtemp(root_dir);
+    SUMMA_TEST_ASSERT(tmp_root != nullptr);
+    if (!tmp_root)
+        return;
+
+    char sub_dir[256]  = {0};
+    char sld_path[320] = {0};
+    snprintf(sub_dir, sizeof(sub_dir), "%s/test", tmp_root);
+    snprintf(sld_path, sizeof(sld_path), "%s/sldlib.sld", sub_dir);
+    SUMMA_TEST_ASSERT(mkdir(sub_dir, 0755) == 0);
+
+    FILE* f = fopen(sld_path, "wb");
+    SUMMA_TEST_ASSERT(f != nullptr);
+    if (f) {
+        fputs("(define-library (test sldlib)\n"
+              "  (export sld-mul)\n"
+              "  (import (scheme base))\n"
+              "  (begin\n"
+              "    (define (sld-mul a b) (* a b))))\n",
+              f);
+        fclose(f);
+    }
+
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 64, 64, 1));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    SUMMA_TEST_ASSERT(km_cartridge_add_library_path(cart, tmp_root));
+
+    int64_t                 bias      = 2;
+    const char*             parts[2]  = {"test", "hostlib"};
+    const KmHostNativeEntry entries[] = {
+        {"host-add", test_lib_host_add, &bias},
+    };
+    SUMMA_TEST_ASSERT(km_cartridge_register_library(cart, parts, 2u, entries, 1u));
+
+    char out[256] = {0};
+    char err[256] = {0};
+    SUMMA_TEST_ASSERT(
+        km_cartridge_load_cstr(cart, "(import (scheme base) (test sldlib) (test hostlib))", err, sizeof(err)));
+    SUMMA_TEST_ASSERT(
+        km_cartridge_eval(cart, "(list (sld-mul 6 7) (host-add 10 30))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(strcmp(out, "(42 42)") == 0);
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+
+    remove(sld_path);
+    rmdir(sub_dir);
+    rmdir(tmp_root);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_scheme", argc, argv);
     SUMMA_TEST_RUN(test_deterministic_seeded_replay);
@@ -356,5 +483,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_media_ffi);
     SUMMA_TEST_RUN(test_mcp_jsonrpc_roundtrip);
     SUMMA_TEST_RUN(test_typed_host_natives_and_large_host_call);
+    SUMMA_TEST_RUN(test_canvas_input_and_clip_draw_bindings);
+    SUMMA_TEST_RUN(test_library_paths_and_host_libraries);
     return summa_test_end();
 }

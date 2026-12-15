@@ -10,10 +10,12 @@ Cartridges define optional lifecycle hooks:
 
 - **Engine**: `(km/width)`, `(km/height)`, `(km/frame)`, `(km/dt)`, `(km/time)`, `(km/seed)`
 - **Deterministic RNG**: `(km/rand)`, `(km/rand-range lo hi)`
-- **Input**: `(km/mouse-x)`, `(km/mouse-y)`, `(km/mouse-down? btn)`, `(km/mouse-pressed? btn)`, `(km/key-down? code)`,
-  `(km/key-pressed? code)`
+- **Input**: `(km/mouse-x)`, `(km/mouse-y)`, `(km/mouse-dx)`, `(km/mouse-dy)`, `(km/scroll-y)`, `(km/mouse-down? btn)`,
+  `(km/mouse-pressed? btn)`, `(km/mouse-released? btn)`, `(km/key-down? code)`, `(km/key-pressed? code)`,
+  `(km/key-released? code)`, `(km/mods)`
 - **2D Draw**: `(km/clear r g b [a])`, `(km/rect x y w h r g b [a])`, `(km/rect-lines x y w h t r g b [a])`,
-  `(km/circle cx cy rad r g b [a])`, `(km/line x0 y0 x1 y1 t r g b [a])`, `(km/text str x y scale r g b [a])`
+  `(km/circle cx cy rad r g b [a])`, `(km/circle-lines cx cy rad t r g b [a])`, `(km/line x0 y0 x1 y1 t r g b [a])`,
+  `(km/push-clip x y w h)`, `(km/pop-clip)`, `(km/text str x y scale r g b [a])`
 - **Textures & Sprites**:
   - `(km/load-texture path [filter])`, `(km/create-texture width height [filter])`,
     `(km/texture-set-pixel! tex-id x y r g b [a])`, `(km/texture-width tex-id)`, `(km/texture-height tex-id)`
@@ -36,6 +38,10 @@ Cartridges define optional lifecycle hooks:
   - `(km/compile-spirv src)`, `(km/compile-msl src)`, `(km/set-shader! vs fs)`
   - `(shader ... (samplers (0 tex)) ... (sample tex uv) ...)` supported by `summa/spirv` (`SPIR-V 1.3` and `MSL`)
   - `(km/set-state! k v)`, `(km/host-call cmd [arg])`
+- **R7RS Library Hosting (C & CLI)**:
+  - `km_cartridge_add_library_path(cart, dir_path)` or `--lib-path DIR` registers `.sld` library search directories.
+  - `km_cartridge_register_library(cart, parts, part_count, entries, entry_count)` exposes native host functions as an
+    importable R7RS library `(parts...)`.
 
 ## Paint Showcase Controls (`komodo/cartridges/paint/main.scm`)
 

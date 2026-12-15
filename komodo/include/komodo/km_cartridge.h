@@ -44,6 +44,12 @@ typedef struct KmHostValue {
 typedef bool (*KmHostNativeFn)(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata);
 
+typedef struct {
+    const char*    name;
+    KmHostNativeFn fn;
+    void*          userdata;
+} KmHostNativeEntry;
+
 KmHostValue km_host_nil(void);
 KmHostValue km_host_bool(bool b);
 KmHostValue km_host_int(int64_t i);
@@ -59,6 +65,12 @@ void         km_cartridge_destroy(KmCartridge* cart);
 void         km_cartridge_set_host_dispatch(KmCartridge* cart, KmHostDispatchFn fn, void* userdata);
 void         km_cartridge_set_host_dispatch_alloc(KmCartridge* cart, KmHostDispatchAllocFn fn, void* userdata);
 bool         km_cartridge_define_native(KmCartridge* cart, const char* name, KmHostNativeFn fn, void* userdata);
+bool         km_cartridge_add_library_path(KmCartridge* cart, const char* dir_path);
+bool         km_cartridge_register_library(KmCartridge*             cart,
+                                           const char* const*       lib_name_parts,
+                                           size_t                   part_count,
+                                           const KmHostNativeEntry* entries,
+                                           size_t                   entry_count);
 
 KmEngine* km_cartridge_engine(KmCartridge* cart);
 bool      km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf, size_t err_cap);
