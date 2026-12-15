@@ -52,6 +52,26 @@ void test_string_init_empty_cstr() {
     summa_string_dispose(&str);
 }
 
+void test_string_init_with_capacity_and_reserve() {
+    SummaString_t zero_cap = {};
+    summa_string_init_with_capacity(&zero_cap, 0);
+    SUMMA_TEST_ASSERT_NULL(zero_cap.value);
+    SUMMA_TEST_ASSERT_EQ(0u, zero_cap.capacity);
+    SUMMA_TEST_ASSERT_EQ(0u, zero_cap.length);
+
+    summa_string_reserve(&zero_cap, 16);
+    SUMMA_TEST_ASSERT_NOT_NULL(zero_cap.value);
+    SUMMA_TEST_ASSERT_EQ(16u, zero_cap.capacity);
+    SUMMA_TEST_ASSERT_EQ('\0', zero_cap.value[0]);
+
+    summa_string_push(&zero_cap, 'o');
+    summa_string_push(&zero_cap, 'k');
+    summa_string_reserve(&zero_cap, 8);
+    SUMMA_TEST_ASSERT_EQ(16u, zero_cap.capacity);
+    SUMMA_TEST_ASSERT_EQ_STR("ok", zero_cap.value);
+    summa_string_dispose(&zero_cap);
+}
+
 /* An initialised string is an ordinary one: it grows through the same push,
  * and `elements` was always its own heap block. */
 void test_string_init_grows_like_any_other() {
@@ -382,6 +402,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_string_make);
     SUMMA_TEST_RUN(test_string_init_fills_a_header_the_caller_owns);
     SUMMA_TEST_RUN(test_string_init_empty_cstr);
+    SUMMA_TEST_RUN(test_string_init_with_capacity_and_reserve);
     SUMMA_TEST_RUN(test_string_init_grows_like_any_other);
     SUMMA_TEST_RUN(test_string_make_empty_cstr);
     SUMMA_TEST_RUN(test_string_make_empty);
