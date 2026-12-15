@@ -1,0 +1,33 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+[
+    cc_binary(
+        name = "libmod_" + variant + ".so",
+        srcs = ["mod_" + variant + ".c"],
+        copts = SUMMA_COPTS,
+        features = [
+            "-asan",
+            "-ubsan",
+        ],
+        linkshared = True,
+        visibility = ["//tests:__pkg__"],
+    )
+    for variant in [
+        "bad_abi",
+        "missing_sym",
+        "v1",
+        "v2",
+    ]
+]
+
+filegroup(
+    name = "fixtures",
+    srcs = [
+        ":libmod_bad_abi.so",
+        ":libmod_missing_sym.so",
+        ":libmod_v1.so",
+        ":libmod_v2.so",
+    ],
+    visibility = ["//tests:__pkg__"],
+)
