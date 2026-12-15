@@ -1,0 +1,329 @@
+#include <SDL3/SDL.h>
+#include <komodo/km_cartridge.h>
+#include <komodo/km_engine.h>
+#include <komodo/km_sdl3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    const char* default_preset;
+    const char* default_save_path;
+} SimplogicHostConfig;
+
+static void print_usage(void) {
+    printf("Usage: simplogic [options]\n");
+    printf("Options:\n");
+    printf("  -h, --help         Show this help message and exit\n");
+    printf("  --headless         Run without opening an SDL3 window\n");
+    printf("  --frames N         Number of frames to step (headless default: 1)\n");
+    printf("  --width W          Viewport width (default: 1200)\n");
+    printf("  --height H         Viewport height (default: 760)\n");
+    printf("  --dt F             Fixed timestep in seconds (default: 0.016667)\n");
+    printf("  --capture FILE     Write final rasterized frame to PNG\n");
+    printf("  --preset NAME      Initial preset (half-adder, mux4, decoder24, sr-latch, repeater-oscillator)\n");
+    printf("  --cartridge FILE   Override path to cartridge main.scm\n");
+    printf("  --save-path FILE   Default circuit save/load path (default: circuit.logic)\n");
+    printf("  --lib-path DIR     Add an R7RS .sld library search directory (repeatable)\n");
+    printf("  --dump-dron        Print final DRON state snapshot to stdout\n");
+}
+
+static bool file_exists(const char* path) {
+    if (!path || !*path)
+        return false;
+    FILE* f = fopen(path, "rb");
+    if (!f)
+        return false;
+    fclose(f);
+    return true;
+}
+
+static void register_lib_paths(KmCartridge* cart, const char* argv0, const char* const* extra, size_t extra_count) {
+    for (size_t i = 0; i < extra_count; ++i) {
+        km_cartridge_add_library_path(cart, extra[i]);
+    }
+    km_cartridge_add_library_path(cart, "simplogic/lib");
+    km_cartridge_add_library_path(cart, "lib");
+
+    const char* env_dirs[2] = {getenv("TEST_SRCDIR"), getenv("RUNFILES_DIR")};
+    for (size_t i = 0; i < 2; ++i) {
+        if (!env_dirs[i] || !*env_dirs[i])
+            continue;
+        char buf[512] = {};
+        snprintf(buf, sizeof(buf), "%.400s/_main/simplogic/lib", env_dirs[i]);
+        km_cartridge_add_library_path(cart, buf);
+        snprintf(buf, sizeof(buf), "%.400s/simplogic/lib", env_dirs[i]);
+        km_cartridge_add_library_path(cart, buf);
+    }
+
+    if (argv0 && *argv0) {
+        char buf[512] = {};
+        snprintf(buf, sizeof(buf), "%.400s.runfiles/_main/simplogic/lib", argv0);
+        km_cartridge_add_library_path(cart, buf);
+    }
+}
+
+static bool resolve_cartridge_path(const char* override_path, const char* argv0, char* out, size_t out_cap) {
+    if (override_path && *override_path) {
+        snprintf(out, out_cap, "%.500s", override_path);
+        return file_exists(out);
+    }
+    const char* direct[] = {
+        "simplogic/cartridges/simplogic/main.scm",
+        "cartridges/simplogic/main.scm",
+    };
+    for (size_t i = 0; i < sizeof(direct) / sizeof(direct[0]); ++i) {
+        if (file_exists(direct[i])) {
+            snprintf(out, out_cap, "%.500s", direct[i]);
+            return true;
+        }
+    }
+    const char* env_dirs[2] = {getenv("TEST_SRCDIR"), getenv("RUNFILES_DIR")};
+    for (size_t i = 0; i < 2; ++i) {
+        if (!env_dirs[i] || !*env_dirs[i])
+            continue;
+        snprintf(out, out_cap, "%.400s/_main/simplogic/cartridges/simplogic/main.scm", env_dirs[i]);
+        if (file_exists(out))
+            return true;
+    }
+    if (argv0 && *argv0) {
+        snprintf(out, out_cap, "%.400s.runfiles/_main/simplogic/cartridges/simplogic/main.scm", argv0);
+        if (file_exists(out))
+            return true;
+    }
+    return false;
+}
+
+static bool host_write_file(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 2 || argv[0].kind != KM_HOST_STRING || argv[1].kind != KM_HOST_STRING) {
+        snprintf(err_buf, err_cap, "simplogic/write-file expects (path content)");
+        return false;
+    }
+    const char* path    = argv[0].as.string;
+    const char* content = argv[1].as.string;
+    FILE*       f       = fopen(path, "wb");
+    if (!f) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    size_t len     = strlen(content);
+    size_t written = fwrite(content, 1, len, f);
+    int    rc      = fclose(f);
+    *out           = km_host_bool(written == len && rc == 0);
+    return true;
+}
+
+static bool
+host_read_file(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 1 || argv[0].kind != KM_HOST_STRING) {
+        snprintf(err_buf, err_cap, "simplogic/read-file expects (path)");
+        return false;
+    }
+    FILE* f = fopen(argv[0].as.string, "rb");
+    if (!f) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        *out = km_host_bool(false);
+        return true;
+    }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        *out = km_host_bool(false);
+        return true;
+    }
+    char* buf = malloc((size_t)sz + 1u);
+    if (!buf) {
+        fclose(f);
+        snprintf(err_buf, err_cap, "simplogic/read-file out of memory");
+        return false;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[n] = '\0';
+    *out   = km_host_string_take(buf);
+    return true;
+}
+
+static bool host_default_preset(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    const SimplogicHostConfig* cfg = userdata;
+    *out = km_host_string_dup(cfg && cfg->default_preset ? cfg->default_preset : "half-adder");
+    return true;
+}
+
+static bool host_default_save_path(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    const SimplogicHostConfig* cfg = userdata;
+    *out = km_host_string_dup(cfg && cfg->default_save_path ? cfg->default_save_path : "circuit.logic");
+    return true;
+}
+
+int main(int argc, char** argv) {
+    bool        headless       = false;
+    bool        dump_dron      = false;
+    int64_t     frames         = -1;
+    uint32_t    width          = 1200;
+    uint32_t    height         = 760;
+    float       dt             = 1.0f / 60.0f;
+    const char* capture_path   = nullptr;
+    const char* cart_override  = nullptr;
+    const char* preset_name    = "half-adder";
+    const char* save_path      = "circuit.logic";
+    const char* lib_paths[16]  = {};
+    size_t      lib_path_count = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage();
+            return 0;
+        } else if (strcmp(argv[i], "--headless") == 0) {
+            headless = true;
+        } else if (strcmp(argv[i], "--dump-dron") == 0) {
+            dump_dron = true;
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            frames = strtoll(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            width = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            height = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--dt") == 0 && i + 1 < argc) {
+            dt = strtof(argv[++i], nullptr);
+        } else if (strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
+            capture_path = argv[++i];
+        } else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) {
+            preset_name = argv[++i];
+        } else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc) {
+            cart_override = argv[++i];
+        } else if (strcmp(argv[i], "--save-path") == 0 && i + 1 < argc) {
+            save_path = argv[++i];
+        } else if (strcmp(argv[i], "--lib-path") == 0 && i + 1 < argc) {
+            if (lib_path_count < sizeof(lib_paths) / sizeof(lib_paths[0])) {
+                lib_paths[lib_path_count++] = argv[++i];
+            } else {
+                ++i;
+            }
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    char resolved_cart[512] = {};
+    if (!resolve_cartridge_path(cart_override, argc > 0 ? argv[0] : nullptr, resolved_cart, sizeof(resolved_cart))) {
+        fprintf(stderr, "Failed to locate simplogic cartridge main.scm\n");
+        return 1;
+    }
+
+    KmEngine engine = {};
+    if (!km_engine_init(&engine, width, height, 1)) {
+        fprintf(stderr, "Failed to initialize Komodo engine\n");
+        return 1;
+    }
+
+    KmCartridge* cart = km_cartridge_create(&engine);
+    if (!cart) {
+        km_engine_free(&engine);
+        return 1;
+    }
+
+    register_lib_paths(cart, argc > 0 ? argv[0] : nullptr, lib_paths, lib_path_count);
+
+    SimplogicHostConfig cfg = {
+        .default_preset    = preset_name,
+        .default_save_path = save_path,
+    };
+    km_cartridge_define_native(cart, "simplogic/write-file", host_write_file, nullptr);
+    km_cartridge_define_native(cart, "simplogic/read-file", host_read_file, nullptr);
+    km_cartridge_define_native(cart, "simplogic/default-preset", host_default_preset, &cfg);
+    km_cartridge_define_native(cart, "simplogic/default-save-path", host_default_save_path, &cfg);
+
+    char err[256] = {};
+    if (!km_cartridge_load_file(cart, resolved_cart, err, sizeof(err))) {
+        fprintf(stderr, "Failed to load %s: %s\n", resolved_cart, err);
+        km_cartridge_destroy(cart);
+        km_engine_free(&engine);
+        return 1;
+    }
+
+    int exit_code = 0;
+    if (headless) {
+        if (frames <= 0)
+            frames = 1;
+        for (int64_t f = 0; f < frames; ++f) {
+            bool rasterize = (f + 1 == frames) && (capture_path != nullptr);
+            if (!km_cartridge_step(cart, dt, rasterize, err, sizeof(err))) {
+                fprintf(stderr, "Cartridge error on frame %lld: %s\n", (long long)f, err);
+                exit_code = 1;
+                break;
+            }
+        }
+        if (exit_code == 0 && capture_path) {
+            if (!km_png_write_file(&engine.fb, capture_path)) {
+                fprintf(stderr, "Failed to write PNG: %s\n", capture_path);
+                exit_code = 1;
+            }
+        }
+        if (exit_code == 0 && dump_dron) {
+            char* snap = km_engine_snapshot_dron(&engine, true, nullptr);
+            if (snap) {
+                printf("%s\n", snap);
+                free(snap);
+            }
+        }
+    } else {
+        KmWindow* win = km_window_open("Simplogic", width, height, err, sizeof(err));
+        if (!win) {
+            fprintf(stderr, "Failed to open SDL3 window: %s\n", err);
+            exit_code = 1;
+        } else {
+            int64_t f = 0;
+            while (!engine.quit_requested && (frames < 0 || f < frames)) {
+                km_window_poll(win, &engine);
+                if (engine.quit_requested)
+                    break;
+                if (!km_cartridge_step(cart, dt, false, err, sizeof(err))) {
+                    fprintf(stderr, "Cartridge error: %s\n", err);
+                    exit_code = 1;
+                    break;
+                }
+                if (!km_window_present(win, &engine, err, sizeof(err))) {
+                    fprintf(stderr, "Present error: %s\n", err);
+                    exit_code = 1;
+                    break;
+                }
+                SDL_Delay(16);
+                f++;
+            }
+            if (exit_code == 0 && capture_path) {
+                km_engine_snapshot_png(&engine, capture_path);
+            }
+            if (exit_code == 0 && dump_dron) {
+                char* snap = km_engine_snapshot_dron(&engine, true, nullptr);
+                if (snap) {
+                    printf("%s\n", snap);
+                    free(snap);
+                }
+            }
+            km_window_close(win);
+        }
+    }
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&engine);
+    return exit_code;
+}

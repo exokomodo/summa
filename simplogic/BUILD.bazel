@@ -1,0 +1,34 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+cc_binary(
+    name = "simplogic",
+    srcs = ["main.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lib/**/*.sld",
+        "cartridges/**/*.scm",
+    ]),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//komodo:core",
+        "//komodo:scheme",
+        "//komodo:sdl3",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "simplogic_test",
+    srcs = ["tests/simplogic.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lib/**/*.sld",
+        "cartridges/**/*.scm",
+    ]),
+    deps = [
+        "//komodo:core",
+        "//komodo:scheme",
+        "//:summa",
+    ],
+)
