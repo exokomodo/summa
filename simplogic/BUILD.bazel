@@ -1,5 +1,20 @@
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("//:defs.bzl", "SUMMA_COPTS")
+
+cc_library(
+    name = "simplogic_canvas",
+    srcs = ["src/simplogic_canvas.c"],
+    hdrs = ["include/simplogic/simplogic_canvas.h"],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    linkopts = ["-lm"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//komodo:core",
+        "//komodo:scheme",
+        "//:summa",
+    ],
+)
 
 cc_binary(
     name = "simplogic",
@@ -11,6 +26,7 @@ cc_binary(
     ]),
     visibility = ["//visibility:public"],
     deps = [
+        ":simplogic_canvas",
         "//komodo:core",
         "//komodo:scheme",
         "//komodo:sdl3",
@@ -27,6 +43,7 @@ cc_test(
         "cartridges/**/*.scm",
     ]),
     deps = [
+        ":simplogic_canvas",
         "//komodo:core",
         "//komodo:scheme",
         "//:summa",
