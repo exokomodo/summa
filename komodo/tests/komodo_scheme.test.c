@@ -3,6 +3,7 @@
 #include <komodo/km_engine.h>
 #include <komodo/km_mcp.h>
 #include <komodo/km_raster.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,8 +68,19 @@ static void test_paint_cartridge_and_shader_ffi(void) {
     SUMMA_TEST_ASSERT(spv_w != nullptr);
     SUMMA_TEST_ASSERT(spv_w->as.integer > 20);
 
-    /* Validate km/set-shader! compiles both SPIR-V and MSL */
+    /* Validate Paint's paper studio UI theme and km/set-shader! SPIR-V + MSL */
     char out[4096] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(let ((t (km/ui-get-theme))) "
+                                        "(and (equal? (cdr (assq 'accent t)) '(200 90 50 255)) "
+                                        "(equal? (cdr (assq 'header-bg t)) '(224 214 195 255)) "
+                                        "(equal? (cdr (assq 'panel-bg t)) '(244 240 232 248))))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+
     SUMMA_TEST_ASSERT(km_cartridge_eval(
         cart,
         "(km/set-shader! "
@@ -517,6 +529,237 @@ static void test_triangle_scheme_binding_and_clip(void) {
     km_engine_free(&eng);
 }
 
+static void test_scheme_ui_theming_and_ellipsis(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 240, 180, 11));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    char out[4096] = {0};
+    char err[256]  = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_cstr(cart, "(define (km-draw) (km/clear 10 10 10 255))", err, sizeof(err)));
+
+    /* List presets */
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(km/ui-theme-presets)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("(\"midnight\" \"paper\" \"blueprint\" \"amber\" \"forest\" \"high-contrast\")", out);
+
+    /* Preset selection (valid + invalid) */
+    SUMMA_TEST_ASSERT(
+        km_cartridge_eval(cart, "(km/ui-theme-preset! \"blueprint\")", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(km/ui-theme-preset! \"nope\")", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#f", out);
+    /* Still blueprint */
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(equal? (cdr (assq 'accent (km/ui-get-theme))) '(102 217 255 255))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+
+    /* Partial/full alist: (key . val), (key val), string/symbol keys, preset applied BEFORE earlier overrides,
+       and (r g b) / (r g b a) / #RRGGBB / #RRGGBBAA color parsing */
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(km/ui-set-theme! '((accent . \"#ff3366\") "
+                                        "(\"header-text\" \"#11223380\") "
+                                        "(panel-bg (12 34 56)) "
+                                        "(slider-fill 90 100 110 120) "
+                                        "(widget-border . (1 2 3)) "
+                                        "(header-height 30.0) "
+                                        "(border-width . 2.0) "
+                                        "(widget-padding-x 8.0) "
+                                        "(font-scale . 1.5) "
+                                        "(padding 12.0) "
+                                        "(spacing 4.0) "
+                                        "(ellipsis . #t) "
+                                        "(preset . \"paper\")))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(let ((t (km/ui-get-theme))) "
+                                        "(and (= (length t) 23) "
+                                        "(equal? (cdr (assq 'accent t)) '(255 51 102 255)) "
+                                        "(equal? (cdr (assq 'header-text t)) '(17 34 51 128)) "
+                                        "(equal? (cdr (assq 'panel-bg t)) '(12 34 56 255)) "
+                                        "(equal? (cdr (assq 'slider-fill t)) '(90 100 110 120)) "
+                                        "(equal? (cdr (assq 'widget-border t)) '(1 2 3 255)) "
+                                        "(equal? (cdr (assq 'input-bg t)) '(252 250 245 255)) "
+                                        "(= (cdr (assq 'header-height t)) 30.0) "
+                                        "(= (cdr (assq 'widget-padding-x t)) 8.0) "
+                                        "(eq? (cdr (assq 'ellipsis t)) #t)))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+
+    /* Theme push/pop stack: 0-arg, preset name, and alist */
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(km/ui-pop-theme!)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#f", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(km/ui-push-theme!)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(km/ui-push-theme! \"amber\")", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(
+        cart, "(km/ui-push-theme! '((ellipsis #f) (accent \"#112233\")))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(
+        cart, "(equal? (cdr (assq 'accent (km/ui-get-theme))) '(17 34 51 255))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    /* With ellipsis disabled, km/ui-fit-text hard-truncates without "..." */
+    SUMMA_TEST_ASSERT(
+        km_cartridge_eval(cart, "(km/ui-fit-text \"ABCDEFGHIJKL\" 60.0)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(strstr(out, "...") == nullptr);
+
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(km/ui-pop-theme!)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(equal? (cdr (assq 'accent (km/ui-get-theme))) '(255 179 56 255))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(km/ui-pop-theme!)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(km/ui-pop-theme!)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(equal? (cdr (assq 'accent (km/ui-get-theme))) '(255 51 102 255))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "(km/ui-pop-theme!)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#f", out);
+
+    /* Measure and fit text with ellipsis enabled */
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(let* ((m (km/ui-measure-text \"Hello\")) "
+                                        "(fit (km/ui-fit-text \"VERY_LONG_SCHEME_LABEL\" 60.0)) "
+                                        "(fm (km/ui-measure-text fit))) "
+                                        "(and (> (car m) 0.0) (> (cadr m) 0.0) (<= (car fm) 60.0) "
+                                        "(> (string-length fit) 3)))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(
+        cart, "(km/ui-fit-text \"VERY_LONG_SCHEME_LABEL\" 60.0)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(strstr(out, "...\"") != nullptr);
+
+    /* Invalid inputs fail cleanly and leave current theme untouched */
+    SUMMA_TEST_ASSERT(
+        !km_cartridge_eval(cart, "(km/ui-set-theme! '((unknown-key . 1)))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(
+        !km_cartridge_eval(cart, "(km/ui-set-theme! '((accent . \"#123\")))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(
+        !km_cartridge_eval(cart, "(km/ui-set-theme! '((accent . (1 2))))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(
+        !km_cartridge_eval(cart, "(km/ui-set-theme! '((ellipsis . 42)))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(
+        !km_cartridge_eval(cart, "(km/ui-set-theme! '((preset . \"bad\")))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(!km_cartridge_eval(cart, "(km/ui-set-theme! 123)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(
+        !km_cartridge_eval(cart, "(km/ui-push-theme! '((accent . \"#bad\")))", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(
+        km_cartridge_eval(cart, "(km/ui-push-theme! \"bad-preset\")", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#f", out);
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(equal? (cdr (assq 'accent (km/ui-get-theme))) '(255 51 102 255))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
+static void test_ui_ttf_font_id_measurement_and_ellipsis(void) {
+    static const char* SRC = "(define fid 0)\n"
+                             "(define sld-val 25.0)\n"
+                             "(define (km-init)\n"
+                             "  (set! fid (km/load-font \"komodo/tests/data/test_mono.ttf\" 48.0))\n"
+                             "  (km/ui-set-theme! (list (cons 'preset \"forest\") "
+                             "(cons 'font-id fid) (cons 'widget-padding-x 6.0)))\n"
+                             "  (km/set-state! \"font-id\" fid))\n"
+                             "(define (km-draw)\n"
+                             "  (km/clear 14 18 16 255)\n"
+                             "  (when (km/ui-begin-panel \"TTF PANEL TITLE OVERFLOW\" 8.0 8.0 100.0 140.0)\n"
+                             "    (km/ui-row 24.0 1)\n"
+                             "    (km/ui-button \"b\" \"VERY_LONG_TTF_BUTTON\")\n"
+                             "    (set! sld-val (km/ui-slider \"s\" \"LONG_TTF_SLIDER\" sld-val 0.0 100.0))\n"
+                             "    (km/ui-end-panel)))\n";
+
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 200, 180, 13));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    char err[256] = {0};
+    char out[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_cstr(cart, SRC, err, sizeof(err)));
+    const SummaDron* fid_d = km_engine_get_state(&eng, "font-id");
+    SUMMA_TEST_ASSERT(fid_d != nullptr && fid_d->as.integer > 0);
+    KmFontId fid = (KmFontId)fid_d->as.integer;
+
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(let ((a (km/ui-measure-text \"HELLO\")) "
+                                        "(b (km/measure-text-font fid \"HELLO\"))) "
+                                        "(and (< (abs (- (car a) (car b))) 0.01) "
+                                        "(< (abs (- (cadr a) (cadr b))) 0.01)))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(let* ((fit (km/ui-fit-text \"ABCDEFGHIJKLMNOP\" 64.0)) "
+                                        "(m (km/ui-measure-text fit))) "
+                                        "(<= (car m) 64.0))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+    SUMMA_TEST_ASSERT(
+        km_cartridge_eval(cart, "(km/ui-fit-text \"ABCDEFGHIJKLMNOP\" 64.0)", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT(strstr(out, "...\"") != nullptr);
+
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, true, err, sizeof(err)));
+    SUMMA_TEST_ASSERT(km_fb_checksum(&eng.fb) != 0ULL);
+
+    const KmDrawCmd* texts[4] = {nullptr};
+    size_t           tcnt     = 0u;
+    for (size_t i = 0u; i < eng.draw.count && tcnt < 4u; ++i) {
+        if (eng.draw.cmds[i].kind == KM_CMD_TEXT) {
+            texts[tcnt++] = &eng.draw.cmds[i];
+        }
+    }
+    SUMMA_TEST_ASSERT_EQ(3u, tcnt);
+    for (size_t i = 0u; i < 3u; ++i) {
+        SUMMA_TEST_ASSERT_EQ(fid, texts[i]->as.text.font);
+    }
+    const char* btn_txt = km_draw_cmd_text_ptr(&eng.draw, texts[1]);
+    const char* sld_txt = km_draw_cmd_text_ptr(&eng.draw, texts[2]);
+    SUMMA_TEST_ASSERT(strlen(btn_txt) >= 3u && strcmp(btn_txt + strlen(btn_txt) - 3u, "...") == 0);
+    SUMMA_TEST_ASSERT(strstr(sld_txt, "...") != nullptr);
+    SUMMA_TEST_ASSERT(strlen(sld_txt) >= 6u && strcmp(sld_txt + strlen(sld_txt) - 6u, ": 25.0") == 0);
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_scheme", argc, argv);
     SUMMA_TEST_RUN(test_deterministic_seeded_replay);
@@ -528,5 +771,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_canvas_input_and_clip_draw_bindings);
     SUMMA_TEST_RUN(test_library_paths_and_host_libraries);
     SUMMA_TEST_RUN(test_triangle_scheme_binding_and_clip);
+    SUMMA_TEST_RUN(test_scheme_ui_theming_and_ellipsis);
+    SUMMA_TEST_RUN(test_ui_ttf_font_id_measurement_and_ellipsis);
     return summa_test_end();
 }

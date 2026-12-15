@@ -18,6 +18,7 @@ bool km_engine_init(KmEngine* eng, uint32_t width, uint32_t height, uint64_t see
     km_ui_init(&eng->ui);
     km_texture_store_init(&eng->textures);
     km_font_store_init(&eng->fonts);
+    km_ui_bind_fonts(&eng->ui, &eng->fonts);
     km_audio_init(&eng->audio, KM_AUDIO_SAMPLE_RATE);
     if (!km_fb_init(&eng->fb, width, height)) {
         km_font_store_free(&eng->fonts);
