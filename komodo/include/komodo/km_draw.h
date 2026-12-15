@@ -17,6 +17,7 @@ typedef enum {
     KM_CMD_RECT,
     KM_CMD_LINE,
     KM_CMD_CIRCLE,
+    KM_CMD_TRIANGLE,
     KM_CMD_TEXT,
     KM_CMD_SPRITE,
     KM_CMD_CLIP,
@@ -45,6 +46,14 @@ typedef struct {
             bool  filled;
             float thickness;
         } circle;
+        struct {
+            float x0;
+            float y0;
+            float x1;
+            float y1;
+            float x2;
+            float y2;
+        } triangle;
         struct {
             KmFontId font;
             float    x;
@@ -93,6 +102,7 @@ void km_draw_rect_lines(KmDrawList* dl, KmRect rect, float thickness, KmColor co
 void km_draw_line(KmDrawList* dl, float x0, float y0, float x1, float y1, float thickness, KmColor color);
 void km_draw_circle(KmDrawList* dl, float cx, float cy, float radius, KmColor color);
 void km_draw_circle_lines(KmDrawList* dl, float cx, float cy, float radius, float thickness, KmColor color);
+void km_draw_triangle(KmDrawList* dl, float x0, float y0, float x1, float y1, float x2, float y2, KmColor color);
 void km_draw_text(KmDrawList* dl, const char* text, float x, float y, float scale, KmColor color);
 void km_draw_text_n(KmDrawList* dl, const char* text, size_t len, float x, float y, float scale, KmColor color);
 void km_draw_text_font(KmDrawList* dl, KmFontId font, const char* text, float x, float y, KmColor color);

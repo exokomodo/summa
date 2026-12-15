@@ -313,6 +313,14 @@ static void km_tess_cmd(KmTessellator* t, const KmEngine* eng, const KmDrawCmd* 
         }
         break;
     }
+    case KM_CMD_TRIANGLE: {
+        km_tess_ensure_tex(t, 0u);
+        KmGpuVertex v0 = {cmd->as.triangle.x0, cmd->as.triangle.y0, 0.5f, 0.5f, r, g, b, a};
+        KmGpuVertex v1 = {cmd->as.triangle.x1, cmd->as.triangle.y1, 0.5f, 0.5f, r, g, b, a};
+        KmGpuVertex v2 = {cmd->as.triangle.x2, cmd->as.triangle.y2, 0.5f, 0.5f, r, g, b, a};
+        km_tess_push_tri(t, v0, v1, v2);
+        break;
+    }
     case KM_CMD_SPRITE: {
         const KmTexture* tex = km_texture_get(&eng->textures, cmd->as.sprite.texture);
         km_tess_sprite_quad(t,

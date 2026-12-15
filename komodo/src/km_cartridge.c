@@ -725,6 +725,23 @@ km_ffi_line(const SummaSchemeEnvironment env, const SummaList args, void* ud, Su
 }
 
 static SummaSchemeError
+km_ffi_triangle(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c  = ud;
+    float        x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    KmColor      col = {0};
+    if (args->length < 9 || !km_scm_float(args->value[0], &x0) || !km_scm_float(args->value[1], &y0) ||
+        !km_scm_float(args->value[2], &x1) || !km_scm_float(args->value[3], &y1) ||
+        !km_scm_float(args->value[4], &x2) || !km_scm_float(args->value[5], &y2) ||
+        !km_scm_parse_color(args, 6, &col)) {
+        return summa_make_error("km/triangle expects (x0 y0 x1 y1 x2 y2 r g b [a])");
+    }
+    km_draw_triangle(&c->engine->draw, x0, y0, x1, y1, x2, y2, col);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
 km_ffi_text(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
     (void)env;
     KmCartridge* c = ud;
@@ -1558,6 +1575,7 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/circle", km_ffi_circle},
         {"km/circle-lines", km_ffi_circle_lines},
         {"km/line", km_ffi_line},
+        {"km/triangle", km_ffi_triangle},
         {"km/push-clip", km_ffi_push_clip},
         {"km/pop-clip", km_ffi_pop_clip},
         {"km/text", km_ffi_text},
