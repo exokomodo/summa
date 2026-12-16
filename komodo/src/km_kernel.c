@@ -44,8 +44,9 @@ void km_pane_surface_init(KmPaneSurface* surf, KmRect viewport, const KmFontStor
     memset(surf, 0, sizeof(*surf));
     km_draw_init(&surf->dl);
     km_ui_init(&surf->ui);
-    surf->viewport = viewport;
-    surf->fonts    = fonts;
+    surf->viewport     = viewport;
+    surf->fonts        = fonts;
+    surf->pane_focused = true;
     km_ui_begin(&surf->ui, &surf->dl, &surf->input);
     km_ui_bind_fonts(&surf->ui, fonts);
     km_ui_bind_clipboard(&surf->ui, km_surface_clip_get, km_surface_clip_set, surf);
@@ -75,8 +76,9 @@ void km_pane_surface_reset_frame(KmPaneSurface*      surf,
         surf->clipboard_snapshot[0] = '\0';
     }
 
-    surf->viewport = viewport;
-    surf->fonts    = fonts;
+    surf->viewport     = viewport;
+    surf->fonts        = fonts;
+    surf->pane_focused = true;
     if (input) {
         surf->input = *input;
     } else {

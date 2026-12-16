@@ -1,4 +1,5 @@
 #include <komodo/km_draw.h>
+#include <komodo/km_ttf.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -473,11 +474,14 @@ bool km_scale_scissor_rect(
 KmVec2 km_measure_text(const char* text, float scale) {
     if (!text || !*text || scale <= 0.0f)
         return (KmVec2){0.0f, 0.0f};
-    float max_cols = 0.0f;
-    float cur_cols = 0.0f;
-    int   lines    = 1;
-    for (const char* p = text; *p; ++p) {
-        if (*p == '\n') {
+    float  max_cols = 0.0f;
+    float  cur_cols = 0.0f;
+    int    lines    = 1;
+    size_t len      = strlen(text);
+    size_t i        = 0u;
+    while (i < len) {
+        char c = km_utf8_next_ascii(text, len, &i);
+        if (c == '\n') {
             if (cur_cols > max_cols)
                 max_cols = cur_cols;
             cur_cols = 0.0f;

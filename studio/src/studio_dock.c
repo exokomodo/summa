@@ -101,6 +101,7 @@ bool studio_dock_apply_preset(StudioDockTree* tree, const char* preset_name) {
     tree->focused_leaf    = -1;
     tree->maximized_leaf  = -1;
     tree->drag_split_node = -1;
+    tree->capture_leaf    = -1;
     dock_clear_drag(tree);
     snprintf(tree->current_layout, sizeof(tree->current_layout), "%.63s", name);
 
@@ -192,26 +193,40 @@ static void dock_layout_node(StudioDockTree* tree, int idx, KmRect rect) {
     float sp = (float)STUDIO_SPLITTER_THICK_PX;
 
     if (n->kind == STUDIO_DOCK_SPLIT_H) {
+        float min_sz = rect.w * 0.15f;
+        if (min_sz > 40.0f)
+            min_sz = 40.0f;
         float lw = floorf((rect.w - sp) * r);
-        if (lw < 40.0f)
-            lw = 40.0f;
+        if (lw < min_sz)
+            lw = min_sz;
         float rw = rect.w - sp - lw;
-        if (rw < 40.0f) {
-            rw = 40.0f;
+        if (rw < min_sz) {
+            rw = min_sz;
             lw = rect.w - sp - rw;
         }
+        if (lw < 1.0f)
+            lw = 1.0f;
+        if (rw < 1.0f)
+            rw = 1.0f;
         n->splitter_rect = (KmRect){rect.x + lw, rect.y, sp, rect.h};
         dock_layout_node(tree, n->left, (KmRect){rect.x, rect.y, lw, rect.h});
         dock_layout_node(tree, n->right, (KmRect){rect.x + lw + sp, rect.y, rw, rect.h});
     } else if (n->kind == STUDIO_DOCK_SPLIT_V) {
+        float min_sz = rect.h * 0.15f;
+        if (min_sz > 40.0f)
+            min_sz = 40.0f;
         float th = floorf((rect.h - sp) * r);
-        if (th < 40.0f)
-            th = 40.0f;
+        if (th < min_sz)
+            th = min_sz;
         float bh = rect.h - sp - th;
-        if (bh < 40.0f) {
-            bh = 40.0f;
+        if (bh < min_sz) {
+            bh = min_sz;
             th = rect.h - sp - bh;
         }
+        if (th < 1.0f)
+            th = 1.0f;
+        if (bh < 1.0f)
+            bh = 1.0f;
         n->splitter_rect = (KmRect){rect.x, rect.y + th, rect.w, sp};
         dock_layout_node(tree, n->left, (KmRect){rect.x, rect.y, rect.w, th});
         dock_layout_node(tree, n->right, (KmRect){rect.x, rect.y + th + sp, rect.w, bh});
@@ -316,7 +331,10 @@ bool studio_dock_close_leaf(StudioDockTree* tree, int leaf_idx) {
     tree->nodes[parent].kind   = STUDIO_DOCK_EMPTY;
     if (tree->maximized_leaf == leaf_idx)
         tree->maximized_leaf = -1;
-    if (tree->focused_leaf == leaf_idx || tree->nodes[tree->focused_leaf].kind != STUDIO_DOCK_LEAF) {
+    if (tree->capture_leaf == leaf_idx)
+        tree->capture_leaf = -1;
+    if (tree->focused_leaf < 0 || tree->focused_leaf >= STUDIO_DOCK_MAX_NODES || tree->focused_leaf == leaf_idx ||
+        tree->nodes[tree->focused_leaf].kind != STUDIO_DOCK_LEAF) {
         tree->focused_leaf = dock_first_leaf(tree, tree->root_node);
     }
     return true;
@@ -429,7 +447,9 @@ bool studio_dock_move_tab(
         if (zone == STUDIO_DROP_CENTER) {
             if (src->tab_count <= 1u)
                 return false;
-            size_t target = insert_idx >= src->tab_count ? (src->tab_count - 1u) : insert_idx;
+            size_t target = insert_idx;
+            if (target > src_tab && target > 0u)
+                target--;
             dock_remove_tab_idx(src, src_tab);
             if (target > src->tab_count)
                 target = src->tab_count;
@@ -494,6 +514,70 @@ bool studio_dock_move_tab(
     return true;
 }
 
+void studio_dock_cancel_tab_drag(StudioDockTree* tree) {
+    if (tree)
+        dock_clear_drag(tree);
+}
+
+int studio_dock_find_unopened_ws(const StudioDockTree* tree, int preferred_start) {
+    if (!tree)
+        return -1;
+    int start = (preferred_start >= 0 && preferred_start < STUDIO_WS_COUNT) ? preferred_start : 0;
+    for (int step = 0; step < STUDIO_WS_COUNT; ++step) {
+        int w = (start + step) % STUDIO_WS_COUNT;
+        if (!studio_dock_is_ws_open(tree, w))
+            return w;
+    }
+    return -1;
+}
+
+static void dock_collect_leaves(const StudioDockTree* tree, int idx, int* out, size_t cap, int* count);
+
+bool studio_dock_detach_ws_tab(StudioDockTree* tree, int ws_id) {
+    if (!tree || ws_id < 0 || ws_id >= STUDIO_WS_COUNT)
+        return false;
+    int all_leaves[STUDIO_DOCK_MAX_NODES];
+    int n = 0;
+    dock_collect_leaves(tree, tree->root_node, all_leaves, STUDIO_DOCK_MAX_NODES, &n);
+    for (int i = 0; i < n; ++i) {
+        const StudioDockNode* lf = &tree->nodes[all_leaves[i]];
+        for (size_t t = 0; t < lf->tab_count; ++t) {
+            if (lf->tabs[t] == ws_id) {
+                return studio_dock_close_tab(tree, all_leaves[i], t);
+            }
+        }
+    }
+    return false;
+}
+
+void studio_dock_header_buttons(
+    const StudioDockTree* tree, int leaf_idx, KmRect* out_split, KmRect* out_max, KmRect* out_close) {
+    KmRect z = {0};
+    if (out_split)
+        *out_split = z;
+    if (out_max)
+        *out_max = z;
+    if (out_close)
+        *out_close = z;
+    if (!tree || leaf_idx < 0 || leaf_idx >= STUDIO_DOCK_MAX_NODES)
+        return;
+    const StudioDockNode* lf = &tree->nodes[leaf_idx];
+    if (lf->kind != STUDIO_DOCK_LEAF)
+        return;
+    float btn_w = 20.0f;
+    float rx    = lf->header_rect.x + lf->header_rect.w - 4.0f;
+    float by    = lf->header_rect.y + 4.0f;
+    float bh    = lf->header_rect.h - 8.0f;
+    if (bh < 8.0f)
+        bh = 8.0f;
+    if (out_close)
+        *out_close = (KmRect){rx - btn_w, by, btn_w, bh};
+    if (out_max)
+        *out_max = (KmRect){rx - btn_w * 2.0f - 4.0f, by, btn_w, bh};
+    if (out_split)
+        *out_split = (KmRect){rx - btn_w * 3.0f - 8.0f, by, btn_w, bh};
+}
+
 bool studio_dock_tab_rect(
     const StudioDockTree* tree, int leaf_idx, size_t tab_idx, KmRect* out_tab, KmRect* out_close) {
     if (!tree || leaf_idx < 0 || leaf_idx >= STUDIO_DOCK_MAX_NODES)
@@ -502,28 +586,35 @@ bool studio_dock_tab_rect(
     if (lf->kind != STUDIO_DOCK_LEAF || tab_idx >= lf->tab_count || lf->tab_count == 0u)
         return false;
 
-    float right_limit = lf->header_rect.x + lf->header_rect.w - 78.0f;
+    KmRect spl_r = {0};
+    studio_dock_header_buttons(tree, leaf_idx, &spl_r, nullptr, nullptr);
+    float right_limit = spl_r.x - 6.0f;
     float avail_w     = right_limit - (lf->header_rect.x + 6.0f);
-    if (avail_w < 32.0f)
-        avail_w = 32.0f;
+    if (avail_w < 24.0f)
+        avail_w = 24.0f;
 
     float natural[STUDIO_DOCK_MAX_TABS];
     float total_w = 0.0f;
     for (size_t i = 0; i < lf->tab_count; ++i) {
         const char* nm = studio_workspace_short_name(lf->tabs[i]);
-        float       w  = (float)strlen(nm) * 7.5f + 30.0f;
-        if (w < 64.0f)
-            w = 64.0f;
+        float       w  = (float)strlen(nm) * 8.6f + 30.0f;
+        if (w < 68.0f)
+            w = 68.0f;
         natural[i] = w;
         total_w += w + (i > 0u ? 4.0f : 0.0f);
     }
-    float scale = (total_w > avail_w && total_w > 1.0f) ? (avail_w / total_w) : 1.0f;
+    float gaps_total = lf->tab_count > 1u ? (float)(lf->tab_count - 1u) * 4.0f : 0.0f;
+    float usable_w   = avail_w - gaps_total;
+    if (usable_w < 16.0f)
+        usable_w = 16.0f;
+    float tabs_sum = total_w - gaps_total;
+    float scale    = (tabs_sum > usable_w && tabs_sum > 1.0f) ? (usable_w / tabs_sum) : 1.0f;
 
     float x = lf->header_rect.x + 6.0f;
     for (size_t i = 0; i < lf->tab_count; ++i) {
         float w = floorf(natural[i] * scale);
-        if (w < 28.0f)
-            w = 28.0f;
+        if (w < 16.0f)
+            w = 16.0f;
         KmRect tr = {x, lf->header_rect.y + 3.0f, w, lf->header_rect.h - 4.0f};
         if (i == tab_idx) {
             if (out_tab)
@@ -656,22 +747,35 @@ void studio_dock_route_input(const StudioDockTree* tree,
     if (lf->kind != STUDIO_DOCK_LEAF)
         return;
 
-    out_in->mouse_x  = global_in->mouse_x;
-    out_in->mouse_y  = global_in->mouse_y;
-    out_in->mouse_dx = global_in->mouse_dx;
-    out_in->mouse_dy = global_in->mouse_dy;
+    bool blocked = overlay_blocks_pointer || (tree->drag_split_node >= 0) || tree->tab_dragging;
+    bool any_btn = false;
+    for (int b = 0; b < KM_MOUSE_BUTTON_COUNT; ++b) {
+        if (global_in->mouse_down[b] || global_in->mouse_released[b]) {
+            any_btn = true;
+            break;
+        }
+    }
 
-    bool in_body = !overlay_blocks_pointer && (tree->drag_split_node < 0) && !tree->tab_dragging &&
-                   km_rect_contains(lf->body_rect, global_in->mouse_x, global_in->mouse_y);
-    if (in_body) {
-        out_in->scroll_y = global_in->scroll_y;
+    bool capture_active = !blocked && (tree->capture_leaf >= 0) && any_btn;
+    bool in_body        = !blocked && km_rect_contains(lf->body_rect, global_in->mouse_x, global_in->mouse_y);
+    bool route_mouse    = capture_active ? (leaf_idx == tree->capture_leaf) : in_body;
+
+    if (route_mouse) {
+        out_in->mouse_x  = global_in->mouse_x;
+        out_in->mouse_y  = global_in->mouse_y;
+        out_in->mouse_dx = global_in->mouse_dx;
+        out_in->mouse_dy = global_in->mouse_dy;
+        out_in->scroll_y = in_body ? global_in->scroll_y : 0.0f;
         memcpy(out_in->mouse_down, global_in->mouse_down, sizeof(out_in->mouse_down));
         memcpy(out_in->mouse_pressed, global_in->mouse_pressed, sizeof(out_in->mouse_pressed));
         memcpy(out_in->mouse_released, global_in->mouse_released, sizeof(out_in->mouse_released));
         memcpy(out_in->mouse_clicks, global_in->mouse_clicks, sizeof(out_in->mouse_clicks));
+    } else {
+        out_in->mouse_x = -10000.0f;
+        out_in->mouse_y = -10000.0f;
     }
 
-    if (leaf_idx == tree->focused_leaf && !tree->tab_dragging) {
+    if (leaf_idx == tree->focused_leaf && !tree->tab_dragging && !overlay_blocks_pointer) {
         out_in->mods = global_in->mods;
         memcpy(out_in->keys_down, global_in->keys_down, sizeof(out_in->keys_down));
         memcpy(out_in->keys_pressed, global_in->keys_pressed, sizeof(out_in->keys_pressed));
@@ -775,6 +879,20 @@ void studio_dock_handle_pointer(StudioDockTree*     tree,
     if (!tree || !in)
         return;
 
+    bool any_btn_held_or_rel = false;
+    for (int b = 0; b < KM_MOUSE_BUTTON_COUNT; ++b) {
+        if (in->mouse_down[b] || in->mouse_released[b]) {
+            any_btn_held_or_rel = true;
+            break;
+        }
+    }
+    if (tree->capture_leaf >= 0) {
+        if (!any_btn_held_or_rel || tree->capture_leaf >= STUDIO_DOCK_MAX_NODES ||
+            tree->nodes[tree->capture_leaf].kind != STUDIO_DOCK_LEAF) {
+            tree->capture_leaf = -1;
+        }
+    }
+
     /* Continue active splitter drag even if pointer moves over header/toolbar */
     if (tree->drag_split_node >= 0 && tree->drag_split_node < STUDIO_DOCK_MAX_NODES) {
         StudioDockNode* sp = &tree->nodes[tree->drag_split_node];
@@ -824,15 +942,18 @@ void studio_dock_handle_pointer(StudioDockTree*     tree,
         return;
     }
 
-    if (overlay_blocks_pointer)
+    if (overlay_blocks_pointer) {
+        tree->capture_leaf = -1;
         return;
+    }
 
     bool middle_click = in->mouse_pressed[KM_MOUSE_MIDDLE];
-    if (!in->mouse_pressed[KM_MOUSE_LEFT] && !middle_click)
+    bool any_press    = in->mouse_pressed[KM_MOUSE_LEFT] || middle_click || in->mouse_pressed[KM_MOUSE_RIGHT];
+    if (!any_press)
         return;
 
     /* Check splitters first when not maximized */
-    if (!middle_click && tree->maximized_leaf < 0) {
+    if (in->mouse_pressed[KM_MOUSE_LEFT] && tree->maximized_leaf < 0) {
         for (int i = 0; i < STUDIO_DOCK_MAX_NODES; ++i) {
             const StudioDockNode* sp = &tree->nodes[i];
             if (sp->kind != STUDIO_DOCK_SPLIT_H && sp->kind != STUDIO_DOCK_SPLIT_V)
@@ -858,12 +979,9 @@ void studio_dock_handle_pointer(StudioDockTree*     tree,
             continue;
         tree->focused_leaf = idx;
         if (km_rect_contains(lf->header_rect, in->mouse_x, in->mouse_y)) {
-            if (!middle_click) {
-                float  btn_w   = 18.0f;
-                float  rx      = lf->header_rect.x + lf->header_rect.w - 4.0f;
-                KmRect close_r = {rx - btn_w, lf->header_rect.y + 4.0f, btn_w, lf->header_rect.h - 8.0f};
-                KmRect max_r   = {rx - btn_w * 2.0f - 4.0f, lf->header_rect.y + 4.0f, btn_w, lf->header_rect.h - 8.0f};
-                KmRect spl_r   = {rx - btn_w * 3.0f - 8.0f, lf->header_rect.y + 4.0f, btn_w, lf->header_rect.h - 8.0f};
+            if (in->mouse_pressed[KM_MOUSE_LEFT]) {
+                KmRect spl_r = {0}, max_r = {0}, close_r = {0};
+                studio_dock_header_buttons(tree, idx, &spl_r, &max_r, &close_r);
                 if (km_rect_contains(close_r, in->mouse_x, in->mouse_y)) {
                     if (out_close_leaf)
                         *out_close_leaf = idx;
@@ -889,11 +1007,12 @@ void studio_dock_handle_pointer(StudioDockTree*     tree,
                     studio_dock_close_tab(tree, idx, t);
                     return;
                 }
-                if (!middle_click && cr.w > 0.0f && km_rect_contains(cr, in->mouse_x, in->mouse_y)) {
+                if (in->mouse_pressed[KM_MOUSE_LEFT] && cr.w > 0.0f &&
+                    km_rect_contains(cr, in->mouse_x, in->mouse_y)) {
                     studio_dock_close_tab(tree, idx, t);
                     return;
                 }
-                if (!middle_click && km_rect_contains(tr, in->mouse_x, in->mouse_y)) {
+                if (in->mouse_pressed[KM_MOUSE_LEFT] && km_rect_contains(tr, in->mouse_x, in->mouse_y)) {
                     lf->active_tab         = t;
                     tree->tab_drag_pending = true;
                     tree->tab_dragging     = false;
@@ -907,6 +1026,8 @@ void studio_dock_handle_pointer(StudioDockTree*     tree,
                     return;
                 }
             }
+        } else if (km_rect_contains(lf->body_rect, in->mouse_x, in->mouse_y)) {
+            tree->capture_leaf = idx;
         }
         return;
     }

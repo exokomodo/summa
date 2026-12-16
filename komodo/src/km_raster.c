@@ -1,5 +1,6 @@
 #include <komodo/km_font.h>
 #include <komodo/km_raster.h>
+#include <komodo/km_ttf.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -312,10 +313,11 @@ static void km_raster_text(KmFramebuffer* fb,
                            float          start_y,
                            float          scale,
                            KmColor        color) {
-    float cx = start_x;
-    float cy = start_y;
-    for (size_t i = 0; i < len; ++i) {
-        char ch = text[i];
+    float  cx = start_x;
+    float  cy = start_y;
+    size_t i  = 0u;
+    while (i < len) {
+        char ch = km_utf8_next_ascii(text, len, &i);
         if (ch == '\n') {
             cx = start_x;
             cy += 9.0f * scale;
@@ -352,16 +354,18 @@ static void km_raster_text_ttf(KmFramebuffer*        fb,
     const KmTexture* atlas = f ? km_texture_get(textures, f->atlas_tex) : nullptr;
     if (!f || !atlas)
         return;
-    float pen_x      = start_x;
-    float baseline_y = start_y + f->ascent;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char uc = (unsigned char)text[i];
-        if (uc == '\n') {
+    float  pen_x      = start_x;
+    float  baseline_y = start_y + f->ascent;
+    size_t i          = 0u;
+    while (i < len) {
+        int gi = km_utf8_next_glyph_index(text, len, &i);
+        if (gi == -2) {
             pen_x = start_x;
             baseline_y += f->line_height;
             continue;
         }
-        int            gi = (uc >= 32u && uc <= 126u) ? (int)(uc - 32u) : 95;
+        if (gi < 0)
+            continue;
         const KmGlyph* g  = &f->glyphs[gi];
         float          gw = g->x1 - g->x0;
         float          gh = g->y1 - g->y0;

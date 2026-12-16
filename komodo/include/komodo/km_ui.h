@@ -61,6 +61,11 @@ typedef struct {
 } KmUiTheme;
 
 typedef struct {
+    uint64_t id;
+    float    max_scroll;
+} KmUiScrollCache;
+
+typedef struct {
     KmDrawList*         dl;
     const KmInputState* input;
     KmUiTheme           theme;
@@ -83,6 +88,9 @@ typedef struct {
 
     KmUiScrollState scroll_stack[KM_UI_SCROLL_STACK_CAP];
     size_t          scroll_stack_depth;
+    KmUiScrollCache scroll_cache[KM_UI_SCROLL_STACK_CAP];
+    size_t          scroll_cache_cursor;
+    float           scroll_grab_offset;
 
     uint64_t text_edit_id;
     size_t   text_caret;
@@ -125,6 +133,7 @@ void km_ui_row(KmUiContext* ui, float height, int cols);
 
 void km_ui_label(KmUiContext* ui, const char* text);
 bool km_ui_button(KmUiContext* ui, const char* id, const char* label);
+bool km_ui_button_disabled(KmUiContext* ui, const char* id, const char* label, bool disabled);
 bool km_ui_checkbox(KmUiContext* ui, const char* id, const char* label, bool* value);
 bool km_ui_slider(KmUiContext* ui, const char* id, const char* label, float* value, float min_v, float max_v);
 bool km_ui_swatch(KmUiContext* ui, const char* id, const char* label, KmColor color, bool selected);

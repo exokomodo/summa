@@ -256,7 +256,7 @@ static const KmUiPresetEntry KM_UI_PRESETS[] = {
             .header_text            = {255, 255, 255, 255},
             .widget_border          = {255, 255, 255, 255},
             .widget_hover_border    = {255, 230, 0, 255},
-            .slider_fill            = {255, 230, 0, 140},
+            .slider_fill            = {20, 110, 185, 230},
             .input_bg               = {0, 0, 0, 255},
             .swatch_selected_border = {255, 230, 0, 255},
             .font_id                = 0u,
@@ -316,16 +316,18 @@ static KmVec2 km_ui_measure_slices(
         int   lines = 1;
         for (size_t si = 0u; si < 3u; ++si) {
             const char* p = slices[si];
-            for (size_t i = 0u; i < lens[si]; ++i) {
-                unsigned char uc = (unsigned char)p[i];
-                if (uc == '\n') {
+            size_t      i = 0u;
+            while (i < lens[si]) {
+                int gi = km_utf8_next_glyph_index(p, lens[si], &i);
+                if (gi == -2) {
                     if (cur_w > max_w)
                         max_w = cur_w;
                     cur_w = 0.0f;
                     lines++;
                     continue;
                 }
-                int gi = (uc >= 32u && uc <= 126u) ? (int)(uc - 32u) : 95;
+                if (gi < 0)
+                    continue;
                 cur_w += f->glyphs[gi].xadvance;
             }
         }
@@ -340,8 +342,10 @@ static KmVec2 km_ui_measure_slices(
     int   lines    = 1;
     for (size_t si = 0u; si < 3u; ++si) {
         const char* p = slices[si];
-        for (size_t i = 0u; i < lens[si]; ++i) {
-            if (p[i] == '\n') {
+        size_t      i = 0u;
+        while (i < lens[si]) {
+            char c = km_utf8_next_ascii(p, lens[si], &i);
+            if (c == '\n') {
                 if (cur_cols > max_cols)
                     max_cols = cur_cols;
                 cur_cols = 0.0f;
@@ -432,9 +436,20 @@ static bool km_ui_widget_interact(KmUiContext* ui, uint64_t id, KmRect r, bool* 
     bool in_clip = true;
     if (ui->scroll_stack_depth > 0u) {
         KmRect vp = ui->scroll_stack[ui->scroll_stack_depth - 1u].viewport;
-        in_clip   = km_rect_contains(vp, ui->input->mouse_x, ui->input->mouse_y);
+        KmRect pr = ui->scroll_stack[0].saved_panel_rect;
+        if (pr.w > 0.0f && pr.h > 0.0f) {
+            float  hdr_h = km_ui_effective_header_height(ui);
+            KmRect body  = {pr.x, pr.y + hdr_h, pr.w, pr.h - hdr_h};
+            vp           = km_rect_intersect(vp, body);
+        }
+        in_clip = (vp.w > 0.0f && vp.h > 0.0f) && km_rect_contains(vp, ui->input->mouse_x, ui->input->mouse_y);
+    } else if (ui->in_panel) {
+        float  hdr_h = km_ui_effective_header_height(ui);
+        KmRect body  = {ui->panel_rect.x, ui->panel_rect.y + hdr_h, ui->panel_rect.w, ui->panel_rect.h - hdr_h};
+        in_clip = (body.w > 0.0f && body.h > 0.0f) && km_rect_contains(body, ui->input->mouse_x, ui->input->mouse_y);
     }
-    bool hovered = in_clip && km_rect_contains(r, ui->input->mouse_x, ui->input->mouse_y);
+    bool lock_other = (ui->active_id != 0u && ui->active_id != id);
+    bool hovered    = !lock_other && in_clip && km_rect_contains(r, ui->input->mouse_x, ui->input->mouse_y);
     if (hovered) {
         ui->hot_id           = id;
         ui->pointer_consumed = true;
@@ -581,6 +596,9 @@ size_t km_ui_fit_text(const KmUiContext* ui, const char* text, float max_width, 
         size_t avail = max_chars - 3u;
         size_t limit = len < avail ? len : avail;
         size_t k     = km_ui_fit_prefix_len(ui, text, limit, "...", 3u, nullptr, 0u, max_width);
+        while (k > 0u && (((unsigned char)text[k]) & 0xC0u) == 0x80u) {
+            k--;
+        }
         while (k > 1u && (text[k - 1u] == ' ' || text[k - 1u] == '\t')) {
             k--;
         }
@@ -625,6 +643,11 @@ void km_ui_end(KmUiContext* ui) {
         km_ui_end_scroll(ui);
     if (ui->in_panel)
         km_ui_end_panel(ui);
+    if (ui->input && ui->input->mouse_pressed[KM_MOUSE_LEFT] && ui->hot_id == 0u) {
+        ui->focus_id     = 0u;
+        ui->text_edit_id = 0u;
+        ui->text_has_sel = false;
+    }
     if (ui->input && !ui->input->mouse_down[KM_MOUSE_LEFT] && !ui->input->mouse_released[KM_MOUSE_LEFT]) {
         ui->active_id = 0;
     }
@@ -701,7 +724,8 @@ bool km_ui_begin_scroll(KmUiContext* ui, const char* id, float height, float* sc
     if (vp.w < 24.0f)
         vp.w = 24.0f;
 
-    float cur_scroll = scroll_y ? *scroll_y : 0.0f;
+    uint64_t wid        = km_ui_hash(id);
+    float    cur_scroll = scroll_y ? *scroll_y : 0.0f;
     if (!isfinite(cur_scroll) || cur_scroll < 0.0f)
         cur_scroll = 0.0f;
 
@@ -711,6 +735,12 @@ bool km_ui_begin_scroll(KmUiContext* ui, const char* id, float height, float* sc
             cur_scroll -= ui->input->scroll_y * 24.0f;
             if (cur_scroll < 0.0f)
                 cur_scroll = 0.0f;
+            for (size_t ci = 0u; ci < KM_UI_SCROLL_STACK_CAP; ++ci) {
+                if (ui->scroll_cache[ci].id == wid && cur_scroll > ui->scroll_cache[ci].max_scroll) {
+                    cur_scroll = ui->scroll_cache[ci].max_scroll;
+                    break;
+                }
+            }
         }
     }
     if (scroll_y)
@@ -731,7 +761,7 @@ bool km_ui_begin_scroll(KmUiContext* ui, const char* id, float height, float* sc
     km_draw_push_clip(ui->dl, (KmRect){vp.x + border_w, vp.y + border_w, clip_w, clip_h});
 
     KmUiScrollState* st   = &ui->scroll_stack[ui->scroll_stack_depth++];
-    st->id                = km_ui_hash(id);
+    st->id                = wid;
     st->viewport          = vp;
     st->saved_panel_rect  = ui->panel_rect;
     st->saved_cursor_x    = ui->cursor_x;
@@ -782,6 +812,20 @@ void km_ui_end_scroll(KmUiContext* ui) {
     if (cur_scroll > max_scroll)
         cur_scroll = max_scroll;
 
+    bool cache_hit = false;
+    for (size_t ci = 0u; ci < KM_UI_SCROLL_STACK_CAP; ++ci) {
+        if (ui->scroll_cache[ci].id == st.id) {
+            ui->scroll_cache[ci].max_scroll = max_scroll;
+            cache_hit                       = true;
+            break;
+        }
+    }
+    if (!cache_hit) {
+        ui->scroll_cache[ui->scroll_cache_cursor % KM_UI_SCROLL_STACK_CAP].id         = st.id;
+        ui->scroll_cache[ui->scroll_cache_cursor % KM_UI_SCROLL_STACK_CAP].max_scroll = max_scroll;
+        ui->scroll_cache_cursor++;
+    }
+
     float  sb_w     = 8.0f;
     KmRect sb_track = {
         km_ui_snap_px(ui, st.viewport.x + st.viewport.w - sb_w - 1.0f),
@@ -789,45 +833,60 @@ void km_ui_end_scroll(KmUiContext* ui) {
         km_ui_snap_px(ui, sb_w),
         km_ui_snap_px(ui, st.viewport.h - 4.0f),
     };
-    uint64_t sb_id  = st.id ^ 0x5343524cULL;
-    bool     sb_hov = km_rect_contains(sb_track, ui->input->mouse_x, ui->input->mouse_y);
-    if (sb_hov) {
-        ui->hot_id           = sb_id;
-        ui->pointer_consumed = true;
-    }
-    if (sb_hov && ui->input->mouse_pressed[KM_MOUSE_LEFT]) {
-        ui->active_id = sb_id;
+    uint64_t sb_id   = st.id ^ 0x5343524cULL;
+    float    thumb_h = 0.0f;
+    float    thumb_y = sb_track.y;
+    bool     sb_hov  = false;
+    if (max_scroll > 0.5f && sb_track.h > 4.0f) {
+        float thumb_ratio = content_h > 0.0f ? (inner_h / content_h) : 1.0f;
+        if (thumb_ratio > 1.0f)
+            thumb_ratio = 1.0f;
+        thumb_h = sb_track.h * thumb_ratio;
+        if (thumb_h < 12.0f)
+            thumb_h = 12.0f;
+        if (thumb_h > sb_track.h)
+            thumb_h = sb_track.h;
+        float frac = cur_scroll / max_scroll;
+        thumb_y    = sb_track.y + frac * (sb_track.h - thumb_h);
+
+        bool lock_other = (ui->active_id != 0u && ui->active_id != sb_id);
+        sb_hov          = !lock_other && km_rect_contains(sb_track, ui->input->mouse_x, ui->input->mouse_y);
+        if (sb_hov) {
+            ui->hot_id           = sb_id;
+            ui->pointer_consumed = true;
+        }
+        if (sb_hov && ui->input->mouse_pressed[KM_MOUSE_LEFT]) {
+            ui->active_id = sb_id;
+            if (ui->input->mouse_y >= thumb_y && ui->input->mouse_y <= thumb_y + thumb_h)
+                ui->scroll_grab_offset = ui->input->mouse_y - thumb_y;
+            else
+                ui->scroll_grab_offset = thumb_h * 0.5f;
+        }
     }
     if (ui->active_id == sb_id && ui->input->mouse_released[KM_MOUSE_LEFT]) {
         ui->active_id = 0;
     }
-    if (ui->active_id == sb_id && ui->input->mouse_down[KM_MOUSE_LEFT] && max_scroll > 0.0f && sb_track.h > 4.0f) {
-        float t = (ui->input->mouse_y - sb_track.y) / sb_track.h;
+    if (ui->active_id == sb_id && ui->input->mouse_down[KM_MOUSE_LEFT] && max_scroll > 0.5f &&
+        sb_track.h > thumb_h + 1.0f) {
+        float span = sb_track.h - thumb_h;
+        float t    = ((ui->input->mouse_y - ui->scroll_grab_offset) - sb_track.y) / span;
         if (t < 0.0f)
             t = 0.0f;
         if (t > 1.0f)
             t = 1.0f;
         cur_scroll = t * max_scroll;
+        thumb_y    = sb_track.y + t * span;
     }
     if (st.scroll_y_ptr)
         *st.scroll_y_ptr = cur_scroll;
 
     km_draw_pop_clip(ui->dl);
 
-    if (sb_track.h > 4.0f) {
+    if (max_scroll > 0.5f && sb_track.h > 4.0f) {
         km_draw_rect(ui->dl, sb_track, ui->theme.panel_bg);
-        float thumb_ratio = content_h > 0.0f ? (inner_h / content_h) : 1.0f;
-        if (thumb_ratio > 1.0f)
-            thumb_ratio = 1.0f;
-        float thumb_h = sb_track.h * thumb_ratio;
-        if (thumb_h < 12.0f)
-            thumb_h = 12.0f;
-        if (thumb_h > sb_track.h)
-            thumb_h = sb_track.h;
-        float   frac    = max_scroll > 0.0f ? (cur_scroll / max_scroll) : 0.0f;
-        float   thumb_y = km_ui_snap_px(ui, sb_track.y + frac * (sb_track.h - thumb_h));
-        KmColor tcol    = (ui->active_id == sb_id || sb_hov) ? ui->theme.accent : ui->theme.widget_hover;
-        km_draw_rect(ui->dl, (KmRect){sb_track.x + 1.0f, thumb_y, sb_track.w - 2.0f, thumb_h}, tcol);
+        KmColor tcol = (ui->active_id == sb_id || sb_hov) ? ui->theme.accent : ui->theme.widget_hover;
+        km_draw_rect(
+            ui->dl, (KmRect){sb_track.x + 1.0f, km_ui_snap_px(ui, thumb_y), sb_track.w - 2.0f, thumb_h}, tcol);
     }
 
     float pad       = km_ui_effective_padding(ui);
@@ -865,19 +924,23 @@ void km_ui_label(KmUiContext* ui, const char* text) {
     km_ui_draw_text_str(ui, fitted, r.x, ty, ui->theme.text);
 }
 
-bool km_ui_button(KmUiContext* ui, const char* id, const char* label) {
+bool km_ui_button_disabled(KmUiContext* ui, const char* id, const char* label, bool disabled) {
     if (!ui || !ui->dl || !ui->input)
         return false;
     KmRect   r       = km_ui_next_rect(ui);
     uint64_t wid     = km_ui_hash(id ? id : label);
     bool     hovered = false;
     bool     held    = false;
-    bool     clicked = km_ui_widget_interact(ui, wid, r, &hovered, &held);
+    bool     clicked = disabled ? false : km_ui_widget_interact(ui, wid, r, &hovered, &held);
 
     float   border_w = km_ui_effective_border_width(ui);
     float   pad_x    = km_ui_effective_widget_padding_x(ui);
-    KmColor fill     = held ? ui->theme.widget_active : (hovered ? ui->theme.widget_hover : ui->theme.widget_bg);
-    KmColor border   = hovered ? ui->theme.widget_hover_border : ui->theme.widget_border;
+    KmColor fill = disabled
+                       ? ui->theme.panel_bg
+                       : (held ? ui->theme.widget_active : (hovered ? ui->theme.widget_hover : ui->theme.widget_bg));
+    KmColor border =
+        disabled ? ui->theme.panel_border : (hovered ? ui->theme.widget_hover_border : ui->theme.widget_border);
+    KmColor fg = disabled ? ui->theme.muted_text : ui->theme.text;
     km_draw_rect(ui->dl, r, fill);
     km_draw_rect_lines(ui->dl, r, border_w, border);
     if (label && *label) {
@@ -894,11 +957,15 @@ bool km_ui_button(KmUiContext* ui, const char* id, const char* label) {
                 if (tx < r.x + pad_x)
                     tx = r.x + pad_x;
                 float ty = r.y + (r.h - m.y) * 0.5f;
-                km_ui_draw_text_str(ui, fitted, tx, ty, ui->theme.text);
+                km_ui_draw_text_str(ui, fitted, tx, ty, fg);
             }
         }
     }
     return clicked;
+}
+
+bool km_ui_button(KmUiContext* ui, const char* id, const char* label) {
+    return km_ui_button_disabled(ui, id, label, false);
 }
 
 bool km_ui_checkbox(KmUiContext* ui, const char* id, const char* label, bool* value) {
@@ -981,14 +1048,24 @@ bool km_ui_slider(KmUiContext* ui, const char* id, const char* label, float* val
     if (avail_w > 0.0f) {
         char   val_suffix[384];
         double v_d    = (double)*value;
+        double span_d = (double)(max_v - min_v);
         int    sn_len = 0;
         if (v_d >= -1e7 && v_d <= 1e7) {
-            double             scaled = v_d * 10.0;
-            long long          tenths = (long long)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
-            bool               neg    = (tenths < 0);
-            unsigned long long mag    = neg ? (unsigned long long)(-(tenths + 1)) + 1ULL : (unsigned long long)tenths;
-            sn_len =
-                snprintf(val_suffix, sizeof(val_suffix), ": %s%llu.%llu", neg ? "-" : "", mag / 10ULL, mag % 10ULL);
+            if (span_d > 1e-6 && span_d <= 0.5001) {
+                double             scaled = v_d * 1000.0;
+                long long          mills  = (long long)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+                bool               neg    = (mills < 0);
+                unsigned long long mag = neg ? (unsigned long long)(-(mills + 1)) + 1ULL : (unsigned long long)mills;
+                sn_len                 = snprintf(
+                    val_suffix, sizeof(val_suffix), ": %s%llu.%03llu", neg ? "-" : "", mag / 1000ULL, mag % 1000ULL);
+            } else {
+                double             scaled = v_d * 10.0;
+                long long          tenths = (long long)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+                bool               neg    = (tenths < 0);
+                unsigned long long mag = neg ? (unsigned long long)(-(tenths + 1)) + 1ULL : (unsigned long long)tenths;
+                sn_len                 = snprintf(
+                    val_suffix, sizeof(val_suffix), ": %s%llu.%llu", neg ? "-" : "", mag / 10ULL, mag % 10ULL);
+            }
         } else {
             sn_len = snprintf(val_suffix, sizeof(val_suffix), ": %.1f", v_d);
         }
@@ -1173,6 +1250,26 @@ static void km_ui_text_visible_window(const KmUiContext* ui,
     *out_end   = ve;
 }
 
+static bool km_ui_is_word_char(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+}
+
+static size_t km_ui_text_word_left(const char* buf, size_t pos) {
+    while (pos > 0u && !km_ui_is_word_char(buf[pos - 1u]))
+        pos--;
+    while (pos > 0u && km_ui_is_word_char(buf[pos - 1u]))
+        pos--;
+    return pos;
+}
+
+static size_t km_ui_text_word_right(const char* buf, size_t len, size_t pos) {
+    while (pos < len && km_ui_is_word_char(buf[pos]))
+        pos++;
+    while (pos < len && !km_ui_is_word_char(buf[pos]))
+        pos++;
+    return pos;
+}
+
 bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap) {
     if (!ui || !ui->dl || !ui->input || !buf || cap == 0)
         return false;
@@ -1190,6 +1287,13 @@ bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap) {
         avail_w = 0.0f;
     size_t len     = strlen(buf);
     bool   focused = (ui->focus_id == wid);
+
+    if (focused && ui->input->keys_pressed[KM_KEY_ESCAPE]) {
+        ui->focus_id     = 0u;
+        ui->text_edit_id = 0u;
+        ui->text_has_sel = false;
+        focused          = false;
+    }
 
     if (focused) {
         if (!was_focused) {
@@ -1230,6 +1334,8 @@ bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap) {
 
     bool modified = false;
     if (focused) {
+        bool gui_mod  = (ui->input->mods & KM_MOD_GUI) != 0u;
+        bool word_mod = (ui->input->mods & (KM_MOD_ALT | KM_MOD_CTRL)) != 0u;
         bool ctrl_cmd = (ui->input->mods & (KM_MOD_CTRL | KM_MOD_GUI)) != 0u;
         bool shift    = (ui->input->mods & KM_MOD_SHIFT) != 0u;
 
@@ -1285,12 +1391,16 @@ bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap) {
         }
 
         if (ui->input->keys_pressed[KM_KEY_LEFT]) {
-            if (ui->text_has_sel && !shift) {
+            if (ui->text_has_sel && !shift && !gui_mod && !word_mod) {
                 ui->text_caret   = sel0;
                 ui->text_has_sel = false;
             } else {
                 size_t prev_c = ui->text_caret;
-                if (ui->text_caret > 0u)
+                if (gui_mod)
+                    ui->text_caret = 0u;
+                else if (word_mod)
+                    ui->text_caret = km_ui_text_word_left(buf, ui->text_caret);
+                else if (ui->text_caret > 0u)
                     ui->text_caret--;
                 if (shift) {
                     if (!ui->text_has_sel)
@@ -1298,16 +1408,21 @@ bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap) {
                     ui->text_has_sel = (ui->text_caret != ui->text_sel_anchor);
                 } else {
                     ui->text_sel_anchor = ui->text_caret;
+                    ui->text_has_sel    = false;
                 }
             }
         }
         if (ui->input->keys_pressed[KM_KEY_RIGHT]) {
-            if (ui->text_has_sel && !shift) {
+            if (ui->text_has_sel && !shift && !gui_mod && !word_mod) {
                 ui->text_caret   = sel1;
                 ui->text_has_sel = false;
             } else {
                 size_t prev_c = ui->text_caret;
-                if (ui->text_caret < len)
+                if (gui_mod)
+                    ui->text_caret = len;
+                else if (word_mod)
+                    ui->text_caret = km_ui_text_word_right(buf, len, ui->text_caret);
+                else if (ui->text_caret < len)
                     ui->text_caret++;
                 if (shift) {
                     if (!ui->text_has_sel)
@@ -1315,6 +1430,7 @@ bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap) {
                     ui->text_has_sel = (ui->text_caret != ui->text_sel_anchor);
                 } else {
                     ui->text_sel_anchor = ui->text_caret;
+                    ui->text_has_sel    = false;
                 }
             }
         }
@@ -1402,41 +1518,37 @@ bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap) {
     km_draw_rect(ui->dl, r, ui->theme.input_bg);
     km_draw_rect_lines(ui->dl, r, focused ? (border_w + 0.5f) : border_w, border);
 
-    size_t vis_start = focused ? (size_t)ui->text_scroll_x : 0u;
-    size_t vis_end   = len;
     if (focused) {
+        size_t vis_start = (size_t)ui->text_scroll_x;
+        size_t vis_end   = len;
         km_ui_text_visible_window(ui, buf, len, ui->text_caret, avail_w, &vis_start, &vis_end);
         ui->text_scroll_x = (float)vis_start;
-    } else {
-        km_ui_text_visible_window(ui, buf, len, len, avail_w, &vis_start, &vis_end);
-    }
 
-    size_t vis_len = vis_end > vis_start ? (vis_end - vis_start) : 0u;
-    KmVec2 vis_m   = vis_len > 0u ? km_ui_measure_slices(ui, buf + vis_start, vis_len, nullptr, 0u, nullptr, 0u)
-                                  : (KmVec2){0.0f, 0.0f};
-    float  line_h  = vis_m.y > 0.0f ? vis_m.y : km_ui_line_height(ui);
-    float  ty      = r.y + (r.h - line_h) * 0.5f;
+        size_t vis_len = vis_end > vis_start ? (vis_end - vis_start) : 0u;
+        KmVec2 vis_m   = vis_len > 0u ? km_ui_measure_slices(ui, buf + vis_start, vis_len, nullptr, 0u, nullptr, 0u)
+                                      : (KmVec2){0.0f, 0.0f};
+        float  line_h  = vis_m.y > 0.0f ? vis_m.y : km_ui_line_height(ui);
+        float  ty      = r.y + (r.h - line_h) * 0.5f;
 
-    if (focused && ui->text_has_sel) {
-        size_t s0 = ui->text_sel_anchor < ui->text_caret ? ui->text_sel_anchor : ui->text_caret;
-        size_t s1 = ui->text_sel_anchor < ui->text_caret ? ui->text_caret : ui->text_sel_anchor;
-        if (s0 < vis_start)
-            s0 = vis_start;
-        if (s1 > vis_end)
-            s1 = vis_end;
-        if (s1 > s0) {
-            float sx0 = km_ui_measure_slices(ui, buf + vis_start, s0 - vis_start, nullptr, 0u, nullptr, 0u).x;
-            float sx1 = km_ui_measure_slices(ui, buf + vis_start, s1 - vis_start, nullptr, 0u, nullptr, 0u).x;
-            km_draw_rect(
-                ui->dl, (KmRect){r.x + pad_x + sx0, r.y + 3.0f, sx1 - sx0, r.h - 6.0f}, ui->theme.slider_fill);
+        if (ui->text_has_sel) {
+            size_t s0 = ui->text_sel_anchor < ui->text_caret ? ui->text_sel_anchor : ui->text_caret;
+            size_t s1 = ui->text_sel_anchor < ui->text_caret ? ui->text_caret : ui->text_sel_anchor;
+            if (s0 < vis_start)
+                s0 = vis_start;
+            if (s1 > vis_end)
+                s1 = vis_end;
+            if (s1 > s0) {
+                float sx0 = km_ui_measure_slices(ui, buf + vis_start, s0 - vis_start, nullptr, 0u, nullptr, 0u).x;
+                float sx1 = km_ui_measure_slices(ui, buf + vis_start, s1 - vis_start, nullptr, 0u, nullptr, 0u).x;
+                km_draw_rect(
+                    ui->dl, (KmRect){r.x + pad_x + sx0, r.y + 3.0f, sx1 - sx0, r.h - 6.0f}, ui->theme.slider_fill);
+            }
         }
-    }
 
-    if (vis_len > 0u) {
-        km_ui_draw_text_slice(ui, buf + vis_start, vis_len, r.x + pad_x, ty, ui->theme.text);
-    }
+        if (vis_len > 0u) {
+            km_ui_draw_text_slice(ui, buf + vis_start, vis_len, r.x + pad_x, ty, ui->theme.text);
+        }
 
-    if (focused) {
         size_t caret_rel   = ui->text_caret > vis_start ? (ui->text_caret - vis_start) : 0u;
         float  caret_px    = km_ui_measure_slices(ui, buf + vis_start, caret_rel, nullptr, 0u, nullptr, 0u).x;
         float  caret_x     = km_ui_snap_px(ui, r.x + pad_x + caret_px + 1.0f);
@@ -1448,6 +1560,13 @@ bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap) {
         float caret_h = r.h - 8.0f;
         if (caret_h > 0.0f) {
             km_draw_rect(ui->dl, (KmRect){caret_x, km_ui_snap_px(ui, r.y + 4.0f), 2.0f, caret_h}, ui->theme.accent);
+        }
+    } else if (len > 0u && avail_w > 0.0f) {
+        char fitted[512];
+        if (km_ui_fit_text(ui, buf, avail_w, fitted, sizeof(fitted)) > 0u) {
+            KmVec2 m  = km_ui_measure_text(ui, fitted);
+            float  ty = r.y + (r.h - m.y) * 0.5f;
+            km_ui_draw_text_str(ui, fitted, r.x + pad_x, ty, ui->theme.text);
         }
     }
     return modified;

@@ -149,17 +149,13 @@ static float km_snap_px(float v, float dpr) {
     return floorf(v * dpr + 0.5f) / dpr;
 }
 
-static bool km_text_is_ascii_printable(const char* s, size_t len) {
-    if (!s)
-        return false;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '\n')
-            continue;
-        if (c < 32u || c > 126u)
-            return false;
+static KmFontId km_load_system_mono_font(KmEngine* eng, float pixel_height) {
+    for (size_t i = 0; i < sizeof(KM_SYS_MONO_FONT_PATHS) / sizeof(KM_SYS_MONO_FONT_PATHS[0]); ++i) {
+        KmFontId id = km_font_load_ttf_file(&eng->fonts, &eng->textures, KM_SYS_MONO_FONT_PATHS[i], pixel_height);
+        if (id != 0u)
+            return id;
     }
-    return true;
+    return 0u;
 }
 
 static void km_window_load_default_ttf(KmWindow* win) {
@@ -639,17 +635,19 @@ static void km_tess_cmd(KmWindow* win, KmTessellator* t, const KmEngine* eng, co
             const KmTexture* atlas = f ? km_texture_get(&eng->textures, f->atlas_tex) : nullptr;
             if (!f || !atlas)
                 break;
-            float inv_rs = (f->raster_scale > 0.0f) ? (1.0f / f->raster_scale) : 1.0f;
-            float px     = cmd->as.text.x;
-            float by     = cmd->as.text.y + f->ascent;
-            for (size_t i = 0; i < cmd->as.text.len; ++i) {
-                unsigned char uc = (unsigned char)s[i];
-                if (uc == '\n') {
+            float  inv_rs = (f->raster_scale > 0.0f) ? (1.0f / f->raster_scale) : 1.0f;
+            float  px     = cmd->as.text.x;
+            float  by     = cmd->as.text.y + f->ascent;
+            size_t i      = 0u;
+            while (i < cmd->as.text.len) {
+                int gi = km_utf8_next_glyph_index(s, cmd->as.text.len, &i);
+                if (gi == -2) {
                     px = cmd->as.text.x;
                     by += f->line_height;
                     continue;
                 }
-                int            gi = (uc >= 32u && uc <= 126u) ? (int)(uc - 32u) : 95;
+                if (gi < 0)
+                    continue;
                 const KmGlyph* gl = &f->glyphs[gi];
                 float          gw = gl->x1 - gl->x0;
                 float          gh = gl->y1 - gl->y0;
@@ -674,7 +672,7 @@ static void km_tess_cmd(KmWindow* win, KmTessellator* t, const KmEngine* eng, co
                 px += gl->xadvance;
             }
         } else {
-            if (win->frag_has_samplers && win->default_ttf_bytes && km_text_is_ascii_printable(s, cmd->as.text.len)) {
+            if (win->frag_has_samplers && win->default_ttf_bytes) {
                 int slot_idx = km_window_get_default_font(win, cmd->as.text.scale, dpr);
                 if (slot_idx >= 0) {
                     const KmDefaultFontSlot* df           = &win->default_fonts[slot_idx];
@@ -686,14 +684,17 @@ static void km_tess_cmd(KmWindow* win, KmTessellator* t, const KmEngine* eng, co
                     float                    inv_dpr      = 1.0f / df->dpr;
                     float                    cx           = cmd->as.text.x;
                     float                    by           = cmd->as.text.y + baseline_off;
-                    for (size_t i = 0; i < cmd->as.text.len; ++i) {
-                        unsigned char uc = (unsigned char)s[i];
-                        if (uc == '\n') {
+                    size_t                   i            = 0u;
+                    while (i < cmd->as.text.len) {
+                        int gi = km_utf8_next_glyph_index(s, cmd->as.text.len, &i);
+                        if (gi == -2) {
                             cx = cmd->as.text.x;
                             by += line_step;
                             continue;
                         }
-                        const KmGlyph* gl = &df->glyphs[uc - 32u];
+                        if (gi < 0)
+                            continue;
+                        const KmGlyph* gl = &df->glyphs[gi];
                         float          gw = gl->x1 - gl->x0;
                         float          gh = gl->y1 - gl->y0;
                         if (gw > 0.0f && gh > 0.0f) {
@@ -723,19 +724,21 @@ static void km_tess_cmd(KmWindow* win, KmTessellator* t, const KmEngine* eng, co
                 }
             }
             km_tess_ensure_tex(t, 0u);
-            float scale = cmd->as.text.scale;
-            float cx    = km_snap_px(cmd->as.text.x, dpr);
-            float cy    = km_snap_px(cmd->as.text.y, dpr);
-            float x0    = cx;
-            for (size_t i = 0; i < cmd->as.text.len; ++i) {
-                if (s[i] == '\n') {
+            float  scale = cmd->as.text.scale;
+            float  cx    = km_snap_px(cmd->as.text.x, dpr);
+            float  cy    = km_snap_px(cmd->as.text.y, dpr);
+            float  x0    = cx;
+            size_t i     = 0u;
+            while (i < cmd->as.text.len) {
+                char ch = km_utf8_next_ascii(s, cmd->as.text.len, &i);
+                if (ch == '\n') {
                     cx = x0;
                     cy = km_snap_px(cy + 9.0f * scale, dpr);
                     continue;
                 }
                 for (int row = 0; row < 7; ++row) {
                     for (int col = 0; col < 5; ++col) {
-                        if (km_font_pixel(s[i], col, row)) {
+                        if (km_font_pixel(ch, col, row)) {
                             float px0 = km_snap_px(cx + (float)col * scale, dpr);
                             float py0 = km_snap_px(cy + (float)row * scale, dpr);
                             float px1 = km_snap_px(cx + (float)(col + 1) * scale, dpr);
@@ -923,6 +926,7 @@ KmWindow* km_window_open(const char* title, uint32_t width, uint32_t height, cha
         km_window_close(win);
         return nullptr;
     }
+    SDL_SetWindowMinimumSize(win->window, 640, 420);
     float density    = SDL_GetWindowPixelDensity(win->window);
     win->pixel_scale = (density > 0.0f && isfinite(density)) ? density : 1.0f;
     km_window_load_default_ttf(win);
@@ -1077,6 +1081,11 @@ KmWindow* km_window_open(const char* title, uint32_t width, uint32_t height, cha
     return win;
 }
 
+void km_window_set_title(KmWindow* win, const char* title) {
+    if (win && win->window && title)
+        SDL_SetWindowTitle(win->window, title);
+}
+
 void km_window_close(KmWindow* win) {
     if (!win)
         return;
@@ -1228,6 +1237,7 @@ static int km_translate_sdl_key(SDL_Keycode sym) {
     case SDLK_TAB:
         return KM_KEY_TAB;
     case SDLK_RETURN:
+    case SDLK_KP_ENTER:
         return KM_KEY_ENTER;
     case SDLK_ESCAPE:
         return KM_KEY_ESCAPE;
@@ -1331,6 +1341,11 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
                 km_engine_resize(eng, (uint32_t)ev.window.data1, (uint32_t)ev.window.data2);
             }
             break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            memset(eng->input.keys_down, 0, sizeof(eng->input.keys_down));
+            memset(eng->input.mouse_down, 0, sizeof(eng->input.mouse_down));
+            eng->input.mods = 0u;
+            break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
             break;
@@ -1365,8 +1380,13 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
             eng->input.mods = km_translate_sdl_mods(ev.key.mod);
             int k           = km_translate_sdl_key(ev.key.key);
             if (k >= 0 && k < KM_KEY_COUNT) {
-                bool down = (ev.type == SDL_EVENT_KEY_DOWN);
-                if (down)
+                bool down        = (ev.type == SDL_EVENT_KEY_DOWN);
+                bool repeat      = ev.key.repeat != 0;
+                bool is_edit_nav = (k == KM_KEY_BACKSPACE || k == KM_KEY_DELETE || k == KM_KEY_LEFT ||
+                                    k == KM_KEY_RIGHT || k == KM_KEY_UP || k == KM_KEY_DOWN || k == KM_KEY_HOME ||
+                                    k == KM_KEY_END || k == KM_KEY_PGUP || k == KM_KEY_PGDN);
+                bool has_mod     = (eng->input.mods & (KM_MOD_CTRL | KM_MOD_ALT)) != 0u;
+                if (down && (!repeat || is_edit_nav || has_mod))
                     eng->input.keys_pressed[k] = true;
                 if (!down && eng->input.keys_down[k])
                     eng->input.keys_released[k] = true;
@@ -1920,6 +1940,9 @@ int km_kernel_run_standalone(const KmAppKernelVTable* vt, int argc, char** argv)
         return 1;
     }
 
+    KmFontId ui_font     = km_load_system_mono_font(&eng, 14.0f);
+    eng.ui.theme.font_id = ui_font;
+
     KmJobSystem* jobs = km_job_system_create(mcp_mode || headless ? 0u : 2u);
     KmAppKernel  kern = {0};
     if (!km_app_kernel_init(&kern, vt, &eng, jobs)) {
@@ -1964,6 +1987,7 @@ int km_kernel_run_standalone(const KmAppKernelVTable* vt, int argc, char** argv)
 
     KmPaneSurface surf = {0};
     km_pane_surface_init(&surf, (KmRect){0.0f, 0.0f, (float)eng.width, (float)eng.height}, &eng.fonts);
+    surf.ui.theme.font_id = ui_font;
 
     uint64_t prev_ticks = win ? SDL_GetTicksNS() : 0u;
     uint64_t done       = 0u;
@@ -1981,9 +2005,11 @@ int km_kernel_run_standalone(const KmAppKernelVTable* vt, int argc, char** argv)
         }
         km_engine_begin_step(&eng, dt);
 
-        KmRect vp        = {0.0f, 0.0f, (float)eng.width, (float)eng.height};
+        float  status_h  = (eng.height > 64u) ? 22.0f : 0.0f;
+        KmRect vp        = {0.0f, 0.0f, (float)eng.width, (float)eng.height - status_h};
         char*  clip_snap = km_engine_clipboard_get(&eng);
         km_pane_surface_reset_frame(&surf, vp, &eng.fonts, &eng.input, eng.pixel_scale, clip_snap);
+        surf.ui.theme.font_id = ui_font;
         free(clip_snap);
 
         if (vt->tick_and_draw) {
@@ -1992,6 +2018,17 @@ int km_kernel_run_standalone(const KmAppKernelVTable* vt, int argc, char** argv)
         km_ui_end(&surf.ui);
         km_pane_surface_commit_to_engine(&surf, &eng);
         km_draw_list_append(&eng.draw, &surf.dl);
+        if (status_h > 0.0f) {
+            KmRect sr = {0.0f, (float)eng.height - status_h, (float)eng.width, status_h};
+            km_draw_rect(&eng.draw, sr, km_color_rgb(18, 22, 30));
+            km_draw_rect(&eng.draw, (KmRect){sr.x, sr.y, sr.w, 1.0f}, km_color_rgb(48, 58, 76));
+            const char* stxt =
+                surf.status_line[0] ? surf.status_line : (vt->display_name ? vt->display_name : "Ready");
+            if (ui_font != 0u)
+                km_draw_text_font(&eng.draw, ui_font, stxt, 8.0f, sr.y + 4.0f, km_color_rgb(176, 196, 224));
+            else
+                km_draw_text(&eng.draw, stxt, 8.0f, sr.y + 7.0f, 1.0f, km_color_rgb(176, 196, 224));
+        }
         km_engine_end_step(&eng, headless);
 
         if (win && !km_window_present(win, &eng, err, sizeof(err))) {

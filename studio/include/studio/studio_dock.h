@@ -44,6 +44,7 @@ enum {
     STUDIO_DOCK_MAX_NODES    = 32,
     STUDIO_DOCK_MAX_TABS     = 12,
     STUDIO_TOOLBAR_H         = 40,
+    STUDIO_STATUS_BAR_H      = 24,
     STUDIO_PANE_HEADER_H     = 28,
     STUDIO_SPLITTER_THICK_PX = 6,
 };
@@ -70,6 +71,7 @@ typedef struct {
     int            focused_leaf;
     int            maximized_leaf;
     int            drag_split_node;
+    int            capture_leaf;
 
     bool               tab_drag_pending;
     bool               tab_dragging;
@@ -109,6 +111,11 @@ void studio_dock_toggle_maximize(StudioDockTree* tree, int leaf_idx);
 
 bool studio_dock_move_tab(
     StudioDockTree* tree, int src_leaf, size_t src_tab, int dst_leaf, StudioDockDropZone zone, size_t insert_idx);
+int  studio_dock_find_unopened_ws(const StudioDockTree* tree, int preferred_start);
+bool studio_dock_detach_ws_tab(StudioDockTree* tree, int ws_id);
+void studio_dock_header_buttons(
+    const StudioDockTree* tree, int leaf_idx, KmRect* out_split, KmRect* out_max, KmRect* out_close);
+void studio_dock_cancel_tab_drag(StudioDockTree* tree);
 
 bool studio_dock_tab_rect(
     const StudioDockTree* tree, int leaf_idx, size_t tab_idx, KmRect* out_tab, KmRect* out_close);

@@ -55,6 +55,8 @@ KmFontId km_font_load_ttf_file(KmFontStore* fonts, KmTextureStore* textures, con
 void     km_font_destroy(KmFontStore* fonts, KmTextureStore* textures, KmFontId id);
 const KmFont* km_font_get(const KmFontStore* fonts, KmFontId id);
 KmVec2        km_font_measure_text(const KmFontStore* fonts, KmFontId font_id, const char* text);
+char          km_utf8_next_ascii(const char* s, size_t len, size_t* io_idx);
+int           km_utf8_next_glyph_index(const char* s, size_t len, size_t* io_idx);
 bool          km_font_store_set_pixel_scale(KmFontStore* fonts, KmTextureStore* textures, float pixel_scale);
 bool          km_ttf_bake_ascii_rgba(const uint8_t* ttf_bytes,
                                      size_t         ttf_len,

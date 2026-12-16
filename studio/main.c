@@ -119,10 +119,12 @@ int main(int argc, char** argv) {
     if (gui_mcp)
         studio_app_start_gui_mcp_thread(app);
 
-    KmWindow* win = nullptr;
+    KmWindow* win                   = nullptr;
+    char      last_title_layout[64] = {0};
     if (!headless) {
         char title[256];
-        snprintf(title, sizeof(title), "Summa Studio — %.120s [%.60s]", app->project.name, app->dock.current_layout);
+        snprintf(last_title_layout, sizeof(last_title_layout), "%.63s", app->dock.current_layout);
+        snprintf(title, sizeof(title), "Summa Studio - %.120s [%.60s]", app->project.name, app->dock.current_layout);
         win = km_window_open(title, width, height, err, sizeof(err));
         if (!win) {
             fprintf(stderr, "Failed to open Studio window: %s\n", err[0] ? err : "unknown error");
@@ -149,6 +151,13 @@ int main(int argc, char** argv) {
         }
 
         studio_app_step(app, dt, headless);
+        if (win && strcmp(last_title_layout, app->dock.current_layout) != 0) {
+            char title[256];
+            snprintf(last_title_layout, sizeof(last_title_layout), "%.63s", app->dock.current_layout);
+            snprintf(
+                title, sizeof(title), "Summa Studio - %.120s [%.60s]", app->project.name, app->dock.current_layout);
+            km_window_set_title(win, title);
+        }
 
         if (win && !km_window_present(win, &app->engine, err, sizeof(err))) {
             fprintf(stderr, "Present failed: %s\n", err[0] ? err : "unknown error");

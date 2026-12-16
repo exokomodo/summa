@@ -42,6 +42,11 @@ typedef struct StudioApp {
     bool             mcp_initialized;
     StudioMcpBridge* mcp_bridge;
     char             status_msg[256];
+    char             clip_cache[4096];
+    double           status_timer;
+    bool             status_is_error;
+    bool             show_perf_hud;
+    bool             suppress_pane_mouse_until_release;
     uint64_t         total_frames;
     double           last_frame_ms;
     bool             tools_menu_open;

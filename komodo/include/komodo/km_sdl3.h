@@ -14,6 +14,7 @@
 typedef struct KmWindow KmWindow;
 
 KmWindow* km_window_open(const char* title, uint32_t width, uint32_t height, char* err_buf, size_t err_cap);
+void      km_window_set_title(KmWindow* win, const char* title);
 void      km_window_close(KmWindow* win);
 bool km_window_set_shaders(KmWindow* win, const char* vert_scm, const char* frag_scm, char* err_buf, size_t err_cap);
 void km_window_poll(KmWindow* win, KmEngine* eng);

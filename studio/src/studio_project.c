@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <studio/studio_project.h>
+#include <studio/studio_scene.h>
 #include <summa/dron/dron.h>
 #include <sys/stat.h>
 
@@ -113,21 +114,7 @@ bool studio_project_scaffold_dir(StudioProject* proj, const char* dir_path, char
 
     char main_path[1024];
     snprintf(main_path, sizeof(main_path), "%.750s/%.250s", dir_path, proj->entry_script);
-    char default_scm[1024];
-    snprintf(default_scm,
-             sizeof(default_scm),
-             "; Summa Studio application & game cartridge (%s)\n"
-             "(define t 0.0)\n"
-             "(define (km-init) (km/seed 1))\n"
-             "(define (km-update dt) (set! t (+ t dt)))\n"
-             "(define (km-draw)\n"
-             "  (km/clear 18 22 30 255)\n"
-             "  (km/rect 40.0 40.0 320.0 88.0 34 44 62 255)\n"
-             "  (km/text \"%s\" 56.0 58.0 2.0 235 242 255 255)\n"
-             "  (km/text \"Komodo Unified App & Game Engine\" 56.0 92.0 1.4 130 190 255 255))\n",
-             proj->name,
-             proj->name);
-    studio_write_file_if_missing(main_path, default_scm);
+    studio_write_file_if_missing(main_path, studio_scene_starter_script());
 
     char scene_path[1024];
     snprintf(scene_path, sizeof(scene_path), "%.750s/%.250s", dir_path, proj->scene_file);

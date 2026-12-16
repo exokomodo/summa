@@ -43,8 +43,11 @@ typedef struct StudioSceneState {
     bool              has_edit_snapshot;
 
     bool     playing;
+    bool     has_play_frame;
     bool     play_toggle_requested;
+    bool     step_once_requested;
     bool     sync_to_bred_requested;
+    bool     snap_grid;
     uint64_t step_count;
     float    sim_time;
     float    gravity_y;

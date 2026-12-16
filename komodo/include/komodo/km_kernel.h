@@ -93,6 +93,7 @@ typedef struct {
     char open_request_kind[32];
     char open_request_path[512];
     char status_line[256];
+    bool pane_focused;
 
     atomic_uint_fast64_t last_tick_us;
     atomic_int           last_worker_id;
