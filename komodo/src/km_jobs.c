@@ -96,12 +96,14 @@ static bool km_job_system_pop_locked(KmJobSystem* sys, bool frame_only, KmJobTas
     return false;
 }
 
+static void km_strand_trampoline(void* ud, int worker_id);
+
 static void km_job_exec(KmJobSystem* sys, const KmJobTask* task, int worker_id, bool count_telemetry) {
     uint64_t t0 = km_time_now_us();
     task->fn(task->userdata, worker_id);
     uint64_t dt = km_time_now_us() - t0;
 
-    if (count_telemetry && sys) {
+    if (count_telemetry && sys && task->fn != km_strand_trampoline) {
         if (task->prio == KM_JOB_PRIO_FRAME) {
             atomic_fetch_add_explicit(&sys->frame_jobs_ran, 1u, memory_order_relaxed);
         } else {
@@ -319,7 +321,7 @@ static void km_strand_trampoline(void* ud, int worker_id) {
         }
         pthread_mutex_unlock(&st->mu);
 
-        km_job_exec(st->sys, &next, worker_id, false);
+        km_job_exec(st->sys, &next, worker_id, true);
     }
 }
 
