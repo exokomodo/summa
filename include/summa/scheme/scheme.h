@@ -16,6 +16,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef SUMMA_SCHEME_THREADSAFE
+#ifndef SUMMA_REF_COUNT_THREADSAFE
+#define SUMMA_REF_COUNT_THREADSAFE
+#endif
+#include <stdatomic.h>
+#if __has_include(<threads.h>)
+#include <threads.h>
+#define SUMMA_SCHEME_C11_THREADS 1
+#else
+#include <pthread.h>
+#define SUMMA_SCHEME_C11_THREADS 0
+#endif
+#endif
 #define SUMMA_ARRAY_IMPLEMENTATION
 #include <summa/array/array.h>
 #include <summa/bigint/bigint.h>
@@ -624,8 +637,47 @@ void summa_scheme_clear_exit(void);
 #define SUMMA_BIGINT_IMPLEMENTATION
 #include <summa/bigint/bigint.h>
 
+#ifdef SUMMA_SCHEME_THREADSAFE
+#define SUMMA_SCHEME_TLS _Thread_local
+#define SUMMA_SCHEME_ATOMIC_U64 _Atomic uint64_t
+#define SUMMA_SCHEME_ATOMIC_BOOL _Atomic bool
+#define SUMMA_SCHEME_SYMBOLS_READY_LOAD() atomic_load_explicit(&SUMMA_SCHEME_SYMBOLS_READY, memory_order_acquire)
+#define SUMMA_SCHEME_SYMBOLS_READY_STORE(v) \
+    atomic_store_explicit(&SUMMA_SCHEME_SYMBOLS_READY, (v), memory_order_release)
+#if SUMMA_SCHEME_C11_THREADS
+static mtx_t     SUMMA_SCHEME_SYM_MU;
+static once_flag SUMMA_SCHEME_SYM_ONCE = ONCE_FLAG_INIT;
+static void      summa_scheme_sym_mu_init(void) {
+    mtx_init(&SUMMA_SCHEME_SYM_MU, mtx_plain);
+}
+inline static void summa_scheme_sym_lock(void) {
+    call_once(&SUMMA_SCHEME_SYM_ONCE, summa_scheme_sym_mu_init);
+    mtx_lock(&SUMMA_SCHEME_SYM_MU);
+}
+inline static void summa_scheme_sym_unlock(void) {
+    mtx_unlock(&SUMMA_SCHEME_SYM_MU);
+}
+#else
+static pthread_mutex_t SUMMA_SCHEME_SYM_MU = PTHREAD_MUTEX_INITIALIZER;
+inline static void     summa_scheme_sym_lock(void) {
+    pthread_mutex_lock(&SUMMA_SCHEME_SYM_MU);
+}
+inline static void summa_scheme_sym_unlock(void) {
+    pthread_mutex_unlock(&SUMMA_SCHEME_SYM_MU);
+}
+#endif
+#else
+#define SUMMA_SCHEME_TLS
+#define SUMMA_SCHEME_ATOMIC_U64 uint64_t
+#define SUMMA_SCHEME_ATOMIC_BOOL bool
+#define SUMMA_SCHEME_SYMBOLS_READY_LOAD() (SUMMA_SCHEME_SYMBOLS_READY)
+#define SUMMA_SCHEME_SYMBOLS_READY_STORE(v) (SUMMA_SCHEME_SYMBOLS_READY = (v))
+inline static void summa_scheme_sym_lock(void) {}
+inline static void summa_scheme_sym_unlock(void) {}
+#endif
+
 #define ERROR_MESSAGE_LENGTH 1024
-char ERROR_MESSAGE[ERROR_MESSAGE_LENGTH];
+static SUMMA_SCHEME_TLS char ERROR_MESSAGE[ERROR_MESSAGE_LENGTH];
 
 #pragma region Interned names
 
@@ -636,24 +688,28 @@ static size_t                    SUMMA_SCHEME_SYMBOL_BUCKET_COUNT = 0;
 static size_t                    SUMMA_SCHEME_SYMBOL_COUNT        = 0;
 
 size_t summa_scheme_symbol_interned_count(void) {
-    return SUMMA_SCHEME_SYMBOL_COUNT;
+    summa_scheme_sym_lock();
+    size_t count = SUMMA_SCHEME_SYMBOL_COUNT;
+    summa_scheme_sym_unlock();
+    return count;
 }
 
+static void summa_scheme_symbols_ensure_locked(void);
 static void summa_scheme_symbols_ensure(void);
 
 static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LAMBDA     = nullptr;
 static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELLIPSIS   = nullptr;
 static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_UNDERSCORE = nullptr;
 
-static FILE*    SUMMA_SCHEME_OUTPUT            = nullptr;
-static FILE*    SUMMA_SCHEME_ERROR_OUTPUT      = nullptr;
-static uint64_t SUMMA_SCHEME_HYG_MARK_COUNTER  = 0;
-static uint64_t SUMMA_SCHEME_PROC_ID_COUNTER   = 0;
-static uint64_t SUMMA_SCHEME_SYNTAX_EPOCH      = 1u;
-static uint64_t SUMMA_SCHEME_NEXT_ENV_ID       = 0u;
-static uint64_t SUMMA_SCHEME_ENV_STRUCT_EPOCH  = 1u;
-static uint64_t SUMMA_SCHEME_FAST_OP_EPOCH     = 1u;
-static uint64_t SUMMA_SCHEME_PROC_REBIND_EPOCH = 1u;
+static SUMMA_SCHEME_TLS FILE*  SUMMA_SCHEME_OUTPUT            = nullptr;
+static SUMMA_SCHEME_TLS FILE*  SUMMA_SCHEME_ERROR_OUTPUT      = nullptr;
+static SUMMA_SCHEME_ATOMIC_U64 SUMMA_SCHEME_HYG_MARK_COUNTER  = 0;
+static SUMMA_SCHEME_ATOMIC_U64 SUMMA_SCHEME_PROC_ID_COUNTER   = 0;
+static SUMMA_SCHEME_ATOMIC_U64 SUMMA_SCHEME_SYNTAX_EPOCH      = 1u;
+static SUMMA_SCHEME_ATOMIC_U64 SUMMA_SCHEME_NEXT_ENV_ID       = 0u;
+static SUMMA_SCHEME_ATOMIC_U64 SUMMA_SCHEME_ENV_STRUCT_EPOCH  = 1u;
+static SUMMA_SCHEME_ATOMIC_U64 SUMMA_SCHEME_FAST_OP_EPOCH     = 1u;
+static SUMMA_SCHEME_ATOMIC_U64 SUMMA_SCHEME_PROC_REBIND_EPOCH = 1u;
 
 /* Internal-only tag for VM mutable capture boxes (stored strictly in VM stack
  * slots and reified VM frames; never exposed to Scheme or public callers).
@@ -684,11 +740,11 @@ typedef enum {
     SUMMA_VM_FSYM_COUNT,
 } SummaSchemeVmFastSymIdx;
 
-static SummaSchemeSymbolName SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_COUNT];
-static bool                  SUMMA_SCHEME_SYMBOLS_READY = false;
+static SummaSchemeSymbolName    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_COUNT];
+static SUMMA_SCHEME_ATOMIC_BOOL SUMMA_SCHEME_SYMBOLS_READY = false;
 
 static bool summa_scheme_vm_is_fast_op_sym(const SummaSchemeSymbolName sym) {
-    if (!sym || !SUMMA_SCHEME_SYMBOLS_READY) {
+    if (!sym || !SUMMA_SCHEME_SYMBOLS_READY_LOAD()) {
         return false;
     }
     for (size_t i = 0; i < (size_t)SUMMA_VM_FSYM_COUNT; i++) {
@@ -698,12 +754,12 @@ static bool summa_scheme_vm_is_fast_op_sym(const SummaSchemeSymbolName sym) {
     }
     return false;
 }
-static int                  SUMMA_SCHEME_CMD_ARGC      = 0;
-static const char* const*   SUMMA_SCHEME_CMD_ARGV      = nullptr;
-static const char* const*   SUMMA_SCHEME_ENVP          = nullptr;
-static bool                 SUMMA_SCHEME_EXITED        = false;
-static int                  SUMMA_SCHEME_EXIT_CODE     = 0;
-static SummaSchemeErrorKind SUMMA_SCHEME_LAST_ERR_KIND = SUMMA_ERR_GENERAL;
+static int                                   SUMMA_SCHEME_CMD_ARGC      = 0;
+static const char* const*                    SUMMA_SCHEME_CMD_ARGV      = nullptr;
+static const char* const*                    SUMMA_SCHEME_ENVP          = nullptr;
+static SUMMA_SCHEME_TLS bool                 SUMMA_SCHEME_EXITED        = false;
+static SUMMA_SCHEME_TLS int                  SUMMA_SCHEME_EXIT_CODE     = 0;
+static SUMMA_SCHEME_TLS SummaSchemeErrorKind SUMMA_SCHEME_LAST_ERR_KIND = SUMMA_ERR_GENERAL;
 
 void summa_scheme_set_output(FILE* out) {
     SUMMA_SCHEME_OUTPUT = out;
@@ -766,9 +822,7 @@ static void summa_scheme_symbol_table_grow(void) {
     SUMMA_SCHEME_SYMBOL_BUCKET_COUNT = next_count;
 }
 
-SummaSchemeSymbolName summa_scheme_symbol_intern(const char* name) {
-    summa_scheme_symbols_ensure();
-
+static SummaSchemeSymbolName summa_scheme_symbol_intern_locked(const char* name) {
     if (SUMMA_SCHEME_SYMBOL_BUCKET_COUNT == 0) {
         summa_scheme_symbol_table_grow();
     }
@@ -796,6 +850,14 @@ SummaSchemeSymbolName summa_scheme_symbol_intern(const char* name) {
         summa_scheme_symbol_table_grow();
     }
     return entry;
+}
+
+SummaSchemeSymbolName summa_scheme_symbol_intern(const char* name) {
+    summa_scheme_sym_lock();
+    summa_scheme_symbols_ensure_locked();
+    const SummaSchemeSymbolName res = summa_scheme_symbol_intern_locked(name);
+    summa_scheme_sym_unlock();
+    return res;
 }
 
 #pragma endregion Interned names
@@ -3915,7 +3977,7 @@ static SummaSchemeError summa_scheme_wrong_type_to_apply(const SummaSchemeValue*
     return summa_make_error(ERROR_MESSAGE);
 }
 
-static size_t SUMMA_SCHEME_DEPTH = 0;
+static SUMMA_SCHEME_TLS size_t SUMMA_SCHEME_DEPTH = 0;
 
 SummaSchemeError
 summa_scheme_evaluate(const SummaSchemeEnvironment env, const SummaSchemeValue in, SummaSchemeValue* out) {
@@ -4504,13 +4566,13 @@ SummaSchemeError summa_scheme_display(const SummaSchemeValue value, FILE* out) {
 
 #pragma region Unified GC registry and counted payloads
 
-static SummaSchemeGCNode* SUMMA_SCHEME_GC_REGISTRY       = nullptr;
-static size_t             SUMMA_SCHEME_LIVE_GC_NODES     = 0;
-static size_t             SUMMA_SCHEME_LIVE_ENVIRONMENTS = 0;
+static SUMMA_SCHEME_TLS SummaSchemeGCNode* SUMMA_SCHEME_GC_REGISTRY       = nullptr;
+static SUMMA_SCHEME_TLS size_t             SUMMA_SCHEME_LIVE_GC_NODES     = 0;
+static SUMMA_SCHEME_TLS size_t             SUMMA_SCHEME_LIVE_ENVIRONMENTS = 0;
 
 #define SUMMA_SCHEME_GC_MIN_THRESHOLD 256
-static size_t SUMMA_SCHEME_GC_THRESHOLD = SUMMA_SCHEME_GC_MIN_THRESHOLD;
-static bool   SUMMA_SCHEME_GC_RUNNING   = false;
+static SUMMA_SCHEME_TLS size_t SUMMA_SCHEME_GC_THRESHOLD = SUMMA_SCHEME_GC_MIN_THRESHOLD;
+static SUMMA_SCHEME_TLS bool   SUMMA_SCHEME_GC_RUNNING   = false;
 
 inline static void summa_scheme_gc_collect_if_due(void) {
     if (!SUMMA_SCHEME_GC_RUNNING && SUMMA_SCHEME_LIVE_GC_NODES >= SUMMA_SCHEME_GC_THRESHOLD) {
@@ -10896,7 +10958,7 @@ static SummaSchemeError summa_scheme_builtin_atan([[maybe_unused]] const SummaSc
     return summa_success();
 }
 
-static SummaSchemeParamFrame SUMMA_SCHEME_ACTIVE_PARAMS = nullptr;
+static SUMMA_SCHEME_TLS SummaSchemeParamFrame SUMMA_SCHEME_ACTIVE_PARAMS = nullptr;
 
 static SummaSchemePort summa_scheme_default_port(SummaSchemeEnvironment env, int which) {
     const SummaSchemeLibRegistry reg = summa_scheme_env_get_registry(env);
@@ -16291,35 +16353,34 @@ static SummaSchemeFastOp summa_scheme_fast_op_for_name(const char* name) {
     return SUMMA_FAST_OP_NONE;
 }
 
-static void summa_scheme_symbols_ensure(void) {
-    if (SUMMA_SCHEME_SYMBOLS_READY) {
+static void summa_scheme_symbols_ensure_locked(void) {
+    if (SUMMA_SCHEME_SYMBOLS_READY_LOAD()) {
         return;
     }
-    SUMMA_SCHEME_SYMBOLS_READY = true;
 
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ADD]     = summa_scheme_symbol_intern("+");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_SUB]     = summa_scheme_symbol_intern("-");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_MUL]     = summa_scheme_symbol_intern("*");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_REM]     = summa_scheme_symbol_intern("remainder");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NUM_EQ]  = summa_scheme_symbol_intern("=");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LT]      = summa_scheme_symbol_intern("<");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GT]      = summa_scheme_symbol_intern(">");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LE]      = summa_scheme_symbol_intern("<=");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GE]      = summa_scheme_symbol_intern(">=");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ZERO_P]  = summa_scheme_symbol_intern("zero?");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NOT]     = summa_scheme_symbol_intern("not");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_EQ_P]    = summa_scheme_symbol_intern("eq?");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NULL_P]  = summa_scheme_symbol_intern("null?");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_PAIR_P]  = summa_scheme_symbol_intern("pair?");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CAR]     = summa_scheme_symbol_intern("car");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CDR]     = summa_scheme_symbol_intern("cdr");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CONS]    = summa_scheme_symbol_intern("cons");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LIST]    = summa_scheme_symbol_intern("list");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_REF] = summa_scheme_symbol_intern("vector-ref");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_SET] = summa_scheme_symbol_intern("vector-set!");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ADD]     = summa_scheme_symbol_intern_locked("+");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_SUB]     = summa_scheme_symbol_intern_locked("-");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_MUL]     = summa_scheme_symbol_intern_locked("*");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_REM]     = summa_scheme_symbol_intern_locked("remainder");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NUM_EQ]  = summa_scheme_symbol_intern_locked("=");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LT]      = summa_scheme_symbol_intern_locked("<");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GT]      = summa_scheme_symbol_intern_locked(">");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LE]      = summa_scheme_symbol_intern_locked("<=");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GE]      = summa_scheme_symbol_intern_locked(">=");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ZERO_P]  = summa_scheme_symbol_intern_locked("zero?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NOT]     = summa_scheme_symbol_intern_locked("not");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_EQ_P]    = summa_scheme_symbol_intern_locked("eq?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NULL_P]  = summa_scheme_symbol_intern_locked("null?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_PAIR_P]  = summa_scheme_symbol_intern_locked("pair?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CAR]     = summa_scheme_symbol_intern_locked("car");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CDR]     = summa_scheme_symbol_intern_locked("cdr");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CONS]    = summa_scheme_symbol_intern_locked("cons");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LIST]    = summa_scheme_symbol_intern_locked("list");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_REF] = summa_scheme_symbol_intern_locked("vector-ref");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_SET] = summa_scheme_symbol_intern_locked("vector-set!");
 
     for (size_t i = 0; i < SUMMA_SCHEME_SYNTAX_KEYWORD_COUNT; i++) {
-        const SummaSchemeSymbolName sym        = summa_scheme_symbol_intern(SUMMA_SCHEME_SYNTAX_KEYWORDS[i].name);
+        const SummaSchemeSymbolName sym = summa_scheme_symbol_intern_locked(SUMMA_SCHEME_SYNTAX_KEYWORDS[i].name);
         SUMMA_SCHEME_SYNTAX_KEYWORD_SYMBOLS[i] = sym;
         SUMMA_SCHEME_STATIC_SYNTAX[i]          = (struct SummaSchemeSyntax_t){
             .name      = sym,
@@ -16328,10 +16389,10 @@ static void summa_scheme_symbols_ensure(void) {
         };
     }
     for (size_t i = 0; i < (size_t)SUMMA_CEK_INTR_COUNT; i++) {
-        SUMMA_SCHEME_CEK_INTRINSIC_SYMBOLS[i] = summa_scheme_symbol_intern(SUMMA_SCHEME_CEK_INTRINSIC_NAMES[i]);
+        SUMMA_SCHEME_CEK_INTRINSIC_SYMBOLS[i] = summa_scheme_symbol_intern_locked(SUMMA_SCHEME_CEK_INTRINSIC_NAMES[i]);
     }
     for (size_t i = 0; i < SUMMA_SCHEME_BUILTIN_COUNT; i++) {
-        const SummaSchemeSymbolName sym = summa_scheme_symbol_intern(SUMMA_SCHEME_BUILTINS[i].name);
+        const SummaSchemeSymbolName sym = summa_scheme_symbol_intern_locked(SUMMA_SCHEME_BUILTINS[i].name);
         SUMMA_SCHEME_BUILTIN_SYMBOLS[i] = sym;
         int8_t matched_intrinsic        = (int8_t)SUMMA_CEK_INTR_NONE;
         for (size_t j = 0; j < (size_t)SUMMA_CEK_INTR_COUNT; j++) {
@@ -16350,9 +16411,19 @@ static void summa_scheme_symbols_ensure(void) {
             .is_static    = true,
         };
     }
-    SUMMA_SCHEME_SYMBOL_LAMBDA     = summa_scheme_symbol_intern("lambda");
-    SUMMA_SCHEME_SYMBOL_ELLIPSIS   = summa_scheme_symbol_intern("...");
-    SUMMA_SCHEME_SYMBOL_UNDERSCORE = summa_scheme_symbol_intern("_");
+    SUMMA_SCHEME_SYMBOL_LAMBDA     = summa_scheme_symbol_intern_locked("lambda");
+    SUMMA_SCHEME_SYMBOL_ELLIPSIS   = summa_scheme_symbol_intern_locked("...");
+    SUMMA_SCHEME_SYMBOL_UNDERSCORE = summa_scheme_symbol_intern_locked("_");
+    SUMMA_SCHEME_SYMBOLS_READY_STORE(true);
+}
+
+static void summa_scheme_symbols_ensure(void) {
+    if (SUMMA_SCHEME_SYMBOLS_READY_LOAD()) {
+        return;
+    }
+    summa_scheme_sym_lock();
+    summa_scheme_symbols_ensure_locked();
+    summa_scheme_sym_unlock();
 }
 
 static bool summa_scheme_resolve_syntax_id(const SummaSchemeEnvironment env,
