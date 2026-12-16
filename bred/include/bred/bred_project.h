@@ -46,10 +46,23 @@ void bred_project_update_fuzzy_candidates(struct BredEditor* ed);
 void bred_project_find_file_clear(struct BredEditor* ed);
 
 bool bred_parse_diagnostic_line(const char* line, char* out_file, size_t file_cap, size_t* out_line, size_t* out_col);
+bool bred_project_jump_loc_text(struct BredEditor* ed, const char* line_text);
 bool bred_project_grep(struct BredEditor* ed, const char* query, const char* root_override);
-bool bred_project_compile(struct BredEditor* ed, const char* command, const char* dir_override);
-bool bred_project_next_error(struct BredEditor* ed);
-bool bred_project_jump_at_point(struct BredEditor* ed);
+bool bred_project_grep_regexp(struct BredEditor* ed, const char* pattern, const char* root_override);
+bool bred_project_query_replace_regexp(
+    struct BredEditor* ed, const char* pattern, const char* replacement, bool* out_bad_regex, size_t* out_replaced);
+size_t              bred_project_expand_capture(const char*   line_text,
+                                                size_t        mstart,
+                                                size_t        mend,
+                                                const size_t* gstarts,
+                                                const size_t* gends,
+                                                uint32_t      gcount,
+                                                const char*   tpl,
+                                                char*         out,
+                                                size_t        cap);
+bool                bred_project_compile(struct BredEditor* ed, const char* command, const char* dir_override);
+bool                bred_project_next_error(struct BredEditor* ed);
+bool                bred_project_jump_at_point(struct BredEditor* ed);
 const BredErrorLoc* bred_diagnostic_at_line(const struct BredEditor* ed, const BredBuffer* buf, size_t line_0based);
 bool                bred_project_echo_diagnostic_at_point(struct BredEditor* ed);
 bool                bred_project_next_error_in_file(struct BredEditor* ed);

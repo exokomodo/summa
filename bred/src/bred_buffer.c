@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <terminal/terminal_kernel.h>
 
 enum {
     BRED_UNDO_PAUSE_MS = 750u,
@@ -163,6 +164,7 @@ static bool bred_raw_insert(BredBuffer* buf,
         memmove(cur->text + col + len, cur->text + col, cur->len - col + 1u);
         memcpy(cur->text + col, text, len);
         cur->len += len;
+        bred_syntax_cache_invalidate(buf, line, line, 0);
         if (out_end_line)
             *out_end_line = line;
         if (out_end_col)
@@ -251,6 +253,7 @@ static bool bred_raw_insert(BredBuffer* buf,
     free(tail);
 
     buf->line_count += nl_count;
+    bred_syntax_cache_invalidate(buf, line, line, (ptrdiff_t)nl_count);
     if (out_end_line)
         *out_end_line = line + nl_count;
     if (out_end_col)
@@ -283,6 +286,7 @@ bred_raw_delete(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, cha
         BredLine* cur = &buf->lines[l0];
         memmove(cur->text + c0, cur->text + c1, cur->len - c1 + 1u);
         cur->len -= (c1 - c0);
+        bred_syntax_cache_invalidate(buf, l0, l0, 0);
         return true;
     }
 
@@ -305,6 +309,7 @@ bred_raw_delete(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, cha
         memmove(&buf->lines[l0 + 1u], &buf->lines[l1 + 1u], (buf->line_count - (l1 + 1u)) * sizeof(BredLine));
     }
     buf->line_count -= removed;
+    bred_syntax_cache_invalidate(buf, l0, l1, -(ptrdiff_t)removed);
     return true;
 }
 
@@ -444,12 +449,16 @@ void bred_buffer_free(BredBuffer* buf) {
     buf->dired_entry_count = 0;
     buf->dired_entry_cap   = 0;
     bred_clear_undo_ops(buf);
+    bred_syntax_cache_free(&buf->syntax_cache);
+    terminal_kernel_destroy_embedded(buf->term);
+    buf->term = nullptr;
     memset(buf, 0, sizeof(*buf));
 }
 
 bool bred_buffer_set_text(BredBuffer* buf, const char* text) {
     if (!buf)
         return false;
+    bred_syntax_cache_free(&buf->syntax_cache);
     for (size_t i = 0; i < buf->line_count; ++i) {
         bred_line_free(&buf->lines[i]);
     }

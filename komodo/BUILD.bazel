@@ -29,8 +29,12 @@ cc_library(
         "src/km_audio.c",
         "src/km_draw.c",
         "src/km_engine.c",
+        "src/km_bundle.c",
+        "src/km_jobs.c",
+        "src/km_kernel.c",
         "src/km_raster.c",
         "src/km_spirv_impl.c",
+        "src/km_summa_impl.c",
         "src/km_texture.c",
         "src/km_ttf.c",
         "src/km_ui.c",
@@ -40,6 +44,9 @@ cc_library(
         "include/komodo/km_draw.h",
         "include/komodo/km_engine.h",
         "include/komodo/km_font.h",
+        "include/komodo/km_bundle.h",
+        "include/komodo/km_jobs.h",
+        "include/komodo/km_kernel.h",
         "include/komodo/km_raster.h",
         "include/komodo/km_texture.h",
         "include/komodo/km_ttf.h",
@@ -48,7 +55,10 @@ cc_library(
     ],
     copts = SUMMA_COPTS,
     includes = ["include"],
-    linkopts = ["-lm"],
+    linkopts = [
+        "-lm",
+        "-pthread",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         ":stb_impl",
@@ -84,6 +94,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":core",
+        ":scheme",
         "//:summa",
         "@sdl3//:sdl3",
     ],
@@ -143,6 +154,17 @@ cc_test(
         "cartridges/paint/main.scm",
         "tests/data/test_mono.ttf",
     ],
+    deps = [
+        ":core",
+        ":scheme",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_jobs",
+    srcs = ["tests/komodo_jobs.test.c"],
+    copts = SUMMA_COPTS,
     deps = [
         ":core",
         ":scheme",

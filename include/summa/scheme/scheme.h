@@ -605,6 +605,7 @@ SummaSchemeError summa_scheme_print(const SummaSchemeValue value, FILE* out);
 SummaSchemeError summa_scheme_display(const SummaSchemeValue value, FILE* out);
 
 void summa_scheme_set_output(FILE* out);
+void summa_scheme_set_error_output(FILE* err);
 void summa_scheme_set_command_line(int argc, const char* const* argv);
 void summa_scheme_set_env_vars(const char* const* envp);
 bool summa_scheme_did_exit(int* out_code);
@@ -645,6 +646,7 @@ static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELLIPSIS   = nullptr;
 static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_UNDERSCORE = nullptr;
 
 static FILE*    SUMMA_SCHEME_OUTPUT            = nullptr;
+static FILE*    SUMMA_SCHEME_ERROR_OUTPUT      = nullptr;
 static uint64_t SUMMA_SCHEME_HYG_MARK_COUNTER  = 0;
 static uint64_t SUMMA_SCHEME_PROC_ID_COUNTER   = 0;
 static uint64_t SUMMA_SCHEME_SYNTAX_EPOCH      = 1u;
@@ -705,6 +707,10 @@ static SummaSchemeErrorKind SUMMA_SCHEME_LAST_ERR_KIND = SUMMA_ERR_GENERAL;
 
 void summa_scheme_set_output(FILE* out) {
     SUMMA_SCHEME_OUTPUT = out;
+}
+
+void summa_scheme_set_error_output(FILE* err) {
+    SUMMA_SCHEME_ERROR_OUTPUT = err;
 }
 
 void summa_scheme_set_command_line(int argc, const char* const* argv) {
@@ -929,6 +935,11 @@ static size_t summa_scheme_utf8_len(const char* s, size_t bytes) {
     size_t count = 0;
     size_t i     = 0;
     while (i < bytes) {
+        if ((unsigned char)s[i] < 0x80u) {
+            i++;
+            count++;
+            continue;
+        }
         uint32_t cp = 0;
         i += summa_scheme_utf8_decode_one(s + i, bytes - i, &cp);
         count++;
@@ -940,6 +951,11 @@ static size_t summa_scheme_utf8_offset(const char* s, size_t bytes, size_t cp_in
     size_t count = 0;
     size_t i     = 0;
     while (i < bytes && count < cp_index) {
+        if ((unsigned char)s[i] < 0x80u) {
+            i++;
+            count++;
+            continue;
+        }
         uint32_t cp = 0;
         i += summa_scheme_utf8_decode_one(s + i, bytes - i, &cp);
         count++;
@@ -4069,7 +4085,7 @@ static FILE* summa_scheme_port_resolved_fp(const SummaSchemePort p) {
     case SUMMA_PORT_STD_OUT:
         return SUMMA_SCHEME_OUTPUT ? SUMMA_SCHEME_OUTPUT : stdout;
     case SUMMA_PORT_STD_ERR:
-        return stderr;
+        return SUMMA_SCHEME_ERROR_OUTPUT ? SUMMA_SCHEME_ERROR_OUTPUT : stderr;
     case SUMMA_PORT_FILE:
         return p->fp;
     case SUMMA_PORT_MEMORY:

@@ -16,6 +16,21 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "kernel",
+    srcs = ["src/simplogic_kernel.c"],
+    hdrs = ["include/simplogic/simplogic_kernel.h"],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":simplogic_canvas",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//:summa",
+    ],
+)
+
 cc_binary(
     name = "simplogic",
     srcs = ["main.c"],
@@ -26,6 +41,7 @@ cc_binary(
     ]),
     visibility = ["//visibility:public"],
     deps = [
+        ":kernel",
         ":simplogic_canvas",
         "//komodo:core",
         "//komodo:scheme",

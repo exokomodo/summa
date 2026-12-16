@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_syntax.h>
 #include <ctype.h>
@@ -1618,10 +1619,10 @@ static void bred_repl_history_step(BredEditor* ed, BredBuffer* buf, int dir) {
     }
 }
 
-bool bred_repl_open(BredEditor* ed) {
-    if (!ed)
+static bool bred_repl_open_named(BredEditor* ed, const char* buf_name) {
+    if (!ed || !buf_name || !*buf_name)
         return false;
-    size_t idx = bred_editor_find_or_create_buffer(ed, "*repl*");
+    size_t idx = bred_editor_find_or_create_buffer(ed, buf_name);
     if (idx == BRED_INVALID_IDX)
         return false;
     BredBuffer* buf = &ed->buffers[idx];
@@ -1629,7 +1630,12 @@ bool bred_repl_open(BredEditor* ed) {
     buf->is_repl    = true;
     buf->read_only  = false;
     if (buf->line_count == 1 && buf->lines[0].len == 0) {
-        bred_buffer_set_text(buf, "; *repl* - Interactive summa/scheme REPL (RET eval, M-p/M-n history)\nbred> ");
+        char intro[160];
+        snprintf(intro,
+                 sizeof(intro),
+                 "; %s - Interactive summa/scheme REPL (RET eval, M-p/M-n history)\nbred> ",
+                 buf_name);
+        bred_buffer_set_text(buf, intro);
         buf->repl_prompt_line = 1;
         buf->repl_prompt_col  = 6;
     }
@@ -1639,8 +1645,16 @@ bool bred_repl_open(BredEditor* ed) {
     ed->repl_hist_pos   = -1;
     bred_editor_switch_to_buffer_idx(ed, idx);
     bred_editor_sync_pane_from_buf(ed);
-    snprintf(ed->echo, sizeof(ed->echo), "Scheme REPL ready (*repl*)");
+    snprintf(ed->echo, sizeof(ed->echo), "Scheme REPL ready (%.64s)", buf_name);
     return true;
+}
+
+bool bred_repl_open(BredEditor* ed) {
+    return bred_repl_open_named(ed, "*repl*");
+}
+
+bool bred_scheme_repl_open(BredEditor* ed) {
+    return bred_repl_open_named(ed, "*scheme-repl*");
 }
 
 static bool bred_pos_before_prompt(const BredBuffer* buf, bool inclusive) {
@@ -1687,6 +1701,10 @@ bool bred_repl_handle_key(BredEditor* ed, const KmInputState* input) {
     if (!ctrl && !alt && !gui && input->keys_pressed[KM_KEY_ENTER]) {
         if (buf->line_count == 0)
             return true;
+        if (buf->cursor_line < buf->repl_prompt_line && buf->cursor_line < buf->line_count) {
+            if (bred_project_jump_loc_text(ed, buf->lines[buf->cursor_line].text))
+                return true;
+        }
         size_t ll   = buf->line_count - 1u;
         size_t lc   = buf->lines[ll].len;
         size_t elen = 0;
@@ -1724,9 +1742,29 @@ bool bred_repl_handle_key(BredEditor* ed, const KmInputState* input) {
                 ed->repl_hist_pos = -1;
 
                 char res[512] = {0};
+                char so[1024] = {0};
+                char se[512]  = {0};
                 char err[256] = {0};
+                bool ok       = km_cartridge_eval_capture(
+                    ed->scheme, trimmed, res, sizeof(res), so, sizeof(so), se, sizeof(se), err, sizeof(err));
+                if (so[0]) {
+                    bred_buffer_insert_text(buf, "\n", 1u, false);
+                    size_t solen = strlen(so);
+                    if (solen > 0 && so[solen - 1u] == '\n')
+                        solen--;
+                    if (solen > 0)
+                        bred_buffer_insert_text(buf, so, solen, false);
+                }
+                if (se[0]) {
+                    bred_buffer_insert_text(buf, "\n[stderr] ", 10u, false);
+                    size_t selen = strlen(se);
+                    if (selen > 0 && se[selen - 1u] == '\n')
+                        selen--;
+                    if (selen > 0)
+                        bred_buffer_insert_text(buf, se, selen, false);
+                }
                 char out[800];
-                if (km_cartridge_eval(ed->scheme, trimmed, res, sizeof(res), err, sizeof(err))) {
+                if (ok) {
                     snprintf(out, sizeof(out), "\n=> %.511s\nbred> ", res);
                     snprintf(ed->echo, sizeof(ed->echo), "=> %.240s", res);
                 } else {

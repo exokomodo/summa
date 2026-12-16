@@ -7,64 +7,94 @@ of them.
 
 Zero external dependencies — only standard C23:
 
-| Library       | Description                                                                        |
-| ------------- | ---------------------------------------------------------------------------------- |
-| `arena/`      | Chained growing arena, scratch checkpoints, and O(1) fixed-size pool allocator     |
-| `array/`      | Generic dynamic arrays (`SummaArray`, typed macro generators)                      |
-| `bigint/`     | Arbitrary-precision signed integers                                                |
-| `cli/`        | Declarative CLI option, positional, subcommand, and --help parser                  |
-| `dron/`       | S-expression DRON text & binary (`v1`) codec                                       |
-| `hash_map/`   | Open-addressed hash maps                                                           |
-| `hash_set/`   | Open-addressed hash sets                                                           |
-| `hot_reload/` | Dynamic shared-library hot reloading helpers                                       |
-| `json/`       | Strict RFC 8259 JSON parser, UTF-8 DOM/builder, and serializer                     |
-| `macros/`     | Token pasting & utility macros                                                     |
-| `ref_count/`  | Intrusive atomic/non-atomic reference counting                                     |
-| `regex/`      | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine             |
-| `scheme/`     | R7RS-small + R7RS-large (Red & Tangerine Editions) Scheme interpreter + native FFI |
-| `spirv/`      | Direct Scheme S-expression → SPIR-V 1.3 binary + Metal MSL                         |
-| `spitball/`   | 3D rigid-body physics (15-axis SAT, GJK/EPA, 4-wide SIMD solver, BVH, joints)      |
-| `spitflat/`   | Zero-dep 2D rigid-body physics engine (BVH, SAT, warm-started PGS, joints)         |
-| `string/`     | Reference-tracked growable strings (`SummaString`)                                 |
-| `test/`       | Minimal unit test runner + scoped cleanup helpers                                  |
-| `utf8/`       | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width            |
+| Library       | Description                                                                                    |
+| ------------- | ---------------------------------------------------------------------------------------------- |
+| `arena/`      | Chained growing arena, scratch checkpoints, and O(1) fixed-size pool allocator                 |
+| `array/`      | Generic dynamic arrays (`SummaArray`, typed macro generators)                                  |
+| `bigint/`     | Arbitrary-precision signed integers                                                            |
+| `cli/`        | Declarative CLI option, positional, subcommand, and `--help` parser                            |
+| `daw/`        | Multi-track sequencer, piano roll, synths, mixer, `^DawSong` DRON, and WAV export              |
+| `dron/`       | S-expression DRON text & binary (`v1`) codec                                                   |
+| `hash_map/`   | Open-addressed hash maps                                                                       |
+| `hash_set/`   | Open-addressed hash sets                                                                       |
+| `hot_reload/` | Dynamic shared-library hot reloading helpers                                                   |
+| `json/`       | Strict RFC 8259 JSON parser, UTF-8 DOM/builder, and serializer                                 |
+| `macros/`     | Token pasting & utility macros                                                                 |
+| `modeler/`    | Half-edge/n-gon 3D mesh editor, UVs, modifiers, rigging, `.mesh.dron`, `.obj`/`.gltf`/`.glb`   |
+| `pixelart/`   | Multi-layer sprite studio, blends, dithering, symmetry, animation tags, `^PixelSprite` DRON    |
+| `ref_count/`  | Intrusive atomic/non-atomic reference counting                                                 |
+| `regex/`      | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine                         |
+| `scheme/`     | R7RS-small + R7RS-large (Red & Tangerine Editions) Scheme interpreter + native FFI             |
+| `sfx/`        | Procedural SFX synthesizer (FM/subtractive/noise, ADSR, SVF, delay), `^SfxPatch` DRON & WAV    |
+| `spirv/`      | Direct Scheme S-expression to SPIR-V 1.3 binary + Metal MSL                                    |
+| `spitball/`   | 3D rigid-body physics (15-axis SAT, GJK/EPA, 4-wide SIMD solver, BVH, joints)                  |
+| `spitflat/`   | Zero-dep 2D rigid-body physics engine (BVH, SAT, warm-started PGS, joints)                     |
+| `string/`     | Reference-tracked growable strings (`SummaString`)                                             |
+| `terminal/`   | VT100/ANSI/xterm grid kernel, alt screen, scrollback, UTF-8, TrueColor SGR, `^TerminalSession` |
+| `test/`       | Minimal unit test runner + scoped cleanup helpers                                              |
+| `texture/`    | Tileable 23-node procedural PBR texture graph, seamless paint, Cook-Torrance preview, DRON     |
+| `utf8/`       | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width                        |
 
 ## Applications
 
-Hardware-facing GUI apps depend on `@sdl3//:sdl3` exclusively for windowing, input, and SDL3 GPU:
+Hardware-facing GUI apps depend on `@sdl3//:sdl3` exclusively for windowing, input, and SDL3 GPU
+(Vulkan on Linux X11/Wayland, Metal on macOS).
 
-- **`komodo/`** — Unified 2D game engine (`km_*`): Love2D/Raylib-style draw API (including native GPU
-  triangles `km/triangle`), native immediate-mode UI, SDL3 GPU renderer with Scheme shaders, seeded
-  deterministic loop + DRON input recording/replay, `summa/scheme` cartridges, `paint` showcase, and
-  stdio MCP server.
-- **`bred/`** — Graphical Emacs-inspired programmable IDE rendered over `komodo`, with split panes,
-  cross-project xref (`M-.`/`M-,`) & `imenu`, inline diagnostic overlays (`M-n`/`M-p`), `dired`,
-  project `grep`/`compile`, keyboard macros & rectangles, live `summa/scheme` evaluation (`C-x C-e`),
-  and R7RS-large Scheme extensions.
+**Komodo is Summa's unified engine for both games and desktop applications**, and all creative tools
+standardize on **tagged `.dron` formats** and **PKZIP `.zip` (`DRON + assets`) bundles**:
+
+- **`studio/`** — Multi-threaded docked creative IDE & workbench (`starter`, `quad`, `code+term`,
+  `modeler+texture`, `pixelart+scene`, `daw+sfx`, with drag-and-drop tab docking and `+ Tools`
+  launcher) uniting **Scene** (2D stage editor + live `main.scm` runtime playback), **Bred**,
+  **Terminal**, **Modeler**, **Texture**, **PixelArt**, **SFX**, **DAW**, and **Spitball** over
+  isolated `KmPaneSurface` worker strands and deterministic `StudioAssetBus` hot-reload. Designed for
+  both human developers building full applications/games AND AI agents generating complete applications
+  via the unified MCP server (`--mcp` / `--gui-mcp`) and live Scheme REPL (`studio/eval`).
+- **`komodo/`** — Unified game and application engine (`km_*`): batched GPU 2D draw lists with
+  clip-safe compositing, native immediate-mode UI (`km_ui_*`), SDL3 GPU renderer with Scheme shaders,
+  multi-threaded `KmJobSystem` + `KmStrand`, seeded deterministic loop + DRON input recording/replay,
+  `km_bundle.h` PKZIP `.zip` codec, `summa/scheme` cartridges, `paint` showcase, and MCP server.
+- **`terminal/`** — GPU-rendered VT100/xterm POSIX PTY terminal emulator with `(summa terminal kernel)`,
+  loadable as a standalone Scheme cartridge (`--cartridge`), embedded inside `bred` (`*terminal*`), and
+  docked in `studio/`.
+- **`bred/`** — Graphical Emacs-inspired programmable IDE rendered over `komodo`, with split tree
+  management & windmove, cross-project xref (`M-.`/`M-,`) & `imenu`, inline diagnostic overlays
+  (`M-n`/`M-p`), `dired`, regex search/replace/project-grep, incremental syntax cache, `*scheme-repl*`
+  output capture, non-blocking `*shell*`, and embedded GPU `*terminal*` buffer.
+- **`modeler/`**, **`texture/`**, **`pixelart/`**, **`sfx/`**, **`daw/`** — Modular authoring tools
+  for 3D meshes, procedural PBR textures, animated sprites, synthesized SFX, and multi-track audio; each
+  runnable standalone, in MCP mode (`--mcp`), and inside `studio/`.
+- **`simplogic/`** — Interactive digital logic gate simulator and 16-bit stored-program computer preset
+  built on pure R7RS Scheme with 90-degree routing, RAM/ROM binary loading, and Studio kernel mode.
+- **`spitball/`** — Interactive 3D (`Spitball`) and 2D (`Spitflat`) physics sandbox, R7RS Scheme
+  physics bindings (`(summa spitball)`, `(summa spitflat)`), and Studio kernel mode.
 - **`daybreak/`** — Daybreak-to-C23 compiler and Summa-backed runtime (`//daybreak:daybreak`,
   `//daybreak:runtime`).
-- **`simplogic/`** — Interactive digital logic gate simulator and 16-bit stored-program computer preset
-  built on a pure R7RS Scheme kernel with strictly 90-degree orthogonal routing, tick-delay pipelines,
-  unified RAM/ROM binary loading, `BIN`/`OCT`/`HEX` views, and DRON sheet/part serialization.
-- **`spitball/`** — Interactive 3D (`Spitball`) and 2D (`Spitflat`) physics sandbox and R7RS Scheme
-  physics library bindings (`(summa spitball)`, `(summa spitflat)`).
 
 ## Building & Testing
 
 ```sh
-make setup      # Install Bazel / clang-format and git hooks
-make build      # bazel build --config=asan //...
-make test       # bazel test --config=asan //...
-make check      # Format check (clang-format + markdownlint)
+make setup         # Install Bazel / clang-format and git hooks
+make build         # bazel build --config=asan //...
+make test          # bazel test --config=asan //...
+make check         # Format check (clang-format + markdownlint)
+make verify-linux  # Run Ubuntu 24.04 Docker ASan/Release + windowed X11 & Wayland GUI smoke tests
 
 # Release mode
 make test CONFIG=release
 
-# Launch Komodo paint showcase, Bred, Simplogic, Physics Sandbox, or Daybreak
-bazel run //komodo:komodo -- paint
-bazel run //bred:bred
-bazel run //simplogic:simplogic
-bazel run //spitball:sandbox
+# Launch Summa Studio or standalone modular tools
+bazel run --config=release //studio:studio -- --layout quad
+bazel run --config=release //komodo:komodo -- paint
+bazel run --config=release //bred:bred
+bazel run --config=release //terminal:terminal
+bazel run --config=release //modeler:modeler
+bazel run --config=release //texture:texture
+bazel run --config=release //pixelart:pixelart
+bazel run --config=release //sfx:sfx
+bazel run --config=release //daw:daw
+bazel run --config=release //simplogic:simplogic
+bazel run --config=release //spitball:sandbox
 bazel run //daybreak:daybreak -- emit -I daybreak/examples daybreak/examples/euler/001.day
 
 # Run release benchmarks

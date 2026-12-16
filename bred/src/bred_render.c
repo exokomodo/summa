@@ -1,8 +1,11 @@
 #include <bred/bred_editor.h>
 #include <bred/bred_syntax.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/regex/regex.h>
+#include <terminal/terminal_kernel.h>
 
 static const char* bred_mini_prompt(const BredEditor* ed) {
     switch (ed->mini_mode) {
@@ -36,8 +39,12 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Find project file: ";
     case BRED_MINI_GREP:
         return "Grep (project): ";
+    case BRED_MINI_GREP_REGEXP:
+        return "Grep regexp (project): ";
     case BRED_MINI_COMPILE:
         return "Compile command: ";
+    case BRED_MINI_ASYNC_SHELL:
+        return "Async shell command: ";
     case BRED_MINI_STRING_RECTANGLE:
         return "String rectangle: ";
     case BRED_MINI_XREF_SELECT:
@@ -49,7 +56,7 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
     case BRED_MINI_REGEX_OCCUR:
         return "Regex occur: ";
     case BRED_MINI_QREPL_FROM:
-        return "Query replace: ";
+        return ed->qrepl_regex ? "Query replace regexp: " : "Query replace: ";
     default:
         return "";
     }
@@ -62,10 +69,13 @@ static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap,
     case BRED_MINI_ISEARCH_FWD:
     case BRED_MINI_ISEARCH_BWD: {
         bool        fwd     = (ed->mini_mode == BRED_MINI_ISEARCH_FWD);
-        const char* dir_lbl = fwd ? "I-search" : "I-search backward";
+        const char* dir_lbl = fwd ? (ed->isearch_regex ? "I-search regexp" : "I-search")
+                                  : (ed->isearch_regex ? "I-search regexp backward" : "I-search backward");
         const char* pfx     = "";
         if (ed->mini_input[0]) {
-            if (!ed->isearch_found)
+            if (ed->isearch_error)
+                pfx = "Invalid regexp ";
+            else if (!ed->isearch_found)
                 pfx = "Failing ";
             else if (ed->isearch_wrapped)
                 pfx = "Wrapped ";
@@ -78,7 +88,7 @@ static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap,
         break;
     }
     case BRED_MINI_QREPL_TO:
-        snprintf(out, cap, "Query replace %.40s with: ", ed->qrepl_from);
+        snprintf(out, cap, "Query replace%s %.40s with: ", ed->qrepl_regex ? " regexp" : "", ed->qrepl_from);
         break;
     case BRED_MINI_QREPL_ACT:
         if (out_show_cursor)
@@ -207,7 +217,8 @@ static void bred_draw_line_slice(const BredEditor*   ed,
                                  size_t              p_dst_col,
                                  bool                draw_cursor,
                                  bool                active,
-                                 size_t              cursor_col) {
+                                 size_t              cursor_col,
+                                 const SummaRegex*   search_re) {
     if (has_region && line_idx >= rl0 && line_idx <= rl1) {
         size_t sel_s = (line_idx == rl0) ? rc0 : 0u;
         size_t sel_e = (line_idx == rl1) ? rc1 : (line->len + 1u);
@@ -223,27 +234,52 @@ static void bred_draw_line_slice(const BredEditor*   ed,
     }
     if (active && (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD ||
                    ed->mini_mode == BRED_MINI_QREPL_ACT)) {
-        const char* sq   = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_from : ed->mini_input;
-        size_t      qlen = strlen(sq);
-        if (qlen > 0) {
-            size_t pos = 0;
-            size_t mc  = 0;
-            while (bred_search_find_on_line(line->text, line->len, sq, pos, &mc)) {
-                size_t ms = mc;
-                size_t me = mc + qlen;
-                if (ms < col_start)
-                    ms = col_start;
-                if (me > col_end)
-                    me = col_end;
-                if (me > ms) {
-                    bool is_cur =
-                        (ed->isearch_found && line_idx == ed->isearch_match_line && mc == ed->isearch_match_col);
-                    KmColor mbg = is_cur ? th->search_cur_bg : th->search_match_bg;
-                    float   x0  = bred_col_x(ed, line, col_start, ms, text_x, char_w);
-                    float   x1  = bred_col_x(ed, line, col_start, me, text_x, char_w);
-                    km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, mbg);
+        const char* sq     = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_from : ed->mini_input;
+        bool        use_rx = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_regex : ed->isearch_regex;
+        if (use_rx && search_re) {
+            size_t          pos = 0;
+            SummaRegexMatch rm  = {0};
+            while (pos <= line->len && summa_regex_find_at(search_re, line->text, line->len, pos, nullptr, 0, &rm) &&
+                   rm.matched) {
+                size_t mlen = rm.end - rm.start;
+                if (mlen > 0) {
+                    size_t ms = rm.start < col_start ? col_start : rm.start;
+                    size_t me = rm.end > col_end ? col_end : rm.end;
+                    if (me > ms) {
+                        bool    is_cur = (ed->isearch_found && line_idx == ed->isearch_match_line &&
+                                          rm.start == ed->isearch_match_col);
+                        KmColor mbg    = is_cur ? th->search_cur_bg : th->search_match_bg;
+                        float   x0     = bred_col_x(ed, line, col_start, ms, text_x, char_w);
+                        float   x1     = bred_col_x(ed, line, col_start, me, text_x, char_w);
+                        km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, mbg);
+                    }
+                    pos = rm.end;
+                } else {
+                    pos = rm.start + 1u;
                 }
-                pos = mc + qlen;
+            }
+        } else if (!use_rx) {
+            size_t qlen = strlen(sq);
+            if (qlen > 0) {
+                size_t pos = 0;
+                size_t mc  = 0;
+                while (bred_search_find_on_line(line->text, line->len, sq, pos, &mc)) {
+                    size_t ms = mc;
+                    size_t me = mc + qlen;
+                    if (ms < col_start)
+                        ms = col_start;
+                    if (me > col_end)
+                        me = col_end;
+                    if (me > ms) {
+                        bool is_cur =
+                            (ed->isearch_found && line_idx == ed->isearch_match_line && mc == ed->isearch_match_col);
+                        KmColor mbg = is_cur ? th->search_cur_bg : th->search_match_bg;
+                        float   x0  = bred_col_x(ed, line, col_start, ms, text_x, char_w);
+                        float   x1  = bred_col_x(ed, line, col_start, me, text_x, char_w);
+                        km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, mbg);
+                    }
+                    pos = mc + qlen;
+                }
             }
         }
     }
@@ -285,7 +321,7 @@ static void bred_draw_line_slice(const BredEditor*   ed,
         if (cw < 4.0f)
             cw = char_w;
         KmRect cursor_r = {cx, ly - 1.0f, cw, glyph_h + 2.0f};
-        if (active) {
+        if (active && !ed->pane_unfocused) {
             km_draw_rect(dl, cursor_r, th->cursor_bg);
             if (cursor_col < line->len) {
                 bred_draw_str_n(ed, dl, line->text + cursor_col, 1u, cx, ly, scale, th->cursor_fg);
@@ -364,12 +400,48 @@ static void bred_render_pane(
         bred_syntax_find_matching_paren(
             buf, pane->cursor_line, pane->cursor_col, &p_src_line, &p_src_col, &p_dst_line, &p_dst_col, &p_mismatch);
 
+    if (buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
+        km_draw_push_clip(dl, text_area);
+        terminal_kernel_pump_and_render(buf->term,
+                                        dl,
+                                        ed->engine ? &ed->engine->fonts : nullptr,
+                                        ed->font_id,
+                                        text_area,
+                                        nullptr,
+                                        active && !ed->pane_unfocused,
+                                        1.0f / 60.0f);
+        km_draw_pop_clip(dl);
+        goto draw_modeline;
+    }
+
     km_draw_rect(dl, text_area, active ? th->bg : th->bg_inactive);
     km_draw_rect(dl, (KmRect){text_area.x, text_area.y, gutter_w, text_area.h}, th->gutter_bg);
 
-    BredLexState lex_st = {0};
-    for (size_t i = 0; i < pane->scroll_line && i < buf->line_count; ++i) {
-        bred_syntax_tokenize_line(buf->mode, buf->lines[i].text, buf->lines[i].len, &lex_st, nullptr);
+    if (buf->line_count > 0) {
+        size_t prep_end = pane->scroll_line + visible_lines;
+        if (prep_end >= buf->line_count)
+            prep_end = buf->line_count - 1u;
+        bred_syntax_cache_prepare((BredBuffer*)buf, prep_end);
+    }
+
+    SummaRegex* search_re = nullptr;
+    if (active && (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD ||
+                   ed->mini_mode == BRED_MINI_QREPL_ACT)) {
+        const char* sq     = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_from : ed->mini_input;
+        bool        use_rx = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_regex : ed->isearch_regex;
+        if (use_rx && sq && *sq) {
+            uint32_t rflags = 0;
+            bool     has_up = false;
+            for (const char* p = sq; *p; ++p) {
+                if (isupper((unsigned char)*p)) {
+                    has_up = true;
+                    break;
+                }
+            }
+            if (!has_up)
+                rflags |= SUMMA_REGEX_ICASE;
+            search_re = summa_regex_compile(sq, rflags, nullptr);
+        }
     }
 
     km_draw_push_clip(dl, text_area);
@@ -391,7 +463,11 @@ static void bred_render_pane(
                 diag_mark = "W";
             }
         }
-        bred_syntax_tokenize_line(buf->mode, line->text, line->len, &lex_st, spans);
+        const BredSpanList* line_spans = bred_syntax_cache_get_line((BredBuffer*)buf, line_idx);
+        if (!line_spans) {
+            spans->count = 0;
+            line_spans   = spans;
+        }
 
         if (!ed->soft_wrap) {
             float ly = text_area.y + 4.0f + (float)vis_row * line_h;
@@ -420,7 +496,7 @@ static void bred_render_pane(
                                  dl,
                                  th,
                                  line,
-                                 spans,
+                                 line_spans,
                                  col_start,
                                  col_end,
                                  text_x,
@@ -442,7 +518,8 @@ static void bred_render_pane(
                                  p_dst_col,
                                  draw_cursor,
                                  active,
-                                 pane->cursor_col);
+                                 pane->cursor_col,
+                                 search_re);
             vis_row++;
         } else {
             size_t chunks = (line->len == 0) ? 1u : ((line->len + visible_cols - 1u) / visible_cols);
@@ -482,7 +559,7 @@ static void bred_render_pane(
                                      dl,
                                      th,
                                      line,
-                                     spans,
+                                     line_spans,
                                      col_start,
                                      col_end,
                                      text_x,
@@ -504,11 +581,14 @@ static void bred_render_pane(
                                      p_dst_col,
                                      draw_cursor,
                                      active,
-                                     pane->cursor_col);
+                                     pane->cursor_col,
+                                     search_re);
                 vis_row++;
             }
         }
     }
+    if (search_re)
+        summa_regex_free(search_re);
     km_draw_pop_clip(dl);
 
     if (buf->line_count > visible_lines) {
@@ -528,7 +608,9 @@ static void bred_render_pane(
         km_draw_rect(dl, (KmRect){sb_track.x + 1.0f, thumb_y, sb_w - 2.0f, thumb_h}, th->scrollbar_fg);
     }
 
+draw_modeline:;
     KmRect ml = {rect.x, rect.y + rect.h - modeline_h, rect.w, modeline_h};
+    km_draw_push_clip(dl, ml);
     km_draw_rect(dl, ml, active ? th->modeline_active_bg : th->modeline_inactive_bg);
     char status[256];
     snprintf(status,
@@ -538,26 +620,31 @@ static void bred_render_pane(
              buf->name,
              pane->cursor_line + 1u,
              pane->cursor_col,
-             bred_mode_name(buf->mode),
+             buf->kind == BRED_BUF_TERM ? "Term" : bred_mode_name(buf->mode),
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
+    km_draw_pop_clip(dl);
 
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
 }
 
-void bred_editor_render(BredEditor* ed, KmEngine* engine) {
-    if (!ed || !engine)
+void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl, KmRect bounds) {
+    if (!ed || !engine || !dl)
         return;
+    ed->has_viewport_bounds = true;
+    ed->viewport_bounds     = bounds;
     bred_editor_sync_for_render(ed);
     bred_editor_ensure_layout(ed);
     BredTheme     th     = ed->has_custom_theme ? (ed->dark_theme ? ed->custom_dark : ed->custom_light)
                                                 : bred_theme_default(ed->dark_theme);
-    float         w      = (float)engine->width;
-    float         h      = (float)engine->height;
+    float         x0     = bounds.x;
+    float         y0     = bounds.y;
+    float         w      = bounds.w;
+    float         h      = bounds.h;
     const KmFont* ttf    = ed->font_id != 0 ? km_font_get(&engine->fonts, ed->font_id) : nullptr;
     const float   echo_h = (ttf && ttf->line_height > 20.0f) ? ttf->line_height + 6.0f : 24.0f;
 
-    km_clear(&engine->draw, th.bg);
+    km_draw_rect(dl, bounds, th.bg);
 
     BredSpanList spans = {0};
     if (ed->pane_count > 0 && ed->split_root) {
@@ -566,7 +653,7 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
             size_t n = bred_split_collect_order(ed->split_root, order, ed->pane_count);
             for (size_t i = 0; i < n; ++i) {
                 size_t p_idx = bred_editor_pane_index_by_id(ed, order[i]);
-                bred_render_pane(ed, &engine->draw, &th, p_idx, ed->panes[p_idx].rect, &spans);
+                bred_render_pane(ed, dl, &th, p_idx, ed->panes[p_idx].rect, &spans);
             }
             free(order);
         }
@@ -585,17 +672,17 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
             start = ed->mini_cand_count - rows;
 
         const float row_h = (ttf && ttf->line_height > 18.0f) ? (ttf->line_height + 4.0f) : 20.0f;
-        float       top_y = h - echo_h - (float)rows * row_h;
-        if (top_y < 0.0f)
-            top_y = 0.0f;
-        KmRect popup_r = {0.0f, top_y, w, (float)rows * row_h};
-        km_draw_rect(&engine->draw, popup_r, th.modeline_inactive_bg);
+        float       top_y = y0 + h - echo_h - (float)rows * row_h;
+        if (top_y < y0)
+            top_y = y0;
+        KmRect popup_r = {x0, top_y, w, (float)rows * row_h};
+        km_draw_rect(dl, popup_r, th.modeline_inactive_bg);
         for (size_t r = 0; r < rows; ++r) {
             size_t idx = start + r;
             float  ry  = top_y + (float)r * row_h;
             bool   sel = (idx == ed->mini_cand_index);
             if (sel) {
-                km_draw_rect(&engine->draw, (KmRect){0.0f, ry, w, row_h}, th.search_cur_bg);
+                km_draw_rect(dl, (KmRect){x0, ry, w, row_h}, th.search_cur_bg);
             }
             char row_buf[320] = {};
             snprintf(row_buf,
@@ -605,12 +692,12 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
                      idx + 1u,
                      ed->mini_cand_count,
                      ed->mini_candidates[idx]);
-            bred_draw_str(ed, &engine->draw, row_buf, 8.0f, ry + 3.0f, 2.0f, th.fg);
+            bred_draw_str(ed, dl, row_buf, x0 + 8.0f, ry + 3.0f, 2.0f, th.fg);
         }
     } else if (ed->mini_mode != BRED_MINI_NONE && ed->mini_cand_count > 0) {
         const float cand_h = (ttf && ttf->line_height > 18.0f) ? (ttf->line_height + 4.0f) : 22.0f;
-        KmRect      cand_r = {0.0f, h - echo_h - cand_h, w, cand_h};
-        km_draw_rect(&engine->draw, cand_r, th.modeline_inactive_bg);
+        KmRect      cand_r = {x0, y0 + h - echo_h - cand_h, w, cand_h};
+        km_draw_rect(dl, cand_r, th.modeline_inactive_bg);
         char   cbar[512];
         size_t pos = 0;
         int    hdr = snprintf(cbar, sizeof(cbar), "[%zu/%zu] ", ed->mini_cand_index + 1u, ed->mini_cand_count);
@@ -628,11 +715,11 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
                 break;
             pos += (size_t)cw;
         }
-        bred_draw_str(ed, &engine->draw, cbar, 8.0f, cand_r.y + 4.0f, 2.0f, th.fg);
+        bred_draw_str(ed, dl, cbar, x0 + 8.0f, cand_r.y + 4.0f, 2.0f, th.fg);
     }
 
-    KmRect echo_r = {0.0f, h - echo_h, w, echo_h};
-    km_draw_rect(&engine->draw, echo_r, th.gutter_bg);
+    KmRect echo_r = {x0, y0 + h - echo_h, w, echo_h};
+    km_draw_rect(dl, echo_r, th.gutter_bg);
     if (ed->mini_mode != BRED_MINI_NONE) {
         char prompt[128];
         bool show_cursor = true;
@@ -643,7 +730,7 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         if (ed->mini_select_all && ed->mini_mode != BRED_MINI_QREPL_ACT && ed->mini_input[0] != '\0') {
             float sel_w = (ed->font_id != 0) ? bred_measure_n(ed, ed->mini_input, strlen(ed->mini_input), 12.0f)
                                              : (float)strlen(ed->mini_input) * 12.0f;
-            km_draw_rect(&engine->draw, (KmRect){8.0f + p_px, echo_r.y + 4.0f, sel_w, glyph_h + 2.0f}, th.region_bg);
+            km_draw_rect(dl, (KmRect){x0 + 8.0f + p_px, echo_r.y + 4.0f, sel_w, glyph_h + 2.0f}, th.region_bg);
         }
         char line[700];
         if (ed->mini_mode == BRED_MINI_QREPL_ACT) {
@@ -651,14 +738,25 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         } else {
             snprintf(line, sizeof(line), "%.127s%.511s", prompt, ed->mini_input);
         }
-        bred_draw_str(ed, &engine->draw, line, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
+        bred_draw_str(ed, dl, line, x0 + 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
         if (show_cursor) {
             float plen_px = p_px + ((ed->font_id != 0) ? bred_measure_n(ed, ed->mini_input, ed->mini_cursor, 12.0f)
                                                        : (float)ed->mini_cursor * 12.0f);
-            float cx      = 8.0f + plen_px;
-            km_draw_rect(&engine->draw, (KmRect){cx, echo_r.y + 4.0f, 3.0f, glyph_h}, th.cursor_bg);
+            float cx      = x0 + 8.0f + plen_px;
+            km_draw_rect(dl, (KmRect){cx, echo_r.y + 4.0f, 3.0f, glyph_h}, th.cursor_bg);
         }
     } else {
-        bred_draw_str(ed, &engine->draw, ed->echo, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
+        bred_draw_str(ed, dl, ed->echo, x0 + 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
     }
+}
+
+void bred_editor_render(BredEditor* ed, KmEngine* engine) {
+    if (!ed || !engine)
+        return;
+    BredTheme th = ed->has_custom_theme ? (ed->dark_theme ? ed->custom_dark : ed->custom_light)
+                                        : bred_theme_default(ed->dark_theme);
+    km_clear(&engine->draw, th.bg);
+    bred_editor_render_to_list(
+        ed, engine, &engine->draw, (KmRect){0.0f, 0.0f, (float)engine->width, (float)engine->height});
+    ed->has_viewport_bounds = false;
 }

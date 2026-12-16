@@ -1,7 +1,9 @@
 #include <SDL3/SDL.h>
 #include <komodo/km_cartridge.h>
 #include <komodo/km_engine.h>
+#include <komodo/km_mcp.h>
 #include <komodo/km_sdl3.h>
+#include <spitball/spitball_kernel.h>
 #include <spitball/spitball_scheme.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +29,7 @@ static void print_usage(void) {
     printf("  --lib-path DIR     Add an R7RS .sld library search directory (repeatable)\n");
     printf("  --capture FILE     Write final rasterized frame to PNG\n");
     printf("  --dump-dron        Print final DRON state snapshot to stdout\n");
+    printf("  --mcp              Run Spitball JSON-RPC MCP server on stdio\n");
 }
 
 static bool file_exists(const char* path) {
@@ -128,6 +131,7 @@ static bool host_initial_preset(
 }
 
 int main(int argc, char** argv) {
+    bool        mcp_mode       = false;
     bool        headless       = false;
     bool        dump_dron      = false;
     int64_t     frames         = -1;
@@ -147,6 +151,8 @@ int main(int argc, char** argv) {
             return 0;
         } else if (strcmp(argv[i], "--headless") == 0) {
             headless = true;
+        } else if (strcmp(argv[i], "--mcp") == 0) {
+            mcp_mode = true;
         } else if (strcmp(argv[i], "--dump-dron") == 0) {
             dump_dron = true;
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -183,6 +189,25 @@ int main(int argc, char** argv) {
     }
 
     char resolved_cart[512] = {};
+    if (mcp_mode) {
+        KmEngine eng = {0};
+        if (!km_engine_init(&eng, width, height, 1u))
+            return 1;
+        void* pst = spitball_kernel_vtable()->create(&eng, nullptr);
+        if (!pst) {
+            km_engine_free(&eng);
+            return 1;
+        }
+        KmMcpServer mcp = {0};
+        km_mcp_init(&mcp, &eng, nullptr);
+        km_mcp_set_server_name(&mcp, "spitball");
+        spitball_kernel_register_mcp(&mcp, pst, "spitball");
+        int rc = km_mcp_run_stdio(&mcp);
+        spitball_kernel_vtable()->destroy(pst);
+        km_engine_free(&eng);
+        return rc;
+    }
+
     if (!resolve_cartridge_path(cart_override, argc > 0 ? argv[0] : nullptr, resolved_cart, sizeof(resolved_cart))) {
         fprintf(stderr, "Failed to locate spitball sandbox cartridge main.scm\n");
         return 1;

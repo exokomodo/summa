@@ -77,6 +77,16 @@ bool      km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* er
 bool      km_cartridge_load_file(KmCartridge* cart, const char* path, char* err_buf, size_t err_cap);
 bool      km_cartridge_eval(
     KmCartridge* cart, const char* expr, char* out_buf, size_t out_cap, char* err_buf, size_t err_cap);
+bool km_cartridge_eval_capture(KmCartridge* cart,
+                               const char*  expr,
+                               char*        result_buf,
+                               size_t       result_cap,
+                               char*        stdout_buf,
+                               size_t       stdout_cap,
+                               char*        stderr_buf,
+                               size_t       stderr_cap,
+                               char*        err_buf,
+                               size_t       err_cap);
 bool km_cartridge_step(KmCartridge* cart, float dt, bool rasterize, char* err_buf, size_t err_cap);
 bool km_cartridge_has_custom_shader(const KmCartridge* cart, const char** out_vert_src, const char** out_frag_src);
 

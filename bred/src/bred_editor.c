@@ -1,5 +1,7 @@
 #include <bred/bred_editor.h>
+#include <terminal/terminal_kernel.h>
 #include <bred/bred_scheme.h>
+#include <bred/bred_shell.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,11 +221,13 @@ BredPane* bred_editor_active_pane(BredEditor* ed) {
 void bred_editor_ensure_layout(BredEditor* ed) {
     if (!ed || !ed->split_root)
         return;
-    float         w      = ed->engine ? (float)ed->engine->width : 900.0f;
-    float         h      = ed->engine ? (float)ed->engine->height : 600.0f;
+    float x0 = ed->has_viewport_bounds ? ed->viewport_bounds.x : 0.0f;
+    float y0 = ed->has_viewport_bounds ? ed->viewport_bounds.y : 0.0f;
+    float w  = ed->has_viewport_bounds ? ed->viewport_bounds.w : (ed->engine ? (float)ed->engine->width : 900.0f);
+    float h  = ed->has_viewport_bounds ? ed->viewport_bounds.h : (ed->engine ? (float)ed->engine->height : 600.0f);
     const KmFont* ttf    = (ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
     const float   echo_h = (ttf && ttf->line_height > 20.0f) ? ttf->line_height + 6.0f : 24.0f;
-    KmRect        work   = {0.0f, 0.0f, w, h > echo_h ? h - echo_h : h};
+    KmRect        work   = {x0, y0, w, h > echo_h ? h - echo_h : h};
     bred_split_layout(ed->split_root, work, ed->panes, ed->pane_count);
 }
 
@@ -312,6 +316,86 @@ bool bred_editor_other_window(BredEditor* ed) {
     return true;
 }
 
+bool bred_editor_windmove(BredEditor* ed, int dx, int dy) {
+    if (!ed || !ed->split_root || ed->pane_count <= 1u)
+        return false;
+    bred_editor_ensure_layout(ed);
+    bred_sync_buf_from_active_pane(ed);
+    size_t cur_id = ed->panes[ed->active_pane].id;
+    size_t nid    = 0;
+    if (!bred_split_find_neighbor(ed->split_root, cur_id, dx, dy, &nid)) {
+        snprintf(ed->echo, sizeof(ed->echo), "No window in that direction");
+        return false;
+    }
+    ed->active_pane = bred_editor_pane_index_by_id(ed, nid);
+    bred_load_pane_into_buf(ed);
+    return true;
+}
+
+bool bred_editor_swap_window(BredEditor* ed) {
+    if (!ed || !ed->split_root || ed->pane_count < 2u) {
+        if (ed)
+            snprintf(ed->echo, sizeof(ed->echo), "Need at least 2 windows to swap");
+        return false;
+    }
+    size_t* order = malloc(ed->pane_count * sizeof(size_t));
+    if (!order)
+        return false;
+    size_t n      = bred_split_collect_order(ed->split_root, order, ed->pane_count);
+    size_t cur_id = ed->panes[ed->active_pane].id;
+    size_t other  = cur_id;
+    for (size_t i = 0; i < n; ++i) {
+        if (order[i] == cur_id) {
+            other = order[(i + 1u) % n];
+            break;
+        }
+    }
+    free(order);
+    if (other == cur_id || !bred_split_swap_panes(ed->split_root, cur_id, other))
+        return false;
+    bred_editor_ensure_layout(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Swapped windows");
+    return true;
+}
+
+bool bred_editor_rotate_window(BredEditor* ed) {
+    if (!ed || !ed->split_root || ed->pane_count < 2u)
+        return false;
+    if (!bred_split_rotate_panes(ed->split_root, false))
+        return false;
+    bred_editor_ensure_layout(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Rotated windows");
+    return true;
+}
+
+bool bred_editor_transpose_frame(BredEditor* ed) {
+    if (!ed || !ed->split_root || ed->pane_count < 2u)
+        return false;
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap || !bred_split_transpose_parent(ed->split_root, ap->id))
+        return false;
+    bred_editor_ensure_layout(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Transposed split orientation");
+    return true;
+}
+
+bool bred_editor_shrink_window(BredEditor* ed) {
+    if (!ed || !ed->split_root)
+        return false;
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (ap && bred_split_resize(ed->split_root, ap->id, BRED_SPLIT_BELOW, -0.05f)) {
+        bred_editor_ensure_layout(ed);
+        return true;
+    }
+    return false;
+}
+
+void bred_editor_tick(BredEditor* ed) {
+    if (!ed)
+        return;
+    bred_shell_poll(ed);
+}
+
 bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {
     if (!ed || idx >= ed->buffer_count)
         return false;
@@ -332,6 +416,7 @@ bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {
 bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
     if (!ed || idx >= ed->buffer_count)
         return false;
+    bred_shell_on_buffer_killed(ed, idx);
     bred_buffer_free(&ed->buffers[idx]);
     if (idx + 1u < ed->buffer_count) {
         memmove(&ed->buffers[idx], &ed->buffers[idx + 1u], (ed->buffer_count - idx - 1u) * sizeof(BredBuffer));
@@ -1183,6 +1268,41 @@ static bool bred_cmd_reload_init(BredEditor* ed) {
 static bool bred_cmd_repl(BredEditor* ed) {
     return bred_repl_open(ed);
 }
+static bool bred_cmd_scheme_repl(BredEditor* ed) {
+    return bred_scheme_repl_open(ed);
+}
+bool bred_editor_open_term(BredEditor* ed) {
+    if (!ed)
+        return false;
+    size_t idx = bred_editor_find_or_create_buffer(ed, "*terminal*");
+    if (idx == BRED_INVALID_IDX)
+        return false;
+    BredBuffer* buf = &ed->buffers[idx];
+    buf->kind       = BRED_BUF_TERM;
+    buf->mode       = BRED_MODE_FUNDAMENTAL;
+    buf->read_only  = false;
+    if (!buf->term) {
+        buf->term =
+            terminal_kernel_create_embedded(80u, 24u, nullptr, ed->project_root[0] ? ed->project_root : nullptr);
+    }
+    bred_editor_switch_to_buffer_idx(ed, idx);
+    snprintf(ed->echo, sizeof(ed->echo), "Opened embedded *terminal* (C-x escapes to bred)");
+    return buf->term != nullptr;
+}
+
+static bool bred_cmd_shell(BredEditor* ed) {
+    return bred_shell_open(ed, nullptr);
+}
+static bool bred_cmd_term(BredEditor* ed) {
+    return bred_editor_open_term(ed);
+}
+static bool bred_cmd_async_shell(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_ASYNC_SHELL, "");
+    return true;
+}
+static bool bred_cmd_shell_interrupt(BredEditor* ed) {
+    return bred_shell_interrupt(ed);
+}
 static bool bred_cmd_split_below(BredEditor* ed) {
     if (bred_editor_split_window(ed, BRED_SPLIT_BELOW)) {
         snprintf(ed->echo, sizeof(ed->echo), "Split window below");
@@ -1234,6 +1354,43 @@ static bool bred_cmd_shrink_window_h(BredEditor* ed) {
     }
     return false;
 }
+static bool bred_cmd_shrink_window_v(BredEditor* ed) {
+    return bred_editor_shrink_window(ed);
+}
+static bool bred_cmd_swap_window(BredEditor* ed) {
+    return bred_editor_swap_window(ed);
+}
+static bool bred_cmd_rotate_window(BredEditor* ed) {
+    return bred_editor_rotate_window(ed);
+}
+static bool bred_cmd_transpose_frame(BredEditor* ed) {
+    return bred_editor_transpose_frame(ed);
+}
+static bool bred_cmd_windmove_left(BredEditor* ed) {
+    return bred_editor_windmove(ed, -1, 0);
+}
+static bool bred_cmd_windmove_right(BredEditor* ed) {
+    return bred_editor_windmove(ed, 1, 0);
+}
+static bool bred_cmd_windmove_up(BredEditor* ed) {
+    return bred_editor_windmove(ed, 0, -1);
+}
+static bool bred_cmd_windmove_down(BredEditor* ed) {
+    return bred_editor_windmove(ed, 0, 1);
+}
+static bool bred_cmd_windmove_default_keybindings(BredEditor* ed) {
+    ed->windmove_shift_arrows = !ed->windmove_shift_arrows;
+    const char* left_cmd      = ed->windmove_shift_arrows ? "windmove-left" : "shift-backward-char";
+    const char* right_cmd     = ed->windmove_shift_arrows ? "windmove-right" : "shift-forward-char";
+    const char* up_cmd        = ed->windmove_shift_arrows ? "windmove-up" : "shift-previous-line";
+    const char* down_cmd      = ed->windmove_shift_arrows ? "windmove-down" : "shift-next-line";
+    bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, "S-Left", left_cmd);
+    bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, "S-Right", right_cmd);
+    bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, "S-Up", up_cmd);
+    bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, "S-Down", down_cmd);
+    snprintf(ed->echo, sizeof(ed->echo), "windmove Shift+Arrows: %s", ed->windmove_shift_arrows ? "ON" : "OFF");
+    return true;
+}
 static bool bred_cmd_balance_windows(BredEditor* ed) {
     bred_split_balance(ed->split_root);
     bred_editor_ensure_layout(ed);
@@ -1277,6 +1434,11 @@ static bool bred_cmd_mode_fundamental(BredEditor* ed) {
 static bool bred_cmd_save_buffer(BredEditor* ed) {
     if (bred_editor_save_active_buffer(ed, nullptr))
         return true;
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && !buf->path[0]) {
+        bred_minibuffer_open(ed, BRED_MINI_WRITE_FILE, buf->name[0] ? buf->name : "");
+        return true;
+    }
     snprintf(ed->echo, sizeof(ed->echo), "No file path on buffer");
     return false;
 }
@@ -1336,7 +1498,7 @@ static bool bred_cmd_list_buffers(BredEditor* ed) {
     if (!txt)
         return false;
     size_t pos = 0;
-    int    w   = snprintf(txt, cap, "; *buffers* - Active Buffers (press 'q' to close)\n\n");
+    int    w   = snprintf(txt, cap, "; *buffers* - Active Buffers (Enter: switch, 'q': close)\n\n");
     if (w > 0)
         pos += (size_t)w;
     w = snprintf(txt + pos, cap - pos, "%-3s %-24s %7s  %s\n", "MR", "Buffer", "Lines", "Path");
@@ -1425,6 +1587,10 @@ static bool bred_cmd_project_find_file(BredEditor* ed) {
 }
 static bool bred_cmd_grep(BredEditor* ed) {
     bred_minibuffer_open(ed, BRED_MINI_GREP, ed->last_grep_query);
+    return true;
+}
+static bool bred_cmd_grep_regexp(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_GREP_REGEXP, ed->last_grep_query);
     return true;
 }
 static bool bred_cmd_compile(BredEditor* ed) {
@@ -1546,10 +1712,22 @@ static void bred_begin_isearch(BredEditor* ed, BredMinibufferMode mode) {
     bred_minibuffer_open(ed, mode, "");
 }
 static bool bred_cmd_isearch_forward(BredEditor* ed) {
+    ed->isearch_regex = false;
     bred_begin_isearch(ed, BRED_MINI_ISEARCH_FWD);
     return true;
 }
 static bool bred_cmd_isearch_backward(BredEditor* ed) {
+    ed->isearch_regex = false;
+    bred_begin_isearch(ed, BRED_MINI_ISEARCH_BWD);
+    return true;
+}
+static bool bred_cmd_isearch_forward_regexp(BredEditor* ed) {
+    ed->isearch_regex = true;
+    bred_begin_isearch(ed, BRED_MINI_ISEARCH_FWD);
+    return true;
+}
+static bool bred_cmd_isearch_backward_regexp(BredEditor* ed) {
+    ed->isearch_regex = true;
     bred_begin_isearch(ed, BRED_MINI_ISEARCH_BWD);
     return true;
 }
@@ -1559,6 +1737,17 @@ static bool bred_cmd_query_replace(BredEditor* ed) {
         snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
         return false;
     }
+    ed->qrepl_regex = false;
+    bred_minibuffer_open(ed, BRED_MINI_QREPL_FROM, "");
+    return true;
+}
+static bool bred_cmd_query_replace_regexp(BredEditor* ed) {
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+    ed->qrepl_regex = true;
     bred_minibuffer_open(ed, BRED_MINI_QREPL_FROM, "");
     return true;
 }
@@ -1638,14 +1827,44 @@ static void bred_register_builtins(BredEditor* ed) {
         {"delete-other-windows", "Windows", "Make the active window fill the frame", bred_cmd_delete_other_windows},
         {"other-window", "Windows", "Select the next window pane", bred_cmd_other_window},
         {"enlarge-window", "Windows", "Grow active pane vertically", bred_cmd_enlarge_window},
+        {"shrink-window", "Windows", "Shrink active pane vertically", bred_cmd_shrink_window_v},
         {"enlarge-window-horizontally", "Windows", "Grow active pane horizontally", bred_cmd_enlarge_window_h},
         {"shrink-window-horizontally", "Windows", "Shrink active pane horizontally", bred_cmd_shrink_window_h},
         {"balance-windows", "Windows", "Rebalance split tree ratios evenly", bred_cmd_balance_windows},
+        {"swap-window", "Windows", "Swap active pane with next pane", bred_cmd_swap_window},
+        {"rotate-window", "Windows", "Rotate pane assignments in split tree", bred_cmd_rotate_window},
+        {"transpose-frame",
+         "Windows",
+         "Toggle horizontal/vertical orientation of parent split",
+         bred_cmd_transpose_frame},
+        {"windmove-left", "Windows", "Focus neighbor pane to the left", bred_cmd_windmove_left},
+        {"windmove-right", "Windows", "Focus neighbor pane to the right", bred_cmd_windmove_right},
+        {"windmove-up", "Windows", "Focus neighbor pane above", bred_cmd_windmove_up},
+        {"windmove-down", "Windows", "Focus neighbor pane below", bred_cmd_windmove_down},
+        {"windmove-default-keybindings",
+         "Windows",
+         "Toggle Shift+Arrow directional pane focus",
+         bred_cmd_windmove_default_keybindings},
         {"find-file", "Buffers & Files", "Open a file into a buffer", bred_cmd_find_file},
         {"dired", "Buffers & Files", "Browse a directory in *dired* buffer", bred_cmd_dired},
         {"project-find-file", "Project & Build", "Fuzzy find a file in workspace root", bred_cmd_project_find_file},
         {"grep", "Project & Build", "Search project files into *grep* buffer", bred_cmd_grep},
+        {"project-grep-regexp",
+         "Project & Build",
+         "Regex search project files into *grep* buffer",
+         bred_cmd_grep_regexp},
         {"compile", "Project & Build", "Run shell command into *compilation* buffer", bred_cmd_compile},
+        {"shell", "Project & Build", "Open interactive non-blocking *shell* buffer", bred_cmd_shell},
+        {"term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
+        {"ansi-term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
+        {"async-shell-command",
+         "Project & Build",
+         "Run async command streaming into *async-shell*",
+         bred_cmd_async_shell},
+        {"shell-interrupt",
+         "Project & Build",
+         "Send SIGINT to running *shell* process group",
+         bred_cmd_shell_interrupt},
         {"next-error", "Project & Build", "Jump to next *grep* or *compilation* match", bred_cmd_next_error},
         {"next-error-in-file",
          "Project & Build",
@@ -1684,9 +1903,22 @@ static void bred_register_builtins(BredEditor* ed) {
         {"load-file", "Scheme", "Load and evaluate a Scheme file from disk", bred_cmd_load_file},
         {"reload-init", "Scheme", "Reload Bred Scheme runtime and user init", bred_cmd_reload_init},
         {"repl", "Scheme", "Open interactive *repl* Scheme buffer", bred_cmd_repl},
+        {"scheme-repl", "Scheme", "Open interactive *scheme-repl* Scheme buffer", bred_cmd_scheme_repl},
         {"isearch-forward", "Search", "Incremental search forward from point", bred_cmd_isearch_forward},
         {"isearch-backward", "Search", "Incremental search backward from point", bred_cmd_isearch_backward},
+        {"isearch-forward-regexp",
+         "Search",
+         "Incremental regex search forward from point",
+         bred_cmd_isearch_forward_regexp},
+        {"isearch-backward-regexp",
+         "Search",
+         "Incremental regex search backward from point",
+         bred_cmd_isearch_backward_regexp},
         {"query-replace", "Search", "Interactively search and replace text", bred_cmd_query_replace},
+        {"query-replace-regexp",
+         "Search",
+         "Interactively regex search and replace with captures",
+         bred_cmd_query_replace_regexp},
         {"goto-line", "Search", "Jump cursor to 1-based line number", bred_cmd_goto_line},
         {"help-menu", "Help", "Open categorized Bred quick-reference help", bred_cmd_help_menu},
         {"describe-bindings", "Help", "List all active keybindings and docstrings", bred_cmd_describe_bindings},
@@ -1796,7 +2028,13 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-s", "isearch-forward"},
         {"Cmd-f", "isearch-forward"},
         {"C-r", "isearch-backward"},
+        {"C-M-s", "isearch-forward-regexp"},
+        {"C-M-r", "isearch-backward-regexp"},
         {"M-%", "query-replace"},
+        {"C-M-%", "query-replace-regexp"},
+        {"M-&", "async-shell-command"},
+        {"C-c C-c", "shell-interrupt"},
+        {"C-c t", "term"},
         {"M-g g", "goto-line"},
         {"M-x", "execute-extended-command"},
         {"C-x C-e", "eval-last-sexp"},
@@ -1810,6 +2048,7 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"Cmd-o", "find-file"},
         {"C-x d", "dired"},
         {"C-x p f", "project-find-file"},
+        {"C-x p g", "project-grep-regexp"},
         {"Cmd-p", "project-find-file"},
         {"C-x `", "next-error"},
         {"C-u", "universal-argument"},
@@ -1829,9 +2068,21 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-x 3", "split-window-right"},
         {"C-x o", "other-window"},
         {"C-x ^", "enlarge-window"},
+        {"C-x -", "shrink-window"},
         {"C-x }", "enlarge-window-horizontally"},
         {"C-x {", "shrink-window-horizontally"},
         {"C-x +", "balance-windows"},
+        {"C-x x s", "swap-window"},
+        {"C-x x r", "rotate-window"},
+        {"C-x x t", "transpose-frame"},
+        {"C-x Left", "windmove-left"},
+        {"C-x Right", "windmove-right"},
+        {"C-x Up", "windmove-up"},
+        {"C-x Down", "windmove-down"},
+        {"M-S-Left", "windmove-left"},
+        {"M-S-Right", "windmove-right"},
+        {"M-S-Up", "windmove-up"},
+        {"M-S-Down", "windmove-down"},
         {"C-x C-+", "text-scale-increase"},
         {"C-x C-=", "text-scale-increase"},
         {"C-x C--", "text-scale-decrease"},
@@ -1963,6 +2214,7 @@ bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_pat
 void bred_editor_free(BredEditor* ed) {
     if (!ed)
         return;
+    bred_shell_free(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         bred_buffer_free(&ed->buffers[i]);
     }
@@ -2010,6 +2262,7 @@ size_t bred_editor_find_or_create_buffer(BredEditor* ed, const char* name) {
     size_t idx = ed->buffer_count;
     if (!bred_buffer_init(&ed->buffers[idx], name))
         return BRED_INVALID_IDX;
+    ed->buffers[idx].mode = bred_mode_detect(name, nullptr);
     ed->buffer_count++;
     return idx;
 }

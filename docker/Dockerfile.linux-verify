@@ -1,0 +1,54 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    dbus-x11 \
+    fonts-dejavu-core \
+    fonts-liberation \
+    git \
+    libasound2-dev \
+    libdbus-1-dev \
+    libdecor-0-dev \
+    libdrm-dev \
+    libegl-dev \
+    libgbm-dev \
+    libgl-dev \
+    libgles-dev \
+    libpipewire-0.3-dev \
+    libpulse-dev \
+    libudev-dev \
+    libvulkan-dev \
+    libwayland-dev \
+    libx11-dev \
+    libxcursor-dev \
+    libxext-dev \
+    libxfixes-dev \
+    libxi-dev \
+    libxkbcommon-dev \
+    libxkbcommon-x11-dev \
+    libxrandr-dev \
+    libxss-dev \
+    libxtst-dev \
+    mesa-vulkan-drivers \
+    ninja-build \
+    pkg-config \
+    python3 \
+    unzip \
+    vulkan-tools \
+    wayland-protocols \
+    weston \
+    xauth \
+    xvfb \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN arch="$(dpkg --print-architecture)" \
+    && curl -fsSL -o /usr/local/bin/bazel \
+        "https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-${arch}" \
+    && chmod +x /usr/local/bin/bazel
+
+WORKDIR /workspace

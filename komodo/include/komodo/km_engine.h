@@ -17,7 +17,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct KmEngine KmEngine;
+typedef struct KmEngine    KmEngine;
+typedef struct KmAudioRing KmAudioRing;
 
 typedef void (*KmEngineCallback)(KmEngine* engine, float dt, void* userdata);
 typedef char* (*KmClipboardGetFn)(void* userdata);
@@ -41,6 +42,7 @@ struct KmEngine {
     KmTextureStore textures;
     KmFontStore    fonts;
     KmAudioMixer   audio;
+    KmAudioRing*   stream_ring;
     SummaDron      world_state;
 
     KmEngineCallback on_update;
@@ -70,6 +72,7 @@ const SummaDron* km_engine_get_state(const KmEngine* eng, const char* key);
 char*            km_engine_snapshot_dron(const KmEngine* eng, bool pretty, size_t* out_len);
 bool             km_engine_snapshot_png(KmEngine* eng, const char* path);
 
+void  km_engine_set_audio_ring(KmEngine* eng, KmAudioRing* ring);
 void  km_engine_set_clipboard_hooks(KmEngine* eng, KmClipboardGetFn get_fn, KmClipboardSetFn set_fn, void* userdata);
 char* km_engine_clipboard_get(const KmEngine* eng);
 bool  km_engine_clipboard_set(const KmEngine* eng, const char* text);
@@ -82,10 +85,6 @@ typedef struct {
     char   text[KM_INPUT_TEXT_CAP];
     size_t text_len;
 } KmReplayFrame;
-
-void  km_engine_set_clipboard_hooks(KmEngine* eng, KmClipboardGetFn get_fn, KmClipboardSetFn set_fn, void* userdata);
-char* km_engine_clipboard_get(const KmEngine* eng);
-bool  km_engine_clipboard_set(const KmEngine* eng, const char* text);
 
 typedef struct {
     uint64_t       seed;

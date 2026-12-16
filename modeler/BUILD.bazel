@@ -1,0 +1,42 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+cc_library(
+    name = "kernel",
+    srcs = ["src/modeler_kernel.c"],
+    hdrs = ["include/modeler/modeler_kernel.h"],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:summa",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//spitball:spitball_scheme",
+    ],
+)
+
+cc_binary(
+    name = "modeler",
+    srcs = ["main.c"],
+    copts = SUMMA_COPTS,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":kernel",
+        "//komodo:core",
+        "//komodo:sdl3",
+    ],
+)
+
+cc_test(
+    name = "modeler_app_test",
+    srcs = ["tests/modeler_app.test.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        ":kernel",
+        "//:summa",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//spitball:spitball_scheme",
+    ],
+)

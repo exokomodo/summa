@@ -94,6 +94,11 @@ format/markdown: ## Format all markdown files
 test: ## Build and run all tests
 	bazel test --config=$(CONFIG) //...
 
+.PHONY: verify-linux
+verify-linux: ## Build & verify ASan/Release tests plus X11 & Wayland GUI smoke tests in Docker
+	docker build -f docker/Dockerfile.linux-verify -t summa-linux-verify .
+	docker run --rm --ipc=host -v "$(PWD):/workspace" -v summa-linux-bazel-cache:/root/.cache/bazel -w /workspace summa-linux-verify bash scripts/verify_linux.sh
+
 env-%: ## Verify a required environment variable is set
 	if [ -z "$($*)" ]; then \
 		echo "Error: Environment variable '$*' is not set."; \

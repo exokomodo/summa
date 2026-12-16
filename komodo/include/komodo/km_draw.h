@@ -21,7 +21,21 @@ typedef enum {
     KM_CMD_TEXT,
     KM_CMD_SPRITE,
     KM_CMD_CLIP,
+    KM_CMD_INSTANCES,
 } KmDrawCmdKind;
+
+enum {
+    KM_INSTANCE_FLIP_X = 1u << 0,
+    KM_INSTANCE_FLIP_Y = 1u << 1,
+};
+
+typedef struct {
+    KmRect   dst;
+    KmRect   src;
+    KmColor  color;
+    float    rotation;
+    uint32_t flags;
+} KmDrawInstance;
 
 typedef struct {
     KmDrawCmdKind kind;
@@ -74,6 +88,12 @@ typedef struct {
             KmRect rect;
             bool   enabled;
         } clip;
+        struct {
+            KmTextureId texture;
+            size_t      offset;
+            size_t      count;
+            bool        use_src_uv;
+        } instances;
     } as;
 } KmDrawCmd;
 
@@ -82,14 +102,18 @@ enum {
 };
 
 typedef struct {
-    KmDrawCmd* cmds;
-    size_t     count;
-    size_t     capacity;
-    char*      str_buf;
-    size_t     str_len;
-    size_t     str_cap;
-    KmRect     clip_stack[KM_DRAW_CLIP_STACK_CAP];
-    size_t     clip_depth;
+    KmDrawCmd*      cmds;
+    size_t          count;
+    size_t          capacity;
+    char*           str_buf;
+    size_t          str_len;
+    size_t          str_cap;
+    KmDrawInstance* instances;
+    size_t          instance_count;
+    size_t          instance_cap;
+    size_t          active_instance_cmd;
+    KmRect          clip_stack[KM_DRAW_CLIP_STACK_CAP];
+    size_t          clip_depth;
 } KmDrawList;
 
 void km_draw_init(KmDrawList* dl);
@@ -111,8 +135,16 @@ void km_draw_texture_rect(KmDrawList* dl, KmTextureId tex, KmRect dst, KmColor t
 void km_draw_sprite(
     KmDrawList* dl, KmTextureId tex, KmRect src, KmRect dst, float rotation, bool flip_x, bool flip_y, KmColor tint);
 
-void km_draw_push_clip(KmDrawList* dl, KmRect rect);
-void km_draw_pop_clip(KmDrawList* dl);
+void km_draw_rects_instanced(KmDrawList* dl, const KmRect* rects, const KmColor* colors, size_t count);
+void km_draw_sprites_instanced(KmDrawList* dl, KmTextureId tex, const KmDrawInstance* instances, size_t count);
+void km_draw_instances_begin(KmDrawList* dl, KmTextureId tex, bool use_src_uv);
+void km_draw_instances_push(KmDrawList* dl, KmDrawInstance inst);
+void km_draw_instances_end(KmDrawList* dl);
+
+void        km_draw_push_clip(KmDrawList* dl, KmRect rect);
+void        km_draw_pop_clip(KmDrawList* dl);
+bool        km_draw_list_append(KmDrawList* dst, const KmDrawList* src);
+const char* km_draw_instanced_vert_shader_scm(void);
 
 bool km_scale_scissor_rect(
     KmRect logical_clip, float scale_x, float scale_y, uint32_t swap_w, uint32_t swap_h, KmIntRect* out_scissor);

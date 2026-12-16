@@ -1,4 +1,5 @@
 #include <komodo/km_draw.h>
+#include <komodo/km_ttf.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -49,6 +50,7 @@ void km_draw_init(KmDrawList* dl) {
     if (!dl)
         return;
     memset(dl, 0, sizeof(*dl));
+    dl->active_instance_cmd = SIZE_MAX;
 }
 
 void km_draw_free(KmDrawList* dl) {
@@ -56,15 +58,19 @@ void km_draw_free(KmDrawList* dl) {
         return;
     free(dl->cmds);
     free(dl->str_buf);
+    free(dl->instances);
     memset(dl, 0, sizeof(*dl));
+    dl->active_instance_cmd = SIZE_MAX;
 }
 
 void km_draw_reset(KmDrawList* dl) {
     if (!dl)
         return;
-    dl->count      = 0;
-    dl->str_len    = 0;
-    dl->clip_depth = 0;
+    dl->count               = 0;
+    dl->str_len             = 0;
+    dl->instance_count      = 0;
+    dl->clip_depth          = 0;
+    dl->active_instance_cmd = SIZE_MAX;
 }
 
 void km_clear(KmDrawList* dl, KmColor color) {
@@ -206,6 +212,94 @@ void km_draw_sprite(
     km_draw_push_cmd(dl, cmd);
 }
 
+static bool km_draw_ensure_instances(KmDrawList* dl, size_t extra) {
+    if (!dl)
+        return false;
+    size_t need = dl->instance_count + extra;
+    if (need <= dl->instance_cap)
+        return true;
+    size_t next = dl->instance_cap ? dl->instance_cap * 2u : 64u;
+    while (next < need)
+        next *= 2u;
+    KmDrawInstance* grown = realloc(dl->instances, next * sizeof(KmDrawInstance));
+    if (!grown)
+        return false;
+    dl->instances    = grown;
+    dl->instance_cap = next;
+    return true;
+}
+
+void km_draw_instances_begin(KmDrawList* dl, KmTextureId tex, bool use_src_uv) {
+    if (!dl)
+        return;
+    if (dl->active_instance_cmd != SIZE_MAX) {
+        km_draw_instances_end(dl);
+    }
+    KmDrawCmd cmd = {
+        .kind  = KM_CMD_INSTANCES,
+        .color = {255, 255, 255, 255},
+        .as.instances =
+            {
+                .texture    = tex,
+                .offset     = dl->instance_count,
+                .count      = 0u,
+                .use_src_uv = use_src_uv,
+            },
+    };
+    if (km_draw_push_cmd(dl, cmd)) {
+        dl->active_instance_cmd = dl->count - 1u;
+    }
+}
+
+void km_draw_instances_push(KmDrawList* dl, KmDrawInstance inst) {
+    if (!dl || dl->active_instance_cmd >= dl->count)
+        return;
+    if (inst.dst.w <= 0.0f || inst.dst.h <= 0.0f)
+        return;
+    if (!km_draw_ensure_instances(dl, 1u))
+        return;
+    dl->instances[dl->instance_count++] = inst;
+    dl->cmds[dl->active_instance_cmd].as.instances.count++;
+}
+
+void km_draw_instances_end(KmDrawList* dl) {
+    if (!dl || dl->active_instance_cmd == SIZE_MAX)
+        return;
+    if (dl->active_instance_cmd < dl->count && dl->cmds[dl->active_instance_cmd].kind == KM_CMD_INSTANCES &&
+        dl->cmds[dl->active_instance_cmd].as.instances.count == 0u && dl->active_instance_cmd + 1u == dl->count) {
+        dl->count--;
+    }
+    dl->active_instance_cmd = SIZE_MAX;
+}
+
+void km_draw_rects_instanced(KmDrawList* dl, const KmRect* rects, const KmColor* colors, size_t count) {
+    if (!dl || !rects || count == 0u)
+        return;
+    km_draw_instances_begin(dl, 0u, false);
+    for (size_t i = 0u; i < count; ++i) {
+        KmColor col = colors ? colors[i] : (KmColor){255, 255, 255, 255};
+        km_draw_instances_push(dl,
+                               (KmDrawInstance){
+                                   .dst      = rects[i],
+                                   .src      = {0.0f, 0.0f, 0.0f, 0.0f},
+                                   .color    = col,
+                                   .rotation = 0.0f,
+                                   .flags    = 0u,
+                               });
+    }
+    km_draw_instances_end(dl);
+}
+
+void km_draw_sprites_instanced(KmDrawList* dl, KmTextureId tex, const KmDrawInstance* instances, size_t count) {
+    if (!dl || tex == 0u || !instances || count == 0u)
+        return;
+    km_draw_instances_begin(dl, tex, true);
+    for (size_t i = 0u; i < count; ++i) {
+        km_draw_instances_push(dl, instances[i]);
+    }
+    km_draw_instances_end(dl);
+}
+
 void km_draw_push_clip(KmDrawList* dl, KmRect rect) {
     if (!dl)
         return;
@@ -233,6 +327,100 @@ void km_draw_pop_clip(KmDrawList* dl) {
             },
     };
     km_draw_push_cmd(dl, cmd);
+}
+
+bool km_draw_list_append(KmDrawList* dst, const KmDrawList* src) {
+    if (!dst || !src)
+        return false;
+    if (src->count == 0u)
+        return true;
+
+    bool   has_base_clip = (dst->clip_depth > 0u);
+    KmRect base_clip     = has_base_clip ? dst->clip_stack[dst->clip_depth - 1u] : (KmRect){0.0f, 0.0f, 0.0f, 0.0f};
+
+    size_t base_str_off = dst->str_len;
+    if (src->str_len > 0u && src->str_buf) {
+        size_t need = dst->str_len + src->str_len;
+        if (need > dst->str_cap) {
+            size_t next = dst->str_cap ? dst->str_cap * 2u : 256u;
+            while (next < need)
+                next *= 2u;
+            char* grown = realloc(dst->str_buf, next);
+            if (!grown)
+                return false;
+            dst->str_buf = grown;
+            dst->str_cap = next;
+        }
+        memcpy(dst->str_buf + base_str_off, src->str_buf, src->str_len);
+        dst->str_len += src->str_len;
+    }
+
+    size_t base_inst_off = dst->instance_count;
+    if (src->instance_count > 0u && src->instances) {
+        if (!km_draw_ensure_instances(dst, src->instance_count))
+            return false;
+        memcpy(dst->instances + base_inst_off, src->instances, src->instance_count * sizeof(KmDrawInstance));
+        dst->instance_count += src->instance_count;
+    }
+
+    for (size_t i = 0u; i < src->count; ++i) {
+        KmDrawCmd cmd = src->cmds[i];
+        if (cmd.kind == KM_CMD_CLEAR) {
+            if (has_base_clip) {
+                if (base_clip.w > 0.0f && base_clip.h > 0.0f) {
+                    KmDrawCmd rect_cmd = {
+                        .kind    = KM_CMD_RECT,
+                        .color   = cmd.color,
+                        .as.rect = {.rect = base_clip, .filled = true, .thickness = 0.0f},
+                    };
+                    if (!km_draw_push_cmd(dst, rect_cmd))
+                        return false;
+                }
+                continue;
+            }
+        } else if (cmd.kind == KM_CMD_CLIP) {
+            if (has_base_clip) {
+                if (cmd.as.clip.enabled) {
+                    cmd.as.clip.rect = km_rect_intersect(base_clip, cmd.as.clip.rect);
+                } else {
+                    cmd.as.clip.enabled = true;
+                    cmd.as.clip.rect    = base_clip;
+                }
+            }
+        } else if (cmd.kind == KM_CMD_TEXT) {
+            cmd.as.text.offset += base_str_off;
+        } else if (cmd.kind == KM_CMD_INSTANCES) {
+            cmd.as.instances.offset += base_inst_off;
+        }
+        if (!km_draw_push_cmd(dst, cmd))
+            return false;
+    }
+
+    if (has_base_clip) {
+        KmDrawCmd restore = {.kind = KM_CMD_CLIP, .as.clip = {.rect = base_clip, .enabled = true}};
+        if (!km_draw_push_cmd(dst, restore))
+            return false;
+    }
+    return true;
+}
+
+const char* km_draw_instanced_vert_shader_scm(void) {
+    return "(shader :vertex\n"
+           "  (uniforms (0 :mat4 mvp))\n"
+           "  (inputs (0 :vec2 unit-pos) (1 :vec4 inst-rect) (2 :vec4 inst-uv) (3 :vec4 inst-color) "
+           "(4 :vec4 inst-xform))\n"
+           "  (outputs (0 :vec2 v-uv) (1 :vec4 v-color))\n"
+           "  (body\n"
+           "    (let ((cx (+ (.x inst-rect) (* 0.5 (.z inst-rect))))\n"
+           "          (cy (+ (.y inst-rect) (* 0.5 (.w inst-rect))))\n"
+           "          (lx (* (- (.x unit-pos) 0.5) (.z inst-rect)))\n"
+           "          (ly (* (- (.y unit-pos) 0.5) (.w inst-rect)))\n"
+           "          (px (+ cx (- (* lx (.x inst-xform)) (* ly (.y inst-xform)))))\n"
+           "          (py (+ cy (+ (* lx (.y inst-xform)) (* ly (.x inst-xform))))))\n"
+           "      (set! gl-position (* mvp (vec4 px py 0.0 1.0)))\n"
+           "      (set! v-uv (vec2 (mix (.x inst-uv) (.z inst-uv) (.x unit-pos))\n"
+           "                       (mix (.y inst-uv) (.w inst-uv) (.y unit-pos))))\n"
+           "      (set! v-color inst-color))))";
 }
 
 bool km_scale_scissor_rect(
@@ -286,11 +474,14 @@ bool km_scale_scissor_rect(
 KmVec2 km_measure_text(const char* text, float scale) {
     if (!text || !*text || scale <= 0.0f)
         return (KmVec2){0.0f, 0.0f};
-    float max_cols = 0.0f;
-    float cur_cols = 0.0f;
-    int   lines    = 1;
-    for (const char* p = text; *p; ++p) {
-        if (*p == '\n') {
+    float  max_cols = 0.0f;
+    float  cur_cols = 0.0f;
+    int    lines    = 1;
+    size_t len      = strlen(text);
+    size_t i        = 0u;
+    while (i < len) {
+        char c = km_utf8_next_ascii(text, len, &i);
+        if (c == '\n') {
             if (cur_cols > max_cols)
                 max_cols = cur_cols;
             cur_cols = 0.0f;

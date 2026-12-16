@@ -1,5 +1,6 @@
 #include <komodo/km_font.h>
 #include <komodo/km_raster.h>
+#include <komodo/km_ttf.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -312,10 +313,11 @@ static void km_raster_text(KmFramebuffer* fb,
                            float          start_y,
                            float          scale,
                            KmColor        color) {
-    float cx = start_x;
-    float cy = start_y;
-    for (size_t i = 0; i < len; ++i) {
-        char ch = text[i];
+    float  cx = start_x;
+    float  cy = start_y;
+    size_t i  = 0u;
+    while (i < len) {
+        char ch = km_utf8_next_ascii(text, len, &i);
         if (ch == '\n') {
             cx = start_x;
             cy += 9.0f * scale;
@@ -352,16 +354,18 @@ static void km_raster_text_ttf(KmFramebuffer*        fb,
     const KmTexture* atlas = f ? km_texture_get(textures, f->atlas_tex) : nullptr;
     if (!f || !atlas)
         return;
-    float pen_x      = start_x;
-    float baseline_y = start_y + f->ascent;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char uc = (unsigned char)text[i];
-        if (uc == '\n') {
+    float  pen_x      = start_x;
+    float  baseline_y = start_y + f->ascent;
+    size_t i          = 0u;
+    while (i < len) {
+        int gi = km_utf8_next_glyph_index(text, len, &i);
+        if (gi == -2) {
             pen_x = start_x;
             baseline_y += f->line_height;
             continue;
         }
-        int            gi = (uc >= 32u && uc <= 126u) ? (int)(uc - 32u) : 95;
+        if (gi < 0)
+            continue;
         const KmGlyph* g  = &f->glyphs[gi];
         float          gw = g->x1 - g->x0;
         float          gh = g->y1 - g->y0;
@@ -527,6 +531,45 @@ void km_raster_draw_list_ex(KmFramebuffer*        fb,
             } else {
                 km_raster_text(
                     fb, clip, s, cmd->as.text.len, cmd->as.text.x, cmd->as.text.y, cmd->as.text.scale, cmd->color);
+            }
+            break;
+        }
+        case KM_CMD_INSTANCES: {
+            size_t off   = cmd->as.instances.offset;
+            size_t count = cmd->as.instances.count;
+            if (off > dl->instance_count || count > dl->instance_count - off)
+                break;
+            const KmTexture* tex =
+                cmd->as.instances.texture != 0u ? km_texture_get(textures, cmd->as.instances.texture) : nullptr;
+            for (size_t j = 0u; j < count; ++j) {
+                const KmDrawInstance* inst = &dl->instances[off + j];
+                if (tex == nullptr) {
+                    if (inst->rotation == 0.0f) {
+                        km_raster_fill_rect(fb, clip, inst->dst, inst->color);
+                    } else {
+                        float cx = inst->dst.x + inst->dst.w * 0.5f;
+                        float cy = inst->dst.y + inst->dst.h * 0.5f;
+                        float hw = inst->dst.w * 0.5f;
+                        float hh = inst->dst.h * 0.5f;
+                        float c  = cosf(inst->rotation);
+                        float s  = sinf(inst->rotation);
+                        float x0 = cx - hw * c + hh * s;
+                        float y0 = cy - hw * s - hh * c;
+                        float x1 = cx + hw * c + hh * s;
+                        float y1 = cy + hw * s - hh * c;
+                        float x2 = cx + hw * c - hh * s;
+                        float y2 = cy + hw * s + hh * c;
+                        float x3 = cx - hw * c - hh * s;
+                        float y3 = cy - hw * s + hh * c;
+                        km_raster_triangle(fb, clip, x0, y0, x1, y1, x2, y2, inst->color);
+                        km_raster_triangle(fb, clip, x0, y0, x2, y2, x3, y3, inst->color);
+                    }
+                } else {
+                    KmRect src_rc = cmd->as.instances.use_src_uv ? inst->src : (KmRect){0.0f, 0.0f, 0.0f, 0.0f};
+                    bool   fx     = (inst->flags & KM_INSTANCE_FLIP_X) != 0u;
+                    bool   fy     = (inst->flags & KM_INSTANCE_FLIP_Y) != 0u;
+                    km_raster_sprite(fb, clip, tex, src_rc, inst->dst, inst->rotation, fx, fy, inst->color);
+                }
             }
             break;
         }

@@ -15,6 +15,22 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "kernel",
+    srcs = ["src/spitball_kernel.c"],
+    hdrs = ["include/spitball/spitball_kernel.h"],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    linkopts = ["-lm"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":spitball_scheme",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//:summa",
+    ],
+)
+
 cc_binary(
     name = "sandbox",
     srcs = ["main.c"],
@@ -25,6 +41,7 @@ cc_binary(
     ]),
     visibility = ["//visibility:public"],
     deps = [
+        ":kernel",
         ":spitball_scheme",
         "//komodo:core",
         "//komodo:scheme",

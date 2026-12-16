@@ -55,5 +55,9 @@ size_t         bred_split_collect_order(const BredSplitNode* node, size_t* out_i
 bool           bred_split_resize(BredSplitNode* root, size_t active_pane_id, BredSplitDir axis, float delta);
 void           bred_split_balance(BredSplitNode* node);
 BredSplitNode* bred_split_hit_divider(BredSplitNode* node, float x, float y, float tol);
+bool           bred_split_swap_panes(BredSplitNode* root, size_t pane_a, size_t pane_b);
+bool           bred_split_rotate_panes(BredSplitNode* root, bool reverse);
+bool           bred_split_transpose_parent(BredSplitNode* root, size_t pane_id);
+bool bred_split_find_neighbor(const BredSplitNode* root, size_t active_pane_id, int dx, int dy, size_t* out_pane_id);
 
 #endif /* BRED_BRED_SPLIT_H */
