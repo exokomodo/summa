@@ -711,11 +711,34 @@ void summa_sfx_compute_fft_bands(const float* samples, size_t sample_count, floa
     while (n > sample_count && n > 32u)
         n >>= 1u;
 
+    /* Locate peak-energy window so decay/delayed tails and full bursts are measured accurately */
+    size_t best_off = 0u;
+    if (sample_count > n) {
+        size_t max_off = sample_count - n;
+        size_t hop     = n / 2u;
+        if (hop < 1u)
+            hop = 1u;
+        if (max_off / hop > 64u)
+            hop = max_off / 64u;
+        float best_e = -1.0f;
+        for (size_t off = 0u; off <= max_off; off += hop) {
+            float e = 0.0f;
+            for (size_t i = 0u; i < n; ++i) {
+                float s = samples[off + i];
+                e += s * s;
+            }
+            if (e > best_e) {
+                best_e   = e;
+                best_off = off;
+            }
+        }
+    }
+
     float re[512] = {0};
     float im[512] = {0};
     for (size_t i = 0; i < n; ++i) {
         float w = 0.5f * (1.0f - cosf((float)(SUMMA_SFX_TAU * (double)i / (double)(n - 1u))));
-        re[i]   = samples[i] * w;
+        re[i]   = samples[best_off + i] * w;
     }
 
     /* Iterative bit-reversal + Cooley-Tukey radix-2 FFT */

@@ -7,15 +7,16 @@
 #include <string.h>
 
 typedef enum {
-    PA_TOOL_BRUSH  = 0,
-    PA_TOOL_ERASER = 1,
-    PA_TOOL_LINE   = 2,
-    PA_TOOL_RECT   = 3,
-    PA_TOOL_BUCKET = 4,
-    PA_TOOL_SPRAY  = 5,
-    PA_TOOL_SHADE  = 6,
-    PA_TOOL_DITHER = 7,
-    PA_TOOL_WAND   = 8,
+    PA_TOOL_BRUSH      = 0,
+    PA_TOOL_ERASER     = 1,
+    PA_TOOL_LINE       = 2,
+    PA_TOOL_RECT       = 3,
+    PA_TOOL_BUCKET     = 4,
+    PA_TOOL_SPRAY      = 5,
+    PA_TOOL_SHADE      = 6,
+    PA_TOOL_DITHER     = 7,
+    PA_TOOL_WAND       = 8,
+    PA_TOOL_EYEDROPPER = 9,
 } PaToolKind;
 
 struct PixelartKernelState {
@@ -25,7 +26,10 @@ struct PixelartKernelState {
     bool             pixel_perfect;
     bool             onion_skin;
     bool             tile_preview;
+    bool             show_grid;
+    bool             shade_darken;
     bool             playing;
+    float            zoom;
     float            anim_timer_ms;
     uint32_t         preview_frame;
     int32_t          preview_dir;
@@ -34,6 +38,13 @@ struct PixelartKernelState {
     int              last_py;
     int              drag_start_px;
     int              drag_start_py;
+    uint32_t         spray_tick;
+    float            left_scroll_y;
+
+    size_t    stroke_undo_start;
+    uint32_t* stroke_before_rgba;
+    uint8_t*  stroke_before_idx;
+    size_t    stroke_snap_cap;
 
     KmTextureId canvas_tex;
     KmTextureId preview_tex;
@@ -50,6 +61,67 @@ struct PixelartKernelState {
     uint64_t asset_version;
     char     file_path[512];
 };
+
+static void pa_capture_cel_snapshot(PixelartKernelState* st) {
+    if (!st || st->sprite.width == 0u || st->sprite.height == 0u)
+        return;
+    size_t n = (size_t)st->sprite.width * (size_t)st->sprite.height;
+    if (n > st->stroke_snap_cap) {
+        uint32_t* nr = realloc(st->stroke_before_rgba, n * sizeof(uint32_t));
+        uint8_t*  ni = realloc(st->stroke_before_idx, n);
+        if (!nr || !ni) {
+            if (nr)
+                st->stroke_before_rgba = nr;
+            if (ni)
+                st->stroke_before_idx = ni;
+            return;
+        }
+        st->stroke_before_rgba = nr;
+        st->stroke_before_idx  = ni;
+        st->stroke_snap_cap    = n;
+    }
+    for (uint32_t y = 0u; y < st->sprite.height; ++y) {
+        for (uint32_t x = 0u; x < st->sprite.width; ++x) {
+            SummaPixelColor c = summa_pixelart_get_pixel(
+                &st->sprite, st->sprite.active_layer, st->sprite.active_frame, (int)x, (int)y);
+            size_t off                  = (size_t)y * st->sprite.width + (size_t)x;
+            st->stroke_before_rgba[off] = summa_pixel_pack(c);
+            st->stroke_before_idx[off]  = st->sprite.active_color_idx;
+        }
+    }
+}
+
+static void pa_pick_color_at(PixelartKernelState* st, int px, int py) {
+    if (!st || px < 0 || py < 0 || (uint32_t)px >= st->sprite.width || (uint32_t)py >= st->sprite.height)
+        return;
+    SummaPixelColor c =
+        summa_pixelart_get_pixel(&st->sprite, st->sprite.active_layer, st->sprite.active_frame, px, py);
+    if (c.a == 0u && st->scratch_rgba) {
+        size_t off = ((size_t)py * st->sprite.width + (size_t)px) * 4u;
+        c          = (SummaPixelColor){
+            st->scratch_rgba[off + 0u],
+            st->scratch_rgba[off + 1u],
+            st->scratch_rgba[off + 2u],
+            st->scratch_rgba[off + 3u],
+        };
+    }
+    if (c.a == 0u)
+        return;
+    st->sprite.active_color = c;
+    uint8_t  best_idx       = st->sprite.active_color_idx;
+    uint32_t best_d2        = UINT32_MAX;
+    for (uint32_t i = 0u; i < st->sprite.palette_count; ++i) {
+        int32_t  dr = (int32_t)c.r - (int32_t)st->sprite.palette[i].r;
+        int32_t  dg = (int32_t)c.g - (int32_t)st->sprite.palette[i].g;
+        int32_t  db = (int32_t)c.b - (int32_t)st->sprite.palette[i].b;
+        uint32_t d2 = (uint32_t)(dr * dr + dg * dg + db * db);
+        if (d2 < best_d2) {
+            best_d2  = d2;
+            best_idx = (uint8_t)i;
+        }
+    }
+    st->sprite.active_color_idx = best_idx;
+}
 
 static bool pa_ensure_scratch(PixelartKernelState* st) {
     size_t need = (size_t)st->sprite.width * (size_t)st->sprite.height * 4u;
@@ -101,7 +173,9 @@ static void* pa_create(KmEngine* host, KmJobSystem* jobs) {
     st->tool                    = PA_TOOL_BRUSH;
     st->brush_radius            = 1;
     st->pixel_perfect           = true;
+    st->show_grid               = true;
     st->playing                 = true;
+    st->zoom                    = 1.0f;
     st->preview_dir             = 1;
     st->sprite.active_color_idx = 11u;
     st->sprite.active_color     = st->sprite.palette[11];
@@ -117,6 +191,8 @@ static void pa_destroy(void* ptr) {
     if (!st)
         return;
     summa_pixelart_free(&st->sprite);
+    free(st->stroke_before_rgba);
+    free(st->stroke_before_idx);
     free(st->scratch_rgba);
     free(st->tile_rgba);
     free(st);
@@ -258,72 +334,158 @@ static void pa_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmC
             dur = 100u;
         if (st->anim_timer_ms >= (float)dur) {
             st->anim_timer_ms = 0.0f;
-            int32_t tag_i     = st->sprite.tag_count > 0u ? 0 : -1;
-            st->preview_frame = summa_pixelart_step_frame(&st->sprite, tag_i, st->preview_frame, &st->preview_dir);
+            st->preview_frame = summa_pixelart_step_frame(&st->sprite, -1, st->preview_frame, &st->preview_dir);
         }
     } else if (st->preview_frame >= st->sprite.frame_count) {
         st->preview_frame = st->sprite.active_frame;
     }
 
     KmRect vp = surf->viewport;
+    if (vp.w < 20.0f || vp.h < 20.0f)
+        return;
     km_draw_rect(&surf->dl, vp, km_color_rgb(20, 22, 28));
 
-    float left_w  = 210.0f;
-    float right_w = 210.0f;
-    if (vp.w < 700.0f) {
-        left_w  = vp.w * 0.28f;
-        right_w = vp.w * 0.28f;
+    float left_w  = 212.0f;
+    float right_w = 200.0f;
+    if (vp.w < 720.0f) {
+        left_w  = vp.w * 0.35f;
+        right_w = vp.w * 0.31f;
+        if (left_w < 178.0f)
+            left_w = 178.0f;
+        if (right_w < 160.0f)
+            right_w = 160.0f;
     }
-    float  timeline_h = 96.0f;
+    float  timeline_h = 84.0f;
     KmRect left_r     = {vp.x + 6.0f, vp.y + 6.0f, left_w - 8.0f, vp.h - timeline_h - 14.0f};
     KmRect mid_r      = {vp.x + left_w + 2.0f, vp.y + 6.0f, vp.w - left_w - right_w - 4.0f, vp.h - timeline_h - 14.0f};
     KmRect right_r    = {vp.x + vp.w - right_w + 2.0f, vp.y + 6.0f, right_w - 8.0f, vp.h - timeline_h - 14.0f};
     KmRect time_r     = {vp.x + 6.0f, vp.y + vp.h - timeline_h - 4.0f, vp.w - 12.0f, timeline_h};
+    if (mid_r.w < 40.0f || left_r.h < 40.0f)
+        return;
 
-    /* Left dock: Tools + Palette swatches */
+    /* Left dock: Scrollable Tools & Colored Palette Swatches */
+    static const char* const TOOL_NAMES[10] = {
+        "Brush", "Erase", "Line", "Rect", "Fill", "Spray", "Shade", "Dith", "Wand", "Pick"};
+    static const char* const SYM_NAMES[5] = {"Sym:Off", "Sym:H", "Sym:V", "Sym:Q", "Sym:R4"};
+
     km_ui_begin_panel(&surf->ui, "Tools & Palette", left_r);
-    static const char* const TOOL_NAMES[9] = {
-        "Brush", "Erase", "Line", "Rect", "Fill", "Spray", "Shade", "Dith", "Wand"};
-    km_ui_row(&surf->ui, 22.0f, 3);
-    for (int i = 0; i < 9; ++i) {
+    float l_scr_h = left_r.h - 38.0f;
+    if (l_scr_h < 60.0f)
+        l_scr_h = 60.0f;
+    km_ui_row(&surf->ui, 22.0f, 1);
+    km_ui_begin_scroll(&surf->ui, "pa_left", l_scr_h, &st->left_scroll_y);
+
+    km_ui_row(&surf->ui, 22.0f, 2);
+    for (int i = 0; i < 10; ++i) {
         char lbl[24];
         snprintf(lbl, sizeof(lbl), "%s%s", (int)st->tool == i ? "*" : "", TOOL_NAMES[i]);
         if (km_ui_button(&surf->ui, TOOL_NAMES[i], lbl))
             st->tool = (PaToolKind)i;
     }
+
     km_ui_row(&surf->ui, 22.0f, 2);
-    if (km_ui_button(&surf->ui, "sym_tog", "Sym H/V"))
-        st->sprite.symmetry = (SummaPixelSymmetry)(((int)st->sprite.symmetry + 1) % 4);
-    if (km_ui_button(&surf->ui, "tile_tog", st->tile_preview ? "Tile: ON" : "Tile: OFF")) {
+    int         sym_i   = (int)st->sprite.symmetry;
+    const char* sym_lbl = (sym_i >= 0 && sym_i < 5) ? SYM_NAMES[sym_i] : "Sym:Off";
+    if (km_ui_button(&surf->ui, "sym_tog", sym_lbl))
+        st->sprite.symmetry = (SummaPixelSymmetry)((sym_i + 1) % 4);
+    if (km_ui_button(&surf->ui, "tile_tog", st->tile_preview ? "Tile:ON" : "Tile:OF")) {
         st->tile_preview     = !st->tile_preview;
         st->sprite.tile_mode = st->tile_preview ? SUMMA_PIXEL_TILE_XY : SUMMA_PIXEL_TILE_NONE;
     }
+
     km_ui_row(&surf->ui, 22.0f, 2);
-    if (km_ui_button(&surf->ui, "onion_tog", st->onion_skin ? "Onion:ON" : "Onion:OFF"))
+    if (km_ui_button(&surf->ui, "onion_tog", st->onion_skin ? "Oni:ON" : "Oni:OF"))
         st->onion_skin = !st->onion_skin;
-    if (km_ui_button(&surf->ui, "undo_btn", "Undo"))
-        summa_pixelart_undo(&st->sprite);
+    if (km_ui_button(&surf->ui, "grid_tog", st->show_grid ? "Grid:ON" : "Grid:OF"))
+        st->show_grid = !st->show_grid;
+
     km_ui_row(&surf->ui, 22.0f, 2);
-    if (km_ui_button(&surf->ui, "pal_pico", "PICO-8"))
+    if (km_ui_button(&surf->ui, "undo_btn", "Undo")) {
+        if (summa_pixelart_undo(&st->sprite))
+            st->dirty_publish = true;
+    }
+    if (km_ui_button(&surf->ui, "redo_btn", "Redo")) {
+        if (summa_pixelart_redo(&st->sprite))
+            st->dirty_publish = true;
+    }
+
+    km_ui_row(&surf->ui, 22.0f, 2);
+    if (km_ui_button(&surf->ui, "clr_sel", "Clear"))
+        summa_pixelart_clear_selection(&st->sprite);
+    if (km_ui_button(&surf->ui, "shd_dir", st->shade_darken ? "Shd:Drk" : "Shd:Lgt"))
+        st->shade_darken = !st->shade_darken;
+
+    km_ui_row(&surf->ui, 22.0f, 1);
+    float bsz = (float)st->brush_radius;
+    km_ui_slider(&surf->ui, "pa_bsz", "Brush", &bsz, 1.0f, 4.0f);
+    st->brush_radius = (int)(bsz + 0.5f);
+    if (st->brush_radius < 1)
+        st->brush_radius = 1;
+
+    km_ui_row(&surf->ui, 22.0f, 1);
+    km_ui_slider(&surf->ui, "pa_zoom", "Zoom", &st->zoom, 0.5f, 4.0f);
+
+    km_ui_row(&surf->ui, 22.0f, 2);
+    if (km_ui_button(&surf->ui, "pal_pico", "PICO8")) {
         summa_pixelart_palette_load_preset(&st->sprite, "pico8");
-    if (km_ui_button(&surf->ui, "pal_sw16", "Sweet16"))
+        if (st->sprite.palette_count > 0u) {
+            uint32_t ci                 = st->sprite.active_color_idx % st->sprite.palette_count;
+            st->sprite.active_color_idx = (uint8_t)ci;
+            st->sprite.active_color     = st->sprite.palette[ci];
+        }
+    }
+    if (km_ui_button(&surf->ui, "pal_sw16", "Sweet16")) {
         summa_pixelart_palette_load_preset(&st->sprite, "sweetie16");
+        if (st->sprite.palette_count > 0u) {
+            uint32_t ci                 = st->sprite.active_color_idx % st->sprite.palette_count;
+            st->sprite.active_color_idx = (uint8_t)ci;
+            st->sprite.active_color     = st->sprite.palette[ci];
+        }
+    }
+
+    km_ui_row(&surf->ui, 22.0f, 1);
+    char act_lbl[24];
+    snprintf(act_lbl,
+             sizeof(act_lbl),
+             "#%02X%02X%02X",
+             st->sprite.active_color.r,
+             st->sprite.active_color.g,
+             st->sprite.active_color.b);
+    km_ui_swatch(&surf->ui,
+                 "act_col",
+                 act_lbl,
+                 km_color_rgba(st->sprite.active_color.r, st->sprite.active_color.g, st->sprite.active_color.b, 255u),
+                 true);
+
     km_ui_row(&surf->ui, 22.0f, 4);
     uint32_t sw_cnt = st->sprite.palette_count > 16u ? 16u : st->sprite.palette_count;
     for (uint32_t i = 0; i < sw_cnt; ++i) {
-        char id[16], tx[8];
+        char id[16];
         snprintf(id, sizeof(id), "sw%u", i);
-        snprintf(tx, sizeof(tx), "%s%u", st->sprite.active_color_idx == i ? ">" : "", i);
-        if (km_ui_button(&surf->ui, id, tx)) {
+        SummaPixelColor pc = st->sprite.palette[i];
+        if (km_ui_swatch(&surf->ui, id, "", km_color_rgba(pc.r, pc.g, pc.b, 255u), st->sprite.active_color_idx == i)) {
             st->sprite.active_color_idx = (uint8_t)i;
-            st->sprite.active_color     = st->sprite.palette[i];
+            st->sprite.active_color     = pc;
         }
     }
+    km_ui_end_scroll(&surf->ui);
     km_ui_end_panel(&surf->ui);
 
-    /* Center canvas + mouse interaction */
+    /* Center canvas + zoom + mouse interaction */
     km_draw_rect(&surf->dl, mid_r, km_color_rgb(28, 31, 40));
     km_draw_rect_lines(&surf->dl, mid_r, 1.0f, km_color_rgb(64, 72, 92));
+
+    float mx     = (float)surf->input.mouse_x;
+    float my     = (float)surf->input.mouse_y;
+    bool  in_mid = mx >= mid_r.x && mx < mid_r.x + mid_r.w && my >= mid_r.y && my < mid_r.y + mid_r.h;
+    if (in_mid && surf->input.scroll_y != 0.0f) {
+        st->zoom += surf->input.scroll_y * 0.15f;
+        if (st->zoom < 0.5f)
+            st->zoom = 0.5f;
+        if (st->zoom > 4.0f)
+            st->zoom = 4.0f;
+    }
+
     float side = mid_r.w < mid_r.h ? mid_r.w : mid_r.h;
     side       = side - 24.0f;
     if (side < 32.0f)
@@ -335,19 +497,9 @@ static void pa_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmC
         cw *= sc;
         ch *= sc;
     }
+    cw *= st->zoom;
+    ch *= st->zoom;
     KmRect canvas_r = {mid_r.x + (mid_r.w - cw) * 0.5f, mid_r.y + (mid_r.h - ch) * 0.5f, cw, ch};
-    /* Subtle checkerboard behind canvas */
-    for (int gy = 0; gy < 8; ++gy) {
-        for (int gx = 0; gx < 8; ++gx) {
-            KmColor chk = ((gx + gy) & 1) ? km_color_rgb(42, 46, 56) : km_color_rgb(54, 58, 70);
-            km_draw_rect(&surf->dl,
-                         (KmRect){canvas_r.x + (gx * canvas_r.w) / 8.0f,
-                                  canvas_r.y + (gy * canvas_r.h) / 8.0f,
-                                  canvas_r.w / 8.0f + 0.5f,
-                                  canvas_r.h / 8.0f + 0.5f},
-                         chk);
-        }
-    }
 
     if (st->staged_w != st->sprite.width || st->staged_h != st->sprite.height) {
         if (st->canvas_tex != 0u)
@@ -361,22 +513,42 @@ static void pa_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmC
         st->staged_h                                    = st->sprite.height;
     }
 
-    /* Interactive drawing on canvas */
-    float mx    = (float)surf->input.mouse_x;
-    float my    = (float)surf->input.mouse_y;
-    bool inside = mx >= canvas_r.x && mx < canvas_r.x + canvas_r.w && my >= canvas_r.y && my < canvas_r.y + canvas_r.h;
-    if (inside && surf->input.mouse_down[0]) {
-        int px = (int)(((mx - canvas_r.x) / canvas_r.w) * (float)st->sprite.width);
-        int py = (int)(((my - canvas_r.y) / canvas_r.h) * (float)st->sprite.height);
+    bool in_canvas =
+        in_mid && mx >= canvas_r.x && mx < canvas_r.x + canvas_r.w && my >= canvas_r.y && my < canvas_r.y + canvas_r.h;
+    int hover_px = -1, hover_py = -1;
+    if (in_canvas && st->sprite.width > 0u && st->sprite.height > 0u) {
+        hover_px = (int)(((mx - canvas_r.x) / canvas_r.w) * (float)st->sprite.width);
+        hover_py = (int)(((my - canvas_r.y) / canvas_r.h) * (float)st->sprite.height);
+        if (hover_px >= (int)st->sprite.width)
+            hover_px = (int)st->sprite.width - 1;
+        if (hover_py >= (int)st->sprite.height)
+            hover_py = (int)st->sprite.height - 1;
+    }
+
+    if (in_canvas && surf->input.mouse_pressed[2] && hover_px >= 0) {
+        pa_pick_color_at(st, hover_px, hover_py);
+    }
+
+    bool continuous_drag = (st->tool == PA_TOOL_BRUSH || st->tool == PA_TOOL_ERASER || st->tool == PA_TOOL_SPRAY ||
+                            st->tool == PA_TOOL_SHADE || st->tool == PA_TOOL_DITHER);
+    if (in_canvas && surf->input.mouse_down[0] && hover_px >= 0) {
+        int px = hover_px;
+        int py = hover_py;
         if (!st->was_drawing) {
             st->drag_start_px = px;
             st->drag_start_py = py;
+            if (continuous_drag) {
+                st->stroke_undo_start = st->sprite.undo_cursor;
+                pa_capture_cel_snapshot(st);
+            }
             if (st->tool == PA_TOOL_BUCKET) {
                 summa_pixelart_flood_fill(
                     &st->sprite, px, py, st->sprite.active_color, st->sprite.active_color_idx, true);
                 st->dirty_publish = true;
             } else if (st->tool == PA_TOOL_WAND) {
                 summa_pixelart_select_magic_wand(&st->sprite, px, py, 10);
+            } else if (st->tool == PA_TOOL_EYEDROPPER) {
+                pa_pick_color_at(st, px, py);
             }
         }
         if (st->tool == PA_TOOL_BRUSH || st->tool == PA_TOOL_ERASER) {
@@ -386,25 +558,39 @@ static void pa_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmC
                 &st->sprite, xs, ys, 2u, st->brush_radius, st->pixel_perfect, st->tool == PA_TOOL_ERASER);
             st->dirty_publish = true;
         } else if (st->tool == PA_TOOL_SPRAY) {
+            uint64_t seed = ((uint64_t)(++st->spray_tick) * 2654435761ULL) ^ (uint64_t)(px * 97 + py * 31 + 11);
             summa_pixelart_spray(&st->sprite,
                                  px,
                                  py,
-                                 3,
+                                 st->brush_radius + 2,
                                  6u,
-                                 (uint64_t)(px * 31 + py + 7),
+                                 seed,
                                  st->sprite.active_color,
                                  st->sprite.active_color_idx);
             st->dirty_publish = true;
         } else if (st->tool == PA_TOOL_SHADE) {
-            summa_pixelart_shade_pixel(&st->sprite, px, py, 18);
+            summa_pixelart_shade_pixel(&st->sprite, px, py, st->shade_darken ? -18 : 18);
             st->dirty_publish = true;
+        } else if (st->tool == PA_TOOL_DITHER) {
+            int      rad = st->brush_radius;
+            uint32_t si =
+                st->sprite.palette_count > 1u ? ((st->sprite.active_color_idx + 1u) % st->sprite.palette_count) : 0u;
+            SummaPixelColor c1 = st->sprite.palette[si];
+            summa_pixelart_bayer_dither_rect(
+                &st->sprite, px - rad + 1, py - rad + 1, rad * 2 - 1, rad * 2 - 1, st->sprite.active_color, c1, 0.5f);
+            st->dirty_publish = true;
+        } else if (st->tool == PA_TOOL_EYEDROPPER) {
+            pa_pick_color_at(st, px, py);
         }
         st->last_px     = px;
         st->last_py     = py;
         st->was_drawing = true;
     } else {
         if (st->was_drawing) {
-            if (st->tool == PA_TOOL_LINE) {
+            if (continuous_drag && st->stroke_before_rgba) {
+                summa_pixelart_commit_undo_snapshot(
+                    &st->sprite, st->stroke_undo_start, st->stroke_before_rgba, st->stroke_before_idx);
+            } else if (st->tool == PA_TOOL_LINE) {
                 summa_pixelart_draw_line(&st->sprite,
                                          st->drag_start_px,
                                          st->drag_start_py,
@@ -427,6 +613,20 @@ static void pa_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmC
     }
 
     if (pa_ensure_scratch(st)) {
+        km_draw_push_clip(&surf->dl, mid_r);
+        /* Checkerboard behind canvas */
+        for (int gy = 0; gy < 8; ++gy) {
+            for (int gx = 0; gx < 8; ++gx) {
+                KmColor chk = ((gx + gy) & 1) ? km_color_rgb(42, 46, 56) : km_color_rgb(54, 58, 70);
+                km_draw_rect(&surf->dl,
+                             (KmRect){canvas_r.x + (gx * canvas_r.w) / 8.0f,
+                                      canvas_r.y + (gy * canvas_r.h) / 8.0f,
+                                      canvas_r.w / 8.0f + 0.5f,
+                                      canvas_r.h / 8.0f + 0.5f},
+                             chk);
+            }
+        }
+
         if (st->onion_skin)
             summa_pixelart_composite_with_onion(&st->sprite, st->sprite.active_frame, 1u, 1u, st->scratch_rgba);
         else
@@ -434,12 +634,70 @@ static void pa_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmC
         KmTextureId ctex = km_pane_surface_stage_texture_rgba8(
             surf, &st->canvas_tex, st->sprite.width, st->sprite.height, KM_FILTER_NEAREST, st->scratch_rgba);
         km_draw_texture_rect(&surf->dl, ctex, canvas_r, km_color_rgb(255, 255, 255));
+        km_draw_rect_lines(&surf->dl, canvas_r, 1.0f, km_color_rgb(88, 102, 130));
+
+        float cell_w = canvas_r.w / (float)(st->sprite.width ? st->sprite.width : 1u);
+        float cell_h = canvas_r.h / (float)(st->sprite.height ? st->sprite.height : 1u);
+        if (st->show_grid && cell_w >= 5.0f && cell_h >= 5.0f) {
+            KmColor gcol = km_color_rgba(255u, 255u, 255u, 26u);
+            for (uint32_t gx = 1u; gx < st->sprite.width; ++gx) {
+                float lx = canvas_r.x + (float)gx * cell_w;
+                km_draw_line(&surf->dl, lx, canvas_r.y, lx, canvas_r.y + canvas_r.h, 1.0f, gcol);
+            }
+            for (uint32_t gy = 1u; gy < st->sprite.height; ++gy) {
+                float ly = canvas_r.y + (float)gy * cell_h;
+                km_draw_line(&surf->dl, canvas_r.x, ly, canvas_r.x + canvas_r.w, ly, 1.0f, gcol);
+            }
+        }
+
+        /* Active wand selection mask overlay */
+        if (st->sprite.selection.active && st->sprite.selection.mask &&
+            st->sprite.selection.width == st->sprite.width && st->sprite.selection.height == st->sprite.height) {
+            for (uint32_t sy = 0u; sy < st->sprite.height; ++sy) {
+                for (uint32_t sx = 0u; sx < st->sprite.width; ++sx) {
+                    if (st->sprite.selection.mask[(size_t)sy * st->sprite.width + sx] == 0u)
+                        continue;
+                    KmRect pr = {canvas_r.x + (float)sx * cell_w, canvas_r.y + (float)sy * cell_h, cell_w, cell_h};
+                    km_draw_rect(&surf->dl, pr, km_color_rgba(90u, 210u, 255u, 64u));
+                }
+            }
+        }
+
+        /* Live Line/Rect rubber-band preview */
+        if (st->was_drawing && (st->tool == PA_TOOL_LINE || st->tool == PA_TOOL_RECT)) {
+            KmColor pcol =
+                km_color_rgba(st->sprite.active_color.r, st->sprite.active_color.g, st->sprite.active_color.b, 200u);
+            if (st->tool == PA_TOOL_LINE) {
+                float x0 = canvas_r.x + ((float)st->drag_start_px + 0.5f) * cell_w;
+                float y0 = canvas_r.y + ((float)st->drag_start_py + 0.5f) * cell_h;
+                float x1 = canvas_r.x + ((float)st->last_px + 0.5f) * cell_w;
+                float y1 = canvas_r.y + ((float)st->last_py + 0.5f) * cell_h;
+                km_draw_line(&surf->dl, x0, y0, x1, y1, cell_w > 2.0f ? cell_w * 0.7f : 2.0f, pcol);
+            } else {
+                int    x0 = st->drag_start_px < st->last_px ? st->drag_start_px : st->last_px;
+                int    y0 = st->drag_start_py < st->last_py ? st->drag_start_py : st->last_py;
+                int    rw = abs(st->last_px - st->drag_start_px) + 1;
+                int    rh = abs(st->last_py - st->drag_start_py) + 1;
+                KmRect pr = {canvas_r.x + (float)x0 * cell_w,
+                             canvas_r.y + (float)y0 * cell_h,
+                             (float)rw * cell_w,
+                             (float)rh * cell_h};
+                km_draw_rect_lines(&surf->dl, pr, 1.5f, pcol);
+            }
+        }
+
+        /* Hover pixel outline */
+        if (hover_px >= 0 && hover_py >= 0) {
+            KmRect hr = {canvas_r.x + (float)hover_px * cell_w, canvas_r.y + (float)hover_py * cell_h, cell_w, cell_h};
+            km_draw_rect_lines(&surf->dl, hr, 1.0f, km_color_rgba(255u, 255u, 255u, 200u));
+        }
+        km_draw_pop_clip(&surf->dl);
 
         summa_pixelart_composite_frame(&st->sprite, st->preview_frame % st->sprite.frame_count, st->scratch_rgba);
         KmTextureId ptex = km_pane_surface_stage_texture_rgba8(
             surf, &st->preview_tex, st->sprite.width, st->sprite.height, KM_FILTER_NEAREST, st->scratch_rgba);
 
-        /* Right dock: Live Animated Preview + Layers */
+        /* Right dock: Live Animated Preview + Tile + Layer List */
         km_ui_begin_panel(&surf->ui, "Preview & Layers", right_r);
         km_ui_row(&surf->ui, 22.0f, 2);
         if (km_ui_button(&surf->ui, "anim_play", st->playing ? "Pause" : "Play"))
@@ -450,7 +708,9 @@ static void pa_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmC
         }
         km_ui_row(&surf->ui, 22.0f, 2);
         if (km_ui_button(&surf->ui, "add_frm", "+Frame")) {
-            summa_pixelart_add_frame(&st->sprite, 120u, (int32_t)st->sprite.active_frame);
+            int32_t nf = summa_pixelart_add_frame(&st->sprite, 120u, (int32_t)st->sprite.active_frame);
+            if (nf >= 0)
+                st->sprite.active_frame = (uint32_t)nf;
             st->dirty_publish = true;
         }
         if (km_ui_button(&surf->ui, "rot_90", "Rot90")) {
@@ -459,43 +719,106 @@ static void pa_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmC
         }
         km_ui_end_panel(&surf->ui);
 
-        float pv_size = right_r.w - 32.0f;
-        if (pv_size > 110.0f)
-            pv_size = 110.0f;
-        if (pv_size > 24.0f) {
-            KmRect pv_r = {right_r.x + (right_r.w - pv_size) * 0.5f, right_r.y + 92.0f, pv_size, pv_size};
-            km_draw_rect(&surf->dl, pv_r, km_color_rgb(18, 20, 26));
-            km_draw_texture_rect(&surf->dl, ptex, pv_r, km_color_rgb(255, 255, 255));
-            km_draw_rect_lines(&surf->dl, pv_r, 1.0f, km_color_rgb(90, 200, 140));
-            if (st->tile_preview &&
-                summa_pixelart_composite_3x3(&st->sprite, st->sprite.active_frame, st->tile_rgba)) {
+        km_draw_push_clip(&surf->dl, right_r);
+        float pv_size = right_r.w - 36.0f;
+        if (pv_size > (right_r.h - 140.0f) * 0.55f)
+            pv_size = (right_r.h - 140.0f) * 0.55f;
+        if (pv_size > 104.0f)
+            pv_size = 104.0f;
+        if (pv_size < 36.0f)
+            pv_size = 36.0f;
+        float  cur_y = right_r.y + 88.0f;
+        KmRect pv_r  = {right_r.x + (right_r.w - pv_size) * 0.5f, cur_y, pv_size, pv_size};
+        km_draw_rect(&surf->dl, pv_r, km_color_rgb(18, 20, 26));
+        km_draw_texture_rect(&surf->dl, ptex, pv_r, km_color_rgb(255, 255, 255));
+        km_draw_rect_lines(&surf->dl, pv_r, 1.0f, km_color_rgb(90, 200, 140));
+        cur_y += pv_size + 6.0f;
+
+        if (st->tile_preview && summa_pixelart_composite_3x3(&st->sprite, st->sprite.active_frame, st->tile_rgba) &&
+            cur_y + 40.0f < right_r.y + right_r.h) {
+            float ts = pv_size;
+            if (cur_y + ts > right_r.y + right_r.h - 46.0f)
+                ts = (right_r.y + right_r.h - 46.0f) - cur_y;
+            if (ts >= 36.0f) {
                 KmTextureId ttex = km_pane_surface_stage_texture_rgba8(surf,
                                                                        &st->tile_tex,
                                                                        st->sprite.width * 3u,
                                                                        st->sprite.height * 3u,
                                                                        KM_FILTER_NEAREST,
                                                                        st->tile_rgba);
-                KmRect      tr   = {pv_r.x, pv_r.y + pv_size + 8.0f, pv_size, pv_size};
+                KmRect      tr   = {right_r.x + (right_r.w - ts) * 0.5f, cur_y, ts, ts};
                 km_draw_texture_rect(&surf->dl, ttex, tr, km_color_rgb(255, 255, 255));
+                km_draw_rect_lines(&surf->dl, tr, 1.0f, km_color_rgb(96, 150, 220));
+                cur_y += ts + 6.0f;
             }
         }
+
+        /* Layer selector stack below preview */
+        for (uint32_t li = 0u; li < st->sprite.layer_count && cur_y + 20.0f <= right_r.y + right_r.h - 4.0f; ++li) {
+            bool   act  = (li == st->sprite.active_layer);
+            KmRect lr   = {right_r.x + 8.0f, cur_y, right_r.w - 42.0f, 18.0f};
+            KmRect visr = {right_r.x + right_r.w - 30.0f, cur_y, 22.0f, 18.0f};
+            km_draw_rect(&surf->dl, lr, act ? km_color_rgb(48, 78, 122) : km_color_rgb(28, 33, 44));
+            km_draw_rect_lines(&surf->dl, lr, 1.0f, act ? km_color_rgb(120, 200, 255) : km_color_rgb(64, 72, 92));
+            char llbl[40];
+            snprintf(llbl,
+                     sizeof(llbl),
+                     "%s L%u %.14s",
+                     act ? ">" : " ",
+                     li + 1u,
+                     st->sprite.layers[li].name[0] ? st->sprite.layers[li].name : "Layer");
+            km_draw_text(&surf->dl, llbl, lr.x + 4.0f, lr.y + 2.0f, 1.0f, km_color_rgb(225, 232, 244));
+            km_draw_rect(
+                &surf->dl, visr, st->sprite.layers[li].visible ? km_color_rgb(42, 86, 68) : km_color_rgb(46, 36, 40));
+            km_draw_text(&surf->dl,
+                         st->sprite.layers[li].visible ? "V" : "-",
+                         visr.x + 7.0f,
+                         visr.y + 2.0f,
+                         1.0f,
+                         km_color_rgb(230, 238, 248));
+            if (surf->input.mouse_pressed[0]) {
+                if (mx >= lr.x && mx < lr.x + lr.w && my >= lr.y && my < lr.y + lr.h) {
+                    st->sprite.active_layer = li;
+                } else if (mx >= visr.x && mx < visr.x + visr.w && my >= visr.y && my < visr.y + visr.h) {
+                    st->sprite.layers[li].visible = !st->sprite.layers[li].visible;
+                    st->dirty_publish             = true;
+                }
+            }
+            cur_y += 22.0f;
+        }
+        km_draw_pop_clip(&surf->dl);
     }
 
-    /* Timeline strip */
+    /* Timeline strip with frame numbers + playhead marker */
     km_draw_rect(&surf->dl, time_r, km_color_rgb(16, 18, 24));
     km_draw_rect_lines(&surf->dl, time_r, 1.0f, km_color_rgb(56, 66, 86));
-    uint32_t max_show = st->sprite.frame_count > 12u ? 12u : (uint32_t)st->sprite.frame_count;
-    float    fw       = 44.0f;
+    km_draw_push_clip(&surf->dl, time_r);
+    uint32_t max_show = st->sprite.frame_count > 16u ? 16u : (uint32_t)st->sprite.frame_count;
+    float    fw       = 42.0f;
     for (uint32_t f = 0; f < max_show; ++f) {
         KmRect cell = {time_r.x + 8.0f + (float)f * (fw + 6.0f), time_r.y + 12.0f, fw, time_r.h - 24.0f};
         bool   act  = f == st->sprite.active_frame;
+        bool   play = st->playing && (f == (st->preview_frame % st->sprite.frame_count));
         km_draw_rect(&surf->dl, cell, act ? km_color_rgb(64, 108, 170) : km_color_rgb(32, 36, 46));
         km_draw_rect_lines(&surf->dl, cell, 1.0f, act ? km_color_rgb(130, 210, 255) : km_color_rgb(68, 76, 94));
-        if (surf->input.mouse_pressed[0] && surf->input.mouse_x >= cell.x && surf->input.mouse_x < cell.x + cell.w &&
-            surf->input.mouse_y >= cell.y && surf->input.mouse_y < cell.y + cell.h) {
+        char flbl[12];
+        snprintf(flbl, sizeof(flbl), "F%u", f + 1u);
+        km_draw_text(&surf->dl,
+                     flbl,
+                     cell.x + 11.0f,
+                     cell.y + (cell.h - 14.0f) * 0.5f,
+                     1.0f,
+                     act ? km_color_rgb(245, 250, 255) : km_color_rgb(190, 200, 218));
+        if (play) {
+            KmRect dot = {cell.x + 4.0f, cell.y + cell.h - 5.0f, cell.w - 8.0f, 3.0f};
+            km_draw_rect(&surf->dl, dot, km_color_rgb(96, 224, 152));
+        }
+        if (surf->input.mouse_pressed[0] && mx >= cell.x && mx < cell.x + cell.w && my >= cell.y &&
+            my < cell.y + cell.h) {
             st->sprite.active_frame = f;
         }
     }
+    km_draw_pop_clip(&surf->dl);
 
     if (st->dirty_publish) {
         st->dirty_publish = false;

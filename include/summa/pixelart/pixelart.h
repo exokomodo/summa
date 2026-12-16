@@ -224,6 +224,10 @@ bool summa_pixelart_transform(SummaPixelSprite* sp, int dx, int dy, int rotate_9
 
 bool summa_pixelart_undo(SummaPixelSprite* sp);
 bool summa_pixelart_redo(SummaPixelSprite* sp);
+void summa_pixelart_commit_undo_snapshot(SummaPixelSprite* sp,
+                                         size_t            rewind_to_cursor,
+                                         const uint32_t*   before_rgba,
+                                         const uint8_t*    before_idx);
 
 /* Compositing & Previews */
 bool summa_pixelart_composite_frame(const SummaPixelSprite* sp, uint32_t frame_idx, uint8_t* out_rgba);
@@ -895,6 +899,61 @@ static void summa_pa__edit_end(SummaPixelSprite* sp, SummaPaEditSession* sess, b
     free(sess->snap_rgba);
     free(sess->snap_idx);
     memset(sess, 0, sizeof(*sess));
+}
+
+void summa_pixelart_commit_undo_snapshot(SummaPixelSprite* sp,
+                                         size_t            rewind_to_cursor,
+                                         const uint32_t*   before_rgba,
+                                         const uint8_t*    before_idx) {
+    if (!sp || !before_rgba)
+        return;
+    const SummaPixelCel* cel = summa_pa__cel_const(sp, sp->active_layer, sp->active_frame);
+    if (!cel || !cel->rgba)
+        return;
+    if (rewind_to_cursor > sp->undo_len)
+        rewind_to_cursor = sp->undo_len;
+    for (size_t i = rewind_to_cursor; i < sp->undo_len; ++i)
+        summa_pa__free_undo_entry(&sp->undo_stack[i]);
+    sp->undo_len    = rewind_to_cursor;
+    sp->undo_cursor = rewind_to_cursor;
+
+    bool     has_diff = false;
+    uint32_t min_x = sp->width, min_y = sp->height, max_x = 0u, max_y = 0u;
+    for (uint32_t y = 0u; y < sp->height; ++y) {
+        for (uint32_t x = 0u; x < sp->width; ++x) {
+            size_t off  = (size_t)y * sp->width + (size_t)x;
+            bool   diff = (before_rgba[off] != cel->rgba[off]);
+            if (!diff && sp->indexed_mode && before_idx && cel->indexed)
+                diff = (before_idx[off] != cel->indexed[off]);
+            if (diff) {
+                if (!has_diff) {
+                    has_diff = true;
+                    min_x = max_x = x;
+                    min_y = max_y = y;
+                } else {
+                    if (x < min_x)
+                        min_x = x;
+                    if (x > max_x)
+                        max_x = x;
+                    if (y < min_y)
+                        min_y = y;
+                    if (y > max_y)
+                        max_y = y;
+                }
+            }
+        }
+    }
+    if (has_diff && max_x >= min_x && max_y >= min_y) {
+        summa_pa__push_undo_bbox(sp,
+                                 sp->active_layer,
+                                 sp->active_frame,
+                                 min_x,
+                                 min_y,
+                                 max_x - min_x + 1u,
+                                 max_y - min_y + 1u,
+                                 before_rgba,
+                                 before_idx);
+    }
 }
 
 static void summa_pa__write_single_px(

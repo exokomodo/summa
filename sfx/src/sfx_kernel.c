@@ -16,6 +16,7 @@ struct SfxKernelState {
     uint32_t      preview_frames;
     float         fft_bands[32];
     bool          trigger_play;
+    bool          slider_dirty_pending;
     bool          dirty;
     uint64_t      asset_version;
     float         scroll_y;
@@ -46,6 +47,7 @@ static void* sfx_create(KmEngine* host, KmJobSystem* jobs) {
     st->slots[1]      = summa_sfx_patch_preset(SUMMA_SFX_PRESET_LASER, st->seed + 1ULL);
     snprintf(st->file_path, sizeof(st->file_path), "untitled.sfx.dron");
     sfx_recompute_preview(st);
+    st->dirty = true;
     return st;
 }
 
@@ -179,39 +181,48 @@ static void sfx_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
     if (!st || !surf)
         return;
 
-    if (surf->input.keys_pressed[' '])
+    if (surf->pane_focused && surf->ui.focus_id == 0u && surf->input.keys_pressed[' '])
         st->trigger_play = true;
 
     KmRect vp = surf->viewport;
+    if (vp.w < 20.0f || vp.h < 20.0f)
+        return;
     km_draw_rect(&surf->dl, vp, km_color_rgb(18, 22, 30));
 
-    float left_w = vp.w * 0.42f;
-    if (left_w < 240.0f)
-        left_w = vp.w * 0.5f;
+    float left_w = vp.w * 0.44f;
+    if (left_w < 224.0f)
+        left_w = vp.w * 0.52f;
+    if (left_w > 360.0f)
+        left_w = 360.0f;
+    if (left_w > vp.w * 0.6f)
+        left_w = vp.w * 0.6f;
     KmRect ctrl_r = {vp.x + 8.0f, vp.y + 8.0f, left_w - 12.0f, vp.h - 16.0f};
     KmRect viz_r  = {vp.x + left_w + 4.0f, vp.y + 8.0f, vp.w - left_w - 12.0f, vp.h - 16.0f};
+    if (ctrl_r.w < 40.0f || viz_r.w < 40.0f)
+        return;
 
     char title[96];
     snprintf(title, sizeof(title), "SFX Synth [Slot %s]", st->active_slot == 0 ? "A" : "B");
     km_ui_begin_panel(&surf->ui, title, ctrl_r);
 
-    static const char* const PRESET_LBLS[8] = {"Pickup", "Laser", "Boom", "Power", "Hit", "Jump", "Blip", "Drone"};
-    km_ui_row(&surf->ui, 24.0f, 4);
-    for (int i = 0; i < 8; ++i) {
-        if (km_ui_button(&surf->ui, PRESET_LBLS[i], PRESET_LBLS[i])) {
-            sfx_kernel_apply_preset(st, (SummaSfxPresetKind)i, st->seed + 13ULL + (uint64_t)i);
-            st->trigger_play = true;
-        }
-    }
-
-    km_ui_row(&surf->ui, 24.0f, 4);
+    km_ui_row(&surf->ui, 24.0f, 2);
     if (km_ui_button(&surf->ui, "play_sfx", "Play [SPC]"))
         st->trigger_play = true;
     if (km_ui_button(&surf->ui, "mut_sfx", "Mutate")) {
         sfx_kernel_mutate(st, st->mutate_amount, st->seed + 77ULL);
         st->trigger_play = true;
     }
-    if (km_ui_button(&surf->ui, "slot_ab", st->active_slot == 0 ? "Switch -> B" : "Switch -> A")) {
+
+    SummaSfxPatch* p       = &st->slots[st->active_slot];
+    bool           changed = false;
+    float          scr_h   = ctrl_r.h - 68.0f;
+    if (scr_h < 80.0f)
+        scr_h = 80.0f;
+    km_ui_row(&surf->ui, 22.0f, 1);
+    km_ui_begin_scroll(&surf->ui, "sfx_params", scr_h, &st->scroll_y);
+
+    km_ui_row(&surf->ui, 22.0f, 2);
+    if (km_ui_button(&surf->ui, "slot_ab", st->active_slot == 0 ? "Slot -> B" : "Slot -> A")) {
         st->active_slot = 1 - st->active_slot;
         st->dirty       = true;
     }
@@ -220,10 +231,36 @@ static void sfx_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
         st->dirty    = true;
     }
 
-    SummaSfxPatch* p       = &st->slots[st->active_slot];
-    bool           changed = false;
-    km_ui_row(&surf->ui, 22.0f, 1);
-    km_ui_begin_scroll(&surf->ui, "sfx_params", ctrl_r.h - 150.0f > 80.0f ? ctrl_r.h - 150.0f : 80.0f, &st->scroll_y);
+    static const char* const WAVE_SHORT[8] = {"Sqr", "Saw", "Sin", "Tri", "WNs", "PNs", "LFSR", "FM2"};
+    char                     wlbl[32], flbl[32];
+    int                      wi = (int)p->wave;
+    if (wi < 0 || wi >= 8)
+        wi = 0;
+    snprintf(wlbl, sizeof(wlbl), "Wv: %s", WAVE_SHORT[wi]);
+    snprintf(flbl, sizeof(flbl), "Flt: %s", summa_sfx_filter_name(p->filter_mode));
+    km_ui_row(&surf->ui, 22.0f, 2);
+    if (km_ui_button(&surf->ui, "sfx_wave", wlbl)) {
+        p->wave          = (SummaSfxWave)((wi + 1) % 8);
+        changed          = true;
+        st->trigger_play = true;
+    }
+    if (km_ui_button(&surf->ui, "sfx_flt", flbl)) {
+        p->filter_mode   = (SummaSfxFilterMode)(((int)p->filter_mode + 1) % 4);
+        changed          = true;
+        st->trigger_play = true;
+    }
+
+    static const char* const PRESET_LBLS[8] = {"Pickup", "Laser", "Boom", "Power", "Hit", "Jump", "Blip", "Drone"};
+    int                      pcols          = (ctrl_r.w >= 320.0f) ? 4 : 2;
+    for (int i = 0; i < 8; ++i) {
+        if ((i % pcols) == 0)
+            km_ui_row(&surf->ui, 22.0f, (size_t)pcols);
+        if (km_ui_button(&surf->ui, PRESET_LBLS[i], PRESET_LBLS[i])) {
+            sfx_kernel_apply_preset(st, (SummaSfxPresetKind)i, st->seed + 13ULL + (uint64_t)i);
+            st->trigger_play = true;
+        }
+    }
+
     km_ui_row(&surf->ui, 22.0f, 1);
     changed |= km_ui_slider(&surf->ui, "p_freq", "Base Freq (Hz)", &p->base_freq, 40.0f, 2200.0f);
     changed |= km_ui_slider(&surf->ui, "p_ramp", "Freq Slide", &p->freq_ramp, -2500.0f, 2500.0f);
@@ -231,7 +268,7 @@ static void sfx_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
     changed |= km_ui_slider(&surf->ui, "p_atk", "Attack (s)", &p->env_attack, 0.001f, 0.25f);
     changed |= km_ui_slider(&surf->ui, "p_sus", "Sustain (s)", &p->env_sustain, 0.0f, 1.0f);
     changed |= km_ui_slider(&surf->ui, "p_dec", "Decay (s)", &p->env_decay, 0.02f, 1.5f);
-    changed |= km_ui_slider(&surf->ui, "p_cut", "Filter Cutoff", &p->filter_cutoff, 120.0f, 14000.0f);
+    changed |= km_ui_slider(&surf->ui, "p_cut", "Cutoff (Hz)", &p->filter_cutoff, 120.0f, 14000.0f);
     changed |= km_ui_slider(&surf->ui, "p_res", "Resonance", &p->filter_resonance, 0.05f, 0.9f);
     changed |= km_ui_slider(&surf->ui, "p_drv", "Drive", &p->drive, 0.0f, 3.0f);
     changed |= km_ui_slider(&surf->ui, "p_dly", "Delay (ms)", &p->delay_ms, 0.0f, 220.0f);
@@ -241,7 +278,12 @@ static void sfx_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
     km_ui_end_panel(&surf->ui);
 
     if (changed) {
-        st->dirty = true;
+        st->dirty                = true;
+        st->slider_dirty_pending = true;
+    }
+    if (st->slider_dirty_pending && !surf->input.mouse_down[0]) {
+        st->trigger_play         = true;
+        st->slider_dirty_pending = false;
     }
     if (st->dirty) {
         sfx_recompute_preview(st);
@@ -259,44 +301,91 @@ static void sfx_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
         st->trigger_play = false;
     }
 
-    /* Oscilloscope + FFT panel */
+    /* Oscilloscope + ADSR Curve + Peak-Window FFT panel */
     km_draw_rect(&surf->dl, viz_r, km_color_rgb(13, 17, 24));
     km_draw_rect_lines(&surf->dl, viz_r, 1.0f, km_color_rgb(60, 74, 98));
-    KmRect wave_r = {viz_r.x + 10.0f, viz_r.y + 12.0f, viz_r.w - 20.0f, viz_r.h * 0.48f};
-    KmRect fft_r  = {viz_r.x + 10.0f, viz_r.y + viz_r.h * 0.56f, viz_r.w - 20.0f, viz_r.h * 0.38f};
+    KmRect wave_r = {viz_r.x + 10.0f, viz_r.y + 10.0f, viz_r.w - 20.0f, viz_r.h * 0.48f};
+    KmRect fft_r  = {viz_r.x + 10.0f, viz_r.y + viz_r.h * 0.56f, viz_r.w - 20.0f, viz_r.h * 0.39f};
     km_draw_rect(&surf->dl, wave_r, km_color_rgb(20, 25, 34));
+    km_draw_rect_lines(&surf->dl, wave_r, 1.0f, km_color_rgb(44, 54, 72));
     km_draw_rect(&surf->dl, fft_r, km_color_rgb(20, 25, 34));
+    km_draw_rect_lines(&surf->dl, fft_r, 1.0f, km_color_rgb(44, 54, 72));
 
-    if (st->preview_pcm && st->preview_frames > 1u && wave_r.w > 4.0f) {
-        float mid_y = wave_r.y + wave_r.h * 0.5f;
-        km_draw_line(&surf->dl, wave_r.x, mid_y, wave_r.x + wave_r.w, mid_y, 1.0f, km_color_rgb(48, 58, 76));
-        size_t pts = 128u;
-        for (size_t i = 0; i + 1u < pts; ++i) {
-            uint32_t s0 = (uint32_t)((uint64_t)i * st->preview_frames / pts);
-            uint32_t s1 = (uint32_t)((uint64_t)(i + 1u) * st->preview_frames / pts);
-            if (s1 >= st->preview_frames)
-                s1 = st->preview_frames - 1u;
-            float x0 = wave_r.x + ((float)i / (float)(pts - 1u)) * wave_r.w;
-            float x1 = wave_r.x + ((float)(i + 1u) / (float)(pts - 1u)) * wave_r.w;
-            float y0 = mid_y - st->preview_pcm[s0] * (wave_r.h * 0.45f);
-            float y1 = mid_y - st->preview_pcm[s1] * (wave_r.h * 0.45f);
-            km_draw_line(&surf->dl, x0, y0, x1, y1, 1.5f, km_color_rgb(92, 224, 180));
+    km_draw_push_clip(&surf->dl, wave_r);
+    km_draw_text(&surf->dl, "Waveform & ADSR", wave_r.x + 6.0f, wave_r.y + 4.0f, 1.0f, km_color_rgb(172, 190, 220));
+    KmRect wplot = {wave_r.x + 4.0f, wave_r.y + 20.0f, wave_r.w - 8.0f, wave_r.h - 24.0f};
+    if (st->preview_pcm && st->preview_frames > 1u && wplot.w > 8.0f && wplot.h > 8.0f) {
+        float mid_y = wplot.y + wplot.h * 0.5f;
+        float amp_h = wplot.h * 0.46f;
+        km_draw_line(&surf->dl, wplot.x, mid_y, wplot.x + wplot.w, mid_y, 1.0f, km_color_rgb(48, 58, 76));
+        int cols = (int)wplot.w;
+        if (cols > 320)
+            cols = 320;
+        if (cols < 16)
+            cols = 16;
+        for (int c = 0; c < cols; ++c) {
+            uint32_t s0 = (uint32_t)((uint64_t)c * st->preview_frames / (uint32_t)cols);
+            uint32_t s1 = (uint32_t)((uint64_t)(c + 1) * st->preview_frames / (uint32_t)cols);
+            if (s1 <= s0)
+                s1 = s0 + 1u;
+            if (s1 > st->preview_frames)
+                s1 = st->preview_frames;
+            float mn = st->preview_pcm[s0], mxv = st->preview_pcm[s0];
+            for (uint32_t s = s0; s < s1; ++s) {
+                float v = st->preview_pcm[s];
+                if (v < mn)
+                    mn = v;
+                if (v > mxv)
+                    mxv = v;
+            }
+            float x  = wplot.x + ((float)c + 0.5f) * (wplot.w / (float)cols);
+            float y0 = mid_y - mxv * amp_h;
+            float y1 = mid_y - mn * amp_h;
+            if (y1 - y0 < 1.5f) {
+                y0 -= 0.75f;
+                y1 += 0.75f;
+            }
+            km_draw_line(&surf->dl, x, y0, x, y1, 1.5f, km_color_rgb(92, 224, 180));
+        }
+        /* ADSR envelope overlay curve */
+        float tot_t = p->env_attack + p->env_sustain + p->env_decay;
+        if (tot_t > 1e-4f) {
+            float   xa   = wplot.x + (p->env_attack / tot_t) * wplot.w;
+            float   xs   = wplot.x + ((p->env_attack + p->env_sustain) / tot_t) * wplot.w;
+            float   xe   = wplot.x + wplot.w;
+            float   ybt  = wplot.y + wplot.h - 2.0f;
+            float   ytp  = wplot.y + 4.0f;
+            KmColor acol = km_color_rgba(255, 186, 86, 210);
+            km_draw_line(&surf->dl, wplot.x, ybt, xa, ytp, 1.5f, acol);
+            km_draw_line(&surf->dl, xa, ytp, xs, ytp, 1.5f, acol);
+            km_draw_line(&surf->dl, xs, ytp, xe, ybt, 1.5f, acol);
         }
     }
+    km_draw_pop_clip(&surf->dl);
 
-    float bw = (fft_r.w - 2.0f * 32.0f) / 32.0f;
-    if (bw < 2.0f)
-        bw = 2.0f;
-    for (int b = 0; b < 32; ++b) {
-        float  h   = st->fft_bands[b] * (fft_r.h - 8.0f);
-        KmRect bar = {fft_r.x + 2.0f + (float)b * (bw + 2.0f), fft_r.y + fft_r.h - h - 2.0f, bw, h};
-        km_draw_rect(&surf->dl, bar, km_color_rgb(96, 176, 255));
+    km_draw_push_clip(&surf->dl, fft_r);
+    km_draw_text(&surf->dl, "Spectrum (Peak FFT)", fft_r.x + 6.0f, fft_r.y + 4.0f, 1.0f, km_color_rgb(172, 190, 220));
+    KmRect fplot = {fft_r.x + 4.0f, fft_r.y + 20.0f, fft_r.w - 8.0f, fft_r.h - 24.0f};
+    if (fplot.w > 16.0f && fplot.h > 8.0f) {
+        float stride = fplot.w / 32.0f;
+        float bw     = stride > 3.0f ? stride - 1.5f : stride * 0.75f;
+        if (bw < 1.0f)
+            bw = 1.0f;
+        for (int b = 0; b < 32; ++b) {
+            float h = st->fft_bands[b] * (fplot.h - 2.0f);
+            if (h < 1.5f && st->fft_bands[b] > 0.01f)
+                h = 1.5f;
+            KmRect bar = {fplot.x + (float)b * stride, fplot.y + fplot.h - h, bw, h};
+            km_draw_rect(&surf->dl, bar, km_color_rgb(96, 176, 255));
+        }
     }
+    km_draw_pop_clip(&surf->dl);
 
     snprintf(surf->status_line,
              sizeof(surf->status_line),
-             "SFX %s | %.0fHz | %u frames",
+             "SFX %s Flt:%s | %.0fHz | %u frames",
              summa_sfx_wave_name(p->wave),
+             summa_sfx_filter_name(p->filter_mode),
              p->base_freq,
              st->preview_frames);
 }

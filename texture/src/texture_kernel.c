@@ -23,6 +23,24 @@ struct TextureKernelState {
     float                    yaw;
     float                    pitch;
     float                    scroll_y;
+    float                    graph_pan_x;
+    float                    graph_pan_y;
+    float                    graph_zoom;
+    float                    graph_zoom_y;
+    float                    last_graph_w;
+    bool                     graph_fitted;
+    int32_t                  drag_node;
+    bool                     panning_graph;
+    bool                     dragging_3d;
+    float                    drag_mx;
+    float                    drag_my;
+    bool                     painting_2d;
+    float                    last_paint_u;
+    float                    last_paint_v;
+    int                      paint_color_idx;
+    float                    paint_radius;
+    bool                     auto_spin_3d;
+    bool                     lit_dirty;
 
     KmTextureId ch_tex;
     KmTextureId t3x3_tex;
@@ -48,7 +66,90 @@ struct TextureKernelState {
 
 static bool tex_cancel_check(void* ud) {
     const KmCancelToken* tok = ud;
-    return tok && km_cancel_token_is_cancelled(tok, 0u) ? false : false;
+    return tok && km_cancel_token_is_cancelled(tok, 0u);
+}
+
+static void tex_fit_graph(TextureKernelState* st, KmRect graph_r) {
+    if (!st || graph_r.w < 40.0f || graph_r.h < 40.0f)
+        return;
+    float min_x = 1e6f, min_y = 1e6f, max_x = -1e6f, max_y = -1e6f;
+    bool  any = false;
+    for (size_t i = 0; i < st->graph.node_count; ++i) {
+        const SummaTexNode* nd = &st->graph.nodes[i];
+        if (!nd->active)
+            continue;
+        any = true;
+        if (nd->pos_x < min_x)
+            min_x = nd->pos_x;
+        if (nd->pos_y < min_y)
+            min_y = nd->pos_y;
+        if (nd->pos_x > max_x)
+            max_x = nd->pos_x;
+        if (nd->pos_y > max_y)
+            max_y = nd->pos_y;
+    }
+    if (!any) {
+        st->graph_zoom   = 0.8f;
+        st->graph_zoom_y = 0.9f;
+        st->graph_pan_x  = 20.0f;
+        st->graph_pan_y  = 20.0f;
+        st->graph_fitted = true;
+        return;
+    }
+    float nw_est = 70.0f;
+    float span_x = (max_x - min_x);
+    float zx     = span_x > 10.0f ? (graph_r.w - 28.0f - nw_est) / span_x : 0.8f;
+    if (zx < 0.18f)
+        zx = 0.18f;
+    if (zx > 1.05f)
+        zx = 1.05f;
+    float nw = 88.0f * (zx < 0.72f ? 0.72f : zx);
+    if (span_x > 10.0f && span_x * zx + nw > graph_r.w - 26.0f) {
+        zx = (graph_r.w - 26.0f - nw) / span_x;
+        if (zx < 0.18f)
+            zx = 0.18f;
+    }
+    float span_y = (max_y - min_y) + 52.0f;
+    float zy     = span_y > 10.0f ? (graph_r.h - 24.0f) / span_y : 0.9f;
+    if (zy < 0.65f)
+        zy = 0.65f;
+    if (zy > 1.05f)
+        zy = 1.05f;
+    st->graph_zoom   = zx;
+    st->graph_zoom_y = zy;
+    st->graph_pan_x  = -min_x + 10.0f / zx;
+    st->graph_pan_y  = -min_y + 14.0f / zy;
+    st->last_graph_w = graph_r.w;
+    st->graph_fitted = true;
+}
+
+static bool tex_node_is_output(const SummaTexGraph* g, int32_t nid) {
+    if (!g || nid < 0)
+        return false;
+    for (int c = 0; c < SUMMA_TEX_CH_COUNT; ++c) {
+        if (g->outputs[c] == nid)
+            return true;
+    }
+    return false;
+}
+
+static void tex_add_and_connect_node(TextureKernelState* st, SummaTexNodeKind kind, const char* name) {
+    if (!st)
+        return;
+    float   x   = 40.0f + (float)(st->graph.node_count % 4u) * 140.0f;
+    float   y   = 40.0f + (float)(st->graph.node_count / 4u) * 76.0f;
+    int32_t nid = summa_texture_add_node(&st->graph, kind, name, x, y);
+    if (nid < 0)
+        return;
+    if (st->selected_node >= 0 && (size_t)st->selected_node < st->graph.node_count &&
+        st->graph.nodes[st->selected_node].active) {
+        summa_texture_connect(&st->graph, st->selected_node, nid, 0u);
+    }
+    st->selected_node = nid;
+    st->dirty_bake    = true;
+    st->dirty_publish = true;
+    st->lit_dirty     = true;
+    st->graph_fitted  = false;
 }
 
 typedef struct {
@@ -90,11 +191,17 @@ static void* tex_create(KmEngine* host, KmJobSystem* jobs) {
     km_cancel_token_init(&st->async_cancel);
     summa_texture_graph_init(&st->graph);
     summa_texture_load_preset_stone(&st->graph);
-    st->selected_node  = 2;
-    st->active_channel = SUMMA_TEX_CH_ALBEDO;
-    st->preview_prim   = SUMMA_TEX_PRIM_SPHERE;
-    st->yaw            = 0.35f;
-    st->pitch          = 0.25f;
+    st->selected_node   = 2;
+    st->active_channel  = SUMMA_TEX_CH_ALBEDO;
+    st->preview_prim    = SUMMA_TEX_PRIM_SPHERE;
+    st->yaw             = 0.35f;
+    st->pitch           = 0.25f;
+    st->graph_zoom      = 0.8f;
+    st->graph_zoom_y    = 0.9f;
+    st->drag_node       = -1;
+    st->paint_radius    = 0.05f;
+    st->paint_color_idx = 0;
+    st->lit_dirty       = true;
     snprintf(st->file_path, sizeof(st->file_path), "untitled.tex.dron");
     tex_rebuild_preview_bake(st);
     st->dirty_publish = true;
@@ -224,6 +331,8 @@ static bool tex_deserialize(void* ptr, const char* text, char* err_buf, size_t e
     st->graph         = ng;
     st->dirty_bake    = true;
     st->dirty_publish = true;
+    st->lit_dirty     = true;
+    st->graph_fitted  = false;
     return true;
 }
 
@@ -287,36 +396,68 @@ static void tex_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
     if (!st || !surf)
         return;
 
-    st->yaw += dt * 0.25f;
+    if (st->auto_spin_3d) {
+        st->yaw += dt * 0.35f;
+        st->lit_dirty = true;
+    }
 
     KmRect vp = surf->viewport;
+    if (vp.w < 20.0f || vp.h < 20.0f)
+        return;
     km_draw_rect(&surf->dl, vp, km_color_rgb(17, 20, 26));
     float left_w = vp.w * 0.34f;
-    if (left_w < 210.0f)
-        left_w = vp.w * 0.4f;
-    float  mid_w   = (vp.w - left_w) * 0.55f;
+    if (left_w < 192.0f)
+        left_w = vp.w * 0.39f;
+    if (left_w > 240.0f)
+        left_w = 240.0f;
+    float  mid_w   = (vp.w - left_w) * 0.54f;
     KmRect ctrl_r  = {vp.x + 6.0f, vp.y + 6.0f, left_w - 8.0f, vp.h - 12.0f};
     KmRect graph_r = {vp.x + left_w + 2.0f, vp.y + 6.0f, mid_w - 6.0f, vp.h - 12.0f};
     KmRect prev_r  = {vp.x + left_w + mid_w, vp.y + 6.0f, vp.w - left_w - mid_w - 6.0f, vp.h - 12.0f};
+    if (ctrl_r.w < 40.0f || graph_r.w < 40.0f || prev_r.w < 40.0f)
+        return;
+
+    if (!st->graph_fitted || fabsf(graph_r.w - st->last_graph_w) > 16.0f)
+        tex_fit_graph(st, graph_r);
+
+    static const char* const CH_SHORT[SUMMA_TEX_CH_COUNT] = {"Alb", "Hgt", "Nrm", "Rgh", "Met", "AO", "Emi"};
+    static const char* const PRIM_NAMES[4]                = {"Sph", "Cub", "Cyl", "Pln"};
+    static const char* const PAINT_NAMES[5]               = {"Amb", "Wht", "Rst", "Mos", "Ers"};
+    static const uint8_t PAINT_RGB[5][3] = {{220, 150, 60}, {235, 238, 245}, {175, 78, 52}, {74, 152, 86}, {0, 0, 0}};
+    static const char* const BLEND_NAMES[5] = {"Mix", "Add", "Mul", "Scr", "Ovl"};
 
     km_ui_begin_panel(&surf->ui, "PBR Material Graph", ctrl_r);
     km_ui_row(&surf->ui, 22.0f, 2);
-    if (km_ui_button(&surf->ui, "pre_stone", "Stone Cobble")) {
+    if (km_ui_button(&surf->ui, "pre_stone", "Cobble")) {
+        summa_texture_paint_clear(&st->graph);
         summa_texture_load_preset_stone(&st->graph);
         st->selected_node = 2;
         st->dirty_bake    = true;
         st->dirty_publish = true;
+        st->lit_dirty     = true;
+        tex_fit_graph(st, graph_r);
     }
-    if (km_ui_button(&surf->ui, "pre_metal", "Metal Plates")) {
+    if (km_ui_button(&surf->ui, "pre_metal", "Metal")) {
+        summa_texture_paint_clear(&st->graph);
         summa_texture_load_preset_metal_plates(&st->graph);
         st->selected_node = 2;
         st->dirty_bake    = true;
         st->dirty_publish = true;
+        st->lit_dirty     = true;
+        tex_fit_graph(st, graph_r);
     }
 
-    km_ui_row(&surf->ui, 22.0f, 4);
-    static const char* const CH_SHORT[SUMMA_TEX_CH_COUNT] = {"Alb", "Hgt", "Nrm", "Rgh", "Met", "AO", "Emi"};
+    float scr_h = ctrl_r.h - 68.0f;
+    if (scr_h < 60.0f)
+        scr_h = 60.0f;
+    km_ui_row(&surf->ui, 22.0f, 1);
+    km_ui_begin_scroll(&surf->ui, "tex_nd_params", scr_h, &st->scroll_y);
+
+    /* Channels (3-col when wide, 2-col when narrow so zero ellipsis!) */
+    int ch_cols = (ctrl_r.w >= 218.0f) ? 3 : 2;
     for (int c = 0; c < SUMMA_TEX_CH_COUNT; ++c) {
+        if ((c % ch_cols) == 0)
+            km_ui_row(&surf->ui, 22.0f, (size_t)ch_cols);
         char lbl[16];
         snprintf(lbl, sizeof(lbl), "%s%s", (int)st->active_channel == c ? "*" : "", CH_SHORT[c]);
         if (km_ui_button(&surf->ui, CH_SHORT[c], lbl)) {
@@ -324,91 +465,327 @@ static void tex_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
             st->dirty_bake     = true;
         }
     }
+    km_ui_row(&surf->ui, 22.0f, 2);
+    if (km_ui_button(&surf->ui, "view_3x3", st->show_3x3 ? "Map:3x3" : "Map:1x1"))
+        st->show_3x3 = !st->show_3x3;
+    char prim_lbl[20];
+    snprintf(prim_lbl, sizeof(prim_lbl), "3D:%s", PRIM_NAMES[(int)st->preview_prim % 4]);
+    if (km_ui_button(&surf->ui, "prim_next", prim_lbl)) {
+        st->preview_prim = (SummaTexPreviewPrimitive)(((int)st->preview_prim + 1) % 4);
+        st->lit_dirty    = true;
+    }
 
     km_ui_row(&surf->ui, 22.0f, 2);
-    if (km_ui_button(&surf->ui, "view_3x3", st->show_3x3 ? "View: 3x3" : "View: 1x1"))
-        st->show_3x3 = !st->show_3x3;
-    if (km_ui_button(&surf->ui, "prim_next", "Cycle 3D"))
-        st->preview_prim = (SummaTexPreviewPrimitive)(((int)st->preview_prim + 1) % 4);
+    if (km_ui_button(&surf->ui, "nd_fit", "Fit"))
+        tex_fit_graph(st, graph_r);
+    if (km_ui_button(&surf->ui, "nd_spin", st->auto_spin_3d ? "Spin:ON" : "Spin:OF"))
+        st->auto_spin_3d = !st->auto_spin_3d;
 
-    if (st->selected_node >= 0 && (size_t)st->selected_node < st->graph.node_count) {
+    /* Node Graph Creation & Deletion */
+    km_ui_row(&surf->ui, 22.0f, 2);
+    if (km_ui_button(&surf->ui, "add_noise", "+Noise"))
+        tex_add_and_connect_node(st, SUMMA_TEX_NODE_PERLIN_NOISE, "Noise");
+    if (km_ui_button(&surf->ui, "add_voro", "+Cell"))
+        tex_add_and_connect_node(st, SUMMA_TEX_NODE_WORLEY, "Voronoi");
+    km_ui_row(&surf->ui, 22.0f, 2);
+    if (km_ui_button(&surf->ui, "add_blend", "+Blend"))
+        tex_add_and_connect_node(st, SUMMA_TEX_NODE_BLEND, "Blend");
+    if (km_ui_button(&surf->ui, "add_ramp", "+Ramp"))
+        tex_add_and_connect_node(st, SUMMA_TEX_NODE_COLOR_RAMP, "Ramp");
+    km_ui_row(&surf->ui, 22.0f, 2);
+    if (km_ui_button(&surf->ui, "add_lvls", "+Levels"))
+        tex_add_and_connect_node(st, SUMMA_TEX_NODE_LEVELS, "Levels");
+    bool can_del = st->selected_node >= 0 && (size_t)st->selected_node < st->graph.node_count &&
+                   st->graph.nodes[st->selected_node].active && !tex_node_is_output(&st->graph, st->selected_node);
+    if (km_ui_button_disabled(&surf->ui, "del_nd", "-Node", !can_del) && can_del) {
+        int32_t dead                 = st->selected_node;
+        st->graph.nodes[dead].active = false;
+        for (size_t k = 0; k < st->graph.node_count; ++k) {
+            if (st->graph.nodes[k].inputs[0] == dead)
+                st->graph.nodes[k].inputs[0] = -1;
+            if (st->graph.nodes[k].inputs[1] == dead)
+                st->graph.nodes[k].inputs[1] = -1;
+        }
+        st->selected_node = st->graph.outputs[SUMMA_TEX_CH_ALBEDO];
+        st->dirty_bake    = true;
+        st->dirty_publish = true;
+        st->lit_dirty     = true;
+    }
+
+    /* Paint Layer controls */
+    km_ui_row(&surf->ui, 22.0f, 2);
+    char pcol_lbl[24];
+    snprintf(pcol_lbl, sizeof(pcol_lbl), "Ink:%s", PAINT_NAMES[st->paint_color_idx % 5]);
+    if (km_ui_button(&surf->ui, "paint_col", pcol_lbl))
+        st->paint_color_idx = (st->paint_color_idx + 1) % 5;
+    if (km_ui_button(&surf->ui, "paint_clr", "Clr Ink")) {
+        summa_texture_paint_clear(&st->graph);
+        st->dirty_bake    = true;
+        st->dirty_publish = true;
+        st->lit_dirty     = true;
+    }
+    km_ui_row(&surf->ui, 22.0f, 1);
+    km_ui_slider(&surf->ui, "paint_sz", "Brush Sz", &st->paint_radius, 0.01f, 0.16f);
+    bool pch = km_ui_slider(&surf->ui, "nd_paint_op", "Paint Op", &st->graph.paint_opacity, 0.0f, 1.0f);
+
+    /* Context-aware selected node inspector */
+    if (st->selected_node >= 0 && (size_t)st->selected_node < st->graph.node_count &&
+        st->graph.nodes[st->selected_node].active) {
         SummaTexNode* nd = &st->graph.nodes[st->selected_node];
         bool          ch = false;
-        km_ui_row(&surf->ui, 22.0f, 1);
-        km_ui_begin_scroll(
-            &surf->ui, "tex_nd_params", ctrl_r.h - 160.0f > 80.0f ? ctrl_r.h - 160.0f : 80.0f, &st->scroll_y);
-        km_ui_row(&surf->ui, 22.0f, 1);
-        ch |= km_ui_slider(&surf->ui, "nd_scale", "Scale", &nd->scale, 1.0f, 16.0f);
-        ch |= km_ui_slider(&surf->ui, "nd_detail", "Detail", &nd->detail, 1.0f, 6.0f);
-        ch |= km_ui_slider(&surf->ui, "nd_pa", "Param A", &nd->param_a, 0.0f, 6.0f);
-        ch |= km_ui_slider(&surf->ui, "nd_pb", "Param B", &nd->param_b, 0.0f, 2.0f);
-        ch |= km_ui_slider(&surf->ui, "nd_paint_op", "Paint Opacity", &st->graph.paint_opacity, 0.0f, 1.0f);
-        km_ui_end_scroll(&surf->ui);
-        if (ch) {
+        km_ui_row(&surf->ui, 20.0f, 1);
+        char nlbl[48];
+        snprintf(nlbl, sizeof(nlbl), "%.10s:%.6s", nd->name, summa_texture_node_kind_name(nd->kind));
+        km_ui_label(&surf->ui, nlbl);
+
+        if (nd->kind == SUMMA_TEX_NODE_UNIFORM) {
+            km_ui_row(&surf->ui, 22.0f, 1);
+            ch |= km_ui_slider(&surf->ui, "nd_cr", "Red", &nd->color[0], 0.0f, 1.0f);
+            ch |= km_ui_slider(&surf->ui, "nd_cg", "Green", &nd->color[1], 0.0f, 1.0f);
+            ch |= km_ui_slider(&surf->ui, "nd_cb", "Blue", &nd->color[2], 0.0f, 1.0f);
+        } else if (nd->kind == SUMMA_TEX_NODE_HEIGHT_TO_NORMAL) {
+            km_ui_row(&surf->ui, 22.0f, 1);
+            ch |= km_ui_slider(&surf->ui, "nd_str", "Strength", &nd->param_a, 0.2f, 10.0f);
+            if (km_ui_button(&surf->ui, "nd_scharr", nd->use_scharr ? "Filter: Scharr" : "Filter: Sobel")) {
+                nd->use_scharr = !nd->use_scharr;
+                ch             = true;
+            }
+        } else if (nd->kind == SUMMA_TEX_NODE_BLEND) {
+            km_ui_row(&surf->ui, 22.0f, 1);
+            ch |= km_ui_slider(&surf->ui, "nd_mix", "Mix Amt", &nd->param_a, 0.0f, 1.0f);
+            char blbl[24];
+            snprintf(blbl, sizeof(blbl), "Op: %s", BLEND_NAMES[(int)nd->blend_op % 5]);
+            if (km_ui_button(&surf->ui, "nd_bop", blbl)) {
+                nd->blend_op = (SummaTexBlendOp)(((int)nd->blend_op + 1) % 5);
+                ch           = true;
+            }
+        } else if (nd->kind == SUMMA_TEX_NODE_LEVELS) {
+            km_ui_row(&surf->ui, 22.0f, 1);
+            ch |= km_ui_slider(&surf->ui, "nd_lo", "In Low", &nd->param_a, 0.0f, 0.9f);
+            ch |= km_ui_slider(&surf->ui, "nd_hi", "In High", &nd->param_b, 0.1f, 1.0f);
+            ch |= km_ui_slider(&surf->ui, "nd_gam", "Gamma", &nd->param_c, 0.2f, 3.0f);
+        } else if (nd->kind == SUMMA_TEX_NODE_COLOR_RAMP && nd->stop_count > 0u) {
+            uint32_t last = nd->stop_count - 1u;
+            km_ui_row(&surf->ui, 22.0f, 1);
+            ch |= km_ui_slider(&surf->ui, "nd_s0r", "Lo Tint R", &nd->stops[0].r, 0.0f, 1.0f);
+            ch |= km_ui_slider(&surf->ui, "nd_s1r", "Hi Tint R", &nd->stops[last].r, 0.0f, 1.0f);
+            ch |= km_ui_slider(&surf->ui, "nd_s1g", "Hi Tint G", &nd->stops[last].g, 0.0f, 1.0f);
+            ch |= km_ui_slider(&surf->ui, "nd_s1b", "Hi Tint B", &nd->stops[last].b, 0.0f, 1.0f);
+        } else {
+            km_ui_row(&surf->ui, 22.0f, 1);
+            ch |= km_ui_slider(&surf->ui, "nd_scale", "Scale", &nd->scale, 1.0f, 16.0f);
+            ch |= km_ui_slider(&surf->ui, "nd_detail", "Detail", &nd->detail, 1.0f, 6.0f);
+            ch |= km_ui_slider(&surf->ui, "nd_pa", "Param A", &nd->param_a, 0.0f, 6.0f);
+            ch |= km_ui_slider(&surf->ui, "nd_pb", "Param B", &nd->param_b, 0.0f, 2.0f);
+        }
+
+        if (ch || pch) {
             summa_texture_mark_dirty(&st->graph, st->selected_node);
             st->dirty_bake    = true;
             st->dirty_publish = true;
+            st->lit_dirty     = true;
         }
+    } else if (pch) {
+        st->dirty_bake    = true;
+        st->dirty_publish = true;
+        st->lit_dirty     = true;
     }
+
+    km_ui_end_scroll(&surf->ui);
     km_ui_end_panel(&surf->ui);
 
-    /* Node Graph view */
+    /* Center Node Graph view (clipped + pan/zoom/node-drag) */
+    float mx       = (float)surf->input.mouse_x;
+    float my       = (float)surf->input.mouse_y;
+    bool  in_graph = mx >= graph_r.x && mx < graph_r.x + graph_r.w && my >= graph_r.y && my < graph_r.y + graph_r.h;
+    float gz       = st->graph_zoom > 0.15f ? st->graph_zoom : 0.8f;
+    float gzy      = st->graph_zoom_y > 0.2f ? st->graph_zoom_y : 0.9f;
+    float nw       = 88.0f * (gz < 0.72f ? 0.72f : gz);
+    float nh       = 34.0f * (gzy < 0.78f ? 0.78f : gzy);
+
+    if (in_graph && surf->input.scroll_y != 0.0f) {
+        st->graph_zoom += surf->input.scroll_y * 0.08f;
+        st->graph_zoom_y += surf->input.scroll_y * 0.08f;
+        if (st->graph_zoom < 0.20f)
+            st->graph_zoom = 0.20f;
+        if (st->graph_zoom > 1.6f)
+            st->graph_zoom = 1.6f;
+        if (st->graph_zoom_y < 0.45f)
+            st->graph_zoom_y = 0.45f;
+        if (st->graph_zoom_y > 1.6f)
+            st->graph_zoom_y = 1.6f;
+        gz  = st->graph_zoom;
+        gzy = st->graph_zoom_y;
+    }
+
+    if (in_graph && (surf->input.mouse_pressed[1] || surf->input.mouse_pressed[2])) {
+        st->panning_graph = true;
+        st->drag_mx       = mx;
+        st->drag_my       = my;
+    }
+    if (st->panning_graph) {
+        if (surf->input.mouse_down[1] || surf->input.mouse_down[2]) {
+            st->graph_pan_x += (mx - st->drag_mx) / gz;
+            st->graph_pan_y += (my - st->drag_my) / gzy;
+            st->drag_mx = mx;
+            st->drag_my = my;
+        } else {
+            st->panning_graph = false;
+        }
+    }
+
     km_draw_rect(&surf->dl, graph_r, km_color_rgb(13, 15, 20));
     km_draw_rect_lines(&surf->dl, graph_r, 1.0f, km_color_rgb(56, 66, 86));
+    km_draw_push_clip(&surf->dl, graph_r);
+
     for (size_t i = 0; i < st->graph.node_count; ++i) {
         const SummaTexNode* nd = &st->graph.nodes[i];
         if (!nd->active)
             continue;
-        float bx = graph_r.x + 14.0f + nd->pos_x * 0.45f;
-        float by = graph_r.y + 18.0f + nd->pos_y * 0.72f;
+        float bx = graph_r.x + (nd->pos_x + st->graph_pan_x) * gz;
+        float by = graph_r.y + (nd->pos_y + st->graph_pan_y) * gzy;
         for (int s = 0; s < 2; ++s) {
             int32_t in_id = nd->inputs[s];
-            if (in_id >= 0 && (size_t)in_id < st->graph.node_count) {
+            if (in_id >= 0 && (size_t)in_id < st->graph.node_count && st->graph.nodes[in_id].active) {
                 const SummaTexNode* src = &st->graph.nodes[in_id];
-                float               sx  = graph_r.x + 14.0f + src->pos_x * 0.45f + 84.0f;
-                float               sy  = graph_r.y + 18.0f + src->pos_y * 0.72f + 18.0f;
-                km_draw_line(&surf->dl, sx, sy, bx, by + 18.0f, 1.5f, km_color_rgb(120, 175, 240));
+                float               sx  = graph_r.x + (src->pos_x + st->graph_pan_x) * gz + nw;
+                float               sy  = graph_r.y + (src->pos_y + st->graph_pan_y) * gzy + nh * 0.5f;
+                km_draw_line(&surf->dl, sx, sy, bx, by + nh * 0.5f, 1.5f, km_color_rgb(120, 175, 240));
             }
         }
-        KmRect nr  = {bx, by, 84.0f, 36.0f};
+    }
+    for (size_t i = 0; i < st->graph.node_count; ++i) {
+        SummaTexNode* nd = &st->graph.nodes[i];
+        if (!nd->active)
+            continue;
+        float  bx  = graph_r.x + (nd->pos_x + st->graph_pan_x) * gz;
+        float  by  = graph_r.y + (nd->pos_y + st->graph_pan_y) * gzy;
+        KmRect nr  = {bx, by, nw, nh};
         bool   sel = (int32_t)i == st->selected_node;
         km_draw_rect(&surf->dl, nr, sel ? km_color_rgb(48, 78, 122) : km_color_rgb(28, 33, 44));
         km_draw_rect_lines(&surf->dl, nr, 1.0f, sel ? km_color_rgb(120, 210, 255) : km_color_rgb(76, 86, 108));
-        km_draw_text(&surf->dl, nd->name, nr.x + 4.0f, nr.y + 10.0f, 1.0f, km_color_rgb(230, 236, 244));
-        if (surf->input.mouse_pressed[0] && surf->input.mouse_x >= nr.x && surf->input.mouse_x < nr.x + nr.w &&
-            surf->input.mouse_y >= nr.y && surf->input.mouse_y < nr.y + nr.h) {
+        km_draw_push_clip(&surf->dl, (KmRect){nr.x + 2.0f, nr.y + 2.0f, nr.w - 4.0f, nr.h - 4.0f});
+        km_draw_text(&surf->dl, nd->name, nr.x + 4.0f, nr.y + (nh - 14.0f) * 0.5f, 1.0f, km_color_rgb(230, 236, 244));
+        km_draw_pop_clip(&surf->dl);
+        if (in_graph && surf->input.mouse_pressed[0] && mx >= nr.x && mx < nr.x + nr.w && my >= nr.y &&
+            my < nr.y + nr.h) {
             st->selected_node = (int32_t)i;
+            st->drag_node     = (int32_t)i;
+            st->drag_mx       = mx;
+            st->drag_my       = my;
         }
     }
+    if (st->drag_node >= 0 && (size_t)st->drag_node < st->graph.node_count) {
+        if (surf->input.mouse_down[0]) {
+            st->graph.nodes[st->drag_node].pos_x += (mx - st->drag_mx) / gz;
+            st->graph.nodes[st->drag_node].pos_y += (my - st->drag_my) / gzy;
+            st->drag_mx = mx;
+            st->drag_my = my;
+        } else {
+            st->drag_node = -1;
+        }
+    }
+    km_draw_pop_clip(&surf->dl);
 
     if (st->dirty_bake) {
         tex_rebuild_preview_bake(st);
         st->dirty_bake = false;
+        st->lit_dirty  = false;
     }
 
-    /* Right panel: 2D channel / 3x3 seamless check + Lit 3D PBR preview */
+    /* Right panel: 2D channel / 3x3 seamless check + Interactive Lit 3D PBR preview */
     km_draw_rect(&surf->dl, prev_r, km_color_rgb(14, 17, 23));
     km_draw_rect_lines(&surf->dl, prev_r, 1.0f, km_color_rgb(56, 66, 86));
-    float side = prev_r.w - 16.0f;
-    if (side > (prev_r.h - 24.0f) * 0.48f)
-        side = (prev_r.h - 24.0f) * 0.48f;
+    float side  = prev_r.w - 16.0f;
+    float cap_h = 18.0f;
+    if (side > (prev_r.h - 24.0f - cap_h * 2.0f) * 0.48f)
+        side = (prev_r.h - 24.0f - cap_h * 2.0f) * 0.48f;
     if (side < 32.0f)
         side = 32.0f;
-    KmRect r2d = {prev_r.x + (prev_r.w - side) * 0.5f, prev_r.y + 10.0f, side, side};
-    KmRect r3d = {prev_r.x + (prev_r.w - side) * 0.5f, prev_r.y + 20.0f + side, side, side};
+    KmRect r2d = {prev_r.x + (prev_r.w - side) * 0.5f, prev_r.y + cap_h + 6.0f, side, side};
+    KmRect r3d = {prev_r.x + (prev_r.w - side) * 0.5f, r2d.y + side + cap_h + 10.0f, side, side};
 
-    /* Seamless wrap paint dab when dragging inside 2D view */
-    float mx = (float)surf->input.mouse_x, my = (float)surf->input.mouse_y;
-    if (surf->input.mouse_down[0] && mx >= r2d.x && mx < r2d.x + r2d.w && my >= r2d.y && my < r2d.y + r2d.h) {
+    char c2d[32], c3d[32];
+    snprintf(c2d, sizeof(c2d), "2D Map: %s", CH_SHORT[(int)st->active_channel % SUMMA_TEX_CH_COUNT]);
+    snprintf(c3d, sizeof(c3d), "3D Lit: %s", PRIM_NAMES[(int)st->preview_prim % 4]);
+    km_draw_text(&surf->dl, c2d, r2d.x, prev_r.y + 4.0f, 1.0f, km_color_rgb(176, 194, 224));
+    km_draw_text(&surf->dl, c3d, r3d.x, r2d.y + side + 10.0f, 1.0f, km_color_rgb(176, 194, 224));
+
+    /* Seamless wrap paint stroke with interpolation when dragging inside 2D view */
+    bool in_2d = mx >= r2d.x && mx < r2d.x + r2d.w && my >= r2d.y && my < r2d.y + r2d.h;
+    if (surf->input.mouse_down[0] && (in_2d || st->painting_2d)) {
         float u = (mx - r2d.x) / r2d.w;
         float v = (my - r2d.y) / r2d.h;
+        if (u < 0.0f)
+            u = 0.0f;
+        if (u > 1.0f)
+            u = 1.0f;
+        if (v < 0.0f)
+            v = 0.0f;
+        if (v > 1.0f)
+            v = 1.0f;
         if (st->show_3x3) {
             u *= 3.0f;
             v *= 3.0f;
         }
-        summa_texture_paint_dab(&st->graph, u, v, 0.05f, 220u, 150u, 60u, 220u, false);
+        int     ci    = st->paint_color_idx % 5;
+        bool    erase = (ci == 4);
+        uint8_t pr    = PAINT_RGB[ci][0];
+        uint8_t pg    = PAINT_RGB[ci][1];
+        uint8_t pb    = PAINT_RGB[ci][2];
+        if (!st->painting_2d) {
+            st->last_paint_u = u;
+            st->last_paint_v = v;
+        }
+        float du    = u - st->last_paint_u;
+        float dv    = v - st->last_paint_v;
+        int   steps = (int)(sqrtf(du * du + dv * dv) / (st->paint_radius * 0.35f)) + 1;
+        if (steps > 24)
+            steps = 24;
+        for (int s = 1; s <= steps; ++s) {
+            float t = (float)s / (float)steps;
+            summa_texture_paint_dab(&st->graph,
+                                    st->last_paint_u + du * t,
+                                    st->last_paint_v + dv * t,
+                                    st->paint_radius,
+                                    pr,
+                                    pg,
+                                    pb,
+                                    220u,
+                                    erase);
+        }
+        st->last_paint_u  = u;
+        st->last_paint_v  = v;
+        st->painting_2d   = true;
         st->dirty_bake    = true;
         st->dirty_publish = true;
+    } else {
+        st->painting_2d = false;
+    }
+
+    /* Interactive drag-orbit on 3D Lit preview */
+    bool in_3d = mx >= r3d.x && mx < r3d.x + r3d.w && my >= r3d.y && my < r3d.y + r3d.h;
+    if (in_3d && surf->input.mouse_pressed[0]) {
+        st->dragging_3d = true;
+        st->drag_mx     = mx;
+        st->drag_my     = my;
+    }
+    if (st->dragging_3d) {
+        if (surf->input.mouse_down[0]) {
+            if (mx != st->drag_mx || my != st->drag_my) {
+                st->yaw += (mx - st->drag_mx) * 0.02f;
+                st->pitch += (my - st->drag_my) * 0.02f;
+                if (st->pitch > 1.2f)
+                    st->pitch = 1.2f;
+                if (st->pitch < -1.2f)
+                    st->pitch = -1.2f;
+                st->drag_mx   = mx;
+                st->drag_my   = my;
+                st->lit_dirty = true;
+            }
+        } else {
+            st->dragging_3d = false;
+        }
     }
 
     if (st->show_3x3 && st->t3x3_rgba) {
@@ -424,13 +801,17 @@ static void tex_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
                                                             st->preview_bake.channels[st->active_channel]);
         km_draw_texture_rect(&surf->dl, t, r2d, km_color_rgb(255, 255, 255));
     }
+    km_draw_rect_lines(&surf->dl, r2d, 1.0f, km_color_rgb(68, 80, 104));
 
-    if (st->lit_rgba) {
+    if (st->lit_rgba && (st->lit_dirty || st->lit_tex == 0u)) {
         summa_texture_render_lit_preview(
             &st->preview_bake, st->preview_prim, st->yaw, st->pitch, st->lit_w, st->lit_h, st->lit_rgba);
-        KmTextureId lt = km_pane_surface_stage_texture_rgba8(
-            surf, &st->lit_tex, st->lit_w, st->lit_h, KM_FILTER_LINEAR, st->lit_rgba);
-        km_draw_texture_rect(&surf->dl, lt, r3d, km_color_rgb(255, 255, 255));
+        km_pane_surface_stage_texture_rgba8(surf, &st->lit_tex, st->lit_w, st->lit_h, KM_FILTER_LINEAR, st->lit_rgba);
+        st->lit_dirty = false;
+    }
+    if (st->lit_tex != 0u) {
+        km_draw_texture_rect(&surf->dl, st->lit_tex, r3d, km_color_rgb(255, 255, 255));
+        km_draw_rect_lines(&surf->dl, r3d, 1.0f, km_color_rgb(68, 80, 104));
     }
 
     if (st->dirty_publish && st->preview_bake.channels[SUMMA_TEX_CH_ALBEDO]) {
@@ -476,6 +857,8 @@ tex_scm_set_preset(size_t argc, const KmHostValue* argv, KmHostValue* out, char*
         summa_texture_load_preset_stone(&st->graph);
     st->dirty_bake    = true;
     st->dirty_publish = true;
+    st->lit_dirty     = true;
+    st->graph_fitted  = false;
     *out              = km_host_bool(true);
     return true;
 }
@@ -558,6 +941,8 @@ static bool tex_mcp_set_preset(const SummaJsonValue* args, char* out, size_t cap
         summa_texture_load_preset_stone(&st->graph);
     st->dirty_bake    = true;
     st->dirty_publish = true;
+    st->lit_dirty     = true;
+    st->graph_fitted  = false;
     *is_err           = false;
     snprintf(out, cap, "loaded preset %s nodes=%zu", name ? name : "stone", st->graph.node_count);
     return true;
