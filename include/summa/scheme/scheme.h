@@ -25500,7 +25500,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                 goto vm_slow_tail_self;
             }
         vm_do_tail_self:
-            {
+            if (true) {
                 const uint8_t  arg_start = summa_vm_a(ins);
                 const uint8_t  argc      = summa_vm_b(ins);
                 const uint16_t fixed     = proto->arity;
@@ -25549,7 +25549,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                 goto vm_slow_call_self;
             }
         vm_do_call_self:
-            {
+            if (true) {
                 const uint8_t  dest      = summa_vm_a(ins);
                 const uint8_t  arg_start = summa_vm_b(ins);
                 const uint8_t  c_raw     = summa_vm_c(ins);
@@ -26214,7 +26214,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
 
     vm_slow_cadr:
     vm_slow_cddr:
-        {
+        if (true) {
             const uint8_t a      = summa_vm_a(ins);
             const uint8_t b      = summa_vm_b(ins);
             const bool    is_car = (op == VM_OP_CADR);
@@ -26296,7 +26296,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         }
 
     vm_slow_exec_op:
-        {
+        if (true) {
             const bool want_effect = dyn_effect;
             dyn_effect             = false;
             SummaList_t av         = {
@@ -26381,7 +26381,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         }
 
     vm_slow_branch_un:
-        {
+        if (true) {
             dyn_argv[0] = base[summa_vm_a(ins)];
             dyn_ptr     = dyn_argv;
             dyn_argc    = 1u;
@@ -26403,7 +26403,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         }
 
     vm_slow_branch_ri:
-        {
+        if (true) {
             static const SummaSchemeVmFastSymIdx cmp_fsyms[5] = {
                 SUMMA_VM_FSYM_NUM_EQ, SUMMA_VM_FSYM_LT, SUMMA_VM_FSYM_GT, SUMMA_VM_FSYM_LE, SUMMA_VM_FSYM_GE};
             static const SummaSchemeBuiltinFn cmp_fns[5] = {
@@ -26426,7 +26426,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         }
 
     vm_slow_branch_rr:
-        {
+        if (true) {
             static const SummaSchemeVmFastSymIdx cmp_fsyms[5] = {
                 SUMMA_VM_FSYM_NUM_EQ, SUMMA_VM_FSYM_LT, SUMMA_VM_FSYM_GT, SUMMA_VM_FSYM_LE, SUMMA_VM_FSYM_GE};
             static const SummaSchemeBuiltinFn cmp_fns[5] = {
@@ -26448,7 +26448,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         }
 
     vm_slow_branch_exec:
-        {
+        if (true) {
             SummaList_t av = {
                 .value        = (SummaSchemeValue*)dyn_ptr,
                 .length       = dyn_argc,
@@ -26513,7 +26513,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
 
     vm_slow_tail_self:
     vm_slow_call_self:
-        {
+        if (true) {
             const bool                  is_tail = (op == VM_OP_TAIL_SELF);
             const SummaSchemeSymbolName sname   = proto->globals[proto->self_global_idx].name;
             const SummaSchemeBinding*   sb      = summa_scheme_env_lookup_sym_fast(fr->base_env, sname);
@@ -30614,7 +30614,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
         }
 
     run_vm_label:
-        {
+        if (true) {
             SummaSchemeError  vm_err  = summa_success();
             SummaSchemeVmExit vm_exit = summa_scheme_vm_run(&vm_state,
                                                             &env_pool,
