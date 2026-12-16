@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <summa/regex/regex.h>
+#include <terminal/terminal_kernel.h>
 
 static const char* bred_mini_prompt(const BredEditor* ed) {
     switch (ed->mini_mode) {
@@ -399,6 +400,20 @@ static void bred_render_pane(
         bred_syntax_find_matching_paren(
             buf, pane->cursor_line, pane->cursor_col, &p_src_line, &p_src_col, &p_dst_line, &p_dst_col, &p_mismatch);
 
+    if (buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
+        km_draw_push_clip(dl, text_area);
+        terminal_kernel_pump_and_render(buf->term,
+                                        dl,
+                                        ed->engine ? &ed->engine->fonts : nullptr,
+                                        ed->font_id,
+                                        text_area,
+                                        nullptr,
+                                        active,
+                                        1.0f / 60.0f);
+        km_draw_pop_clip(dl);
+        goto draw_modeline;
+    }
+
     km_draw_rect(dl, text_area, active ? th->bg : th->bg_inactive);
     km_draw_rect(dl, (KmRect){text_area.x, text_area.y, gutter_w, text_area.h}, th->gutter_bg);
 
@@ -593,6 +608,7 @@ static void bred_render_pane(
         km_draw_rect(dl, (KmRect){sb_track.x + 1.0f, thumb_y, sb_w - 2.0f, thumb_h}, th->scrollbar_fg);
     }
 
+draw_modeline:;
     KmRect ml = {rect.x, rect.y + rect.h - modeline_h, rect.w, modeline_h};
     km_draw_rect(dl, ml, active ? th->modeline_active_bg : th->modeline_inactive_bg);
     char status[256];
@@ -603,26 +619,30 @@ static void bred_render_pane(
              buf->name,
              pane->cursor_line + 1u,
              pane->cursor_col,
-             bred_mode_name(buf->mode),
+             buf->kind == BRED_BUF_TERM ? "Term" : bred_mode_name(buf->mode),
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
 
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
 }
 
-void bred_editor_render(BredEditor* ed, KmEngine* engine) {
-    if (!ed || !engine)
+void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl, KmRect bounds) {
+    if (!ed || !engine || !dl)
         return;
+    ed->has_viewport_bounds = true;
+    ed->viewport_bounds     = bounds;
     bred_editor_sync_for_render(ed);
     bred_editor_ensure_layout(ed);
     BredTheme     th     = ed->has_custom_theme ? (ed->dark_theme ? ed->custom_dark : ed->custom_light)
                                                 : bred_theme_default(ed->dark_theme);
-    float         w      = (float)engine->width;
-    float         h      = (float)engine->height;
+    float         x0     = bounds.x;
+    float         y0     = bounds.y;
+    float         w      = bounds.w;
+    float         h      = bounds.h;
     const KmFont* ttf    = ed->font_id != 0 ? km_font_get(&engine->fonts, ed->font_id) : nullptr;
     const float   echo_h = (ttf && ttf->line_height > 20.0f) ? ttf->line_height + 6.0f : 24.0f;
 
-    km_clear(&engine->draw, th.bg);
+    km_draw_rect(dl, bounds, th.bg);
 
     BredSpanList spans = {0};
     if (ed->pane_count > 0 && ed->split_root) {
@@ -631,7 +651,7 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
             size_t n = bred_split_collect_order(ed->split_root, order, ed->pane_count);
             for (size_t i = 0; i < n; ++i) {
                 size_t p_idx = bred_editor_pane_index_by_id(ed, order[i]);
-                bred_render_pane(ed, &engine->draw, &th, p_idx, ed->panes[p_idx].rect, &spans);
+                bred_render_pane(ed, dl, &th, p_idx, ed->panes[p_idx].rect, &spans);
             }
             free(order);
         }
@@ -650,17 +670,17 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
             start = ed->mini_cand_count - rows;
 
         const float row_h = (ttf && ttf->line_height > 18.0f) ? (ttf->line_height + 4.0f) : 20.0f;
-        float       top_y = h - echo_h - (float)rows * row_h;
-        if (top_y < 0.0f)
-            top_y = 0.0f;
-        KmRect popup_r = {0.0f, top_y, w, (float)rows * row_h};
-        km_draw_rect(&engine->draw, popup_r, th.modeline_inactive_bg);
+        float       top_y = y0 + h - echo_h - (float)rows * row_h;
+        if (top_y < y0)
+            top_y = y0;
+        KmRect popup_r = {x0, top_y, w, (float)rows * row_h};
+        km_draw_rect(dl, popup_r, th.modeline_inactive_bg);
         for (size_t r = 0; r < rows; ++r) {
             size_t idx = start + r;
             float  ry  = top_y + (float)r * row_h;
             bool   sel = (idx == ed->mini_cand_index);
             if (sel) {
-                km_draw_rect(&engine->draw, (KmRect){0.0f, ry, w, row_h}, th.search_cur_bg);
+                km_draw_rect(dl, (KmRect){x0, ry, w, row_h}, th.search_cur_bg);
             }
             char row_buf[320] = {};
             snprintf(row_buf,
@@ -670,12 +690,12 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
                      idx + 1u,
                      ed->mini_cand_count,
                      ed->mini_candidates[idx]);
-            bred_draw_str(ed, &engine->draw, row_buf, 8.0f, ry + 3.0f, 2.0f, th.fg);
+            bred_draw_str(ed, dl, row_buf, x0 + 8.0f, ry + 3.0f, 2.0f, th.fg);
         }
     } else if (ed->mini_mode != BRED_MINI_NONE && ed->mini_cand_count > 0) {
         const float cand_h = (ttf && ttf->line_height > 18.0f) ? (ttf->line_height + 4.0f) : 22.0f;
-        KmRect      cand_r = {0.0f, h - echo_h - cand_h, w, cand_h};
-        km_draw_rect(&engine->draw, cand_r, th.modeline_inactive_bg);
+        KmRect      cand_r = {x0, y0 + h - echo_h - cand_h, w, cand_h};
+        km_draw_rect(dl, cand_r, th.modeline_inactive_bg);
         char   cbar[512];
         size_t pos = 0;
         int    hdr = snprintf(cbar, sizeof(cbar), "[%zu/%zu] ", ed->mini_cand_index + 1u, ed->mini_cand_count);
@@ -693,11 +713,11 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
                 break;
             pos += (size_t)cw;
         }
-        bred_draw_str(ed, &engine->draw, cbar, 8.0f, cand_r.y + 4.0f, 2.0f, th.fg);
+        bred_draw_str(ed, dl, cbar, x0 + 8.0f, cand_r.y + 4.0f, 2.0f, th.fg);
     }
 
-    KmRect echo_r = {0.0f, h - echo_h, w, echo_h};
-    km_draw_rect(&engine->draw, echo_r, th.gutter_bg);
+    KmRect echo_r = {x0, y0 + h - echo_h, w, echo_h};
+    km_draw_rect(dl, echo_r, th.gutter_bg);
     if (ed->mini_mode != BRED_MINI_NONE) {
         char prompt[128];
         bool show_cursor = true;
@@ -708,7 +728,7 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         if (ed->mini_select_all && ed->mini_mode != BRED_MINI_QREPL_ACT && ed->mini_input[0] != '\0') {
             float sel_w = (ed->font_id != 0) ? bred_measure_n(ed, ed->mini_input, strlen(ed->mini_input), 12.0f)
                                              : (float)strlen(ed->mini_input) * 12.0f;
-            km_draw_rect(&engine->draw, (KmRect){8.0f + p_px, echo_r.y + 4.0f, sel_w, glyph_h + 2.0f}, th.region_bg);
+            km_draw_rect(dl, (KmRect){x0 + 8.0f + p_px, echo_r.y + 4.0f, sel_w, glyph_h + 2.0f}, th.region_bg);
         }
         char line[700];
         if (ed->mini_mode == BRED_MINI_QREPL_ACT) {
@@ -716,14 +736,25 @@ void bred_editor_render(BredEditor* ed, KmEngine* engine) {
         } else {
             snprintf(line, sizeof(line), "%.127s%.511s", prompt, ed->mini_input);
         }
-        bred_draw_str(ed, &engine->draw, line, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
+        bred_draw_str(ed, dl, line, x0 + 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
         if (show_cursor) {
             float plen_px = p_px + ((ed->font_id != 0) ? bred_measure_n(ed, ed->mini_input, ed->mini_cursor, 12.0f)
                                                        : (float)ed->mini_cursor * 12.0f);
-            float cx      = 8.0f + plen_px;
-            km_draw_rect(&engine->draw, (KmRect){cx, echo_r.y + 4.0f, 3.0f, glyph_h}, th.cursor_bg);
+            float cx      = x0 + 8.0f + plen_px;
+            km_draw_rect(dl, (KmRect){cx, echo_r.y + 4.0f, 3.0f, glyph_h}, th.cursor_bg);
         }
     } else {
-        bred_draw_str(ed, &engine->draw, ed->echo, 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
+        bred_draw_str(ed, dl, ed->echo, x0 + 8.0f, echo_r.y + 5.0f, 2.0f, th.fg);
     }
+}
+
+void bred_editor_render(BredEditor* ed, KmEngine* engine) {
+    if (!ed || !engine)
+        return;
+    BredTheme th = ed->has_custom_theme ? (ed->dark_theme ? ed->custom_dark : ed->custom_light)
+                                        : bred_theme_default(ed->dark_theme);
+    km_clear(&engine->draw, th.bg);
+    bred_editor_render_to_list(
+        ed, engine, &engine->draw, (KmRect){0.0f, 0.0f, (float)engine->width, (float)engine->height});
+    ed->has_viewport_bounds = false;
 }

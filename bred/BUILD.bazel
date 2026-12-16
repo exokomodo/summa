@@ -39,6 +39,23 @@ cc_library(
         "//:summa",
         "//komodo:core",
         "//komodo:scheme",
+        "//terminal:kernel",
+    ],
+)
+
+cc_library(
+    name = "kernel",
+    srcs = ["src/bred_kernel.c"],
+    hdrs = ["include/bred/bred_kernel.h"],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//terminal:kernel",
     ],
 )
 
@@ -53,6 +70,7 @@ cc_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":core",
+        ":kernel",
         "//komodo:core",
         "//komodo:sdl3",
     ],

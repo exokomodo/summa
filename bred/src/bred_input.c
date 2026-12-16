@@ -3,6 +3,7 @@
 #include <bred/bred_shell.h>
 #include <math.h>
 #include <stdio.h>
+#include <terminal/terminal_kernel.h>
 
 static int bred_input_digit_count(size_t n) {
     int d = 0;
@@ -413,6 +414,10 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
     ed->update_tick++;
     bred_shell_poll(ed);
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)
+            terminal_kernel_pump(ed->buffers[i].term);
+    }
     bred_editor_ensure_layout(ed);
     bred_kmacro_record_input(ed, input);
 
@@ -492,6 +497,14 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
     if (bred_shell_handle_key(ed, input))
         return;
+    if (buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
+        bool allow_bred = ed->has_prefix || (ctrl && input->keys_pressed['x']) || (alt && input->keys_pressed['x']);
+        if (!allow_bred && !mouse_consumed) {
+            terminal_kernel_handle_input(buf->term, input);
+            terminal_kernel_pump(buf->term);
+            return;
+        }
+    }
     if (bred_project_handle_special_key(ed, input))
         return;
 

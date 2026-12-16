@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <terminal/terminal_kernel.h>
 
 enum {
     BRED_UNDO_PAUSE_MS = 750u,
@@ -449,6 +450,8 @@ void bred_buffer_free(BredBuffer* buf) {
     buf->dired_entry_cap   = 0;
     bred_clear_undo_ops(buf);
     bred_syntax_cache_free(&buf->syntax_cache);
+    terminal_kernel_destroy_embedded(buf->term);
+    buf->term = nullptr;
     memset(buf, 0, sizeof(*buf));
 }
 

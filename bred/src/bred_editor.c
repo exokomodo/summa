@@ -1,4 +1,5 @@
 #include <bred/bred_editor.h>
+#include <terminal/terminal_kernel.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
 #include <stdio.h>
@@ -220,11 +221,13 @@ BredPane* bred_editor_active_pane(BredEditor* ed) {
 void bred_editor_ensure_layout(BredEditor* ed) {
     if (!ed || !ed->split_root)
         return;
-    float         w      = ed->engine ? (float)ed->engine->width : 900.0f;
-    float         h      = ed->engine ? (float)ed->engine->height : 600.0f;
+    float x0 = ed->has_viewport_bounds ? ed->viewport_bounds.x : 0.0f;
+    float y0 = ed->has_viewport_bounds ? ed->viewport_bounds.y : 0.0f;
+    float w  = ed->has_viewport_bounds ? ed->viewport_bounds.w : (ed->engine ? (float)ed->engine->width : 900.0f);
+    float h  = ed->has_viewport_bounds ? ed->viewport_bounds.h : (ed->engine ? (float)ed->engine->height : 600.0f);
     const KmFont* ttf    = (ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
     const float   echo_h = (ttf && ttf->line_height > 20.0f) ? ttf->line_height + 6.0f : 24.0f;
-    KmRect        work   = {0.0f, 0.0f, w, h > echo_h ? h - echo_h : h};
+    KmRect        work   = {x0, y0, w, h > echo_h ? h - echo_h : h};
     bred_split_layout(ed->split_root, work, ed->panes, ed->pane_count);
 }
 
@@ -1268,8 +1271,30 @@ static bool bred_cmd_repl(BredEditor* ed) {
 static bool bred_cmd_scheme_repl(BredEditor* ed) {
     return bred_scheme_repl_open(ed);
 }
+bool bred_editor_open_term(BredEditor* ed) {
+    if (!ed)
+        return false;
+    size_t idx = bred_editor_find_or_create_buffer(ed, "*terminal*");
+    if (idx == BRED_INVALID_IDX)
+        return false;
+    BredBuffer* buf = &ed->buffers[idx];
+    buf->kind       = BRED_BUF_TERM;
+    buf->mode       = BRED_MODE_FUNDAMENTAL;
+    buf->read_only  = false;
+    if (!buf->term) {
+        buf->term =
+            terminal_kernel_create_embedded(80u, 24u, nullptr, ed->project_root[0] ? ed->project_root : nullptr);
+    }
+    bred_editor_switch_to_buffer_idx(ed, idx);
+    snprintf(ed->echo, sizeof(ed->echo), "Opened embedded *terminal* (C-x escapes to bred)");
+    return buf->term != nullptr;
+}
+
 static bool bred_cmd_shell(BredEditor* ed) {
     return bred_shell_open(ed, nullptr);
+}
+static bool bred_cmd_term(BredEditor* ed) {
+    return bred_editor_open_term(ed);
 }
 static bool bred_cmd_async_shell(BredEditor* ed) {
     bred_minibuffer_open(ed, BRED_MINI_ASYNC_SHELL, "");
@@ -1825,6 +1850,8 @@ static void bred_register_builtins(BredEditor* ed) {
          bred_cmd_grep_regexp},
         {"compile", "Project & Build", "Run shell command into *compilation* buffer", bred_cmd_compile},
         {"shell", "Project & Build", "Open interactive non-blocking *shell* buffer", bred_cmd_shell},
+        {"term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
+        {"ansi-term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
         {"async-shell-command",
          "Project & Build",
          "Run async command streaming into *async-shell*",
@@ -2002,6 +2029,7 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-M-%", "query-replace-regexp"},
         {"M-&", "async-shell-command"},
         {"C-c C-c", "shell-interrupt"},
+        {"C-c t", "term"},
         {"M-g g", "goto-line"},
         {"M-x", "execute-extended-command"},
         {"C-x C-e", "eval-last-sexp"},

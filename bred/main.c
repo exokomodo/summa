@@ -1,6 +1,8 @@
 #include <SDL3/SDL.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_kernel.h>
 #include <komodo/km_engine.h>
+#include <komodo/km_mcp.h>
 #include <komodo/km_sdl3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +26,7 @@ static void print_usage(void) {
     printf("  --height H       Window/framebuffer height (default: 600)\n");
     printf("  --frames N       Frames to run (headless default: 1)\n");
     printf("  --capture FILE   Write final rasterized frame to PNG\n");
+    printf("  --mcp            Run Bred JSON-RPC MCP server on stdio\n");
 }
 
 static void bred_load_default_system_font(BredEditor* ed, KmEngine* engine, float font_size) {
@@ -46,6 +49,7 @@ static void bred_load_default_system_font(BredEditor* ed, KmEngine* engine, floa
 }
 
 int main(int argc, char** argv) {
+    bool            mcp_mode     = false;
     bool            headless     = false;
     bool            bitmap_font  = false;
     bool            split_side   = false;
@@ -78,6 +82,8 @@ int main(int argc, char** argv) {
             init_opts.lisp_dir = argv[++i];
         } else if (!end_opts && strcmp(argv[i], "--headless") == 0) {
             headless = true;
+        } else if (!end_opts && strcmp(argv[i], "--mcp") == 0) {
+            mcp_mode = true;
         } else if (!end_opts && (strcmp(argv[i], "--split-right") == 0 || strcmp(argv[i], "--split-v") == 0)) {
             split_side = true;
         } else if (!end_opts && (strcmp(argv[i], "--split-below") == 0 || strcmp(argv[i], "--split-h") == 0)) {
@@ -116,6 +122,23 @@ int main(int argc, char** argv) {
         free(files);
         fprintf(stderr, "Failed to initialize Komodo engine\n");
         return 1;
+    }
+
+    if (mcp_mode) {
+        free(files);
+        void* bst = bred_kernel_vtable()->create(&engine, nullptr);
+        if (!bst) {
+            km_engine_free(&engine);
+            return 1;
+        }
+        KmMcpServer mcp = {0};
+        km_mcp_init(&mcp, &engine, nullptr);
+        km_mcp_set_server_name(&mcp, "bred");
+        bred_kernel_register_mcp(&mcp, bst, "bred");
+        int rc = km_mcp_run_stdio(&mcp);
+        bred_kernel_vtable()->destroy(bst);
+        km_engine_free(&engine);
+        return rc;
     }
 
     BredEditor ed = {0};

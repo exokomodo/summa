@@ -979,8 +979,19 @@ bool km_ui_slider(KmUiContext* ui, const char* id, const char* label, float* val
 
     float avail_w = r.w - 2.0f * pad_x;
     if (avail_w > 0.0f) {
-        char val_suffix[384];
-        int  sn_len = snprintf(val_suffix, sizeof(val_suffix), ": %.1f", (double)*value);
+        char   val_suffix[384];
+        double v_d    = (double)*value;
+        int    sn_len = 0;
+        if (v_d >= -1e7 && v_d <= 1e7) {
+            double             scaled = v_d * 10.0;
+            long long          tenths = (long long)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+            bool               neg    = (tenths < 0);
+            unsigned long long mag    = neg ? (unsigned long long)(-(tenths + 1)) + 1ULL : (unsigned long long)tenths;
+            sn_len =
+                snprintf(val_suffix, sizeof(val_suffix), ": %s%llu.%llu", neg ? "-" : "", mag / 10ULL, mag % 10ULL);
+        } else {
+            sn_len = snprintf(val_suffix, sizeof(val_suffix), ": %.1f", v_d);
+        }
         if (sn_len < 0)
             val_suffix[0] = '\0';
         size_t      val_len = strlen(val_suffix);

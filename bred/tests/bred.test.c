@@ -10,6 +10,7 @@
 #include <string.h>
 #include <summa/test/test.h>
 #include <sys/stat.h>
+#include <terminal/terminal_kernel.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -3250,6 +3251,43 @@ static void test_incremental_syntax_cache_and_nested_states(void) {
     bred_buffer_free(&buf);
 }
 
+static void test_bred_embedded_terminal(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 800, 500, 1));
+    BredEditor      ed   = {0};
+    BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "term"));
+    BredBuffer* tbuf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(tbuf != nullptr);
+    SUMMA_TEST_ASSERT_EQ(BRED_BUF_TERM, tbuf->kind);
+    SUMMA_TEST_ASSERT(tbuf->term != nullptr);
+
+    const char* cmd = "echo BRED_EMBED_TERM_OK\r";
+    SUMMA_TEST_ASSERT(terminal_kernel_send_bytes(tbuf->term, cmd, strlen(cmd)));
+    char screen[4096] = {0};
+    bool ok           = false;
+    for (int i = 0; i < 25 && !ok; ++i) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 20000000L};
+        nanosleep(&ts, nullptr);
+        bred_editor_update(&ed, &eng.input);
+        terminal_kernel_read_screen_text(tbuf->term, screen, sizeof(screen));
+        if (strstr(screen, "BRED_EMBED_TERM_OK") != nullptr)
+            ok = true;
+    }
+    SUMMA_TEST_ASSERT(ok);
+
+    KmDrawList pane_dl = {0};
+    km_draw_init(&pane_dl);
+    bred_editor_render_to_list(&ed, &eng, &pane_dl, (KmRect){10.0f, 10.0f, 480.0f, 320.0f});
+    SUMMA_TEST_ASSERT(pane_dl.count > 0u);
+    km_draw_free(&pane_dl);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -3281,5 +3319,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_repl_capture_and_nonblocking_shell);
     SUMMA_TEST_RUN(test_regex_isearch_query_replace_and_project_grep);
     SUMMA_TEST_RUN(test_incremental_syntax_cache_and_nested_states);
+    SUMMA_TEST_RUN(test_bred_embedded_terminal);
     return summa_test_end();
 }

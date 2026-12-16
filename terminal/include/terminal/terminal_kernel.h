@@ -23,6 +23,7 @@ TerminalKernelState*
 terminal_kernel_create_embedded(uint32_t cols, uint32_t rows, const char* shell_or_null, const char* cwd_or_null);
 void           terminal_kernel_destroy_embedded(TerminalKernelState* st);
 void           terminal_kernel_pump(TerminalKernelState* st);
+bool           terminal_kernel_handle_input(TerminalKernelState* st, const KmInputState* in);
 bool           terminal_kernel_pump_and_render(TerminalKernelState* st,
                                                KmDrawList*          dl,
                                                const KmFontStore*   fonts,

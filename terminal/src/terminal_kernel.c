@@ -128,11 +128,14 @@ SummaTerminal* terminal_kernel_state(TerminalKernelState* st) {
     return st ? &st->term : nullptr;
 }
 
-static void term_handle_input(TerminalKernelState* st, const KmInputState* in) {
+bool terminal_kernel_handle_input(TerminalKernelState* st, const KmInputState* in) {
     if (!st || !in)
-        return;
-    if (in->scroll_y != 0.0f)
+        return false;
+    bool handled = false;
+    if (in->scroll_y != 0.0f) {
         summa_terminal_scroll_view(&st->term, in->scroll_y > 0.0f ? 2 : -2);
+        handled = true;
+    }
 
     bool ctrl  = (in->mods & KM_MOD_CTRL) != 0u;
     bool alt   = (in->mods & KM_MOD_ALT) != 0u;
@@ -163,6 +166,7 @@ static void term_handle_input(TerminalKernelState* st, const KmInputState* in) {
             if (n > 0u) {
                 st->term.view_offset = 0u;
                 terminal_kernel_send_bytes(st, seq, n);
+                handled = true;
             }
         }
     }
@@ -172,12 +176,15 @@ static void term_handle_input(TerminalKernelState* st, const KmInputState* in) {
                 char c               = (char)(k - 'a' + 1);
                 st->term.view_offset = 0u;
                 terminal_kernel_send_bytes(st, &c, 1u);
+                handled = true;
             }
         }
     } else if (in->text_len > 0u) {
         st->term.view_offset = 0u;
         terminal_kernel_send_bytes(st, in->text_input, in->text_len);
+        handled = true;
     }
+    return handled;
 }
 
 bool terminal_kernel_pump_and_render(TerminalKernelState* st,
@@ -225,7 +232,7 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
     }
 
     if (focused && input)
-        term_handle_input(st, input);
+        terminal_kernel_handle_input(st, input);
     terminal_kernel_pump(st);
 
     km_draw_rect(dl, rect, term_unpack_km_color(st->term.default_bg, false));

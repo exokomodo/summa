@@ -99,6 +99,8 @@ typedef struct BredEditor {
     size_t         next_pane_id;
     size_t         active_pane;
     BredSplitNode* split_root;
+    bool           has_viewport_bounds;
+    KmRect         viewport_bounds;
 
     size_t synced_buf_idx;
     size_t synced_cursor_line;
@@ -344,6 +346,8 @@ bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size
 bool bred_editor_eval_before_point(BredEditor* ed);
 bool bred_editor_eval_buffer(BredEditor* ed);
 bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name);
+bool bred_editor_open_term(BredEditor* ed);
+void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl, KmRect bounds);
 
 void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* initial);
 bool bred_minibuffer_push_candidate(BredEditor* ed, const char* s);

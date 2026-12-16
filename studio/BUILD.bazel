@@ -1,0 +1,77 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+cc_library(
+    name = "studio_lib",
+    srcs = [
+        "src/studio_app.c",
+        "src/studio_assets.c",
+        "src/studio_dock.c",
+        "src/studio_export.c",
+        "src/studio_mcp.c",
+        "src/studio_project.c",
+        "src/studio_scene.c",
+    ],
+    hdrs = [
+        "include/studio/studio_app.h",
+        "include/studio/studio_assets.h",
+        "include/studio/studio_dock.h",
+        "include/studio/studio_export.h",
+        "include/studio/studio_project.h",
+        "include/studio/studio_scene.h",
+    ],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    linkopts = [
+        "-pthread",
+        "-lm",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:summa",
+        "//bred:kernel",
+        "//daw:kernel",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//modeler:kernel",
+        "//pixelart:kernel",
+        "//sfx:kernel",
+        "//simplogic:kernel",
+        "//spitball:kernel",
+        "//spitball:spitball_scheme",
+        "//terminal:kernel",
+        "//texture:kernel",
+    ],
+)
+
+cc_binary(
+    name = "studio",
+    srcs = ["main.c"],
+    copts = SUMMA_COPTS,
+    linkopts = [
+        "-pthread",
+        "-lm",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":studio_lib",
+        "//komodo:core",
+        "//komodo:sdl3",
+    ],
+)
+
+cc_test(
+    name = "studio_test",
+    srcs = ["tests/studio.test.c"],
+    copts = SUMMA_COPTS,
+    linkopts = [
+        "-pthread",
+        "-lm",
+    ],
+    deps = [
+        ":studio_lib",
+        "//:summa",
+        "//komodo:core",
+        "//komodo:scheme",
+    ],
+)
