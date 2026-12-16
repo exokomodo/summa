@@ -87,7 +87,7 @@ static bool
 studio_mcp_set_layout(const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
     StudioApp*  app    = userdata;
     const char* layout = km_mcp_arg_str(args, "layout");
-    bool        ok     = studio_dock_apply_preset(&app->dock, layout ? layout : "quad");
+    bool        ok     = studio_dock_apply_preset(&app->dock, layout ? layout : "starter");
     KmRect      wa     = {
         0.0f, (float)STUDIO_TOOLBAR_H, (float)app->engine.width, (float)(app->engine.height - STUDIO_TOOLBAR_H)};
     studio_dock_layout(&app->dock, wa);
@@ -186,25 +186,23 @@ static bool
 studio_mcp_play(const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
     (void)args;
     StudioApp*        app = userdata;
+    bool              ok  = studio_app_set_playing(app, true);
     StudioSceneState* sc  = app->workspaces[STUDIO_WS_SCENE].kernel.state;
-    if (sc) {
-        sc->playing = true;
-        if (!sc->phys_world)
-            studio_scene_rebuild_physics(sc);
-    }
-    *out_is_error = (sc == nullptr);
-    snprintf(out_text, out_cap, "{\"playing\":true}");
+    *out_is_error         = (sc == nullptr);
+    snprintf(out_text,
+             out_cap,
+             "{\"playing\":%s,\"ok\":%s}",
+             (sc && sc->playing) ? "true" : "false",
+             ok ? "true" : "false");
     return true;
 }
 
 static bool
 studio_mcp_pause(const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
     (void)args;
-    StudioApp*        app = userdata;
-    StudioSceneState* sc  = app->workspaces[STUDIO_WS_SCENE].kernel.state;
-    if (sc)
-        sc->playing = false;
-    *out_is_error = (sc == nullptr);
+    StudioApp* app = userdata;
+    studio_app_set_playing(app, false);
+    *out_is_error = false;
     snprintf(out_text, out_cap, "{\"playing\":false}");
     return true;
 }
@@ -250,8 +248,7 @@ studio_mcp_hot_reload(const SummaJsonValue* args, char* out_text, size_t out_cap
         char*  dtxt = nullptr;
         size_t dlen = 0u;
         if (k->vt->serialize_dron(k->state, &dtxt, &dlen) && dtxt) {
-            const char* kind =
-                (i == STUDIO_WS_PIXELART) ? "sprite" : (i == STUDIO_WS_SIMPLOGIC ? "circuit" : k->vt->name);
+            const char* kind = (i == STUDIO_WS_PIXELART) ? "sprite" : k->vt->name;
             studio_asset_bus_publish(&app->asset_bus, i, kind, k->vt->name, 0u, dtxt, dlen + 1u, free);
             fired++;
         }
@@ -261,10 +258,6 @@ studio_mcp_hot_reload(const SummaJsonValue* args, char* out_text, size_t out_cap
     for (int i = 0; i < STUDIO_WS_COUNT; ++i)
         kernels_snap[i] = app->workspaces[i].kernel;
     studio_asset_bus_dispatch_pending(&app->asset_bus, kernels_snap, STUDIO_WS_COUNT);
-
-    StudioSceneState* sc = app->workspaces[STUDIO_WS_SCENE].kernel.state;
-    if (sc && sc->phys_world)
-        studio_scene_rebuild_physics(sc);
 
     *out_is_error = false;
     snprintf(out_text,
@@ -380,11 +373,12 @@ void studio_app_init_mcp(StudioApp* app, const char* namespace_filter_or_null) {
          studio_mcp_project_new},
         {"studio/open_workspace",
          "Focus or switch tab to a Studio workspace "
-         "(scene/bred/terminal/modeler/texture/pixelart/sfx/daw/spitball/simplogic).",
+         "(scene/bred/terminal/modeler/texture/pixelart/sfx/daw/spitball).",
          "{\"type\":\"object\",\"properties\":{\"workspace\":{\"type\":\"string\"}},\"required\":[\"workspace\"]}",
          studio_mcp_open_workspace},
         {"studio/set_layout",
-         "Switch docking layout preset (quad, scene+code, code+term, modeler+texture, pixelart+scene, daw+sfx).",
+         "Switch docking layout preset (starter, quad, scene+code, code+term, modeler+texture, pixelart+scene, "
+         "daw+sfx).",
          "{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\"}},\"required\":[\"layout\"]}",
          studio_mcp_set_layout},
         {"studio/scene_info",

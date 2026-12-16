@@ -36,7 +36,6 @@ cc_library(
         "//modeler:kernel",
         "//pixelart:kernel",
         "//sfx:kernel",
-        "//simplogic:kernel",
         "//spitball:kernel",
         "//spitball:spitball_scheme",
         "//terminal:kernel",

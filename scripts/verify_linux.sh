@@ -48,6 +48,7 @@ run_gui_matrix() {
     smoke_one "${driver}" ./bazel-bin/modeler/modeler --frames 3
     smoke_one "${driver}" ./bazel-bin/terminal/terminal --frames 3
     smoke_one "${driver}" ./bazel-bin/terminal/terminal --cartridge --frames 3
+    smoke_one "${driver}" ./bazel-bin/studio/studio --frames 3
     smoke_one "${driver}" ./bazel-bin/studio/studio --layout quad --frames 3
 }
 

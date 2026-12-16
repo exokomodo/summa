@@ -2,6 +2,7 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <summa/test/test.h>
 
+#include <bred/bred_kernel.h>
 #include <komodo/km_bundle.h>
 #include <komodo/km_cartridge.h>
 #include <stdio.h>
@@ -108,15 +109,13 @@ void test_studio_quad_parallel_threading(void) {
         KmJobTelemetry tel = {0};
         km_job_system_telemetry(app->jobs, &tel);
         SUMMA_TEST_ASSERT(tel.worker_count == 4u);
-        SUMMA_TEST_ASSERT(tel.frame_jobs_ran >= 10u); /* Modeler + Texture x 5 frames */
+        SUMMA_TEST_ASSERT(tel.frame_jobs_ran >= 10u);
 
-        /* MAIN_ONLY panes executed deterministically on T_MAIN */
         SUMMA_TEST_ASSERT(app->workspaces[STUDIO_WS_SCENE].frame_runs == 5u);
         SUMMA_TEST_ASSERT(app->workspaces[STUDIO_WS_BRED].frame_runs == 5u);
         SUMMA_TEST_ASSERT(atomic_load(&app->workspaces[STUDIO_WS_SCENE].surface.last_worker_id) == 0);
         SUMMA_TEST_ASSERT(atomic_load(&app->workspaces[STUDIO_WS_BRED].surface.last_worker_id) == 0);
 
-        /* Parallel panes ran and left clip-isolated draw commands */
         SUMMA_TEST_ASSERT(app->workspaces[STUDIO_WS_MODELER].frame_runs == 5u);
         SUMMA_TEST_ASSERT(app->workspaces[STUDIO_WS_TEXTURE].frame_runs == 5u);
         SUMMA_TEST_ASSERT(app->engine.draw.count > 0u);
@@ -131,12 +130,117 @@ void test_studio_quad_parallel_threading(void) {
     }
 }
 
+void test_studio_dock_tab_drag_drop_and_close(void) {
+    SCOPED_STUDIO(app, 0u, nullptr) {
+        SUMMA_TEST_ASSERT(app != nullptr);
+        SUMMA_TEST_ASSERT_EQ_STR("starter", app->dock.current_layout);
+
+        /* Clean uncluttered starter layout: 2 leaves (Scene | Bred), 1 tab each, no hidden tabs */
+        int leaves[STUDIO_DOCK_MAX_NODES];
+        int n = studio_dock_visible_leaves(&app->dock, leaves, STUDIO_DOCK_MAX_NODES);
+        SUMMA_TEST_ASSERT(n == 2);
+        SUMMA_TEST_ASSERT(app->dock.nodes[leaves[0]].tab_count == 1u);
+        SUMMA_TEST_ASSERT(app->dock.nodes[leaves[1]].tab_count == 1u);
+        SUMMA_TEST_ASSERT(studio_dock_leaf_active_ws(&app->dock, leaves[0]) == STUDIO_WS_SCENE);
+        SUMMA_TEST_ASSERT(studio_dock_leaf_active_ws(&app->dock, leaves[1]) == STUDIO_WS_BRED);
+        SUMMA_TEST_ASSERT(!studio_dock_is_ws_open(&app->dock, STUDIO_WS_TEXTURE));
+
+        /* Bred starts with main.scm scene script active (NOT factorial *scratch*) */
+        BredKernelState* bks = app->workspaces[STUDIO_WS_BRED].kernel.state;
+        BredEditor*      ed  = bred_kernel_editor(bks);
+        BredBuffer*      ab  = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(ab != nullptr);
+        SUMMA_TEST_ASSERT_EQ_STR("main.scm", ab->name);
+        char* btxt = bred_buffer_to_string(ab, nullptr);
+        SUMMA_TEST_ASSERT(btxt != nullptr && strstr(btxt, "km-draw") != nullptr && strstr(btxt, "(fact ") == nullptr);
+        free(btxt);
+
+        /* Open Terminal as a 2nd tab in right pane, reorder tabs, then edge-split BOTTOM */
+        int right_leaf         = leaves[1];
+        app->dock.focused_leaf = right_leaf;
+        int term_leaf          = studio_dock_focus_workspace(&app->dock, STUDIO_WS_TERMINAL);
+        SUMMA_TEST_ASSERT(term_leaf == right_leaf);
+        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tab_count == 2u);
+        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tabs[0] == STUDIO_WS_BRED);
+        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tabs[1] == STUDIO_WS_TERMINAL);
+
+        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app->dock, right_leaf, 1u, right_leaf, STUDIO_DROP_CENTER, 0u));
+        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tabs[0] == STUDIO_WS_TERMINAL);
+        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tabs[1] == STUDIO_WS_BRED);
+
+        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app->dock, right_leaf, 0u, right_leaf, STUDIO_DROP_BOTTOM, 0u));
+        n = studio_dock_visible_leaves(&app->dock, leaves, STUDIO_DOCK_MAX_NODES);
+        SUMMA_TEST_ASSERT(n == 3);
+
+        /* Drag a tab across panes into Scene leaf header, then close it back */
+        int bot_term_leaf = app->dock.focused_leaf;
+        int left_scene    = leaves[0];
+        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app->dock, bot_term_leaf, 0u, left_scene, STUDIO_DROP_CENTER, 1u));
+        n = studio_dock_visible_leaves(&app->dock, leaves, STUDIO_DOCK_MAX_NODES);
+        SUMMA_TEST_ASSERT(n == 2); /* bot_term_leaf collapsed automatically! */
+        SUMMA_TEST_ASSERT(app->dock.nodes[left_scene].tab_count == 2u);
+        SUMMA_TEST_ASSERT(studio_dock_close_tab(&app->dock, left_scene, 1u));
+        SUMMA_TEST_ASSERT(app->dock.nodes[left_scene].tab_count == 1u);
+    }
+}
+
+void test_studio_scene_play_live_cartridge_and_stop_restore(void) {
+    SCOPED_STUDIO(app, 0u, "starter") {
+        SUMMA_TEST_ASSERT(app != nullptr);
+        StudioSceneState* sc = app->workspaces[STUDIO_WS_SCENE].kernel.state;
+        SUMMA_TEST_ASSERT(sc != nullptr && sc->entity_count >= 5u);
+
+        float orig_x      = sc->entities[3].x;
+        sc->entities[3].x = 222.0f;
+
+        char resp[8192];
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/set_text\","
+                 "\"arguments\":{\"buffer\":\"main.scm\",\"text\":"
+                 "\"(define studio-tick 0)\\n(define (km-init) (km/seed 7))\\n"
+                 "(define (km-update dt) (set! studio-tick (+ studio-tick 1)))\\n"
+                 "(define (km-draw) (km/clear 10 20 30 255) (km/rect 100.0 100.0 80.0 80.0 250 120 60 255))\"}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\"isError\":false") != nullptr);
+
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"studio/"
+                 "play\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(sc->playing);
+
+        studio_app_step(app, 1.0f / 60.0f, false);
+        studio_app_step(app, 1.0f / 60.0f, false);
+        SUMMA_TEST_ASSERT(sc->runtime_err[0] == '\0');
+        SUMMA_TEST_ASSERT(sc->sim_eng.fb.pixels != nullptr);
+        SUMMA_TEST_ASSERT(sc->play_fb_tex != 0u);
+
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"studio/eval\","
+                 "\"arguments\":{\"expr\":\"studio-tick\"}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\"isError\":false") != nullptr);
+
+        /* Stopping Play restores edit-mode entity state cleanly */
+        sc->entities[3].x = 999.0f;
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"studio/"
+                 "pause\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(!sc->playing);
+        SUMMA_TEST_ASSERT(sc->entities[3].x == 222.0f && orig_x != 222.0f);
+    }
+}
+
 void test_studio_asset_bus_hot_reload(void) {
     SCOPED_STUDIO(app, 2u, "quad") {
         SUMMA_TEST_ASSERT(app != nullptr);
         char resp[8192];
 
-        /* Texture mutates preset -> Phase 3 dispatches packed RGBA texture to Scene & Modeler */
         call_mcp(app,
                  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
                  "\"params\":{\"name\":\"texture/set_preset\",\"arguments\":{\"preset\":\"metal\"}}}",
@@ -150,7 +254,6 @@ void test_studio_asset_bus_hot_reload(void) {
         SUMMA_TEST_ASSERT(sc->hot_tex_ver >= 1u);
         SUMMA_TEST_ASSERT(app->asset_bus.total_dispatched >= 1u);
 
-        /* Switch top-left tab to PixelArt, paint a pixel, step -> Sprite arrives at Scene */
         call_mcp(app,
                  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
                  "\"params\":{\"name\":\"studio/open_workspace\",\"arguments\":{\"workspace\":\"pixelart\"}}}",
@@ -187,7 +290,7 @@ void test_studio_embedded_terminal(void) {
 
         bool found = false;
         for (int attempt = 0; attempt < 25; ++attempt) {
-            struct timespec ts = {0, 15000000L}; /* 15ms */
+            struct timespec ts = {0, 15000000L};
             nanosleep(&ts, nullptr);
             studio_app_step(app, 1.0f / 60.0f, false);
             call_mcp(app,
@@ -218,7 +321,6 @@ void test_studio_ai_agent_mcp_build_export_and_boot(void) {
         SUMMA_TEST_ASSERT(app != nullptr);
         char resp[32768];
 
-        /* 1. Verify unified multi-namespace MCP tool discovery */
         call_mcp(app, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", resp, sizeof(resp));
         SUMMA_TEST_ASSERT(strstr(resp, "studio/export_zip") != nullptr);
         SUMMA_TEST_ASSERT(strstr(resp, "pixelart/draw_pixel") != nullptr);
@@ -226,9 +328,10 @@ void test_studio_ai_agent_mcp_build_export_and_boot(void) {
         SUMMA_TEST_ASSERT(strstr(resp, "sfx/generate_preset") != nullptr);
         SUMMA_TEST_ASSERT(strstr(resp, "bred/get_text") != nullptr);
         SUMMA_TEST_ASSERT(strstr(resp, "terminal/send_input") != nullptr);
-        SUMMA_TEST_ASSERT(strstr(resp, "simplogic/step") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp, "modeler/info") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp, "daw/set_transport") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp, "simplogic/") == nullptr);
 
-        /* 2. Agent scaffolds new project and builds assets + scene + evaluates Scheme REPL */
         char cmd[1024];
         snprintf(cmd,
                  sizeof(cmd),
@@ -241,7 +344,7 @@ void test_studio_ai_agent_mcp_build_export_and_boot(void) {
         call_mcp(
             app,
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"studio/scene_add_entity\","
-            "\"arguments\":{\"name\":\"AgentBot\",\"kind\":\"box\",\"x\":1.5,\"y\":0.5,\"sx\":1.2,\"sy\":1.2,"
+            "\"arguments\":{\"name\":\"AgentBot\",\"kind\":\"box\",\"x\":320.0,\"y\":240.0,\"sx\":60.0,\"sy\":60.0,"
             "\"r\":90,\"g\":225,\"b\":150,\"dynamic\":true}}}",
             resp,
             sizeof(resp));
@@ -277,7 +380,6 @@ void test_studio_ai_agent_mcp_build_export_and_boot(void) {
                  resp,
                  sizeof(resp));
 
-        /* 3. Export both standalone cartridge dir and PKZIP DRON+assets .zip archive */
         snprintf(cmd,
                  sizeof(cmd),
                  "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\","
@@ -295,7 +397,6 @@ void test_studio_ai_agent_mcp_build_export_and_boot(void) {
         SUMMA_TEST_ASSERT(strstr(resp, "exported_zip") != nullptr);
     }
 
-    /* 4. Inspect PKZIP bundle contents and extract it */
     SCOPED_ZIP_LIST(zlist, bundle_zip) {
         SUMMA_TEST_ASSERT(zlist.count >= 6u);
         bool has_proj = false, has_scene = false, has_main = false, has_sprite = false, has_sfx = false,
@@ -319,7 +420,6 @@ void test_studio_ai_agent_mcp_build_export_and_boot(void) {
 
     SUMMA_TEST_ASSERT(km_zip_extract_to_dir(bundle_zip, extract_dir));
 
-    /* 5. Boot extracted cartridge on fresh KmEngine + KmCartridge */
     SCOPED_CART(boot, 800u, 600u) {
         SUMMA_TEST_ASSERT(boot != nullptr && boot->eng_ok && boot->cart != nullptr);
         char main_path[512];
@@ -342,6 +442,8 @@ void test_studio_ai_agent_mcp_build_export_and_boot(void) {
 int main(int argc, char** argv) {
     summa_test_begin("studio", argc, argv);
     SUMMA_TEST_RUN(test_studio_quad_parallel_threading);
+    SUMMA_TEST_RUN(test_studio_dock_tab_drag_drop_and_close);
+    SUMMA_TEST_RUN(test_studio_scene_play_live_cartridge_and_stop_restore);
     SUMMA_TEST_RUN(test_studio_asset_bus_hot_reload);
     SUMMA_TEST_RUN(test_studio_embedded_terminal);
     SUMMA_TEST_RUN(test_studio_ai_agent_mcp_build_export_and_boot);

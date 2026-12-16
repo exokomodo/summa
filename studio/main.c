@@ -15,8 +15,8 @@ static void print_usage(void) {
            "interactive applications and games, standardized on tagged .dron manifests and .zip\n"
            "cartridge bundles.\n\n"
            "Usage: studio [options]\n"
-           "  --layout NAME          Dock preset: quad (default), scene+code, code+term,\n"
-           "                         modeler+texture, pixelart+scene, daw+sfx\n"
+           "  --layout NAME          Dock preset: starter (default), quad, scene+code,\n"
+           "                         code+term, modeler+texture, pixelart+scene, daw+sfx\n"
            "  --project DIR          Load or scaffold Studio project directory\n"
            "  --width N              Window width (default: 1440)\n"
            "  --height N             Window height (default: 900)\n"
@@ -31,7 +31,7 @@ static void print_usage(void) {
 }
 
 int main(int argc, char** argv) {
-    const char* layout      = "quad";
+    const char* layout      = "starter";
     const char* project_dir = nullptr;
     const char* mcp_ns      = nullptr;
     const char* export_zip  = nullptr;

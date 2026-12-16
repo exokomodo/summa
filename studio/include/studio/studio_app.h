@@ -4,7 +4,7 @@
 /*
  * studio/studio_app.h — multi-threaded docked Studio host coordinating Komodo Engine,
  * JobSystem + per-pane KmStrands, isolated KmPaneSurfaces, StudioAssetBus, dock tree,
- * and unified Studio MCP + --gui-mcp bridge.
+ * live Bred main.scm <-> Scene Play sync, and unified Studio MCP + --gui-mcp bridge.
  */
 
 #include <komodo/km_engine.h>
@@ -44,7 +44,7 @@ typedef struct StudioApp {
     char             status_msg[256];
     uint64_t         total_frames;
     double           last_frame_ms;
-    bool             show_toolbar_feedback;
+    bool             tools_menu_open;
 } StudioApp;
 
 bool studio_app_init(StudioApp*  app,
@@ -60,6 +60,11 @@ void studio_app_destroy(StudioApp* app);
 void studio_app_step(StudioApp* app, float dt, bool rasterize);
 bool studio_app_save_all(StudioApp* app, const char* dir_or_null, char* err_buf, size_t err_cap);
 bool studio_app_open_file(StudioApp* app, const char* kind_or_null, const char* path, char* err_buf, size_t err_cap);
+
+/* Live Scene <-> Bred script & playback bridge */
+char* studio_app_copy_live_script(const StudioApp* app);
+bool  studio_app_push_script_to_bred(StudioApp* app, const char* script);
+bool  studio_app_set_playing(StudioApp* app, bool play);
 
 /* Unified MCP & --gui-mcp thread bridge (implemented in studio_mcp.c) */
 void studio_app_init_mcp(StudioApp* app, const char* namespace_filter_or_null);

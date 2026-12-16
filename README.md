@@ -43,9 +43,10 @@ Hardware-facing GUI apps depend on `@sdl3//:sdl3` exclusively for windowing, inp
 **Komodo is Summa's unified engine for both games and desktop applications**, and all creative tools
 standardize on **tagged `.dron` formats** and **PKZIP `.zip` (`DRON + assets`) bundles**:
 
-- **`studio/`** — Multi-threaded docked creative IDE & workbench (`quad`, `scene+code`, `code+term`,
-  `modeler+texture`, `pixelart+scene`, `daw+sfx`) uniting **Scene**, **Bred**, **Terminal**,
-  **Modeler**, **Texture**, **PixelArt**, **SFX**, **DAW**, **Spitball**, and **Simplogic** over
+- **`studio/`** — Multi-threaded docked creative IDE & workbench (`starter`, `quad`, `code+term`,
+  `modeler+texture`, `pixelart+scene`, `daw+sfx`, with drag-and-drop tab docking and `+ Tools`
+  launcher) uniting **Scene** (2D stage editor + live `main.scm` runtime playback), **Bred**,
+  **Terminal**, **Modeler**, **Texture**, **PixelArt**, **SFX**, **DAW**, and **Spitball** over
   isolated `KmPaneSurface` worker strands and deterministic `StudioAssetBus` hot-reload. Designed for
   both human developers building full applications/games AND AI agents generating complete applications
   via the unified MCP server (`--mcp` / `--gui-mcp`) and live Scheme REPL (`studio/eval`).

@@ -45,7 +45,7 @@ void studio_project_init(StudioProject* proj, const char* name, const char* root
     snprintf(proj->root_dir, sizeof(proj->root_dir), "%.511s", (root_dir && *root_dir) ? root_dir : ".");
     snprintf(proj->entry_script, sizeof(proj->entry_script), "main.scm");
     snprintf(proj->scene_file, sizeof(proj->scene_file), "scene.dron");
-    snprintf(proj->default_layout, sizeof(proj->default_layout), "quad");
+    snprintf(proj->default_layout, sizeof(proj->default_layout), "starter");
 }
 
 void studio_project_free(StudioProject* proj) {

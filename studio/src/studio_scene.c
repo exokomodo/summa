@@ -5,72 +5,88 @@
 #include <studio/studio_scene.h>
 #include <summa/dron/dron.h>
 
-static const char* const STUDIO_DEFAULT_CARTRIDGE_SCM =
+static const char* const STUDIO_STARTER_APP_SCM =
+    "; Summa Studio — Live Komodo Application & Game Cartridge (800x600)\n"
+    "; Edit this code on the right, then hit Play in the toolbar or Scene pane!\n"
     "(define studio-tick 0)\n"
-    "(define (km-init) (km/seed 1))\n"
-    "(define (km-update dt) (set! studio-tick (+ studio-tick 1)))\n"
-    "(define (km-draw) #t)\n";
+    "(define px 140.0)\n"
+    "(define py 480.0)\n"
+    "(define vx 0.0)\n"
+    "(define vy 0.0)\n"
+    "(define grounded #f)\n"
+    "(define score 0)\n"
+    "(define coin-x 560.0)\n"
+    "(define coin-y 268.0)\n"
+    "\n"
+    "(define (km-init)\n"
+    "  (km/seed 1)\n"
+    "  (set! px 140.0)\n"
+    "  (set! py 480.0)\n"
+    "  (set! vx 0.0)\n"
+    "  (set! vy 0.0)\n"
+    "  (set! score 0))\n"
+    "\n"
+    "(define (land-on cx cy pw ph)\n"
+    "  (let ((top (- cy (* 0.5 ph)))\n"
+    "        (half (* 0.5 pw)))\n"
+    "    (when (and (> vy 0.0)\n"
+    "               (> (+ px 18.0) (- cx half))\n"
+    "               (< (- px 18.0) (+ cx half))\n"
+    "               (>= (+ py 22.0) top)\n"
+    "               (<= (- (+ py 22.0) (* vy 0.03)) (+ top 18.0)))\n"
+    "      (set! py (- top 22.0))\n"
+    "      (set! vy 0.0)\n"
+    "      (set! grounded #t))))\n"
+    "\n"
+    "(define (km-update dt)\n"
+    "  (set! studio-tick (+ studio-tick 1))\n"
+    "  (let ((left (or (km/key-down? 97) (km/key-down? 128)))\n"
+    "        (right (or (km/key-down? 100) (km/key-down? 129)))\n"
+    "        (jump (or (km/key-pressed? 32) (km/key-pressed? 119) (km/key-pressed? 130))))\n"
+    "    (set! vx (cond (left -240.0) (right 240.0) (else (* vx 0.8))))\n"
+    "    (when (and jump grounded) (set! vy -520.0) (set! grounded #f))\n"
+    "    (set! vy (+ vy (* 1150.0 dt)))\n"
+    "    (set! px (max 24.0 (min 776.0 (+ px (* vx dt)))))\n"
+    "    (set! py (+ py (* vy dt)))\n"
+    "    (set! grounded #f)\n"
+    "    (land-on 400.0 560.0 760.0 40.0)\n"
+    "    (land-on 240.0 420.0 200.0 24.0)\n"
+    "    (land-on 560.0 320.0 200.0 24.0)\n"
+    "    (let ((dx (- px coin-x)) (dy (- py coin-y)))\n"
+    "      (when (< (+ (* dx dx) (* dy dy)) 1296.0)\n"
+    "        (set! score (+ score 1))\n"
+    "        (set! coin-x (if (> coin-x 400.0) 240.0 560.0))\n"
+    "        (set! coin-y (if (= coin-x 240.0) 368.0 268.0))))))\n"
+    "\n"
+    "(define (km-draw)\n"
+    "  (km/clear 18 22 32 255)\n"
+    "  (km/rect 20.0 540.0 760.0 40.0 66 76 96 255)\n"
+    "  (km/rect 140.0 408.0 200.0 24.0 82 128 190 255)\n"
+    "  (km/rect 460.0 308.0 200.0 24.0 82 128 190 255)\n"
+    "  (km/circle coin-x (+ coin-y (* 5.0 (sin (* (km/time) 4.0)))) 14.0 255 210 80 255)\n"
+    "  (km/rect (- px 20.0) (- py 22.0) 40.0 44.0 96 225 155 255)\n"
+    "  (km/rect-lines (- px 20.0) (- py 22.0) 40.0 44.0 2.0 230 255 240 255)\n"
+    "  (km/text \"WASD/Arrows: Move | Space/W: Jump\" 24.0 20.0 1.4 205 220 245 255)\n"
+    "  (km/text (string-append \"Score: \" (number->string score)) 640.0 20.0 1.8 255 215 95 255))\n";
 
-static void scene_clear_physics(StudioSceneState* st) {
-    if (st->phys_world) {
-        summa_spitball_world_destroy(st->phys_world);
-        st->phys_world = nullptr;
-    }
-    for (size_t i = 0; i < st->entity_count; ++i)
-        st->entities[i].has_phys_body = false;
-}
-
-void studio_scene_rebuild_physics(StudioSceneState* st) {
-    if (!st)
-        return;
-    scene_clear_physics(st);
-    SummaSpitballWorldConfig cfg = summa_spitball_world_config_default();
-    cfg.gravity                  = (SummaSpitballVec3){0.0f, st->gravity_y, 0.0f};
-    st->phys_world               = summa_spitball_world_create(&cfg);
-    if (!st->phys_world)
-        return;
-
-    /* Ground floor plane */
-    SummaSpitballBodyDesc ground = summa_spitball_body_desc_default();
-    ground.type                  = SUMMA_SPITBALL_BODY_STATIC;
-    ground.shape                 = summa_spitball_shape_box((SummaSpitballVec3){8.0f, 0.25f, 8.0f});
-    ground.position              = (SummaSpitballVec3){0.0f, -2.0f, 0.0f};
-    ground.restitution           = 0.4f;
-    summa_spitball_world_create_body(st->phys_world, &ground);
-
-    for (size_t i = 0; i < st->entity_count; ++i) {
-        StudioSceneEntity* e = &st->entities[i];
-        if (!e->active || !e->dynamic_body)
-            continue;
-        SummaSpitballBodyDesc bd = summa_spitball_body_desc_default();
-        bd.type                  = SUMMA_SPITBALL_BODY_DYNAMIC;
-        if (strcmp(e->kind, "sphere") == 0) {
-            float rad = e->sx > 0.05f ? e->sx * 0.5f : 0.4f;
-            bd.shape  = summa_spitball_shape_sphere(rad);
-        } else {
-            bd.shape = summa_spitball_shape_box((SummaSpitballVec3){e->sx > 0.05f ? e->sx * 0.5f : 0.4f,
-                                                                    e->sy > 0.05f ? e->sy * 0.5f : 0.4f,
-                                                                    e->sz > 0.05f ? e->sz * 0.5f : 0.4f});
-        }
-        bd.position      = (SummaSpitballVec3){e->x, e->y, e->z};
-        bd.restitution   = 0.55f;
-        e->phys_body     = summa_spitball_world_create_body(st->phys_world, &bd);
-        e->has_phys_body = true;
-    }
+const char* studio_scene_starter_script(void) {
+    return STUDIO_STARTER_APP_SCM;
 }
 
 static void scene_seed_defaults(StudioSceneState* st) {
     memset(st->entities, 0, sizeof(st->entities));
     st->entity_count = 0u;
     st->next_id      = 1u;
-    st->selected_idx = 0;
-    studio_scene_add_entity(st, "Ground", "box", 0.0f, -2.0f, 0.0f, 7.0f, 0.4f, 7.0f, 64, 74, 92, 255, false, "");
+    st->selected_idx = 3; /* Select Player by default */
+    studio_scene_add_entity(st, "Floor", "box", 400.0f, 560.0f, 0.0f, 760.0f, 40.0f, 1.0f, 66, 76, 96, 255, false, "");
     studio_scene_add_entity(
-        st, "HeroBox", "mesh", -1.1f, 0.8f, 0.0f, 1.0f, 1.0f, 1.0f, 92, 184, 255, 255, true, "mesh");
+        st, "PlatformA", "box", 240.0f, 420.0f, 0.0f, 200.0f, 24.0f, 1.0f, 82, 128, 190, 255, false, "");
     studio_scene_add_entity(
-        st, "Orb", "sphere", 1.1f, 1.6f, 0.2f, 0.9f, 0.9f, 0.9f, 255, 165, 88, 255, true, "material");
+        st, "PlatformB", "box", 560.0f, 320.0f, 0.0f, 200.0f, 24.0f, 1.0f, 82, 128, 190, 255, false, "");
     studio_scene_add_entity(
-        st, "PlayerSprite", "sprite", 0.0f, 0.4f, 1.0f, 1.0f, 1.0f, 0.2f, 130, 235, 160, 255, false, "sprite");
+        st, "Player", "sprite", 140.0f, 480.0f, 0.0f, 40.0f, 44.0f, 1.0f, 96, 225, 155, 255, true, "sprite");
+    studio_scene_add_entity(
+        st, "Coin", "sphere", 560.0f, 268.0f, 0.0f, 28.0f, 28.0f, 1.0f, 255, 210, 80, 255, false, "material");
 }
 
 static void* scene_create(KmEngine* host, KmJobSystem* jobs) {
@@ -79,21 +95,18 @@ static void* scene_create(KmEngine* host, KmJobSystem* jobs) {
     StudioSceneState* st = calloc(1u, sizeof(*st));
     if (!st)
         return nullptr;
-    st->gravity_y    = -9.81f;
-    st->cam_yaw      = 0.45f;
-    st->cam_pitch    = 0.35f;
-    st->cam_zoom     = 42.0f;
+    st->gravity_y    = 980.0f;
     st->playing      = false;
-    st->selected_idx = 0;
+    st->selected_idx = 3;
     snprintf(st->file_path, sizeof(st->file_path), "scene.dron");
     snprintf(st->eval_expr, sizeof(st->eval_expr), "(+ studio-tick 40)");
-    snprintf(st->hot_last_event, sizeof(st->hot_last_event), "AssetBus idle (edit Texture/Modeler/PixelArt)");
+    snprintf(st->hot_last_event, sizeof(st->hot_last_event), "Edit Stage -> Sync/Edit main.scm -> Hit Play");
 
-    if (km_engine_init(&st->sim_eng, 320u, 240u, 1ULL)) {
+    if (km_engine_init(&st->sim_eng, (uint32_t)STUDIO_STAGE_W, (uint32_t)STUDIO_STAGE_H, 1ULL)) {
         st->cart = km_cartridge_create(&st->sim_eng);
         if (st->cart) {
             char err[256] = {0};
-            km_cartridge_load_cstr(st->cart, STUDIO_DEFAULT_CARTRIDGE_SCM, err, sizeof(err));
+            km_cartridge_load_cstr(st->cart, STUDIO_STARTER_APP_SCM, err, sizeof(err));
         }
     }
 
@@ -105,7 +118,6 @@ static void scene_destroy(void* ptr) {
     StudioSceneState* st = ptr;
     if (!st)
         return;
-    scene_clear_physics(st);
     if (st->cart)
         km_cartridge_destroy(st->cart);
     km_engine_free(&st->sim_eng);
@@ -140,9 +152,9 @@ int32_t studio_scene_add_entity(StudioSceneState* st,
     e->x            = x;
     e->y            = y;
     e->z            = z;
-    e->sx           = sx > 0.01f ? sx : 1.0f;
-    e->sy           = sy > 0.01f ? sy : 1.0f;
-    e->sz           = sz > 0.01f ? sz : 1.0f;
+    e->sx           = sx > 4.0f ? sx : 40.0f;
+    e->sy           = sy > 4.0f ? sy : 40.0f;
+    e->sz           = sz > 0.1f ? sz : 1.0f;
     e->r            = r;
     e->g            = g;
     e->b            = b;
@@ -150,17 +162,6 @@ int32_t studio_scene_add_entity(StudioSceneState* st,
     e->dynamic_body = dynamic_body;
     if (asset_ref && *asset_ref)
         snprintf(e->asset_ref, sizeof(e->asset_ref), "%.127s", asset_ref);
-
-    if (dynamic_body && st->phys_world) {
-        SummaSpitballBodyDesc bd = summa_spitball_body_desc_default();
-        bd.type                  = SUMMA_SPITBALL_BODY_DYNAMIC;
-        bd.shape     = strcmp(e->kind, "sphere") == 0
-                           ? summa_spitball_shape_sphere(e->sx * 0.5f)
-                           : summa_spitball_shape_box((SummaSpitballVec3){e->sx * 0.5f, e->sy * 0.5f, e->sz * 0.5f});
-        bd.position  = (SummaSpitballVec3){e->x, e->y, e->z};
-        e->phys_body = summa_spitball_world_create_body(st->phys_world, &bd);
-        e->has_phys_body = true;
-    }
     return (int32_t)idx;
 }
 
@@ -177,15 +178,12 @@ bool studio_scene_set_transform(
             e->x = x;
             e->y = y;
             e->z = z;
-            if (sx > 0.01f)
+            if (sx > 2.0f)
                 e->sx = sx;
-            if (sy > 0.01f)
+            if (sy > 2.0f)
                 e->sy = sy;
-            if (sz > 0.01f)
+            if (sz > 0.1f)
                 e->sz = sz;
-            if (e->has_phys_body && st->phys_world && summa_spitball_body_is_valid(st->phys_world, e->phys_body)) {
-                summa_spitball_body_set_position(st->phys_world, e->phys_body, (SummaSpitballVec3){e->x, e->y, e->z});
-            }
             return true;
         }
     }
@@ -219,28 +217,157 @@ bool studio_scene_eval_scheme(
     return ok;
 }
 
-void studio_scene_step_sim(StudioSceneState* st, float dt) {
-    if (!st)
-        return;
-    float clamped = dt > 0.001f && dt < 0.05f ? dt : (1.0f / 60.0f);
-    st->sim_time += clamped;
-    st->step_count++;
+char* studio_scene_generate_script(const StudioSceneState* st, const char* app_name) {
+    size_t cap = 16384u;
+    char*  buf = malloc(cap);
+    if (!buf)
+        return nullptr;
 
-    if (st->phys_world) {
-        summa_spitball_world_step(st->phys_world, clamped);
-        for (size_t i = 0; i < st->entity_count; ++i) {
-            StudioSceneEntity* e = &st->entities[i];
-            if (e->active && e->has_phys_body && summa_spitball_body_is_valid(st->phys_world, e->phys_body)) {
-                SummaSpitballVec3 p = summa_spitball_body_get_position(st->phys_world, e->phys_body);
-                e->x                = p.x;
-                e->y                = p.y;
-                e->z                = p.z;
+    size_t used = 0u;
+    used += (size_t)snprintf(buf + used,
+                             cap - used,
+                             "; Auto-generated by Summa Studio from Stage Entities\n"
+                             "(define studio-tick 0)\n"
+                             "(define dyn-y 0.0)\n"
+                             "(define dyn-vy 0.0)\n"
+                             "(define (km-init)\n"
+                             "  (km/seed 1)\n"
+                             "  (set! studio-tick 0)\n"
+                             "  (set! dyn-y 0.0)\n"
+                             "  (set! dyn-vy 0.0))\n"
+                             "(define (km-update dt)\n"
+                             "  (set! studio-tick (+ studio-tick 1))\n"
+                             "  (set! dyn-vy (+ dyn-vy (* 380.0 dt)))\n"
+                             "  (set! dyn-y (min 120.0 (+ dyn-y (* dyn-vy dt)))))\n"
+                             "(define (km-draw)\n"
+                             "  (km/clear 18 22 32 255)\n");
+
+    if (st) {
+        for (size_t i = 0; i < st->entity_count && used + 256u < cap; ++i) {
+            const StudioSceneEntity* e = &st->entities[i];
+            if (!e->active)
+                continue;
+            const char* y_expr = e->dynamic_body ? "(+ %.2f dyn-y)" : "%.2f";
+            if (strcmp(e->kind, "sphere") == 0) {
+                if (e->dynamic_body) {
+                    used += (size_t)snprintf(buf + used,
+                                             cap - used,
+                                             "  (km/circle %.2f (+ %.2f dyn-y) %.2f %u %u %u %u)\n",
+                                             (double)e->x,
+                                             (double)e->y,
+                                             (double)(e->sx * 0.5f),
+                                             (unsigned)e->r,
+                                             (unsigned)e->g,
+                                             (unsigned)e->b,
+                                             (unsigned)e->a);
+                } else {
+                    used += (size_t)snprintf(buf + used,
+                                             cap - used,
+                                             "  (km/circle %.2f %.2f %.2f %u %u %u %u)\n",
+                                             (double)e->x,
+                                             (double)e->y,
+                                             (double)(e->sx * 0.5f),
+                                             (unsigned)e->r,
+                                             (unsigned)e->g,
+                                             (unsigned)e->b,
+                                             (unsigned)e->a);
+                }
+            } else if (e->dynamic_body) {
+                used += (size_t)snprintf(buf + used,
+                                         cap - used,
+                                         "  (km/rect %.2f (+ %.2f dyn-y) %.2f %.2f %u %u %u %u)\n",
+                                         (double)(e->x - e->sx * 0.5f),
+                                         (double)(e->y - e->sy * 0.5f),
+                                         (double)e->sx,
+                                         (double)e->sy,
+                                         (unsigned)e->r,
+                                         (unsigned)e->g,
+                                         (unsigned)e->b,
+                                         (unsigned)e->a);
+            } else {
+                (void)y_expr;
+                used += (size_t)snprintf(buf + used,
+                                         cap - used,
+                                         "  (km/rect %.2f %.2f %.2f %.2f %u %u %u %u)\n",
+                                         (double)(e->x - e->sx * 0.5f),
+                                         (double)(e->y - e->sy * 0.5f),
+                                         (double)e->sx,
+                                         (double)e->sy,
+                                         (unsigned)e->r,
+                                         (unsigned)e->g,
+                                         (unsigned)e->b,
+                                         (unsigned)e->a);
             }
         }
     }
+
+    used += (size_t)snprintf(buf + used,
+                             cap - used,
+                             "  (km/text \"%.64s\" 24.0 20.0 1.8 235 242 255 255))\n",
+                             (app_name && *app_name) ? app_name : "SummaApp");
+    (void)used;
+    return buf;
+}
+
+bool studio_scene_start_play(StudioSceneState* st, const char* scm_src_or_null) {
+    if (!st)
+        return false;
+    memcpy(st->edit_snapshot, st->entities, sizeof(st->entities));
+    st->edit_snapshot_count = st->entity_count;
+    st->has_edit_snapshot   = true;
+
+    st->step_count     = 0u;
+    st->sim_time       = 0.0f;
+    st->runtime_err[0] = '\0';
+
     if (st->cart) {
-        char err[128] = {0};
-        km_cartridge_step(st->cart, clamped, false, err, sizeof(err));
+        km_cartridge_destroy(st->cart);
+        st->cart = nullptr;
+    }
+    st->cart = km_cartridge_create(&st->sim_eng);
+    if (!st->cart) {
+        snprintf(st->runtime_err, sizeof(st->runtime_err), "failed creating Komodo cartridge");
+        st->playing = false;
+        return false;
+    }
+
+    char*       generated = nullptr;
+    const char* src       = scm_src_or_null;
+    if (!src || !*src) {
+        generated = studio_scene_generate_script(st, "SummaApp");
+        src       = generated ? generated : STUDIO_STARTER_APP_SCM;
+    }
+
+    bool ok = km_cartridge_load_cstr(st->cart, src, st->runtime_err, sizeof(st->runtime_err));
+    free(generated);
+    st->playing = true;
+    return ok;
+}
+
+void studio_scene_stop_play(StudioSceneState* st) {
+    if (!st)
+        return;
+    st->playing        = false;
+    st->runtime_err[0] = '\0';
+    if (st->has_edit_snapshot) {
+        memcpy(st->entities, st->edit_snapshot, sizeof(st->entities));
+        st->entity_count = st->edit_snapshot_count;
+        if (st->selected_idx >= (int32_t)st->entity_count)
+            st->selected_idx = (int32_t)st->entity_count - 1;
+    }
+}
+
+void studio_scene_step_sim(StudioSceneState* st, float dt, bool rasterize) {
+    if (!st)
+        return;
+    float clamped = (dt > 0.001f && dt < 0.05f) ? dt : (1.0f / 60.0f);
+    st->sim_time += clamped;
+    st->step_count++;
+
+    if (st->cart && !st->runtime_err[0]) {
+        if (!km_cartridge_step(st->cart, clamped, rasterize, st->runtime_err, sizeof(st->runtime_err))) {
+            /* Keep runtime_err visible to user until fixed/stopped */
+        }
     }
 }
 
@@ -330,8 +457,7 @@ static bool scene_deserialize(void* ptr, const char* text, char* err_buf, size_t
         return false;
     }
 
-    st->gravity_y = dron_float_or(m, "gravity-y", -9.81f);
-    scene_clear_physics(st);
+    st->gravity_y = dron_float_or(m, "gravity-y", 980.0f);
     memset(st->entities, 0, sizeof(st->entities));
     st->entity_count = 0u;
     st->next_id      = 1u;
@@ -368,11 +494,11 @@ static bool scene_deserialize(void* ptr, const char* text, char* err_buf, size_t
             studio_scene_add_entity(st,
                                     nm,
                                     kd,
-                                    dron_float_or(em, "x", 0.0f),
-                                    dron_float_or(em, "y", 0.0f),
+                                    dron_float_or(em, "x", 400.0f),
+                                    dron_float_or(em, "y", 300.0f),
                                     dron_float_or(em, "z", 0.0f),
-                                    dron_float_or(em, "sx", 1.0f),
-                                    dron_float_or(em, "sy", 1.0f),
+                                    dron_float_or(em, "sx", 48.0f),
+                                    dron_float_or(em, "sy", 48.0f),
                                     dron_float_or(em, "sz", 1.0f),
                                     (uint8_t)dron_int_or(em, "r", 120),
                                     (uint8_t)dron_int_or(em, "g", 180),
@@ -460,8 +586,6 @@ static void scene_on_asset_event(
         st->hot_sfx_ver = version;
     else if (strcmp(kind, "daw") == 0)
         st->hot_daw_ver = version;
-    else if (strcmp(kind, "circuit") == 0)
-        st->hot_circuit_ver = version;
 
     snprintf(st->hot_last_event,
              sizeof(st->hot_last_event),
@@ -470,7 +594,6 @@ static void scene_on_asset_event(
              name ? name : "-",
              (unsigned long long)version);
 
-    /* Capture packed 0x54585042 texture thumbnail if broadcast by Texture pane */
     if (strcmp(kind, "texture") == 0 && payload && payload_size >= 12u) {
         uint32_t magic = 0u, w = 0u, h = 0u;
         memcpy(&magic, (const uint8_t*)payload + 0u, 4u);
@@ -491,15 +614,27 @@ static void scene_on_asset_event(
     }
 }
 
-static void
-scene_project_pt(const StudioSceneState* st, KmRect vr, float wx, float wy, float wz, float* out_sx, float* out_sy) {
-    float cy = cosf(st->cam_yaw), sy = sinf(st->cam_yaw);
-    float cp = cosf(st->cam_pitch), sp = sinf(st->cam_pitch);
-    float x1 = wx * cy - wz * sy;
-    float z1 = wx * sy + wz * cy;
-    float y2 = wy * cp - z1 * sp;
-    *out_sx  = vr.x + vr.w * 0.5f + x1 * st->cam_zoom;
-    *out_sy  = vr.y + vr.h * 0.55f - y2 * st->cam_zoom;
+static KmRect scene_fit_stage_rect(KmRect view_r) {
+    float pad = 12.0f;
+    float aw  = view_r.w - pad * 2.0f;
+    float ah  = view_r.h - pad * 2.0f - 22.0f;
+    if (aw < 64.0f)
+        aw = 64.0f;
+    if (ah < 48.0f)
+        ah = 48.0f;
+    float target_ratio = (float)STUDIO_STAGE_W / (float)STUDIO_STAGE_H;
+    float w            = aw;
+    float h            = w / target_ratio;
+    if (h > ah) {
+        h = ah;
+        w = h * target_ratio;
+    }
+    return (KmRect){
+        view_r.x + (view_r.w - w) * 0.5f,
+        view_r.y + pad + (ah - h) * 0.5f,
+        w,
+        h,
+    };
 }
 
 static void scene_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmCancelToken* cancel) {
@@ -507,64 +642,80 @@ static void scene_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const 
     StudioSceneState* st = ptr;
     if (!st || !surf)
         return;
-    if (st->playing)
-        studio_scene_step_sim(st, dt);
 
     KmRect vp = surf->viewport;
     km_draw_rect(&surf->dl, vp, km_color_rgb(16, 19, 25));
 
     float left_w = vp.w * 0.34f;
-    if (left_w < 195.0f)
-        left_w = vp.w * 0.42f;
-    KmRect side_r = {vp.x + 6.0f, vp.y + 6.0f, left_w - 8.0f, vp.h - 12.0f};
-    KmRect view_r = {vp.x + left_w + 2.0f, vp.y + 6.0f, vp.w - left_w - 8.0f, vp.h - 12.0f};
+    if (left_w < 210.0f)
+        left_w = 210.0f;
+    if (left_w > vp.w * 0.45f)
+        left_w = vp.w * 0.45f;
+    KmRect side_r       = {vp.x + 6.0f, vp.y + 6.0f, left_w - 8.0f, vp.h - 12.0f};
+    KmRect view_r       = {vp.x + left_w + 2.0f, vp.y + 6.0f, vp.w - left_w - 8.0f, vp.h - 12.0f};
+    KmRect stage_r      = scene_fit_stage_rect(view_r);
+    st->last_stage_rect = stage_r;
 
-    km_ui_begin_panel(&surf->ui, "Scene & REPL", side_r);
+    /* ── Left Inspector & Stage Controls ── */
+    km_ui_begin_panel(&surf->ui, st->playing ? "Scene [LIVE PLAY]" : "Scene [EDIT STAGE]", side_r);
     km_ui_row(&surf->ui, 22.0f, 3);
-    if (km_ui_button(&surf->ui, "sc_play", st->playing ? "Pause" : "Play")) {
-        st->playing = !st->playing;
-        if (st->playing && !st->phys_world)
-            studio_scene_rebuild_physics(st);
+    if (km_ui_button(&surf->ui, "sc_play", st->playing ? "Stop" : "Play")) {
+        st->play_toggle_requested = true;
     }
     if (km_ui_button(&surf->ui, "sc_step", "Step")) {
-        if (!st->phys_world)
-            studio_scene_rebuild_physics(st);
-        studio_scene_step_sim(st, 1.0f / 60.0f);
+        if (!st->playing)
+            studio_scene_start_play(st, nullptr);
+        studio_scene_step_sim(st, 1.0f / 60.0f, true);
     }
-    if (km_ui_button(&surf->ui, "sc_rst", "Reset")) {
-        st->playing    = false;
-        st->step_count = 0u;
-        st->sim_time   = 0.0f;
-        scene_seed_defaults(st);
-        studio_scene_rebuild_physics(st);
+    if (km_ui_button(&surf->ui, "sc_sync", "-> Bred")) {
+        st->sync_to_bred_requested = true;
     }
 
-    km_ui_row(&surf->ui, 22.0f, 2);
-    if (km_ui_button(&surf->ui, "sc_addb", "+Box")) {
+    km_ui_row(&surf->ui, 22.0f, 3);
+    if (km_ui_button(&surf->ui, "sc_addb", "+Box") && !st->playing) {
         char nm[32];
         snprintf(nm, sizeof(nm), "Box%u", (unsigned)st->next_id);
-        studio_scene_add_entity(st, nm, "box", 0.0f, 2.5f, 0.0f, 0.8f, 0.8f, 0.8f, 110, 200, 255, 255, true, "");
+        st->selected_idx = studio_scene_add_entity(
+            st, nm, "box", 400.0f, 200.0f, 0.0f, 72.0f, 44.0f, 1.0f, 110, 200, 255, 255, true, "");
     }
-    if (km_ui_button(&surf->ui, "sc_adds", "+Sphere")) {
+    if (km_ui_button(&surf->ui, "sc_adds", "+Circle") && !st->playing) {
         char nm[32];
         snprintf(nm, sizeof(nm), "Orb%u", (unsigned)st->next_id);
-        studio_scene_add_entity(st, nm, "sphere", 0.4f, 2.8f, 0.0f, 0.8f, 0.8f, 0.8f, 255, 190, 90, 255, true, "");
+        st->selected_idx = studio_scene_add_entity(
+            st, nm, "sphere", 400.0f, 200.0f, 0.0f, 36.0f, 36.0f, 1.0f, 255, 190, 90, 255, true, "");
+    }
+    if (km_ui_button(&surf->ui, "sc_del", "Del") && !st->playing && st->selected_idx >= 0 &&
+        (size_t)st->selected_idx < st->entity_count) {
+        st->entities[st->selected_idx].active = false;
+        st->selected_idx                      = -1;
+    }
+
+    /* Selected entity properties */
+    if (!st->playing && st->selected_idx >= 0 && (size_t)st->selected_idx < st->entity_count &&
+        st->entities[st->selected_idx].active) {
+        StudioSceneEntity* sel = &st->entities[st->selected_idx];
+        km_ui_row(&surf->ui, 18.0f, 1);
+        km_ui_slider(&surf->ui, "e_x", "X", &sel->x, 0.0f, (float)STUDIO_STAGE_W);
+        km_ui_slider(&surf->ui, "e_y", "Y", &sel->y, 0.0f, (float)STUDIO_STAGE_H);
+        km_ui_slider(&surf->ui, "e_w", "W", &sel->sx, 8.0f, (float)STUDIO_STAGE_W);
+        km_ui_slider(&surf->ui, "e_h", "H", &sel->sy, 8.0f, (float)STUDIO_STAGE_H);
+        km_ui_checkbox(&surf->ui, "e_dyn", "Dynamic Body", &sel->dynamic_body);
     }
 
     km_ui_row(&surf->ui, 20.0f, 1);
     km_ui_text_input(&surf->ui, "sc_repl", st->eval_expr, sizeof(st->eval_expr));
     km_ui_row(&surf->ui, 20.0f, 1);
-    if (km_ui_button(&surf->ui, "sc_eval", "Eval Scheme (C-c e)")) {
+    if (km_ui_button(&surf->ui, "sc_eval", "Eval Scheme")) {
         char o[512] = {0}, e[256] = {0};
         studio_scene_eval_scheme(st, st->eval_expr, o, sizeof(o), e, sizeof(e));
     }
 
     km_ui_row(&surf->ui, 20.0f, 1);
-    float scr_h = side_r.h - 210.0f;
-    if (scr_h < 60.0f)
-        scr_h = 60.0f;
+    float scr_h = side_r.h - 300.0f;
+    if (scr_h < 54.0f)
+        scr_h = 54.0f;
     km_ui_begin_scroll(&surf->ui, "sc_list", scr_h, &st->scroll_y);
-    km_ui_row(&surf->ui, 20.0f, 1);
+    km_ui_row(&surf->ui, 19.0f, 1);
     for (size_t i = 0; i < st->entity_count; ++i) {
         const StudioSceneEntity* e = &st->entities[i];
         if (!e->active)
@@ -581,7 +732,7 @@ static void scene_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const 
     char stat_buf[160];
     snprintf(stat_buf,
              sizeof(stat_buf),
-             "M:%llu T:%llu S:%llu A:%llu",
+             "Assets M:%llu T:%llu S:%llu A:%llu",
              (unsigned long long)st->hot_mesh_ver,
              (unsigned long long)st->hot_tex_ver,
              (unsigned long long)st->hot_sprite_ver,
@@ -591,90 +742,166 @@ static void scene_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const 
         km_ui_label(&surf->ui, st->eval_output);
     km_ui_end_panel(&surf->ui);
 
-    /* Right 3D / 2.5D Viewport */
-    km_draw_rect(&surf->dl, view_r, km_color_rgb(20, 24, 34));
-    km_draw_rect_lines(&surf->dl, view_r, 1.0f, km_color_rgb(66, 76, 98));
-
-    float mx = (float)surf->input.mouse_x, my = (float)surf->input.mouse_y;
-    if (km_rect_contains(view_r, mx, my) && surf->input.mouse_down[KM_MOUSE_LEFT]) {
-        if (st->orbit_drag) {
-            st->cam_yaw += (mx - st->last_mx) * 0.01f;
-            st->cam_pitch += (my - st->last_my) * 0.01f;
-        }
-        st->orbit_drag = true;
-        st->last_mx    = mx;
-        st->last_my    = my;
-    } else {
-        st->orbit_drag = false;
-    }
+    /* ── Right Viewport: Live Cartridge Playback OR Interactive 800x600 2D Stage Editor ── */
+    km_draw_rect(&surf->dl, view_r, km_color_rgb(18, 21, 29));
+    km_draw_rect_lines(&surf->dl, view_r, 1.5f, st->playing ? km_color_rgb(76, 208, 128) : km_color_rgb(66, 76, 98));
 
     km_draw_push_clip(&surf->dl, view_r);
-    /* Grid lines */
-    for (int g = -4; g <= 4; ++g) {
-        float x0, y0, x1, y1;
-        scene_project_pt(st, view_r, (float)g, -2.0f, -4.0f, &x0, &y0);
-        scene_project_pt(st, view_r, (float)g, -2.0f, 4.0f, &x1, &y1);
-        km_draw_line(&surf->dl, x0, y0, x1, y1, 1.0f, km_color_rgb(42, 49, 64));
-        scene_project_pt(st, view_r, -4.0f, -2.0f, (float)g, &x0, &y0);
-        scene_project_pt(st, view_r, 4.0f, -2.0f, (float)g, &x1, &y1);
-        km_draw_line(&surf->dl, x0, y0, x1, y1, 1.0f, km_color_rgb(42, 49, 64));
-    }
 
-    /* Projected Entities */
-    for (size_t i = 0; i < st->entity_count; ++i) {
-        const StudioSceneEntity* e = &st->entities[i];
-        if (!e->active)
-            continue;
-        float px = 0.0f, py = 0.0f;
-        scene_project_pt(st, view_r, e->x, e->y, e->z, &px, &py);
-        float w = e->sx * st->cam_zoom * 0.7f;
-        float h = e->sy * st->cam_zoom * 0.7f;
-        if (w < 8.0f)
-            w = 8.0f;
-        if (h < 8.0f)
-            h = 8.0f;
-        KmColor col = km_color_rgba(e->r, e->g, e->b, e->a);
-        if (strcmp(e->kind, "sphere") == 0) {
-            float rad = w * 0.5f;
-            km_draw_circle(&surf->dl, px, py, rad, col);
-            km_draw_circle_lines(&surf->dl, px, py, rad, 1.5f, km_color_rgb(245, 250, 255));
-        } else {
-            KmRect er = {px - w * 0.5f, py - h * 0.5f, w, h};
-            km_draw_rect(&surf->dl, er, col);
-            km_draw_rect_lines(&surf->dl,
-                               er,
-                               ((int32_t)i == st->selected_idx) ? 2.0f : 1.0f,
-                               ((int32_t)i == st->selected_idx) ? km_color_rgb(255, 225, 95)
-                                                                : km_color_rgb(220, 232, 248));
+    if (st->playing) {
+        /* Forward Scene pane input remapped to 800x600 stage coords directly into live Komodo cartridge */
+        st->sim_eng.input = surf->input;
+        if (stage_r.w > 1.0f && stage_r.h > 1.0f) {
+            st->sim_eng.input.mouse_x = (surf->input.mouse_x - stage_r.x) * ((float)STUDIO_STAGE_W / stage_r.w);
+            st->sim_eng.input.mouse_y = (surf->input.mouse_y - stage_r.y) * ((float)STUDIO_STAGE_H / stage_r.h);
         }
-        km_draw_text(&surf->dl, e->name, px - w * 0.45f, py - h * 0.5f - 12.0f, 1.1f, km_color_rgb(215, 225, 240));
+        studio_scene_step_sim(st, dt, true);
+
+        if (st->sim_eng.fb.pixels) {
+            st->play_fb_tex = km_pane_surface_stage_texture_rgba8(surf,
+                                                                  &st->play_fb_tex,
+                                                                  st->sim_eng.width,
+                                                                  st->sim_eng.height,
+                                                                  KM_FILTER_LINEAR,
+                                                                  st->sim_eng.fb.pixels);
+        }
+        if (st->play_fb_tex != 0u) {
+            km_draw_texture_rect(&surf->dl, st->play_fb_tex, stage_r, km_color_rgb(255, 255, 255));
+        }
+        km_draw_rect_lines(&surf->dl, stage_r, 1.5f, km_color_rgb(76, 208, 128));
+        if (st->runtime_err[0]) {
+            km_draw_rect(&surf->dl, (KmRect){stage_r.x, stage_r.y, stage_r.w, 24.0f}, km_color_rgb(130, 32, 38));
+            km_draw_text(
+                &surf->dl, st->runtime_err, stage_r.x + 8.0f, stage_r.y + 6.0f, 1.1f, km_color_rgb(255, 225, 225));
+        }
+        char hud[192];
+        snprintf(hud,
+                 sizeof(hud),
+                 "LIVE PLAY main.scm (800x600) | t=%.2fs | Click pane to focus keys",
+                 (double)st->sim_time);
+        km_draw_text(&surf->dl, hud, view_r.x + 10.0f, view_r.y + view_r.h - 18.0f, 1.1f, km_color_rgb(132, 235, 170));
+    } else {
+        /* 800x600 Stage backdrop & 40px Grid */
+        km_draw_rect(&surf->dl, stage_r, km_color_rgb(18, 22, 32));
+        km_draw_rect_lines(&surf->dl, stage_r, 1.0f, km_color_rgb(80, 94, 122));
+
+        float sx_scale = stage_r.w / (float)STUDIO_STAGE_W;
+        float sy_scale = stage_r.h / (float)STUDIO_STAGE_H;
+
+        for (int gx = 40; gx < STUDIO_STAGE_W; gx += 40) {
+            float x = stage_r.x + (float)gx * sx_scale;
+            km_draw_line(&surf->dl, x, stage_r.y, x, stage_r.y + stage_r.h, 1.0f, km_color_rgb(28, 34, 46));
+        }
+        for (int gy = 40; gy < STUDIO_STAGE_H; gy += 40) {
+            float y = stage_r.y + (float)gy * sy_scale;
+            km_draw_line(&surf->dl, stage_r.x, y, stage_r.x + stage_r.w, y, 1.0f, km_color_rgb(28, 34, 46));
+        }
+
+        /* Mouse select + drag entity directly in 800x600 stage space */
+        float mx     = surf->input.mouse_x;
+        float my     = surf->input.mouse_y;
+        float stg_mx = (stage_r.w > 1.0f) ? (mx - stage_r.x) / sx_scale : 0.0f;
+        float stg_my = (stage_r.h > 1.0f) ? (my - stage_r.y) / sy_scale : 0.0f;
+
+        if (surf->input.mouse_pressed[KM_MOUSE_LEFT] && km_rect_contains(stage_r, mx, my)) {
+            int32_t hit = -1;
+            for (int32_t i = (int32_t)st->entity_count - 1; i >= 0; --i) {
+                const StudioSceneEntity* e = &st->entities[i];
+                if (!e->active)
+                    continue;
+                if (fabsf(stg_mx - e->x) <= e->sx * 0.5f && fabsf(stg_my - e->y) <= e->sy * 0.5f) {
+                    hit = i;
+                    break;
+                }
+            }
+            st->selected_idx = hit;
+            if (hit >= 0) {
+                st->drag_entity = true;
+                st->drag_off_x  = stg_mx - st->entities[hit].x;
+                st->drag_off_y  = stg_my - st->entities[hit].y;
+            }
+        }
+        if (st->drag_entity) {
+            if (!surf->input.mouse_down[KM_MOUSE_LEFT] || st->selected_idx < 0 ||
+                (size_t)st->selected_idx >= st->entity_count) {
+                st->drag_entity = false;
+            } else {
+                StudioSceneEntity* e  = &st->entities[st->selected_idx];
+                float              nx = stg_mx - st->drag_off_x;
+                float              ny = stg_my - st->drag_off_y;
+                if (nx < 0.0f)
+                    nx = 0.0f;
+                if (nx > (float)STUDIO_STAGE_W)
+                    nx = (float)STUDIO_STAGE_W;
+                if (ny < 0.0f)
+                    ny = 0.0f;
+                if (ny > (float)STUDIO_STAGE_H)
+                    ny = (float)STUDIO_STAGE_H;
+                e->x = nx;
+                e->y = ny;
+            }
+        }
+
+        /* Draw stage entities */
+        for (size_t i = 0; i < st->entity_count; ++i) {
+            const StudioSceneEntity* e = &st->entities[i];
+            if (!e->active)
+                continue;
+            float   cx  = stage_r.x + e->x * sx_scale;
+            float   cy  = stage_r.y + e->y * sy_scale;
+            float   w   = e->sx * sx_scale;
+            float   h   = e->sy * sy_scale;
+            KmColor col = km_color_rgba(e->r, e->g, e->b, e->a);
+            bool    sel = ((int32_t)i == st->selected_idx);
+
+            if (strcmp(e->kind, "sphere") == 0) {
+                float rad = (w < h ? w : h) * 0.5f;
+                km_draw_circle(&surf->dl, cx, cy, rad, col);
+                km_draw_circle_lines(&surf->dl,
+                                     cx,
+                                     cy,
+                                     rad,
+                                     sel ? 2.0f : 1.0f,
+                                     sel ? km_color_rgb(255, 228, 95) : km_color_rgb(220, 232, 248));
+            } else {
+                KmRect er = {cx - w * 0.5f, cy - h * 0.5f, w, h};
+                km_draw_rect(&surf->dl, er, col);
+                km_draw_rect_lines(
+                    &surf->dl, er, sel ? 2.0f : 1.0f, sel ? km_color_rgb(255, 228, 95) : km_color_rgb(220, 232, 248));
+            }
+            km_draw_text(
+                &surf->dl, e->name, cx - w * 0.45f, cy - h * 0.5f - 12.0f, 1.05f, km_color_rgb(218, 228, 244));
+        }
+
+        /* Hot-reloaded texture preview thumbnail */
+        if (st->tex_preview_dirty && st->tex_preview_rgba && st->tex_preview_w > 0u && st->tex_preview_h > 0u) {
+            st->tex_preview_id    = km_pane_surface_stage_texture_rgba8(surf,
+                                                                        &st->tex_preview_id,
+                                                                        st->tex_preview_w,
+                                                                        st->tex_preview_h,
+                                                                        KM_FILTER_LINEAR,
+                                                                        st->tex_preview_rgba);
+            st->tex_preview_dirty = false;
+        }
+        if (st->tex_preview_id != 0u && stage_r.w > 120.0f && stage_r.h > 100.0f) {
+            KmRect sw = {stage_r.x + stage_r.w - 64.0f, stage_r.y + 8.0f, 56.0f, 56.0f};
+            km_draw_texture_rect(&surf->dl, st->tex_preview_id, sw, km_color_rgb(255, 255, 255));
+            km_draw_rect_lines(&surf->dl, sw, 1.0f, km_color_rgb(130, 175, 230));
+        }
+
+        km_draw_text(&surf->dl,
+                     "EDIT STAGE (800x600) | Click & Drag entities | Hit Play to run main.scm",
+                     view_r.x + 10.0f,
+                     view_r.y + view_r.h - 18.0f,
+                     1.05f,
+                     km_color_rgb(175, 200, 235));
     }
 
-    /* Optional hot-reloaded Texture swatch inside scene HUD */
-    if (st->tex_preview_dirty && st->tex_preview_rgba && st->tex_preview_w > 0u && st->tex_preview_h > 0u) {
-        st->tex_preview_id = km_pane_surface_stage_texture_rgba8(
-            surf, &st->tex_preview_id, st->tex_preview_w, st->tex_preview_h, KM_FILTER_LINEAR, st->tex_preview_rgba);
-        st->tex_preview_dirty = false;
-    }
-    if (st->tex_preview_id != 0u && view_r.w > 120.0f && view_r.h > 100.0f) {
-        KmRect sw = {view_r.x + view_r.w - 64.0f, view_r.y + 8.0f, 56.0f, 56.0f};
-        km_draw_texture_rect(&surf->dl, st->tex_preview_id, sw, km_color_rgb(255, 255, 255));
-        km_draw_rect_lines(&surf->dl, sw, 1.0f, km_color_rgb(130, 175, 230));
-    }
-
-    char hud[192];
-    snprintf(hud,
-             sizeof(hud),
-             "%s | t=%.2fs | %s",
-             st->playing ? "PLAY" : "EDIT",
-             (double)st->sim_time,
-             st->hot_last_event);
-    km_draw_text(&surf->dl, hud, view_r.x + 10.0f, view_r.y + view_r.h - 18.0f, 1.1f, km_color_rgb(175, 200, 235));
     km_draw_pop_clip(&surf->dl);
     snprintf(surf->status_line,
              sizeof(surf->status_line),
              "%s (%zu entities)",
-             st->playing ? "Playing" : "Paused",
+             st->playing ? "Playing" : "Edit Stage",
              st->entity_count);
 }
 

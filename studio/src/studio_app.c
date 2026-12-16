@@ -3,7 +3,6 @@
 #include <modeler/modeler_kernel.h>
 #include <pixelart/pixelart_kernel.h>
 #include <sfx/sfx_kernel.h>
-#include <simplogic/simplogic_kernel.h>
 #include <spitball/spitball_kernel.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -17,16 +16,15 @@
 typedef const KmAppKernelVTable* (*StudioVTableFn)(void);
 
 static const StudioVTableFn STUDIO_VTABLES[STUDIO_WS_COUNT] = {
-    [STUDIO_WS_SCENE]     = studio_scene_kernel_vtable,
-    [STUDIO_WS_BRED]      = bred_kernel_vtable,
-    [STUDIO_WS_TERMINAL]  = terminal_kernel_vtable,
-    [STUDIO_WS_MODELER]   = modeler_kernel_vtable,
-    [STUDIO_WS_TEXTURE]   = texture_kernel_vtable,
-    [STUDIO_WS_PIXELART]  = pixelart_kernel_vtable,
-    [STUDIO_WS_SFX]       = sfx_kernel_vtable,
-    [STUDIO_WS_DAW]       = daw_kernel_vtable,
-    [STUDIO_WS_SPITBALL]  = spitball_kernel_vtable,
-    [STUDIO_WS_SIMPLOGIC] = simplogic_kernel_vtable,
+    [STUDIO_WS_SCENE]    = studio_scene_kernel_vtable,
+    [STUDIO_WS_BRED]     = bred_kernel_vtable,
+    [STUDIO_WS_TERMINAL] = terminal_kernel_vtable,
+    [STUDIO_WS_MODELER]  = modeler_kernel_vtable,
+    [STUDIO_WS_TEXTURE]  = texture_kernel_vtable,
+    [STUDIO_WS_PIXELART] = pixelart_kernel_vtable,
+    [STUDIO_WS_SFX]      = sfx_kernel_vtable,
+    [STUDIO_WS_DAW]      = daw_kernel_vtable,
+    [STUDIO_WS_SPITBALL] = spitball_kernel_vtable,
 };
 
 typedef struct {
@@ -75,6 +73,75 @@ static const char* studio_ext_of(const char* path) {
     return dot ? dot : "";
 }
 
+char* studio_app_copy_live_script(const StudioApp* app) {
+    if (!app)
+        return nullptr;
+    BredKernelState* bks = app->workspaces[STUDIO_WS_BRED].kernel.state;
+    BredEditor*      ed  = bred_kernel_editor(bks);
+    if (!ed)
+        return nullptr;
+
+    BredBuffer* target = nullptr;
+    size_t      idx    = bred_editor_find_buffer(ed, "main.scm");
+    if (idx != BRED_INVALID_IDX) {
+        target = &ed->buffers[idx];
+    } else {
+        BredBuffer* ab = bred_editor_active_buffer(ed);
+        if (ab && ab->mode == BRED_MODE_SCHEME)
+            target = ab;
+    }
+    if (!target)
+        return nullptr;
+    return bred_buffer_to_string(target, nullptr);
+}
+
+bool studio_app_push_script_to_bred(StudioApp* app, const char* script) {
+    if (!app || !script)
+        return false;
+    BredKernelState* bks = app->workspaces[STUDIO_WS_BRED].kernel.state;
+    BredEditor*      ed  = bred_kernel_editor(bks);
+    if (!ed)
+        return false;
+
+    size_t idx = bred_editor_find_or_create_buffer(ed, "main.scm");
+    if (idx == BRED_INVALID_IDX)
+        return false;
+    BredBuffer* buf = &ed->buffers[idx];
+    if (!bred_buffer_set_text(buf, script))
+        return false;
+    buf->mode  = BRED_MODE_SCHEME;
+    buf->dirty = false;
+    bred_editor_switch_to_buffer_idx(ed, idx);
+    snprintf(ed->echo, sizeof(ed->echo), "main.scm loaded — edit & hit Play in Studio");
+    return true;
+}
+
+bool studio_app_set_playing(StudioApp* app, bool play) {
+    if (!app)
+        return false;
+    StudioSceneState* sc = app->workspaces[STUDIO_WS_SCENE].kernel.state;
+    if (!sc)
+        return false;
+
+    if (!play) {
+        studio_scene_stop_play(sc);
+        snprintf(app->status_msg, sizeof(app->status_msg), "Stopped — restored stage entities");
+        return true;
+    }
+
+    char*       live = studio_app_copy_live_script(app);
+    const char* src  = (live && strstr(live, "km-draw") != nullptr) ? live : nullptr;
+    bool        ok   = studio_scene_start_play(sc, src);
+    free(live);
+    studio_dock_focus_workspace(&app->dock, STUDIO_WS_SCENE);
+    if (ok) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Playing main.scm — WASD/Arrows + Space in Scene");
+    } else {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Script error: %.180s", sc->runtime_err);
+    }
+    return ok;
+}
+
 bool studio_app_open_file(StudioApp* app, const char* kind_or_null, const char* path, char* err_buf, size_t err_cap) {
     if (!app || !path || !*path)
         return false;
@@ -100,8 +167,6 @@ bool studio_app_open_file(StudioApp* app, const char* kind_or_null, const char* 
             target = STUDIO_WS_DAW;
         else if (strstr(ext, ".physics.dron"))
             target = STUDIO_WS_SPITBALL;
-        else if (strstr(ext, ".circuit.dron"))
-            target = STUDIO_WS_SIMPLOGIC;
         else if (strstr(ext, ".term.dron"))
             target = STUDIO_WS_TERMINAL;
         else
@@ -180,11 +245,11 @@ bool studio_app_init(StudioApp*  app,
 
     const char* chosen_layout = (layout_or_null && *layout_or_null) ? layout_or_null : app->project.default_layout;
     if (!studio_dock_apply_preset(&app->dock, chosen_layout)) {
-        snprintf(app->status_msg, sizeof(app->status_msg), "Unknown layout '%.40s'; using quad", chosen_layout);
+        snprintf(app->status_msg, sizeof(app->status_msg), "Unknown layout '%.40s'; using starter", chosen_layout);
     } else {
         snprintf(app->status_msg,
                  sizeof(app->status_msg),
-                 "Studio ready (%s | %u workers) — Komodo Unified App & Game Engine",
+                 "Studio ready (%s | %u workers) — Drag tabs to rearrange or open + Tools",
                  app->dock.current_layout,
                  app->jobs ? (unsigned)km_job_system_worker_count(app->jobs) : 0u);
     }
@@ -209,6 +274,7 @@ bool studio_app_init(StudioApp*  app,
         app->workspaces[i].surface.ui.theme.font_id = app->ui_font;
     }
 
+    bool opened_project_main = false;
     if (project_dir_or_null && *project_dir_or_null) {
         char sc_path[1024];
         snprintf(sc_path, sizeof(sc_path), "%.750s/%.250s", app->project.root_dir, app->project.scene_file);
@@ -223,9 +289,12 @@ bool studio_app_init(StudioApp*  app,
         FILE* mf = fopen(main_path, "rb");
         if (mf) {
             fclose(mf);
-            app->workspaces[STUDIO_WS_BRED].kernel.vt->open_file(
+            opened_project_main = app->workspaces[STUDIO_WS_BRED].kernel.vt->open_file(
                 app->workspaces[STUDIO_WS_BRED].kernel.state, main_path, nullptr, 0u);
         }
+    }
+    if (!opened_project_main) {
+        studio_app_push_script_to_bred(app, studio_scene_starter_script());
     }
 
     studio_app_init_mcp(app, nullptr);
@@ -277,7 +346,7 @@ static void studio_worker_job(void* ud, int worker_id) {
 typedef struct {
     const char* label;
     const char* preset;
-    int         action_id; /* 0 = layout, 1 = play/pause, 2 = export, 3 = save */
+    int         action_id; /* 0 = layout, 1 = play/stop, 2 = export, 3 = save, 4 = + Tools */
     KmRect      rect;
 } StudioToolbarBtn;
 
@@ -289,17 +358,18 @@ static size_t studio_build_toolbar_layout(float win_w, StudioToolbarBtn* out, si
         int         action;
         float       w;
     } DEFS[] = {
-        {"Quad", "quad", 0, 50.0f},
-        {"Scn+Code", "scene+code", 0, 74.0f},
+        {"+ Tools v", nullptr, 4, 80.0f},
+        {"Starter", "starter", 0, 62.0f},
+        {"Quad", "quad", 0, 48.0f},
         {"Code+Term", "code+term", 0, 82.0f},
-        {"Mod+Tex", "modeler+texture", 0, 72.0f},
-        {"Art+Scn", "pixelart+scene", 0, 72.0f},
-        {"DAW+SFX", "daw+sfx", 0, 72.0f},
-        {"Play/Pause", nullptr, 1, 82.0f},
-        {"Save .dron", nullptr, 3, 78.0f},
-        {"Export .zip", nullptr, 2, 86.0f},
+        {"Mod+Tex", "modeler+texture", 0, 70.0f},
+        {"Art+Scn", "pixelart+scene", 0, 68.0f},
+        {"DAW+SFX", "daw+sfx", 0, 70.0f},
+        {"Play", nullptr, 1, 68.0f},
+        {"Save", nullptr, 3, 52.0f},
+        {"Export .zip", nullptr, 2, 88.0f},
     };
-    float  x = 186.0f;
+    float  x = 198.0f;
     size_t n = 0u;
     for (size_t i = 0; i < sizeof(DEFS) / sizeof(DEFS[0]) && n < cap; ++i) {
         out[n++] = (StudioToolbarBtn){
@@ -313,8 +383,21 @@ static size_t studio_build_toolbar_layout(float win_w, StudioToolbarBtn* out, si
     return n;
 }
 
-static void studio_render_leaf_header(
-    const StudioApp* app, const StudioDockNode* lf, bool focused, const StudioWorkspace* ws, KmDrawList* dl) {
+static KmRect studio_tools_dropdown_rect(KmRect tools_btn_rect) {
+    float h = 12.0f + (float)STUDIO_WS_COUNT * 26.0f + 22.0f;
+    return (KmRect){tools_btn_rect.x, (float)STUDIO_TOOLBAR_H, 212.0f, h};
+}
+
+static KmRect studio_tools_item_rect(KmRect menu_rect, int idx) {
+    return (KmRect){menu_rect.x + 6.0f, menu_rect.y + 6.0f + (float)idx * 26.0f, menu_rect.w - 12.0f, 24.0f};
+}
+
+static void studio_render_leaf_header(const StudioApp*       app,
+                                      int                    lf_idx,
+                                      const StudioDockNode*  lf,
+                                      bool                   focused,
+                                      const StudioWorkspace* ws,
+                                      KmDrawList*            dl) {
     KmColor hdr_bg = focused ? km_color_rgb(34, 42, 58) : km_color_rgb(24, 28, 37);
     km_draw_rect(dl, lf->header_rect, hdr_bg);
     km_draw_rect(dl,
@@ -323,37 +406,47 @@ static void studio_render_leaf_header(
 
     float  btn_w   = 18.0f;
     float  rx      = lf->header_rect.x + lf->header_rect.w - 4.0f;
-    KmRect close_r = {rx - btn_w, lf->header_rect.y + 3.0f, btn_w, lf->header_rect.h - 6.0f};
-    KmRect max_r   = {rx - btn_w * 2.0f - 4.0f, lf->header_rect.y + 3.0f, btn_w, lf->header_rect.h - 6.0f};
-    KmRect spl_r   = {rx - btn_w * 3.0f - 8.0f, lf->header_rect.y + 3.0f, btn_w, lf->header_rect.h - 6.0f};
+    KmRect close_r = {rx - btn_w, lf->header_rect.y + 4.0f, btn_w, lf->header_rect.h - 8.0f};
+    KmRect max_r   = {rx - btn_w * 2.0f - 4.0f, lf->header_rect.y + 4.0f, btn_w, lf->header_rect.h - 8.0f};
+    KmRect spl_r   = {rx - btn_w * 3.0f - 8.0f, lf->header_rect.y + 4.0f, btn_w, lf->header_rect.h - 8.0f};
 
-    /* Tabs */
-    float tx = lf->header_rect.x + 6.0f;
+    float last_tab_right = lf->header_rect.x + 6.0f;
     for (size_t t = 0; t < lf->tab_count; ++t) {
-        const char* nm = studio_workspace_short_name(lf->tabs[t]);
-        float       tw = (float)strlen(nm) * 7.5f + 16.0f;
-        if (tw < 54.0f)
-            tw = 54.0f;
-        if (tx + tw >= spl_r.x - 90.0f && t > 0u)
-            break;
-        KmRect tab_r = {tx, lf->header_rect.y + 3.0f, tw, lf->header_rect.h - 4.0f};
-        bool   act   = (t == lf->active_tab);
-        km_draw_rect(dl, tab_r, act ? km_color_rgb(50, 62, 86) : km_color_rgb(30, 35, 46));
-        if (act) {
+        KmRect tab_r = {0}, tclose_r = {0};
+        if (!studio_dock_tab_rect(&app->dock, lf_idx, t, &tab_r, &tclose_r))
+            continue;
+        const char* nm  = studio_workspace_short_name(lf->tabs[t]);
+        bool        act = (t == lf->active_tab);
+        bool        dragging_this =
+            app->dock.tab_dragging && app->dock.drag_src_leaf == lf_idx && app->dock.drag_src_tab == t;
+        KmColor fill = dragging_this ? km_color_rgba(50, 62, 86, 120)
+                                     : (act ? km_color_rgb(50, 62, 86) : km_color_rgb(30, 35, 46));
+        km_draw_rect(dl, tab_r, fill);
+        if (act)
             km_draw_rect(dl, (KmRect){tab_r.x, tab_r.y, tab_r.w, 2.0f}, km_color_rgb(96, 184, 255));
-        }
         studio_draw_text_ui(dl,
                             app->ui_font,
                             nm,
-                            tab_r.x + 6.0f,
+                            tab_r.x + 7.0f,
                             tab_r.y + 5.0f,
                             1.15f,
                             act ? km_color_rgb(240, 246, 255) : km_color_rgb(152, 164, 184));
-        tx += tw + 4.0f;
+        if (tclose_r.w > 0.0f) {
+            bool chov = km_rect_contains(tclose_r, app->engine.input.mouse_x, app->engine.input.mouse_y);
+            if (chov)
+                km_draw_rect(dl, tclose_r, km_color_rgb(120, 52, 58));
+            studio_draw_text_ui(dl,
+                                app->ui_font,
+                                "x",
+                                tclose_r.x + 3.0f,
+                                tclose_r.y + 1.0f,
+                                1.0f,
+                                chov ? km_color_rgb(255, 225, 225) : km_color_rgb(152, 164, 184));
+        }
+        last_tab_right = tab_r.x + tab_r.w;
     }
 
-    /* Thread / timing badge right of tabs */
-    if (ws && spl_r.x - tx > 92.0f) {
+    if (ws && spl_r.x - last_tab_right > 106.0f) {
         int      wid = atomic_load_explicit(&ws->surface.last_worker_id, memory_order_relaxed);
         uint64_t us  = atomic_load_explicit(&ws->surface.last_tick_us, memory_order_relaxed);
         char     badge[48];
@@ -362,10 +455,9 @@ static void studio_render_leaf_header(
         else
             snprintf(badge, sizeof(badge), "[MAIN %lluus]", (unsigned long long)us);
         KmColor bcol = (wid > 0) ? km_color_rgb(120, 230, 155) : km_color_rgb(245, 195, 105);
-        studio_draw_text_ui(dl, app->ui_font, badge, spl_r.x - 106.0f, lf->header_rect.y + 6.0f, 1.0f, bcol);
+        studio_draw_text_ui(dl, app->ui_font, badge, spl_r.x - 104.0f, lf->header_rect.y + 7.0f, 1.0f, bcol);
     }
 
-    /* Header buttons [|] [M] [x] */
     km_draw_rect(dl, spl_r, km_color_rgb(46, 54, 70));
     km_draw_rect(dl, max_r, km_color_rgb(46, 54, 70));
     km_draw_rect(dl, close_r, km_color_rgb(84, 42, 48));
@@ -379,43 +471,73 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
         return;
     uint64_t frame_t0 = km_time_now_us();
 
-    /* ── Phase 1 (T_MAIN): host input, toolbar/dock layout, isolated pane reset ── */
+    /* ── Phase 1 (T_MAIN): host input, + Tools dropdown, toolbar & dock layout, isolated pane reset ── */
     km_engine_begin_step(&app->engine, dt);
 
-    bool             toolbar_consumed = false;
     StudioToolbarBtn btns[12];
-    size_t           btn_cnt = studio_build_toolbar_layout((float)app->engine.width, btns, 12u);
+    size_t           btn_cnt          = studio_build_toolbar_layout((float)app->engine.width, btns, 12u);
+    KmRect           menu_r           = studio_tools_dropdown_rect(btns[0].rect);
+    bool             overlay_consumed = false;
+
+    /* Handle open + Tools dropdown before panes or dock */
+    if (app->tools_menu_open) {
+        if (km_rect_contains(menu_r, app->engine.input.mouse_x, app->engine.input.mouse_y))
+            overlay_consumed = true;
+        if (app->engine.input.mouse_pressed[KM_MOUSE_LEFT]) {
+            if (km_rect_contains(menu_r, app->engine.input.mouse_x, app->engine.input.mouse_y)) {
+                bool shift = (app->engine.input.mods & KM_MOD_SHIFT) != 0u;
+                for (int w = 0; w < STUDIO_WS_COUNT; ++w) {
+                    KmRect ir = studio_tools_item_rect(menu_r, w);
+                    if (km_rect_contains(ir, app->engine.input.mouse_x, app->engine.input.mouse_y)) {
+                        if (shift && app->dock.focused_leaf >= 0) {
+                            studio_dock_split_leaf_side(
+                                &app->dock, app->dock.focused_leaf, STUDIO_DOCK_SPLIT_H, false, w, 0.5f);
+                        } else {
+                            studio_dock_focus_workspace(&app->dock, w);
+                        }
+                        app->tools_menu_open = false;
+                        snprintf(
+                            app->status_msg, sizeof(app->status_msg), "Opened %s", studio_workspace_short_name(w));
+                        break;
+                    }
+                }
+                overlay_consumed = true;
+            } else if (!km_rect_contains(btns[0].rect, app->engine.input.mouse_x, app->engine.input.mouse_y)) {
+                app->tools_menu_open = false;
+                overlay_consumed     = true;
+            }
+        }
+    }
 
     if (app->engine.input.mouse_y < (float)STUDIO_TOOLBAR_H) {
         if (app->engine.input.mouse_pressed[KM_MOUSE_LEFT] || app->engine.input.mouse_down[KM_MOUSE_LEFT])
-            toolbar_consumed = true;
+            overlay_consumed = true;
         if (app->engine.input.mouse_pressed[KM_MOUSE_LEFT]) {
             for (size_t i = 0; i < btn_cnt; ++i) {
                 if (!km_rect_contains(btns[i].rect, app->engine.input.mouse_x, app->engine.input.mouse_y))
                     continue;
-                if (btns[i].action_id == 0 && btns[i].preset) {
-                    studio_dock_apply_preset(&app->dock, btns[i].preset);
-                    snprintf(app->status_msg, sizeof(app->status_msg), "Layout -> %s", app->dock.current_layout);
-                } else if (btns[i].action_id == 1) {
-                    StudioSceneState* sc = app->workspaces[STUDIO_WS_SCENE].kernel.state;
-                    if (sc) {
-                        sc->playing = !sc->playing;
-                        if (sc->playing && !sc->phys_world)
-                            studio_scene_rebuild_physics(sc);
-                        snprintf(
-                            app->status_msg, sizeof(app->status_msg), sc->playing ? "Scene Playing" : "Scene Paused");
+                if (btns[i].action_id == 4) {
+                    app->tools_menu_open = !app->tools_menu_open;
+                } else {
+                    app->tools_menu_open = false;
+                    if (btns[i].action_id == 0 && btns[i].preset) {
+                        studio_dock_apply_preset(&app->dock, btns[i].preset);
+                        snprintf(app->status_msg, sizeof(app->status_msg), "Layout -> %s", app->dock.current_layout);
+                    } else if (btns[i].action_id == 1) {
+                        StudioSceneState* sc = app->workspaces[STUDIO_WS_SCENE].kernel.state;
+                        studio_app_set_playing(app, !(sc && sc->playing));
+                    } else if (btns[i].action_id == 2) {
+                        char zip_path[1024], err[256] = {0};
+                        snprintf(zip_path, sizeof(zip_path), "%.800s/bundle.zip", app->project.root_dir);
+                        if (studio_export_zip_bundle(app, zip_path, err, sizeof(err)))
+                            snprintf(app->status_msg, sizeof(app->status_msg), "Exported %.180s", zip_path);
+                        else
+                            snprintf(app->status_msg, sizeof(app->status_msg), "Export failed: %.150s", err);
+                    } else if (btns[i].action_id == 3) {
+                        char err[256] = {0};
+                        if (!studio_app_save_all(app, nullptr, err, sizeof(err)))
+                            snprintf(app->status_msg, sizeof(app->status_msg), "Save failed: %.150s", err);
                     }
-                } else if (btns[i].action_id == 2) {
-                    char zip_path[1024], err[256] = {0};
-                    snprintf(zip_path, sizeof(zip_path), "%.800s/bundle.zip", app->project.root_dir);
-                    if (studio_export_zip_bundle(app, zip_path, err, sizeof(err)))
-                        snprintf(app->status_msg, sizeof(app->status_msg), "Exported %.180s", zip_path);
-                    else
-                        snprintf(app->status_msg, sizeof(app->status_msg), "Export failed: %.150s", err);
-                } else if (btns[i].action_id == 3) {
-                    char err[256] = {0};
-                    if (!studio_app_save_all(app, nullptr, err, sizeof(err)))
-                        snprintf(app->status_msg, sizeof(app->status_msg), "Save failed: %.150s", err);
                 }
                 break;
             }
@@ -423,7 +545,7 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
     }
 
     int split_leaf = -1, close_leaf = -1, max_leaf = -1;
-    studio_dock_handle_pointer(&app->dock, &app->engine.input, toolbar_consumed, &split_leaf, &close_leaf, &max_leaf);
+    studio_dock_handle_pointer(&app->dock, &app->engine.input, overlay_consumed, &split_leaf, &close_leaf, &max_leaf);
     if (split_leaf >= 0) {
         int cur = studio_dock_leaf_active_ws(&app->dock, split_leaf);
         int nxt = (cur + 1) % STUDIO_WS_COUNT;
@@ -463,7 +585,7 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
         ws->active_this_frame = true;
 
         KmInputState pane_in = {0};
-        studio_dock_route_input(&app->dock, &app->engine.input, lf_idx, &pane_in);
+        studio_dock_route_input(&app->dock, &app->engine.input, lf_idx, overlay_consumed, &pane_in);
         km_pane_surface_reset_frame(&ws->surface,
                                     app->dock.nodes[lf_idx].body_rect,
                                     &app->engine.fonts,
@@ -474,7 +596,7 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
     }
     free(clip_snap);
 
-    /* ── Phase 2 (T_WORKERS || T_MAIN): parallel panes on KmStrands, MAIN_ONLY panes on T_MAIN ── */
+    /* ── Phase 2 (T_WORKERS || T_MAIN) ── */
     KmJobFence fence = {0};
     km_job_fence_init(&fence, app->jobs);
 
@@ -492,7 +614,7 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
     }
     km_job_fence_wait(&fence);
 
-    /* ── Phase 3 (T_MAIN): deterministic surface commit, AssetBus publish/dispatch, GUI MCP drain ── */
+    /* ── Phase 3 (T_MAIN): commit surfaces, dispatch AssetBus, handle Scene <-> Bred requests, drain MCP ── */
     for (size_t i = 0; i < task_count; ++i) {
         StudioWorkspace* ws = tasks[i].ws;
         km_pane_surface_commit_to_engine(&ws->surface, &app->engine);
@@ -519,6 +641,21 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
         }
     }
 
+    StudioSceneState* sc = app->workspaces[STUDIO_WS_SCENE].kernel.state;
+    if (sc && sc->play_toggle_requested) {
+        sc->play_toggle_requested = false;
+        studio_app_set_playing(app, !sc->playing);
+    }
+    if (sc && sc->sync_to_bred_requested) {
+        sc->sync_to_bred_requested = false;
+        char* gen                  = studio_scene_generate_script(sc, app->project.name);
+        if (gen) {
+            studio_app_push_script_to_bred(app, gen);
+            free(gen);
+            snprintf(app->status_msg, sizeof(app->status_msg), "Synced Scene entities -> Bred main.scm");
+        }
+    }
+
     KmAppKernel kernels_snap[STUDIO_WS_COUNT];
     for (int i = 0; i < STUDIO_WS_COUNT; ++i)
         kernels_snap[i] = app->workspaces[i].kernel;
@@ -526,7 +663,7 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
 
     studio_app_drain_gui_mcp(app);
 
-    /* ── Phase 4 (T_MAIN): composite pane draw lists + clip sandbox + headers + toolbar ── */
+    /* ── Phase 4 (T_MAIN): composite panes, headers, splitters, toolbar, drag overlay, + Tools dropdown ── */
     km_clear(&app->engine.draw, km_color_rgb(12, 14, 19));
 
     for (int i = 0; i < leaf_count; ++i) {
@@ -542,14 +679,13 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
         }
 
         bool focused = (lf_idx == app->dock.focused_leaf);
-        studio_render_leaf_header(app, lf, focused, ws, &app->engine.draw);
+        studio_render_leaf_header(app, lf_idx, lf, focused, ws, &app->engine.draw);
         km_draw_rect_lines(&app->engine.draw,
                            lf->rect,
                            focused ? 1.5f : 1.0f,
                            focused ? km_color_rgb(92, 184, 255) : km_color_rgb(48, 56, 72));
     }
 
-    /* Splitters */
     if (app->dock.maximized_leaf < 0) {
         for (int i = 0; i < STUDIO_DOCK_MAX_NODES; ++i) {
             const StudioDockNode* sp = &app->dock.nodes[i];
@@ -559,6 +695,39 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
                              (i == app->dock.drag_split_node) ? km_color_rgb(92, 184, 255) : km_color_rgb(28, 33, 44));
             }
         }
+    }
+
+    /* Live Drag-and-Drop Drop Preview + Floating Ghost Tab */
+    if (app->dock.tab_dragging) {
+        if (app->dock.drop_target_leaf >= 0 && app->dock.drop_zone != STUDIO_DROP_NONE &&
+            app->dock.drop_preview_rect.w > 2.0f) {
+            km_draw_rect(&app->engine.draw, app->dock.drop_preview_rect, km_color_rgba(78, 172, 255, 72));
+            km_draw_rect_lines(&app->engine.draw, app->dock.drop_preview_rect, 2.0f, km_color_rgb(108, 200, 255));
+        }
+        const char* zname = "Dock Tab";
+        switch (app->dock.drop_zone) {
+        case STUDIO_DROP_LEFT:
+            zname = "Split Left";
+            break;
+        case STUDIO_DROP_RIGHT:
+            zname = "Split Right";
+            break;
+        case STUDIO_DROP_TOP:
+            zname = "Split Top";
+            break;
+        case STUDIO_DROP_BOTTOM:
+            zname = "Split Bottom";
+            break;
+        default:
+            break;
+        }
+        char ghost[64];
+        snprintf(ghost, sizeof(ghost), "%s -> %s", studio_workspace_short_name(app->dock.drag_ws_id), zname);
+        KmRect gr = {app->dock.drag_cur_x + 12.0f, app->dock.drag_cur_y + 12.0f, 162.0f, 24.0f};
+        km_draw_rect(&app->engine.draw, gr, km_color_rgba(24, 32, 46, 238));
+        km_draw_rect_lines(&app->engine.draw, gr, 1.5f, km_color_rgb(108, 200, 255));
+        studio_draw_text_ui(
+            &app->engine.draw, app->ui_font, ghost, gr.x + 8.0f, gr.y + 5.0f, 1.05f, km_color_rgb(240, 246, 255));
     }
 
     /* Top Toolbar */
@@ -571,23 +740,30 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
     studio_draw_text_ui(
         &app->engine.draw, app->ui_font, "SUMMA STUDIO", 12.0f, 12.0f, 1.35f, km_color_rgb(108, 198, 255));
     studio_draw_text_ui(
-        &app->engine.draw, app->ui_font, app->project.name, 118.0f, 12.0f, 1.15f, km_color_rgb(195, 208, 228));
+        &app->engine.draw, app->ui_font, app->project.name, 120.0f, 12.0f, 1.15f, km_color_rgb(195, 208, 228));
 
-    const StudioSceneState* sc = app->workspaces[STUDIO_WS_SCENE].kernel.state;
+    bool is_playing = (sc && sc->playing);
     for (size_t i = 0; i < btn_cnt; ++i) {
-        bool active =
+        const char* lbl = (btns[i].action_id == 1) ? (is_playing ? "Stop" : "Play") : btns[i].label;
+        bool        active =
             (btns[i].action_id == 0 && btns[i].preset && strcmp(app->dock.current_layout, btns[i].preset) == 0) ||
-            (btns[i].action_id == 1 && sc && sc->playing);
+            (btns[i].action_id == 1 && is_playing) || (btns[i].action_id == 4 && app->tools_menu_open);
         bool    hov = km_rect_contains(btns[i].rect, app->engine.input.mouse_x, app->engine.input.mouse_y);
         KmColor fill =
-            active ? km_color_rgb(56, 98, 152) : (hov ? km_color_rgb(50, 58, 76) : km_color_rgb(35, 41, 54));
+            (btns[i].action_id == 1 && is_playing)
+                ? km_color_rgb(42, 132, 76)
+                : (active ? km_color_rgb(56, 98, 152) : (hov ? km_color_rgb(50, 58, 76) : km_color_rgb(35, 41, 54)));
         km_draw_rect(&app->engine.draw, btns[i].rect, fill);
-        km_draw_rect_lines(
-            &app->engine.draw, btns[i].rect, 1.0f, active ? km_color_rgb(112, 198, 255) : km_color_rgb(66, 76, 98));
+        km_draw_rect_lines(&app->engine.draw,
+                           btns[i].rect,
+                           1.0f,
+                           (btns[i].action_id == 1 && is_playing)
+                               ? km_color_rgb(102, 232, 148)
+                               : (active ? km_color_rgb(112, 198, 255) : km_color_rgb(66, 76, 98)));
         studio_draw_text_ui(&app->engine.draw,
                             app->ui_font,
-                            btns[i].label,
-                            btns[i].rect.x + 6.0f,
+                            lbl,
+                            btns[i].rect.x + 8.0f,
                             btns[i].rect.y + 6.0f,
                             1.05f,
                             km_color_rgb(235, 240, 248));
@@ -600,7 +776,7 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
     app->last_frame_ms = (double)frame_us / 1000.0;
     app->total_frames++;
 
-    if (app->engine.width > 1060u) {
+    if (app->engine.width > 1120u) {
         char stats[128];
         snprintf(stats,
                  sizeof(stats),
@@ -612,12 +788,40 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
         studio_draw_text_ui(&app->engine.draw,
                             app->ui_font,
                             stats,
-                            (float)app->engine.width - 250.0f,
+                            (float)app->engine.width - 246.0f,
                             12.0f,
                             1.05f,
                             km_color_rgb(156, 204, 245));
     }
 
-    /* ── Phase 5 (T_MAIN): end step / optional software rasterize ── */
+    /* Floating + Tools Dropdown Menu drawn last so it sits cleanly above all panes */
+    if (app->tools_menu_open) {
+        km_draw_rect(&app->engine.draw, menu_r, km_color_rgba(22, 27, 37, 248));
+        km_draw_rect_lines(&app->engine.draw, menu_r, 1.5f, km_color_rgb(96, 184, 255));
+        for (int w = 0; w < STUDIO_WS_COUNT; ++w) {
+            KmRect ir   = studio_tools_item_rect(menu_r, w);
+            bool   hov  = km_rect_contains(ir, app->engine.input.mouse_x, app->engine.input.mouse_y);
+            bool   open = studio_dock_is_ws_open(&app->dock, w);
+            km_draw_rect(&app->engine.draw, ir, hov ? km_color_rgb(48, 62, 86) : km_color_rgb(28, 34, 46));
+            KmRect dot = {ir.x + 8.0f, ir.y + 8.0f, 8.0f, 8.0f};
+            km_draw_rect(&app->engine.draw, dot, open ? km_color_rgb(96, 225, 148) : km_color_rgb(76, 86, 108));
+            studio_draw_text_ui(&app->engine.draw,
+                                app->ui_font,
+                                studio_workspace_short_name(w),
+                                ir.x + 24.0f,
+                                ir.y + 5.0f,
+                                1.1f,
+                                km_color_rgb(235, 242, 252));
+        }
+        studio_draw_text_ui(&app->engine.draw,
+                            app->ui_font,
+                            "Click: Tab | Shift: Split",
+                            menu_r.x + 10.0f,
+                            menu_r.y + menu_r.h - 18.0f,
+                            1.0f,
+                            km_color_rgb(148, 168, 198));
+    }
+
+    /* ── Phase 5 (T_MAIN) ── */
     km_engine_end_step(&app->engine, rasterize);
 }
