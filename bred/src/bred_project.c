@@ -1992,6 +1992,46 @@ bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* 
 
     bool plain_no_mod = (input->mods == 0);
 
+    if (strcmp(buf->name, "*buffers*") == 0) {
+        if (plain_no_mod && input->keys_pressed[KM_KEY_ENTER]) {
+            if (buf->cursor_line >= 4u && buf->lines[buf->cursor_line].len > 4u) {
+                const char* line = buf->lines[buf->cursor_line].text;
+                size_t      len  = buf->lines[buf->cursor_line].len;
+                size_t      s    = 4u;
+                while (s < len && line[s] == ' ')
+                    s++;
+                size_t e = s;
+                while (e < len && line[e] != ' ')
+                    e++;
+                if (e > s && e - s < BRED_NAME_CAP) {
+                    char target_nm[BRED_NAME_CAP];
+                    memcpy(target_nm, line + s, e - s);
+                    target_nm[e - s] = '\0';
+                    size_t bidx      = bred_editor_find_buffer(ed, target_nm);
+                    if (bidx != BRED_INVALID_IDX) {
+                        bred_editor_switch_to_buffer_idx(ed, bidx);
+                        snprintf(ed->echo, sizeof(ed->echo), "Switched to %.64s", target_nm);
+                        return true;
+                    }
+                }
+            }
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'n')) {
+            bred_editor_exec_command(ed, "next-line");
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'p')) {
+            bred_editor_exec_command(ed, "previous-line");
+            return true;
+        }
+        if (bred_special_lower_hit(input, 'q')) {
+            bred_editor_exec_command(ed, "quit-window");
+            return true;
+        }
+        return false;
+    }
+
     if (buf->kind == BRED_BUF_DIRED) {
         if (bred_special_lower_hit(input, 'n') || (plain_no_mod && input->keys_pressed[KM_KEY_DOWN])) {
             return bred_dired_step(ed, buf, 1);

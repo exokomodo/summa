@@ -50,6 +50,7 @@ typedef enum {
     SUMMA_TERM_PARSE_CSI     = 2,
     SUMMA_TERM_PARSE_OSC     = 3,
     SUMMA_TERM_PARSE_CHARSET = 4,
+    SUMMA_TERM_PARSE_STRING  = 5,
 } SummaTermParseState;
 
 typedef struct {
@@ -77,7 +78,10 @@ typedef struct {
     uint32_t cursor_y;
     uint32_t saved_cx;
     uint32_t saved_cy;
+    uint32_t alt_saved_cx;
+    uint32_t alt_saved_cy;
     bool     cursor_visible;
+    bool     app_cursor_keys;
     bool     wrap_pending;
 
     uint32_t scroll_top;
@@ -288,12 +292,50 @@ bool summa_terminal_resize(SummaTerminal* t, uint32_t new_cols, uint32_t new_row
     summa_term__fill_cells(na, nn, blk);
     summa_term__fill_cells(ns, (size_t)t->scrollback_cap * new_cols, blk);
 
-    uint32_t cc = new_cols < t->cols ? new_cols : t->cols;
-    uint32_t cr = new_rows < t->rows ? new_rows : t->rows;
-    for (uint32_t r = 0; r < cr; ++r) {
-        memcpy(nm + (size_t)r * new_cols, t->main_cells + (size_t)r * t->cols, (size_t)cc * sizeof(SummaTermCell));
+    uint32_t cc       = new_cols < t->cols ? new_cols : t->cols;
+    uint32_t ns_head  = 0u;
+    uint32_t ns_count = 0u;
+    if (t->scrollback && t->scrollback_cap > 0u && t->scrollback_count > 0u) {
+        uint32_t oldest = (t->scrollback_head + t->scrollback_cap - t->scrollback_count) % t->scrollback_cap;
+        for (uint32_t s = 0u; s < t->scrollback_count; ++s) {
+            uint32_t             src_idx = (oldest + s) % t->scrollback_cap;
+            const SummaTermCell* src_row = t->scrollback + (size_t)src_idx * t->cols;
+            SummaTermCell*       dst_row = ns + (size_t)ns_head * new_cols;
+            memcpy(dst_row, src_row, (size_t)cc * sizeof(SummaTermCell));
+            ns_head = (ns_head + 1u) % t->scrollback_cap;
+            if (ns_count < t->scrollback_cap)
+                ns_count++;
+        }
+    }
+
+    uint32_t push_cnt = 0u;
+    if (!t->using_alt && new_rows < t->rows && t->cursor_y >= new_rows) {
+        push_cnt = t->cursor_y - (new_rows - 1u);
+        if (push_cnt > t->rows - new_rows)
+            push_cnt = t->rows - new_rows;
+        for (uint32_t r = 0u; r < push_cnt && t->scrollback_cap > 0u; ++r) {
+            const SummaTermCell* src_row = t->main_cells + (size_t)r * t->cols;
+            SummaTermCell*       dst_row = ns + (size_t)ns_head * new_cols;
+            summa_term__fill_cells(dst_row, new_cols, blk);
+            memcpy(dst_row, src_row, (size_t)cc * sizeof(SummaTermCell));
+            ns_head = (ns_head + 1u) % t->scrollback_cap;
+            if (ns_count < t->scrollback_cap)
+                ns_count++;
+        }
+    }
+
+    uint32_t avail_main = t->rows - push_cnt;
+    uint32_t copy_main  = new_rows < avail_main ? new_rows : avail_main;
+    for (uint32_t r = 0u; r < copy_main; ++r) {
+        memcpy(nm + (size_t)r * new_cols,
+               t->main_cells + (size_t)(push_cnt + r) * t->cols,
+               (size_t)cc * sizeof(SummaTermCell));
+    }
+    uint32_t copy_alt = new_rows < t->rows ? new_rows : t->rows;
+    for (uint32_t r = 0u; r < copy_alt; ++r) {
         memcpy(na + (size_t)r * new_cols, t->alt_cells + (size_t)r * t->cols, (size_t)cc * sizeof(SummaTermCell));
     }
+
     free(t->main_cells);
     free(t->alt_cells);
     free(t->scrollback);
@@ -304,9 +346,12 @@ bool summa_terminal_resize(SummaTerminal* t, uint32_t new_cols, uint32_t new_row
     t->rows             = new_rows;
     t->scroll_top       = 0u;
     t->scroll_bottom    = new_rows - 1u;
-    t->scrollback_count = 0u;
-    t->scrollback_head  = 0u;
-    t->view_offset      = 0u;
+    t->scrollback_count = ns_count;
+    t->scrollback_head  = ns_head;
+    if (t->view_offset > t->scrollback_count)
+        t->view_offset = t->scrollback_count;
+    if (!t->using_alt && t->cursor_y >= push_cnt)
+        t->cursor_y -= push_cnt;
     if (t->cursor_x >= new_cols)
         t->cursor_x = new_cols - 1u;
     if (t->cursor_y >= new_rows)
@@ -618,6 +663,14 @@ static void summa_term__dispatch_csi(SummaTerminal* t, char ch) {
     case 'T':
         summa_term__scroll_down(t, t->scroll_top, t->scroll_bottom, (uint32_t)summa_term__p(t, 0u, 1));
         break;
+    case 'X': {
+        uint32_t       n   = (uint32_t)summa_term__p(t, 0u, 1);
+        SummaTermCell* row = g + (size_t)t->cursor_y * t->cols;
+        if (n > t->cols - t->cursor_x)
+            n = t->cols - t->cursor_x;
+        summa_term__fill_cells(row + t->cursor_x, n, blk);
+        break;
+    }
     case 'm':
         summa_term__apply_sgr(t);
         break;
@@ -660,14 +713,24 @@ static void summa_term__dispatch_csi(SummaTerminal* t, char ch) {
         if (t->csi_priv) {
             for (size_t i = 0; i < t->csi_n; ++i) {
                 int p = t->csi_params[i];
-                if (p == 25)
+                if (p == 1) {
+                    t->app_cursor_keys = set;
+                } else if (p == 25) {
                     t->cursor_visible = set;
-                else if (p == 1049 || p == 1047 || p == 47) {
+                } else if (p == 1049 || p == 1047 || p == 47) {
                     if (set && !t->using_alt) {
+                        if (p == 1049) {
+                            t->alt_saved_cx = t->cursor_x;
+                            t->alt_saved_cy = t->cursor_y;
+                        }
                         t->using_alt = true;
                         summa_term__fill_cells(t->alt_cells, (size_t)t->cols * t->rows, blk);
                     } else if (!set && t->using_alt) {
                         t->using_alt = false;
+                        if (p == 1049) {
+                            t->cursor_x = t->alt_saved_cx < t->cols ? t->alt_saved_cx : (t->cols - 1u);
+                            t->cursor_y = t->alt_saved_cy < t->rows ? t->alt_saved_cy : (t->rows - 1u);
+                        }
                     }
                     t->view_offset = 0u;
                 }
@@ -708,6 +771,15 @@ void summa_terminal_feed(SummaTerminal* t, const char* bytes, size_t len) {
             }
             continue;
         }
+        if (t->parse_state == SUMMA_TERM_PARSE_STRING) {
+            if (c == 0x07u || c == 0x9Cu || (t->osc_saw_esc && c == '\\')) {
+                t->osc_saw_esc = false;
+                t->parse_state = SUMMA_TERM_PARSE_NORMAL;
+            } else {
+                t->osc_saw_esc = (c == 0x1Bu);
+            }
+            continue;
+        }
         if (t->parse_state == SUMMA_TERM_PARSE_CHARSET) {
             t->parse_state = SUMMA_TERM_PARSE_NORMAL;
             continue;
@@ -723,6 +795,9 @@ void summa_terminal_feed(SummaTerminal* t, const char* bytes, size_t len) {
             } else if (c == ']') {
                 t->parse_state = SUMMA_TERM_PARSE_OSC;
                 t->osc_len     = 0u;
+                t->osc_saw_esc = false;
+            } else if (c == 'P' || c == '_' || c == '^' || c == 'X') {
+                t->parse_state = SUMMA_TERM_PARSE_STRING;
                 t->osc_saw_esc = false;
             } else if (c == '(' || c == ')' || c == '*' || c == '+') {
                 t->parse_state = SUMMA_TERM_PARSE_CHARSET;
@@ -783,8 +858,8 @@ void summa_terminal_feed(SummaTerminal* t, const char* bytes, size_t len) {
             uint32_t nxt    = (t->cursor_x + 8u) & ~7u;
             t->cursor_x     = nxt < t->cols ? nxt : (t->cols - 1u);
             t->wrap_pending = false;
-        } else if (c == 0x07u) {
-            /* BEL */
+        } else if (c == 0x07u || c == 0x7Fu) {
+            /* BEL / DEL */
         } else if (c < 0x20u) {
             /* Ignore other C0 controls */
         } else if (c < 0x80u) {
@@ -863,8 +938,13 @@ size_t summa_terminal_copy_screen_text(const SummaTerminal* t, char* out, size_t
             } else if (cp < 0x800u) {
                 out[w++] = (char)(0xC0u | (cp >> 6u));
                 out[w++] = (char)(0x80u | (cp & 0x3Fu));
-            } else {
+            } else if (cp < 0x10000u) {
                 out[w++] = (char)(0xE0u | (cp >> 12u));
+                out[w++] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
+                out[w++] = (char)(0x80u | (cp & 0x3Fu));
+            } else {
+                out[w++] = (char)(0xF0u | (cp >> 18u));
+                out[w++] = (char)(0x80u | ((cp >> 12u) & 0x3Fu));
                 out[w++] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
                 out[w++] = (char)(0x80u | (cp & 0x3Fu));
             }
@@ -878,10 +958,63 @@ size_t summa_terminal_copy_screen_text(const SummaTerminal* t, char* out, size_t
 
 size_t
 summa_terminal_encode_special_key(SummaTermKeyKind key, bool ctrl, bool alt, bool shift, char* out, size_t cap) {
-    if (!out || cap < 8u)
+    if (!out || cap < 12u)
         return 0u;
-    (void)ctrl;
-    (void)alt;
+    int mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+    if (mod > 1) {
+        char fin = 0;
+        int  num = 0;
+        switch (key) {
+        case SUMMA_TERM_KEY_UP:
+            fin = 'A';
+            break;
+        case SUMMA_TERM_KEY_DOWN:
+            fin = 'B';
+            break;
+        case SUMMA_TERM_KEY_RIGHT:
+            fin = 'C';
+            break;
+        case SUMMA_TERM_KEY_LEFT:
+            fin = 'D';
+            break;
+        case SUMMA_TERM_KEY_HOME:
+            fin = 'H';
+            break;
+        case SUMMA_TERM_KEY_END:
+            fin = 'F';
+            break;
+        case SUMMA_TERM_KEY_PGUP:
+            num = 5;
+            break;
+        case SUMMA_TERM_KEY_PGDN:
+            num = 6;
+            break;
+        case SUMMA_TERM_KEY_INSERT:
+            num = 2;
+            break;
+        case SUMMA_TERM_KEY_DELETE:
+            num = 3;
+            break;
+        case SUMMA_TERM_KEY_BACK:
+            if (alt) {
+                out[0] = '\x1b';
+                out[1] = '\x7f';
+                out[2] = '\0';
+                return 2u;
+            }
+            break;
+        default:
+            break;
+        }
+        if (fin != 0) {
+            int n = snprintf(out, cap, "\x1b[1;%d%c", mod, fin);
+            return n > 0 ? (size_t)n : 0u;
+        }
+        if (num > 0) {
+            int n = snprintf(out, cap, "\x1b[%d;%d~", num, mod);
+            return n > 0 ? (size_t)n : 0u;
+        }
+    }
     const char* seq = nullptr;
     switch (key) {
     case SUMMA_TERM_KEY_UP:

@@ -137,11 +137,48 @@ static void bred_hit_test_pane_pos(const BredEditor* ed,
     *out_col    = buf->lines[last].len;
 }
 
+static void
+bred_apply_scrollbar_drag(const BredEditor* ed, BredPane* p, const BredBuffer* buf, float my, float modeline_h) {
+    if (!ed || !p || !buf)
+        return;
+    size_t vis = bred_pane_vis_lines_est(ed, p);
+    if (buf->line_count <= vis) {
+        p->scroll_line = 0u;
+        return;
+    }
+    float text_h = p->rect.h - modeline_h;
+    if (text_h < 8.0f)
+        text_h = 8.0f;
+    float frac = (my - p->rect.y) / text_h;
+    if (frac < 0.0f)
+        frac = 0.0f;
+    if (frac > 1.0f)
+        frac = 1.0f;
+    size_t max_scroll = buf->line_count - vis;
+    p->scroll_line    = (size_t)(frac * (float)max_scroll + 0.5f);
+    if (p->scroll_line > max_scroll)
+        p->scroll_line = max_scroll;
+    p->ensure_cursor_visible = false;
+}
+
 static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
     float mx         = input->mouse_x;
     float my         = input->mouse_y;
     float modeline_h = 22.0f;
     bred_input_font_metrics(ed, nullptr, nullptr, &modeline_h);
+
+    if (ed->mouse_dragging_scrollbar) {
+        if (input->mouse_down[KM_MOUSE_LEFT]) {
+            size_t            p_idx = bred_editor_pane_index_by_id(ed, ed->mouse_scroll_pane_id);
+            BredPane*         p     = p_idx < ed->pane_count ? &ed->panes[p_idx] : nullptr;
+            const BredBuffer* buf   = (p && p->buffer_idx < ed->buffer_count) ? &ed->buffers[p->buffer_idx] : nullptr;
+            if (p && p->id == ed->mouse_scroll_pane_id && buf) {
+                bred_apply_scrollbar_drag(ed, p, buf, my, modeline_h);
+            }
+            return true;
+        }
+        ed->mouse_dragging_scrollbar = false;
+    }
 
     if (ed->mouse_drag_divider) {
         if (input->mouse_down[KM_MOUSE_LEFT]) {
@@ -203,18 +240,40 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
             ed->last_click_y    = my;
 
             if (buf && in_text) {
+                size_t vis_lines = bred_pane_vis_lines_est(ed, p);
+                if (buf->line_count > vis_lines && mx >= p->rect.x + p->rect.w - 10.0f) {
+                    ed->mouse_dragging_scrollbar = true;
+                    ed->mouse_scroll_pane_id     = p->id;
+                    ed->mouse_dragging_text      = false;
+                    bred_apply_scrollbar_drag(ed, p, buf, my, modeline_h);
+                    return true;
+                }
                 size_t line = 0;
                 size_t col  = 0;
                 bred_hit_test_pane_pos(ed, p, buf, mx, my, &line, &col);
+                bool shift_click = (input->mods & KM_MOD_SHIFT) != 0u;
                 if (clicks == 1u) {
-                    p->cursor_line             = line;
-                    p->cursor_col              = col;
-                    p->mark_active             = false;
-                    p->mark_from_shift         = false;
-                    ed->mouse_dragging_text    = true;
-                    ed->mouse_drag_pane_id     = p->id;
-                    ed->mouse_drag_anchor_line = line;
-                    ed->mouse_drag_anchor_col  = col;
+                    if (shift_click) {
+                        if (!p->mark_active) {
+                            p->mark_line = p->cursor_line;
+                            p->mark_col  = p->cursor_col;
+                        }
+                        p->cursor_line             = line;
+                        p->cursor_col              = col;
+                        p->mark_active             = true;
+                        p->mark_from_shift         = true;
+                        ed->mouse_drag_anchor_line = p->mark_line;
+                        ed->mouse_drag_anchor_col  = p->mark_col;
+                    } else {
+                        p->cursor_line             = line;
+                        p->cursor_col              = col;
+                        p->mark_active             = false;
+                        p->mark_from_shift         = false;
+                        ed->mouse_drag_anchor_line = line;
+                        ed->mouse_drag_anchor_col  = col;
+                    }
+                    ed->mouse_dragging_text = true;
+                    ed->mouse_drag_pane_id  = p->id;
                 } else if (clicks == 2u) {
                     size_t ws = 0;
                     size_t we = 0;
@@ -287,6 +346,8 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
         if (p_idx != BRED_INVALID_IDX) {
             BredPane*         p   = &ed->panes[p_idx];
             const BredBuffer* buf = p->buffer_idx < ed->buffer_count ? &ed->buffers[p->buffer_idx] : nullptr;
+            if (buf && buf->kind == BRED_BUF_TERM)
+                return false;
             if (buf && buf->line_count > 0) {
                 size_t vis        = bred_pane_vis_lines_est(ed, p);
                 size_t max_scroll = buf->line_count > vis ? (buf->line_count - vis) : 0u;
@@ -437,7 +498,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     bool alt  = (input->mods & KM_MOD_ALT) != 0;
     bool gui  = (input->mods & KM_MOD_GUI) != 0;
 
-    if (ctrl && input->keys_pressed['g']) {
+    BredBuffer* chk_buf = bred_editor_active_buffer(ed);
+    if (ctrl && input->keys_pressed['g'] && (!chk_buf || chk_buf->kind != BRED_BUF_TERM)) {
         bred_editor_exec_command(ed, "keyboard-quit");
         return;
     }
@@ -508,10 +570,11 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (bred_project_handle_special_key(ed, input))
         return;
 
-    size_t blines = buf->line_count;
-    size_t bline  = buf->cursor_line;
-    size_t bcol   = buf->cursor_col;
-    size_t bllen  = buf->lines[bline].len;
+    size_t blines        = buf->line_count;
+    size_t bline         = buf->cursor_line;
+    size_t bcol          = buf->cursor_col;
+    size_t bllen         = buf->lines[bline].len;
+    bool   text_inserted = false;
 
     for (int k = 0; k < KM_KEY_COUNT; ++k) {
         if (!input->keys_pressed[k])
@@ -548,6 +611,15 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             }
             const char* cmd = bred_keymap_lookup_seq(ed->binds, ed->bind_count, &st, 1u);
             if (cmd) {
+                /* Flush printable text from the same frame before executing Enter/Tab */
+                if (!text_inserted && !has_mod && (k == KM_KEY_ENTER || k == KM_KEY_TAB) && input->text_len > 0 &&
+                    !buf->read_only) {
+                    for (size_t i = 0; i < input->text_len; ++i) {
+                        unsigned char ch = (unsigned char)input->text_input[i];
+                        if (ch >= 32 && ch < 127 && bred_buffer_insert_char(buf, (char)ch, true))
+                            text_inserted = true;
+                    }
+                }
                 ed->kmacro_trigger_strokes = 1;
                 bred_editor_exec_command(ed, cmd);
                 ed->kmacro_trigger_strokes = 0;
@@ -566,7 +638,7 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         }
     }
 
-    if (!mouse_consumed && !ctrl && !alt && !gui && !ed->has_prefix && input->text_len > 0) {
+    if (!text_inserted && !mouse_consumed && !ctrl && !alt && !gui && !ed->has_prefix && input->text_len > 0) {
         if (buf->read_only) {
             snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
             ed->bell_triggered = true;

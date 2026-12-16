@@ -1999,6 +1999,48 @@ static void summa_mod__draw_line2d(
     }
 }
 
+static void summa_mod__draw_line2d_z(uint8_t*     rgba,
+                                     const float* zbuf,
+                                     uint32_t     w,
+                                     uint32_t     h,
+                                     int          x0,
+                                     int          y0,
+                                     float        z0,
+                                     int          x1,
+                                     int          y1,
+                                     float        z1,
+                                     float        z_bias,
+                                     uint8_t      r,
+                                     uint8_t      g,
+                                     uint8_t      b) {
+    int   dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int   dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int   err    = dx + dy;
+    int   steps  = dx > -dy ? dx : -dy;
+    int   step_i = 0;
+    float inv_s  = steps > 0 ? 1.0f / (float)steps : 0.0f;
+    for (;;) {
+        if (x0 >= 0 && y0 >= 0 && (uint32_t)x0 < w && (uint32_t)y0 < h) {
+            float t = (float)step_i * inv_s;
+            float z = z0 + (z1 - z0) * t;
+            if (!zbuf || z <= zbuf[(size_t)y0 * w + (size_t)x0] + z_bias)
+                summa_mod__put_px(rgba, w, h, x0, y0, r, g, b, 255u);
+        }
+        if (x0 == x1 && y0 == y1)
+            break;
+        int e2 = 2 * err;
+        if (e2 >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+        step_i++;
+    }
+}
+
 typedef struct {
     float sx, sy, z_cam;
     float u, v;
@@ -2026,10 +2068,18 @@ static SummaModProjV summa_mod__project(SummaModelerVec3 p,
     float f   = (float)(w < h ? w : h) * 0.92f;
     float sx  = (float)w * 0.5f + ((rx + pan_x) / zc) * f;
     float sy2 = (float)h * 0.5f - ((ry + pan_y) / zc) * f;
-    float ndl = n.x * 0.45f + n.y * 0.78f + n.z * 0.42f;
+    float nrx = n.x * cy - n.z * sy;
+    float nrz = n.x * sy + n.z * cy;
+    float nry = n.y * cp - nrz * sp;
+    float nzc = n.y * sp + nrz * cp;
+    float ndl = nrx * 0.35f + nry * 0.65f - nzc * 0.67f;
     if (ndl < 0.0f)
         ndl = 0.0f;
-    return (SummaModProjV){.sx = sx, .sy = sy2, .z_cam = zc, .u = uv.u, .v = uv.v, .light = 0.25f + 0.75f * ndl};
+    float hemi  = 0.30f + 0.14f * (n.y * 0.5f + 0.5f);
+    float light = hemi + (1.0f - hemi) * 0.82f * ndl;
+    if (light > 1.0f)
+        light = 1.0f;
+    return (SummaModProjV){.sx = sx, .sy = sy2, .z_cam = zc, .u = uv.u, .v = uv.v, .light = light};
 }
 
 static float summa_mod__edge(float ax, float ay, float bx, float by, float cx, float cy) {
@@ -2068,35 +2118,38 @@ bool summa_modeler_render_viewport(const SummaModelerMesh* m,
     float cy = cosf(cam_yaw), sy = sinf(cam_yaw), cp = cosf(cam_pitch), sp = sinf(cam_pitch);
     float dist = cam_dist > 0.6f ? cam_dist : 0.6f;
 
-    /* Draw floor grid */
+    /* Draw floor grid and X/Y/Z axis guides */
     for (int g = -3; g <= 3; ++g) {
         SummaModelerVec3 dummy_n = {0, 1, 0};
         SummaModelerVec2 z_uv    = {0, 0};
-        SummaModProjV    a       = summa_mod__project((SummaModelerVec3){(float)g * 0.5f, -0.5f, -1.5f},
-                                                      dummy_n,
-                                                      z_uv,
-                                                      cy,
-                                                      sy,
-                                                      cp,
-                                                      sp,
-                                                      dist,
-                                                      pan_x,
-                                                      pan_y,
-                                                      out_w,
-                                                      out_h);
-        SummaModProjV    b       = summa_mod__project((SummaModelerVec3){(float)g * 0.5f, -0.5f, 1.5f},
-                                                      dummy_n,
-                                                      z_uv,
-                                                      cy,
-                                                      sy,
-                                                      cp,
-                                                      sp,
-                                                      dist,
-                                                      pan_x,
-                                                      pan_y,
-                                                      out_w,
-                                                      out_h);
-        summa_mod__draw_line2d(out_rgba, out_w, out_h, (int)a.sx, (int)a.sy, (int)b.sx, (int)b.sy, 42u, 48u, 60u);
+        uint8_t          lr = (g == 0) ? 74u : 56u, lg = (g == 0) ? 132u : 64u, lb = (g == 0) ? 205u : 80u;
+        SummaModProjV    a = summa_mod__project((SummaModelerVec3){(float)g * 0.5f, -0.5f, -1.5f},
+                                                dummy_n,
+                                                z_uv,
+                                                cy,
+                                                sy,
+                                                cp,
+                                                sp,
+                                                dist,
+                                                pan_x,
+                                                pan_y,
+                                                out_w,
+                                                out_h);
+        SummaModProjV    b = summa_mod__project((SummaModelerVec3){(float)g * 0.5f, -0.5f, 1.5f},
+                                                dummy_n,
+                                                z_uv,
+                                                cy,
+                                                sy,
+                                                cp,
+                                                sp,
+                                                dist,
+                                                pan_x,
+                                                pan_y,
+                                                out_w,
+                                                out_h);
+        summa_mod__draw_line2d(out_rgba, out_w, out_h, (int)a.sx, (int)a.sy, (int)b.sx, (int)b.sy, lr, lg, lb);
+
+        uint8_t       xr = (g == 0) ? 195u : 56u, xg = (g == 0) ? 72u : 64u, xb = (g == 0) ? 78u : 80u;
         SummaModProjV c = summa_mod__project((SummaModelerVec3){-1.5f, -0.5f, (float)g * 0.5f},
                                              dummy_n,
                                              z_uv,
@@ -2121,7 +2174,17 @@ bool summa_modeler_render_viewport(const SummaModelerMesh* m,
                                              pan_y,
                                              out_w,
                                              out_h);
-        summa_mod__draw_line2d(out_rgba, out_w, out_h, (int)c.sx, (int)c.sy, (int)d.sx, (int)d.sy, 42u, 48u, 60u);
+        summa_mod__draw_line2d(out_rgba, out_w, out_h, (int)c.sx, (int)c.sy, (int)d.sx, (int)d.sy, xr, xg, xb);
+    }
+    {
+        SummaModelerVec3 dummy_n = {0, 1, 0};
+        SummaModelerVec2 z_uv    = {0, 0};
+        SummaModProjV    y0      = summa_mod__project(
+            (SummaModelerVec3){0.0f, -0.5f, 0.0f}, dummy_n, z_uv, cy, sy, cp, sp, dist, pan_x, pan_y, out_w, out_h);
+        SummaModProjV y1 = summa_mod__project(
+            (SummaModelerVec3){0.0f, 1.35f, 0.0f}, dummy_n, z_uv, cy, sy, cp, sp, dist, pan_x, pan_y, out_w, out_h);
+        summa_mod__draw_line2d(
+            out_rgba, out_w, out_h, (int)y0.sx, (int)y0.sy, (int)y1.sx, (int)y1.sy, 80u, 190u, 100u);
     }
 
     for (uint32_t f = 0; f < m->face_count; ++f) {
@@ -2208,15 +2271,22 @@ bool summa_modeler_render_viewport(const SummaModelerMesh* m,
                             zbuf[(size_t)y * out_w + (size_t)x] = z;
                             float lit                           = w0 * p0.light + w1 * p1.light + w2 * p2.light;
                             float br = sel ? 1.0f : 0.72f, bg = sel ? 0.68f : 0.78f, bb = sel ? 0.35f : 0.88f;
-                            if (shade_mode == SUMMA_MODELER_SHADE_TEXTURED && tex_rgba && tex_w > 0u && tex_h > 0u) {
-                                float          tu = w0 * p0.u + w1 * p1.u + w2 * p2.u;
-                                float          tv = w0 * p0.v + w1 * p1.v + w2 * p2.v;
-                                uint32_t       tx = (uint32_t)(fabsf(tu - floorf(tu)) * (float)tex_w) % tex_w;
-                                uint32_t       ty = (uint32_t)(fabsf(tv - floorf(tv)) * (float)tex_h) % tex_h;
-                                const uint8_t* tp = tex_rgba + ((size_t)ty * tex_w + tx) * 4u;
-                                br                = (float)tp[0] / 255.0f;
-                                bg                = (float)tp[1] / 255.0f;
-                                bb                = (float)tp[2] / 255.0f;
+                            if (shade_mode == SUMMA_MODELER_SHADE_TEXTURED) {
+                                float tu = w0 * p0.u + w1 * p1.u + w2 * p2.u;
+                                float tv = w0 * p0.v + w1 * p1.v + w2 * p2.v;
+                                if (tex_rgba && tex_w > 0u && tex_h > 0u) {
+                                    uint32_t       tx = (uint32_t)(fabsf(tu - floorf(tu)) * (float)tex_w) % tex_w;
+                                    uint32_t       ty = (uint32_t)(fabsf(tv - floorf(tv)) * (float)tex_h) % tex_h;
+                                    const uint8_t* tp = tex_rgba + ((size_t)ty * tex_w + tx) * 4u;
+                                    br                = (float)tp[0] / 255.0f;
+                                    bg                = (float)tp[1] / 255.0f;
+                                    bb                = (float)tp[2] / 255.0f;
+                                } else {
+                                    int chk = ((int)floorf(tu * 4.0f) + (int)floorf(tv * 4.0f)) & 1;
+                                    br      = sel ? 1.0f : (chk ? 0.80f : 0.56f);
+                                    bg      = sel ? 0.72f : (chk ? 0.84f : 0.62f);
+                                    bb      = sel ? 0.40f : (chk ? 0.92f : 0.72f);
+                                }
                             }
                             uint8_t r8 = (uint8_t)((br * lit > 1.0f ? 1.0f : br * lit) * 255.0f);
                             uint8_t g8 = (uint8_t)((bg * lit > 1.0f ? 1.0f : bg * lit) * 255.0f);
@@ -2227,7 +2297,10 @@ bool summa_modeler_render_viewport(const SummaModelerMesh* m,
                 }
             }
         }
-        /* Wireframe edges overlay */
+        /* Wireframe edges overlay (depth-tested in opaque Solid/Textured modes) */
+        const float* edge_z =
+            (shade_mode == SUMMA_MODELER_SHADE_SOLID || shade_mode == SUMMA_MODELER_SHADE_TEXTURED) ? zbuf : nullptr;
+        float edge_bias = sel ? 0.045f : 0.025f;
         for (uint32_t k = 0; k < vc; ++k) {
             const SummaModelerVertex* va = &m->verts[m->corners[off + k]];
             const SummaModelerVertex* vb = &m->verts[m->corners[off + ((k + 1u) % vc)]];
@@ -2236,9 +2309,22 @@ bool summa_modeler_render_viewport(const SummaModelerMesh* m,
             SummaModProjV pb =
                 summa_mod__project(vb->pos, vb->normal, vb->uv, cy, sy, cp, sp, dist, pan_x, pan_y, out_w, out_h);
             uint8_t cr = sel ? 255u : (shade_mode == SUMMA_MODELER_SHADE_WIREFRAME ? 140u : 28u);
-            uint8_t cg = sel ? 185u : (shade_mode == SUMMA_MODELER_SHADE_WIREFRAME ? 220u : 34u);
+            uint8_t cg = sel ? 190u : (shade_mode == SUMMA_MODELER_SHADE_WIREFRAME ? 220u : 34u);
             uint8_t cb = sel ? 64u : (shade_mode == SUMMA_MODELER_SHADE_WIREFRAME ? 255u : 44u);
-            summa_mod__draw_line2d(out_rgba, out_w, out_h, (int)pa.sx, (int)pa.sy, (int)pb.sx, (int)pb.sy, cr, cg, cb);
+            summa_mod__draw_line2d_z(out_rgba,
+                                     edge_z,
+                                     out_w,
+                                     out_h,
+                                     (int)pa.sx,
+                                     (int)pa.sy,
+                                     pa.z_cam,
+                                     (int)pb.sx,
+                                     (int)pb.sy,
+                                     pb.z_cam,
+                                     edge_bias,
+                                     cr,
+                                     cg,
+                                     cb);
         }
         if (show_normals) {
             SummaModelerVec3 fc = {0};
@@ -2250,8 +2336,20 @@ bool summa_modeler_render_viewport(const SummaModelerMesh* m,
                 fc, fa->normal, (SummaModelerVec2){0, 0}, cy, sy, cp, sp, dist, pan_x, pan_y, out_w, out_h);
             SummaModProjV p1 = summa_mod__project(
                 tip, fa->normal, (SummaModelerVec2){0, 0}, cy, sy, cp, sp, dist, pan_x, pan_y, out_w, out_h);
-            summa_mod__draw_line2d(
-                out_rgba, out_w, out_h, (int)p0.sx, (int)p0.sy, (int)p1.sx, (int)p1.sy, 80u, 240u, 220u);
+            summa_mod__draw_line2d_z(out_rgba,
+                                     edge_z,
+                                     out_w,
+                                     out_h,
+                                     (int)p0.sx,
+                                     (int)p0.sy,
+                                     p0.z_cam,
+                                     (int)p1.sx,
+                                     (int)p1.sy,
+                                     p1.z_cam,
+                                     0.03f,
+                                     80u,
+                                     240u,
+                                     220u);
         }
     }
     free(zbuf);

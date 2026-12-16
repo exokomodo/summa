@@ -321,7 +321,7 @@ static void bred_draw_line_slice(const BredEditor*   ed,
         if (cw < 4.0f)
             cw = char_w;
         KmRect cursor_r = {cx, ly - 1.0f, cw, glyph_h + 2.0f};
-        if (active) {
+        if (active && !ed->pane_unfocused) {
             km_draw_rect(dl, cursor_r, th->cursor_bg);
             if (cursor_col < line->len) {
                 bred_draw_str_n(ed, dl, line->text + cursor_col, 1u, cx, ly, scale, th->cursor_fg);
@@ -408,7 +408,7 @@ static void bred_render_pane(
                                         ed->font_id,
                                         text_area,
                                         nullptr,
-                                        active,
+                                        active && !ed->pane_unfocused,
                                         1.0f / 60.0f);
         km_draw_pop_clip(dl);
         goto draw_modeline;
@@ -610,6 +610,7 @@ static void bred_render_pane(
 
 draw_modeline:;
     KmRect ml = {rect.x, rect.y + rect.h - modeline_h, rect.w, modeline_h};
+    km_draw_push_clip(dl, ml);
     km_draw_rect(dl, ml, active ? th->modeline_active_bg : th->modeline_inactive_bg);
     char status[256];
     snprintf(status,
@@ -622,6 +623,7 @@ draw_modeline:;
              buf->kind == BRED_BUF_TERM ? "Term" : bred_mode_name(buf->mode),
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
+    km_draw_pop_clip(dl);
 
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
 }

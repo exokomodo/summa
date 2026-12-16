@@ -126,6 +126,7 @@ typedef struct BredEditor {
     bool          dark_theme;
     bool          show_paren_mode;
     bool          soft_wrap;
+    bool          pane_unfocused;
     float         font_scale;
     uint8_t       recenter_cycle;
 
@@ -178,6 +179,8 @@ typedef struct BredEditor {
     char*  last_clipboard_pushed;
 
     bool           mouse_dragging_text;
+    bool           mouse_dragging_scrollbar;
+    size_t         mouse_scroll_pane_id;
     size_t         mouse_drag_pane_id;
     size_t         mouse_drag_anchor_line;
     size_t         mouse_drag_anchor_col;

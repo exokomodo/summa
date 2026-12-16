@@ -1434,6 +1434,11 @@ static bool bred_cmd_mode_fundamental(BredEditor* ed) {
 static bool bred_cmd_save_buffer(BredEditor* ed) {
     if (bred_editor_save_active_buffer(ed, nullptr))
         return true;
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && !buf->path[0]) {
+        bred_minibuffer_open(ed, BRED_MINI_WRITE_FILE, buf->name[0] ? buf->name : "");
+        return true;
+    }
     snprintf(ed->echo, sizeof(ed->echo), "No file path on buffer");
     return false;
 }
@@ -1493,7 +1498,7 @@ static bool bred_cmd_list_buffers(BredEditor* ed) {
     if (!txt)
         return false;
     size_t pos = 0;
-    int    w   = snprintf(txt, cap, "; *buffers* - Active Buffers (press 'q' to close)\n\n");
+    int    w   = snprintf(txt, cap, "; *buffers* - Active Buffers (Enter: switch, 'q': close)\n\n");
     if (w > 0)
         pos += (size_t)w;
     w = snprintf(txt + pos, cap - pos, "%-3s %-24s %7s  %s\n", "MR", "Buffer", "Lines", "Path");

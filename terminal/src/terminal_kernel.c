@@ -14,6 +14,17 @@ struct TerminalKernelState {
     bool          alive;
     int           exit_code;
     char          file_path[512];
+    char          clipboard_snap[4096];
+    char          clipboard_copy[4096];
+    bool          has_clipboard_copy;
+    bool          sel_active;
+    bool          sel_dragging;
+    uint32_t      sel_r0, sel_c0;
+    uint32_t      sel_r1, sel_c1;
+    float         last_cell_w;
+    float         last_cell_h;
+    KmRect        last_rect;
+    KmRect        restart_btn_rect;
 };
 
 static KmFontId term_pick_font(const KmFontStore* fonts) {
@@ -128,18 +139,214 @@ SummaTerminal* terminal_kernel_state(TerminalKernelState* st) {
     return st ? &st->term : nullptr;
 }
 
+static char term_cp_to_ascii(uint32_t cp) {
+    if (cp == 0u || cp == '\t')
+        return ' ';
+    if (cp >= 32u && cp <= 126u)
+        return (char)cp;
+    switch (cp) {
+    case 0x00A0u:
+        return ' ';
+    case 0x00B7u:
+    case 0x2022u:
+        return '*';
+    case 0x00D7u:
+        return 'x';
+    case 0x2013u:
+    case 0x2014u:
+    case 0x2212u:
+    case 0x2500u:
+    case 0x2501u:
+        return '-';
+    case 0x2018u:
+    case 0x2019u:
+        return '\'';
+    case 0x201Cu:
+    case 0x201Du:
+        return '"';
+    case 0x2026u:
+        return '.';
+    case 0x2190u:
+    case 0x25C0u:
+    case 0x25C2u:
+        return '<';
+    case 0x2191u:
+    case 0x25B2u:
+        return '^';
+    case 0x2192u:
+    case 0x25B6u:
+    case 0x25B8u:
+    case 0x276Fu:
+    case 0x279Cu:
+        return '>';
+    case 0x2193u:
+    case 0x25BCu:
+        return 'v';
+    case 0x2502u:
+    case 0x2503u:
+        return '|';
+    case 0x250Cu:
+    case 0x2510u:
+    case 0x2514u:
+    case 0x2518u:
+    case 0x251Cu:
+    case 0x2524u:
+    case 0x252Cu:
+    case 0x2534u:
+    case 0x253Cu:
+    case 0x256Du:
+    case 0x256Eu:
+    case 0x256Fu:
+    case 0x2570u:
+        return '+';
+    default:
+        return '?';
+    }
+}
+
+static bool term_cell_selected(const TerminalKernelState* st, uint32_t r, uint32_t c) {
+    if (!st->sel_active)
+        return false;
+    uint32_t r0 = st->sel_r0, c0 = st->sel_c0;
+    uint32_t r1 = st->sel_r1, c1 = st->sel_c1;
+    if (r0 > r1 || (r0 == r1 && c0 > c1)) {
+        uint32_t tr = r0, tc = c0;
+        r0 = r1;
+        c0 = c1;
+        r1 = tr;
+        c1 = tc;
+    }
+    if (r < r0 || r > r1)
+        return false;
+    if (r == r0 && r == r1)
+        return c >= c0 && c <= c1;
+    if (r == r0)
+        return c >= c0;
+    if (r == r1)
+        return c <= c1;
+    return true;
+}
+
+static void term_copy_selection(TerminalKernelState* st) {
+    if (!st || !st->sel_active)
+        return;
+    uint32_t r0 = st->sel_r0, c0 = st->sel_c0;
+    uint32_t r1 = st->sel_r1, c1 = st->sel_c1;
+    if (r0 > r1 || (r0 == r1 && c0 > c1)) {
+        uint32_t tr = r0, tc = c0;
+        r0 = r1;
+        c0 = c1;
+        r1 = tr;
+        c1 = tc;
+    }
+    size_t pos = 0u;
+    for (uint32_t r = r0; r <= r1 && r < st->term.rows && pos + 4u < sizeof(st->clipboard_copy); ++r) {
+        const SummaTermCell* row = summa_terminal_visible_row(&st->term, r);
+        if (!row)
+            continue;
+        uint32_t cs = (r == r0) ? c0 : 0u;
+        uint32_t ce = (r == r1) ? c1 : (st->term.cols > 0u ? st->term.cols - 1u : 0u);
+        while (ce > cs && (row[ce].cp == 0u || row[ce].cp == ' '))
+            ce--;
+        for (uint32_t c = cs; c <= ce && c < st->term.cols && pos + 2u < sizeof(st->clipboard_copy); ++c) {
+            st->clipboard_copy[pos++] = term_cp_to_ascii(row[c].cp);
+        }
+        if (r < r1 && pos + 2u < sizeof(st->clipboard_copy))
+            st->clipboard_copy[pos++] = '\n';
+    }
+    st->clipboard_copy[pos] = '\0';
+    st->has_clipboard_copy  = (pos > 0u);
+}
+
+static void term_respawn_pty(TerminalKernelState* st) {
+    if (!st)
+        return;
+    summa_term_pty_destroy(st->pty);
+    st->pty   = summa_term_pty_spawn(st->term.cols, st->term.rows, nullptr, nullptr);
+    st->alive = (st->pty != nullptr);
+    if (st->alive) {
+        const char* msg = "\r\n[terminal] Shell restarted\r\n";
+        summa_terminal_feed(&st->term, msg, strlen(msg));
+    }
+}
+
 bool terminal_kernel_handle_input(TerminalKernelState* st, const KmInputState* in) {
     if (!st || !in)
         return false;
     bool handled = false;
     if (in->scroll_y != 0.0f) {
-        summa_terminal_scroll_view(&st->term, in->scroll_y > 0.0f ? 2 : -2);
+        summa_terminal_scroll_view(&st->term, in->scroll_y > 0.0f ? 3 : -3);
         handled = true;
+    }
+
+    if (!st->alive) {
+        if ((in->keys_pressed[KM_KEY_ENTER]) || (in->mouse_pressed[KM_MOUSE_LEFT] && st->restart_btn_rect.w > 0.0f &&
+                                                 km_rect_contains(st->restart_btn_rect, in->mouse_x, in->mouse_y))) {
+            term_respawn_pty(st);
+            return true;
+        }
+    }
+
+    /* Mouse text selection on terminal grid */
+    if (st->last_cell_w > 1.0f && st->last_cell_h > 1.0f && st->term.cols > 0u && st->term.rows > 0u) {
+        float ox = st->last_rect.x + 4.0f;
+        float oy = st->last_rect.y + 4.0f;
+        int   mc = (int)((in->mouse_x - ox) / st->last_cell_w);
+        int   mr = (int)((in->mouse_y - oy) / st->last_cell_h);
+        if (mc < 0)
+            mc = 0;
+        if (mc >= (int)st->term.cols)
+            mc = (int)st->term.cols - 1;
+        if (mr < 0)
+            mr = 0;
+        if (mr >= (int)st->term.rows)
+            mr = (int)st->term.rows - 1;
+        if (in->mouse_pressed[KM_MOUSE_LEFT] && km_rect_contains(st->last_rect, in->mouse_x, in->mouse_y)) {
+            st->sel_dragging = true;
+            st->sel_active   = false;
+            st->sel_r0       = (uint32_t)mr;
+            st->sel_c0       = (uint32_t)mc;
+            st->sel_r1       = (uint32_t)mr;
+            st->sel_c1       = (uint32_t)mc;
+        } else if (st->sel_dragging) {
+            if (in->mouse_down[KM_MOUSE_LEFT]) {
+                st->sel_r1     = (uint32_t)mr;
+                st->sel_c1     = (uint32_t)mc;
+                st->sel_active = (st->sel_r1 != st->sel_r0 || st->sel_c1 != st->sel_c0);
+            } else {
+                st->sel_dragging = false;
+            }
+        }
     }
 
     bool ctrl  = (in->mods & KM_MOD_CTRL) != 0u;
     bool alt   = (in->mods & KM_MOD_ALT) != 0u;
     bool shift = (in->mods & KM_MOD_SHIFT) != 0u;
+    bool gui   = (in->mods & KM_MOD_GUI) != 0u;
+
+    /* Copy & Paste (Cmd+C/V on macOS, Ctrl+Shift+C/V on Linux) */
+    if (((gui && in->keys_pressed['c']) || (ctrl && shift && in->keys_pressed['c'])) && st->sel_active) {
+        term_copy_selection(st);
+        return true;
+    }
+    if ((gui && in->keys_pressed['v']) || (ctrl && shift && in->keys_pressed['v'])) {
+        if (st->clipboard_snap[0]) {
+            st->term.view_offset = 0u;
+            st->sel_active       = false;
+            terminal_kernel_send_bytes(st, st->clipboard_snap, strlen(st->clipboard_snap));
+            st->blink_timer  = 0.0f;
+            st->cursor_phase = true;
+            return true;
+        }
+    }
+    if (shift && in->keys_pressed[KM_KEY_PGUP]) {
+        summa_terminal_scroll_view(&st->term, 5);
+        return true;
+    }
+    if (shift && in->keys_pressed[KM_KEY_PGDN]) {
+        summa_terminal_scroll_view(&st->term, -5);
+        return true;
+    }
 
     struct {
         int              km;
@@ -162,15 +369,24 @@ bool terminal_kernel_handle_input(TerminalKernelState* st, const KmInputState* i
     for (size_t i = 0; i < sizeof(SPEC) / sizeof(SPEC[0]); ++i) {
         if (in->keys_pressed[SPEC[i].km]) {
             char   seq[16];
-            size_t n = summa_terminal_encode_special_key(SPEC[i].tk, ctrl, alt, shift, seq, sizeof(seq));
+            size_t n = 0u;
+            if (st->term.app_cursor_keys && !ctrl && !alt && !shift && SPEC[i].tk >= SUMMA_TERM_KEY_UP &&
+                SPEC[i].tk <= SUMMA_TERM_KEY_RIGHT) {
+                static const char APP_CH[4] = {'A', 'B', 'D', 'C'};
+                snprintf(seq, sizeof(seq), "\x1bO%c", APP_CH[(int)SPEC[i].tk - 1]);
+                n = 3u;
+            } else {
+                n = summa_terminal_encode_special_key(SPEC[i].tk, ctrl, alt, shift, seq, sizeof(seq));
+            }
             if (n > 0u) {
                 st->term.view_offset = 0u;
+                st->sel_active       = false;
                 terminal_kernel_send_bytes(st, seq, n);
                 handled = true;
             }
         }
     }
-    if (ctrl) {
+    if (ctrl && !gui && !(shift && in->keys_pressed['c'])) {
         for (int k = 'a'; k <= 'z'; ++k) {
             if (in->keys_pressed[k] || in->keys_pressed[k - 'a' + 'A']) {
                 char c               = (char)(k - 'a' + 1);
@@ -179,10 +395,41 @@ bool terminal_kernel_handle_input(TerminalKernelState* st, const KmInputState* i
                 handled = true;
             }
         }
-    } else if (in->text_len > 0u) {
+        if (in->keys_pressed['[']) {
+            char c = 0x1B;
+            terminal_kernel_send_bytes(st, &c, 1u);
+            handled = true;
+        } else if (in->keys_pressed['\\']) {
+            char c = 0x1C;
+            terminal_kernel_send_bytes(st, &c, 1u);
+            handled = true;
+        } else if (in->keys_pressed[']']) {
+            char c = 0x1D;
+            terminal_kernel_send_bytes(st, &c, 1u);
+            handled = true;
+        } else if (in->keys_pressed[' ']) {
+            char c = 0x00;
+            terminal_kernel_send_bytes(st, &c, 1u);
+            handled = true;
+        }
+    } else if (alt && !ctrl && !gui) {
+        for (int k = 32; k < 127; ++k) {
+            if (in->keys_pressed[k]) {
+                char seq[2]          = {'\x1b', (char)k};
+                st->term.view_offset = 0u;
+                terminal_kernel_send_bytes(st, seq, 2u);
+                handled = true;
+            }
+        }
+    } else if (!gui && in->text_len > 0u) {
         st->term.view_offset = 0u;
+        st->sel_active       = false;
         terminal_kernel_send_bytes(st, in->text_input, in->text_len);
         handled = true;
+    }
+    if (handled && in->scroll_y == 0.0f) {
+        st->blink_timer  = 0.0f;
+        st->cursor_phase = true;
     }
     return handled;
 }
@@ -213,6 +460,9 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
         if (ttf->line_height > 6.0f)
             cell_h = ttf->line_height;
     }
+    st->last_cell_w = cell_w;
+    st->last_cell_h = cell_h;
+    st->last_rect   = rect;
 
     float inner_w = rect.w - 8.0f;
     float inner_h = rect.h - 8.0f;
@@ -235,6 +485,7 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
         terminal_kernel_handle_input(st, input);
     terminal_kernel_pump(st);
 
+    km_draw_push_clip(dl, rect);
     km_draw_rect(dl, rect, term_unpack_km_color(st->term.default_bg, false));
     float ox = rect.x + 4.0f;
     float oy = rect.y + 4.0f;
@@ -244,18 +495,51 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
         const SummaTermCell* row = summa_terminal_visible_row(&st->term, r);
         if (!row)
             continue;
-        float    ry = oy + (float)r * cell_h;
-        uint32_t c  = 0u;
+        float ry = oy + (float)r * cell_h;
+
+        /* Pass A: merged non-default/inverse/selection background runs */
+        uint32_t bc = 0u;
+        while (bc < st->term.cols) {
+            bool     is_cur = st->term.cursor_visible && st->term.view_offset == 0u && r == st->term.cursor_y &&
+                              bc == st->term.cursor_x && (focused && st->cursor_phase);
+            bool     inv    = ((row[bc].attrs & SUMMA_TERM_ATTR_INVERSE) != 0u) ^ is_cur;
+            uint32_t bg     = inv ? row[bc].fg : row[bc].bg;
+            bool     sel    = term_cell_selected(st, r, bc);
+            bool     has_bg = (bg != st->term.default_bg) || is_cur || sel;
+            if (!has_bg) {
+                bc++;
+                continue;
+            }
+            uint32_t start_c = bc;
+            while (bc < st->term.cols) {
+                bool     c_cur = st->term.cursor_visible && st->term.view_offset == 0u && r == st->term.cursor_y &&
+                                 bc == st->term.cursor_x && (focused && st->cursor_phase);
+                bool     c_inv = ((row[bc].attrs & SUMMA_TERM_ATTR_INVERSE) != 0u) ^ c_cur;
+                uint32_t c_bg  = c_inv ? row[bc].fg : row[bc].bg;
+                bool     c_sel = term_cell_selected(st, r, bc);
+                if (c_bg != bg || c_sel != sel || c_cur != is_cur)
+                    break;
+                bc++;
+            }
+            KmColor col = sel ? km_color_rgb(56, 94, 152) : term_unpack_km_color(bg, false);
+            km_draw_rect(
+                dl, (KmRect){ox + (float)start_c * cell_w, ry, (float)(bc - start_c) * cell_w + 0.5f, cell_h}, col);
+        }
+
+        /* Unfocused cursor outline */
+        if (!focused && st->term.cursor_visible && st->term.view_offset == 0u && r == st->term.cursor_y &&
+            st->term.cursor_x < st->term.cols) {
+            KmRect cr = {ox + (float)st->term.cursor_x * cell_w, ry, cell_w, cell_h};
+            km_draw_rect_lines(dl, cr, 1.5f, term_unpack_km_color(st->term.default_fg, false));
+        }
+
+        /* Pass B: 1-byte-per-cell aligned foreground text runs */
+        uint32_t c = 0u;
         while (c < st->term.cols) {
             bool     is_cur = st->term.cursor_visible && st->term.view_offset == 0u && r == st->term.cursor_y &&
-                              c == st->term.cursor_x && (st->cursor_phase || !focused);
+                              c == st->term.cursor_x && (focused && st->cursor_phase);
             bool     inv    = ((row[c].attrs & SUMMA_TERM_ATTR_INVERSE) != 0u) ^ is_cur;
             uint32_t fg     = inv ? row[c].bg : row[c].fg;
-            uint32_t bg     = inv ? row[c].fg : row[c].bg;
-            if (bg != st->term.default_bg || is_cur) {
-                km_draw_rect(
-                    dl, (KmRect){ox + (float)c * cell_w, ry, cell_w + 0.5f, cell_h}, term_unpack_km_color(bg, false));
-            }
             if ((row[c].attrs & SUMMA_TERM_ATTR_UNDERLINE) != 0u) {
                 km_draw_rect(dl,
                              (KmRect){ox + (float)c * cell_w, ry + cell_h - 2.0f, cell_w, 1.5f},
@@ -266,43 +550,84 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
                 c++;
                 continue;
             }
-            /* Batch contiguous printable ASCII runs sharing identical color */
-            size_t   slen    = 0u;
-            uint32_t start_c = c;
-            uint32_t run_fg  = fg;
-            bool     run_dim = (row[c].attrs & SUMMA_TERM_ATTR_DIM) != 0u;
-            while (c < st->term.cols && slen + 4u < sizeof(span)) {
+            size_t   slen     = 0u;
+            uint32_t start_c  = c;
+            uint32_t run_fg   = fg;
+            bool     run_dim  = (row[c].attrs & SUMMA_TERM_ATTR_DIM) != 0u;
+            bool     run_bold = (row[c].attrs & SUMMA_TERM_ATTR_BOLD) != 0u;
+            while (c < st->term.cols && slen + 2u < sizeof(span)) {
                 bool     c_cur = st->term.cursor_visible && st->term.view_offset == 0u && r == st->term.cursor_y &&
-                                 c == st->term.cursor_x && (st->cursor_phase || !focused);
+                                 c == st->term.cursor_x && (focused && st->cursor_phase);
                 bool     c_inv = ((row[c].attrs & SUMMA_TERM_ATTR_INVERSE) != 0u) ^ c_cur;
                 uint32_t cfg   = c_inv ? row[c].bg : row[c].fg;
                 bool     cdim  = (row[c].attrs & SUMMA_TERM_ATTR_DIM) != 0u;
-                if (cfg != run_fg || cdim != run_dim || row[c].cp == 0u ||
+                bool     cbold = (row[c].attrs & SUMMA_TERM_ATTR_BOLD) != 0u;
+                if (cfg != run_fg || cdim != run_dim || cbold != run_bold || row[c].cp == 0u ||
                     (c > start_c && (c_cur || (row[c].attrs & SUMMA_TERM_ATTR_UNDERLINE))))
                     break;
-                uint32_t q = row[c].cp;
-                if (q < 0x80u) {
-                    span[slen++] = (char)q;
-                } else if (q < 0x800u) {
-                    span[slen++] = (char)(0xC0u | (q >> 6u));
-                    span[slen++] = (char)(0x80u | (q & 0x3Fu));
-                } else {
-                    span[slen++] = (char)(0xE0u | (q >> 12u));
-                    span[slen++] = (char)(0x80u | ((q >> 6u) & 0x3Fu));
-                    span[slen++] = (char)(0x80u | (q & 0x3Fu));
-                }
+                span[slen++] = term_cp_to_ascii(row[c].cp);
                 c++;
                 if (row[c - 1u].cp == ' ' && (c < st->term.cols && (row[c].cp == ' ' || row[c].cp == 0u)))
                     break;
             }
             KmColor fcol = term_unpack_km_color(run_fg, run_dim);
-            float   fx   = ox + (float)start_c * cell_w;
+            if (run_bold && !run_dim) {
+                fcol.r = (uint8_t)(fcol.r + (255u - fcol.r) / 4u);
+                fcol.g = (uint8_t)(fcol.g + (255u - fcol.g) / 4u);
+                fcol.b = (uint8_t)(fcol.b + (255u - fcol.b) / 4u);
+            }
+            float fx = ox + (float)start_c * cell_w;
             if (ttf)
                 km_draw_text_font_n(dl, font_id, span, slen, fx, ry + 1.0f, fcol);
             else
                 km_draw_text_n(dl, span, slen, fx, ry + 2.0f, 1.5f, fcol);
         }
     }
+
+    if (st->term.view_offset > 0u && rect.w > 120.0f) {
+        char sbuf[32];
+        snprintf(sbuf, sizeof(sbuf), "SCROLL -%u", st->term.view_offset);
+        KmRect sr = {rect.x + rect.w - 104.0f, rect.y + 4.0f, 96.0f, 18.0f};
+        km_draw_rect(dl, sr, km_color_rgba(44, 72, 114, 230));
+        km_draw_rect_lines(dl, sr, 1.0f, km_color_rgb(96, 184, 255));
+        if (ttf)
+            km_draw_text_font(dl, font_id, sbuf, sr.x + 6.0f, sr.y + 2.0f, km_color_rgb(235, 245, 255));
+        else
+            km_draw_text(dl, sbuf, sr.x + 6.0f, sr.y + 5.0f, 1.0f, km_color_rgb(235, 245, 255));
+    }
+
+    st->restart_btn_rect = (KmRect){0};
+    if (!st->alive && rect.h > 40.0f) {
+        KmRect br = {rect.x + 8.0f, rect.y + rect.h - 28.0f, rect.w - 16.0f, 22.0f};
+        km_draw_rect(dl, br, km_color_rgba(72, 28, 34, 235));
+        km_draw_rect_lines(dl, br, 1.0f, km_color_rgb(220, 88, 96));
+        st->restart_btn_rect = (KmRect){br.x + br.w - 76.0f, br.y + 2.0f, 72.0f, 18.0f};
+        km_draw_rect(dl, st->restart_btn_rect, km_color_rgb(56, 98, 152));
+        if (ttf) {
+            km_draw_text_font(dl,
+                              font_id,
+                              "Shell exited - Press Enter to restart",
+                              br.x + 8.0f,
+                              br.y + 3.0f,
+                              km_color_rgb(255, 220, 222));
+            km_draw_text_font(dl,
+                              font_id,
+                              "Restart",
+                              st->restart_btn_rect.x + 8.0f,
+                              st->restart_btn_rect.y + 2.0f,
+                              km_color_rgb(240, 248, 255));
+        } else {
+            km_draw_text(
+                dl, "Shell exited - Enter to restart", br.x + 8.0f, br.y + 7.0f, 1.0f, km_color_rgb(255, 220, 222));
+            km_draw_text(dl,
+                         "Restart",
+                         st->restart_btn_rect.x + 8.0f,
+                         st->restart_btn_rect.y + 5.0f,
+                         1.0f,
+                         km_color_rgb(240, 248, 255));
+        }
+    }
+    km_draw_pop_clip(dl);
     return true;
 }
 
@@ -381,15 +706,21 @@ static void term_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const K
     TerminalKernelState* st = ptr;
     if (!st || !surf)
         return;
+    snprintf(st->clipboard_snap, sizeof(st->clipboard_snap), "%.4095s", surf->clipboard_snapshot);
     KmFontId fid = term_pick_font(surf->fonts);
-    terminal_kernel_pump_and_render(st, &surf->dl, surf->fonts, fid, surf->viewport, &surf->input, true, dt);
+    terminal_kernel_pump_and_render(
+        st, &surf->dl, surf->fonts, fid, surf->viewport, &surf->input, surf->pane_focused, dt);
+    if (st->has_clipboard_copy && st->clipboard_copy[0]) {
+        km_pane_surface_set_clipboard(surf, st->clipboard_copy);
+        st->has_clipboard_copy = false;
+    }
     snprintf(surf->status_line,
              sizeof(surf->status_line),
              "terminal %ux%u | %s | %s",
              st->term.cols,
              st->term.rows,
              st->term.title,
-             st->alive ? "PTY alive" : "exited");
+             st->alive ? "PTY alive" : "exited (Enter/Restart)");
 }
 
 /* ── Scheme Library: (summa terminal kernel) ─────────────────────────────── */

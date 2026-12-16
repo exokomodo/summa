@@ -142,14 +142,118 @@ static bool bred_k_deserialize(void* ptr, const char* text, char* err_buf, size_
     return st && text != nullptr;
 }
 
+static void
+bred_k_draw_text_ui(const BredEditor* ed, KmDrawList* dl, const char* text, float x, float y, KmColor col) {
+    if (!ed || !dl || !text || !*text)
+        return;
+    if (ed->font_id != 0u)
+        km_draw_text_font(dl, ed->font_id, text, x, y, col);
+    else
+        km_draw_text(dl, text, x, y, 1.0f, col);
+}
+
+static float bred_k_measure_ui(const BredEditor* ed, const char* text) {
+    if (!ed || !text || !*text)
+        return 0.0f;
+    if (ed->font_id != 0u && ed->engine)
+        return km_font_measure_text(&ed->engine->fonts, ed->font_id, text).x;
+    return km_measure_text(text, 1.0f).x;
+}
+
+static void bred_k_handle_and_draw_tab_bar(BredEditor* ed, KmPaneSurface* surf, KmRect bar, KmInputState* ed_in) {
+    km_draw_push_clip(&surf->dl, bar);
+    km_draw_rect(&surf->dl, bar, km_color_rgb(24, 29, 39));
+    km_draw_rect(&surf->dl, (KmRect){bar.x, bar.y + bar.h - 1.0f, bar.w, 1.0f}, km_color_rgb(52, 62, 82));
+
+    float  btn_w        = 50.0f;
+    KmRect term_r       = {bar.x + bar.w - btn_w - 4.0f, bar.y + 2.0f, btn_w, bar.h - 5.0f};
+    KmRect repl_r       = {term_r.x - btn_w - 4.0f, bar.y + 2.0f, btn_w, bar.h - 5.0f};
+    float  tabs_r_limit = repl_r.x - 6.0f;
+
+    float mx      = surf->input.mouse_x;
+    float my      = surf->input.mouse_y;
+    bool  clicked = surf->input.mouse_pressed[KM_MOUSE_LEFT] && km_rect_contains(bar, mx, my);
+
+    if (clicked) {
+        memset(ed_in->mouse_pressed, 0, sizeof(ed_in->mouse_pressed));
+        memset(ed_in->mouse_down, 0, sizeof(ed_in->mouse_down));
+        if (km_rect_contains(repl_r, mx, my)) {
+            bred_editor_exec_command(ed, "scheme-repl");
+        } else if (km_rect_contains(term_r, mx, my)) {
+            bred_editor_exec_command(ed, "term");
+        }
+    }
+
+    const BredBuffer* active_buf = bred_editor_active_buffer(ed);
+    float             x          = bar.x + 4.0f;
+    for (size_t i = 0u; i < ed->buffer_count && x + 28.0f < tabs_r_limit; ++i) {
+        const BredBuffer* b   = &ed->buffers[i];
+        bool              act = (b == active_buf);
+        if (!act && strcmp(b->name, "*messages*") == 0 && ed->buffer_count > 2u)
+            continue;
+        char lbl[80];
+        snprintf(lbl, sizeof(lbl), "%s%s", b->name, b->dirty ? "*" : "");
+        float tw = bred_k_measure_ui(ed, lbl) + 14.0f;
+        if (tw < 44.0f)
+            tw = 44.0f;
+        if (x + tw > tabs_r_limit)
+            tw = tabs_r_limit - x;
+        if (tw < 24.0f)
+            break;
+        KmRect tr  = {x, bar.y + 2.0f, tw, bar.h - 4.0f};
+        bool   hov = km_rect_contains(tr, mx, my);
+        if (clicked && hov) {
+            bred_editor_switch_to_buffer_idx(ed, i);
+            act        = true;
+            active_buf = b;
+        }
+        km_draw_rect(&surf->dl,
+                     tr,
+                     act ? km_color_rgb(44, 56, 78) : (hov ? km_color_rgb(36, 44, 60) : km_color_rgb(28, 34, 46)));
+        if (act)
+            km_draw_rect(&surf->dl, (KmRect){tr.x, tr.y, tr.w, 2.0f}, km_color_rgb(96, 184, 255));
+        km_draw_push_clip(&surf->dl, (KmRect){tr.x + 4.0f, tr.y, tr.w - 8.0f, tr.h});
+        bred_k_draw_text_ui(ed,
+                            &surf->dl,
+                            lbl,
+                            tr.x + 6.0f,
+                            tr.y + 2.0f,
+                            act ? km_color_rgb(240, 246, 255) : km_color_rgb(160, 174, 198));
+        km_draw_pop_clip(&surf->dl);
+        x += tw + 3.0f;
+    }
+
+    bool rhov = km_rect_contains(repl_r, mx, my);
+    bool thov = km_rect_contains(term_r, mx, my);
+    km_draw_rect(&surf->dl, repl_r, rhov ? km_color_rgb(54, 72, 102) : km_color_rgb(34, 42, 58));
+    km_draw_rect(&surf->dl, term_r, thov ? km_color_rgb(54, 72, 102) : km_color_rgb(34, 42, 58));
+    bred_k_draw_text_ui(ed, &surf->dl, "+REPL", repl_r.x + 5.0f, repl_r.y + 2.0f, km_color_rgb(186, 218, 255));
+    bred_k_draw_text_ui(ed, &surf->dl, "+Term", term_r.x + 5.0f, term_r.y + 2.0f, km_color_rgb(186, 218, 255));
+    km_draw_pop_clip(&surf->dl);
+}
+
 static void bred_k_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmCancelToken* cancel) {
     (void)dt;
     (void)cancel;
     BredKernelState* st = ptr;
     if (!st || !surf)
         return;
-    bred_editor_update(&st->editor, &surf->input);
-    bred_editor_render_to_list(&st->editor, st->host_engine, &surf->dl, surf->viewport);
+    st->editor.pane_unfocused = !surf->pane_focused;
+
+    KmRect       vp    = surf->viewport;
+    KmRect       ed_vp = vp;
+    KmInputState ed_in = surf->input;
+    if (vp.h > 110.0f) {
+        KmRect bar = {vp.x, vp.y, vp.w, 22.0f};
+        bred_k_handle_and_draw_tab_bar(&st->editor, surf, bar, &ed_in);
+        ed_vp = (KmRect){vp.x, vp.y + 22.0f, vp.w, vp.h - 22.0f};
+    }
+
+    st->editor.has_viewport_bounds = true;
+    st->editor.viewport_bounds     = ed_vp;
+    bred_editor_ensure_layout(&st->editor);
+    bred_editor_update(&st->editor, &ed_in);
+    bred_editor_render_to_list(&st->editor, st->host_engine, &surf->dl, ed_vp);
     const BredBuffer* ab = bred_editor_active_buffer(&st->editor);
     snprintf(surf->status_line,
              sizeof(surf->status_line),
