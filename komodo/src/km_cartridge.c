@@ -30,6 +30,7 @@ struct KmCartridge {
     KmHostDispatchAllocFn  host_alloc_fn;
     void*                  host_alloc_userdata;
     KmHostNativeNode*      host_natives;
+    float                  ui_scroll_slots[KM_UI_SCROLL_STACK_CAP];
     char                   last_host_err[256];
 };
 
@@ -759,6 +760,116 @@ km_ffi_text(const SummaSchemeEnvironment env, const SummaList args, void* ud, Su
     return summa_success();
 }
 
+static bool km_scm_list_to_array(SummaSchemeValue v, SummaSchemeValue* buf, size_t cap, size_t* out_len) {
+    size_t n = 0u;
+    if (!summa_scheme_is_proper_list(&v, &n) || n > cap)
+        return false;
+    const SummaSchemeValue* cur = &v;
+    for (size_t i = 0u; i < n; ++i) {
+        buf[i] = cur->value.pair->car;
+        cur    = &cur->value.pair->cdr;
+    }
+    *out_len = n;
+    return true;
+}
+
+static SummaSchemeError
+km_ffi_draw_rects_instanced(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    if (args->length != 1u || !summa_scheme_is_proper_list(&args->value[0], nullptr)) {
+        return summa_make_error("km/draw-rects-instanced expects (rects-list)");
+    }
+    km_draw_instances_begin(&c->engine->draw, 0u, false);
+    for (const SummaSchemeValue* cur = &args->value[0]; cur->type == SummaSchemePairType && cur->value.pair;
+         cur                         = &cur->value.pair->cdr) {
+        SummaSchemeValue items[8];
+        size_t           n = 0u;
+        if (!km_scm_list_to_array(cur->value.pair->car, items, 8u, &n) || (n != 7u && n != 8u)) {
+            km_draw_instances_end(&c->engine->draw);
+            return summa_make_error("km/draw-rects-instanced item expects (x y w h r g b [a])");
+        }
+        float   x = 0, y = 0, w = 0, h = 0;
+        uint8_t r = 255, g = 255, b = 255, a = 255;
+        if (!km_scm_float(items[0], &x) || !km_scm_float(items[1], &y) || !km_scm_float(items[2], &w) ||
+            !km_scm_float(items[3], &h) || !km_scm_u8(items[4], &r) || !km_scm_u8(items[5], &g) ||
+            !km_scm_u8(items[6], &b) || (n == 8u && !km_scm_u8(items[7], &a))) {
+            km_draw_instances_end(&c->engine->draw);
+            return summa_make_error("km/draw-rects-instanced invalid rect item");
+        }
+        km_draw_instances_push(&c->engine->draw,
+                               (KmDrawInstance){
+                                   .dst      = {x, y, w, h},
+                                   .src      = {0.0f, 0.0f, 0.0f, 0.0f},
+                                   .color    = km_color_rgba(r, g, b, a),
+                                   .rotation = 0.0f,
+                                   .flags    = 0u,
+                               });
+    }
+    km_draw_instances_end(&c->engine->draw);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError km_ffi_draw_sprites_instanced(const SummaSchemeEnvironment env,
+                                                      const SummaList              args,
+                                                      void*                        ud,
+                                                      SummaSchemeValue*            out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    int64_t      tex = 0;
+    if (args->length != 2u || !km_scm_int(args->value[0], &tex) || tex <= 0 ||
+        !summa_scheme_is_proper_list(&args->value[1], nullptr)) {
+        return summa_make_error("km/draw-sprites-instanced expects (tex-id instances-list)");
+    }
+    km_draw_instances_begin(&c->engine->draw, (KmTextureId)tex, true);
+    for (const SummaSchemeValue* cur = &args->value[1]; cur->type == SummaSchemePairType && cur->value.pair;
+         cur                         = &cur->value.pair->cdr) {
+        SummaSchemeValue items[15];
+        size_t           n = 0u;
+        if (!km_scm_list_to_array(cur->value.pair->car, items, 15u, &n) || n < 8u) {
+            km_draw_instances_end(&c->engine->draw);
+            return summa_make_error(
+                "km/draw-sprites-instanced item expects (sx sy sw sh dx dy dw dh [rot fx fy r g b a])");
+        }
+        float sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0, dw = 0, dh = 0, rot = 0;
+        if (!km_scm_float(items[0], &sx) || !km_scm_float(items[1], &sy) || !km_scm_float(items[2], &sw) ||
+            !km_scm_float(items[3], &sh) || !km_scm_float(items[4], &dx) || !km_scm_float(items[5], &dy) ||
+            !km_scm_float(items[6], &dw) || !km_scm_float(items[7], &dh)) {
+            km_draw_instances_end(&c->engine->draw);
+            return summa_make_error("km/draw-sprites-instanced invalid coords");
+        }
+        uint32_t flags = 0u;
+        if (n >= 9u && !km_scm_float(items[8], &rot)) {
+            km_draw_instances_end(&c->engine->draw);
+            return summa_make_error("km/draw-sprites-instanced invalid rotation");
+        }
+        if (n >= 10u && summa_scheme_truthy(&items[9]))
+            flags |= KM_INSTANCE_FLIP_X;
+        if (n >= 11u && summa_scheme_truthy(&items[10]))
+            flags |= KM_INSTANCE_FLIP_Y;
+        uint8_t r = 255, g = 255, b = 255, a = 255;
+        if (n >= 14u) {
+            if (!km_scm_u8(items[11], &r) || !km_scm_u8(items[12], &g) || !km_scm_u8(items[13], &b) ||
+                (n == 15u && !km_scm_u8(items[14], &a))) {
+                km_draw_instances_end(&c->engine->draw);
+                return summa_make_error("km/draw-sprites-instanced invalid color");
+            }
+        }
+        km_draw_instances_push(&c->engine->draw,
+                               (KmDrawInstance){
+                                   .dst      = {dx, dy, dw, dh},
+                                   .src      = {sx, sy, sw, sh},
+                                   .color    = km_color_rgba(r, g, b, a),
+                                   .rotation = rot,
+                                   .flags    = flags,
+                               });
+    }
+    km_draw_instances_end(&c->engine->draw);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
 static SummaSchemeError
 km_ffi_ui_begin_panel(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
     (void)env;
@@ -874,6 +985,89 @@ km_ffi_ui_pointer_over(const SummaSchemeEnvironment env, const SummaList args, v
     (void)args;
     KmCartridge* c = ud;
     *out           = summa_make_scheme_boolean(km_ui_is_pointer_over_ui(&c->engine->ui));
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_begin_scroll(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c        = ud;
+    const char*  id       = args->length >= 1u ? km_scm_cstr(args->value[0]) : nullptr;
+    float        h        = 120.0f;
+    float        scroll_y = 0.0f;
+    if (!id || args->length != 3u || !km_scm_float(args->value[1], &h) || !km_scm_float(args->value[2], &scroll_y)) {
+        return summa_make_error("km/ui-begin-scroll expects (id height scroll-y)");
+    }
+    size_t slot = c->engine->ui.scroll_stack_depth;
+    if (slot >= KM_UI_SCROLL_STACK_CAP) {
+        *out = summa_make_scheme_floating((double)scroll_y);
+        return summa_success();
+    }
+    c->ui_scroll_slots[slot] = scroll_y;
+    km_ui_begin_scroll(&c->engine->ui, id, h, &c->ui_scroll_slots[slot]);
+    *out = summa_make_scheme_floating((double)c->ui_scroll_slots[slot]);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_end_scroll(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c     = ud;
+    float        res_y = 0.0f;
+    if (c->engine->ui.scroll_stack_depth > 0u) {
+        size_t slot = c->engine->ui.scroll_stack_depth - 1u;
+        km_ui_end_scroll(&c->engine->ui);
+        res_y = c->ui_scroll_slots[slot];
+    }
+    *out = summa_make_scheme_floating((double)res_y);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_text_input(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    const char*  id  = args->length >= 1u ? km_scm_cstr(args->value[0]) : nullptr;
+    const char*  txt = args->length == 2u ? km_scm_cstr(args->value[1]) : nullptr;
+    if (!id || !txt) {
+        return summa_make_error("km/ui-text-input expects (id text)");
+    }
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "%.1023s", txt);
+    km_ui_text_input(&c->engine->ui, id, buf, sizeof(buf));
+    *out = summa_make_scheme_string(buf);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ui_tabs(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c          = ud;
+    const char*  id         = args->length >= 1u ? km_scm_cstr(args->value[0]) : nullptr;
+    size_t       count      = 0u;
+    int64_t      active_i64 = 0;
+    if (!id || args->length != 3u || !summa_scheme_is_proper_list(&args->value[1], &count) || count == 0u ||
+        !km_scm_int(args->value[2], &active_i64)) {
+        return summa_make_error("km/ui-tabs expects (id labels-list active-idx)");
+    }
+    const char** labels = calloc(count, sizeof(const char*));
+    if (!labels)
+        return summa_make_error("km/ui-tabs: out of memory");
+    const SummaSchemeValue* cur = &args->value[1];
+    for (size_t i = 0u; i < count; ++i) {
+        const char* lbl = km_scm_cstr(cur->value.pair->car);
+        if (!lbl) {
+            free(labels);
+            return summa_make_error("km/ui-tabs expects string labels");
+        }
+        labels[i] = lbl;
+        cur       = &cur->value.pair->cdr;
+    }
+    int active = (int)active_i64;
+    km_ui_tabs(&c->engine->ui, id, labels, count, &active);
+    free(labels);
+    *out = summa_make_scheme_integer((int64_t)active);
     return summa_success();
 }
 
@@ -1949,14 +2143,20 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/push-clip", km_ffi_push_clip},
         {"km/pop-clip", km_ffi_pop_clip},
         {"km/text", km_ffi_text},
+        {"km/draw-rects-instanced", km_ffi_draw_rects_instanced},
+        {"km/draw-sprites-instanced", km_ffi_draw_sprites_instanced},
         {"km/ui-begin-panel", km_ffi_ui_begin_panel},
         {"km/ui-end-panel", km_ffi_ui_end_panel},
+        {"km/ui-begin-scroll", km_ffi_ui_begin_scroll},
+        {"km/ui-end-scroll", km_ffi_ui_end_scroll},
         {"km/ui-row", km_ffi_ui_row},
         {"km/ui-label", km_ffi_ui_label},
         {"km/ui-button", km_ffi_ui_button},
         {"km/ui-checkbox", km_ffi_ui_checkbox},
         {"km/ui-slider", km_ffi_ui_slider},
         {"km/ui-swatch", km_ffi_ui_swatch},
+        {"km/ui-text-input", km_ffi_ui_text_input},
+        {"km/ui-tabs", km_ffi_ui_tabs},
         {"km/ui-pointer-over?", km_ffi_ui_pointer_over},
         {"km/ui-theme-presets", km_ffi_ui_theme_presets},
         {"km/ui-theme-preset!", km_ffi_ui_theme_preset},

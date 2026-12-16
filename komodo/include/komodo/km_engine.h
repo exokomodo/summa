@@ -83,10 +83,6 @@ typedef struct {
     size_t text_len;
 } KmReplayFrame;
 
-void  km_engine_set_clipboard_hooks(KmEngine* eng, KmClipboardGetFn get_fn, KmClipboardSetFn set_fn, void* userdata);
-char* km_engine_clipboard_get(const KmEngine* eng);
-bool  km_engine_clipboard_set(const KmEngine* eng, const char* text);
-
 typedef struct {
     uint64_t       seed;
     KmReplayFrame* frames;

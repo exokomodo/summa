@@ -31,6 +31,7 @@ cc_library(
         "src/km_engine.c",
         "src/km_raster.c",
         "src/km_spirv_impl.c",
+        "src/km_summa_impl.c",
         "src/km_texture.c",
         "src/km_ttf.c",
         "src/km_ui.c",

@@ -530,6 +530,45 @@ void km_raster_draw_list_ex(KmFramebuffer*        fb,
             }
             break;
         }
+        case KM_CMD_INSTANCES: {
+            size_t off   = cmd->as.instances.offset;
+            size_t count = cmd->as.instances.count;
+            if (off > dl->instance_count || count > dl->instance_count - off)
+                break;
+            const KmTexture* tex =
+                cmd->as.instances.texture != 0u ? km_texture_get(textures, cmd->as.instances.texture) : nullptr;
+            for (size_t j = 0u; j < count; ++j) {
+                const KmDrawInstance* inst = &dl->instances[off + j];
+                if (tex == nullptr) {
+                    if (inst->rotation == 0.0f) {
+                        km_raster_fill_rect(fb, clip, inst->dst, inst->color);
+                    } else {
+                        float cx = inst->dst.x + inst->dst.w * 0.5f;
+                        float cy = inst->dst.y + inst->dst.h * 0.5f;
+                        float hw = inst->dst.w * 0.5f;
+                        float hh = inst->dst.h * 0.5f;
+                        float c  = cosf(inst->rotation);
+                        float s  = sinf(inst->rotation);
+                        float x0 = cx - hw * c + hh * s;
+                        float y0 = cy - hw * s - hh * c;
+                        float x1 = cx + hw * c + hh * s;
+                        float y1 = cy + hw * s - hh * c;
+                        float x2 = cx + hw * c - hh * s;
+                        float y2 = cy + hw * s + hh * c;
+                        float x3 = cx - hw * c - hh * s;
+                        float y3 = cy - hw * s + hh * c;
+                        km_raster_triangle(fb, clip, x0, y0, x1, y1, x2, y2, inst->color);
+                        km_raster_triangle(fb, clip, x0, y0, x2, y2, x3, y3, inst->color);
+                    }
+                } else {
+                    KmRect src_rc = cmd->as.instances.use_src_uv ? inst->src : (KmRect){0.0f, 0.0f, 0.0f, 0.0f};
+                    bool   fx     = (inst->flags & KM_INSTANCE_FLIP_X) != 0u;
+                    bool   fy     = (inst->flags & KM_INSTANCE_FLIP_Y) != 0u;
+                    km_raster_sprite(fb, clip, tex, src_rc, inst->dst, inst->rotation, fx, fy, inst->color);
+                }
+            }
+            break;
+        }
         }
     }
 }

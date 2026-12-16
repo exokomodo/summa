@@ -13,8 +13,26 @@
 #include <stdint.h>
 
 enum {
-    KM_UI_THEME_STACK_CAP = 16,
+    KM_UI_THEME_STACK_CAP  = 16,
+    KM_UI_SCROLL_STACK_CAP = 8,
 };
+
+typedef char* (*KmUiClipboardGetFn)(void* userdata);
+typedef bool (*KmUiClipboardSetFn)(const char* text, void* userdata);
+
+typedef struct {
+    uint64_t id;
+    KmRect   viewport;
+    KmRect   saved_panel_rect;
+    float    saved_cursor_x;
+    float    saved_cursor_y;
+    float    saved_row_height;
+    int      saved_row_cols;
+    int      saved_row_col_idx;
+    float    content_start_y;
+    float    scroll_val;
+    float*   scroll_y_ptr;
+} KmUiScrollState;
 
 typedef struct {
     KmColor  panel_bg;
@@ -62,6 +80,20 @@ typedef struct {
     const KmFontStore* fonts;
     KmUiTheme          theme_stack[KM_UI_THEME_STACK_CAP];
     size_t             theme_stack_depth;
+
+    KmUiScrollState scroll_stack[KM_UI_SCROLL_STACK_CAP];
+    size_t          scroll_stack_depth;
+
+    uint64_t text_edit_id;
+    size_t   text_caret;
+    size_t   text_sel_anchor;
+    bool     text_has_sel;
+    float    text_scroll_x;
+
+    float              pixel_scale;
+    KmUiClipboardGetFn clipboard_get;
+    KmUiClipboardSetFn clipboard_set;
+    void*              clipboard_userdata;
 } KmUiContext;
 
 KmUiTheme   km_ui_default_theme(void);
@@ -71,6 +103,8 @@ const char* km_ui_theme_preset_name(size_t index);
 
 void      km_ui_init(KmUiContext* ui);
 void      km_ui_bind_fonts(KmUiContext* ui, const KmFontStore* fonts);
+void      km_ui_set_pixel_scale(KmUiContext* ui, float pixel_scale);
+void      km_ui_bind_clipboard(KmUiContext* ui, KmUiClipboardGetFn get_fn, KmUiClipboardSetFn set_fn, void* userdata);
 void      km_ui_set_theme(KmUiContext* ui, KmUiTheme theme);
 KmUiTheme km_ui_get_theme(const KmUiContext* ui);
 bool      km_ui_set_theme_preset(KmUiContext* ui, const char* preset_name);
@@ -85,6 +119,8 @@ void km_ui_end(KmUiContext* ui);
 
 bool km_ui_begin_panel(KmUiContext* ui, const char* title, KmRect rect);
 void km_ui_end_panel(KmUiContext* ui);
+bool km_ui_begin_scroll(KmUiContext* ui, const char* id, float height, float* scroll_y);
+void km_ui_end_scroll(KmUiContext* ui);
 void km_ui_row(KmUiContext* ui, float height, int cols);
 
 void km_ui_label(KmUiContext* ui, const char* text);
@@ -93,6 +129,7 @@ bool km_ui_checkbox(KmUiContext* ui, const char* id, const char* label, bool* va
 bool km_ui_slider(KmUiContext* ui, const char* id, const char* label, float* value, float min_v, float max_v);
 bool km_ui_swatch(KmUiContext* ui, const char* id, const char* label, KmColor color, bool selected);
 bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap);
+bool km_ui_tabs(KmUiContext* ui, const char* id, const char* const* labels, size_t count, int* active_index);
 
 bool km_ui_is_pointer_over_ui(const KmUiContext* ui);
 

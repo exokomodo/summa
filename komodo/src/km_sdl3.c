@@ -18,20 +18,31 @@ typedef struct {
 } KmGpuVertex;
 
 typedef struct {
+    float x, y, w, h;
+    float u0, v0, u1, v1;
+    float r, g, b, a;
+    float cos_r, sin_r, pad0, pad1;
+} KmGpuInstance;
+
+typedef struct {
     size_t      first;
     size_t      count;
     bool        has_clip;
+    bool        instanced;
     KmRect      clip;
     KmTextureId texture_id;
 } KmGpuBatch;
 
 typedef struct {
-    KmGpuVertex* verts;
-    size_t       vert_count;
-    size_t       vert_cap;
-    KmGpuBatch*  batches;
-    size_t       batch_count;
-    size_t       batch_cap;
+    KmGpuVertex*   verts;
+    size_t         vert_count;
+    size_t         vert_cap;
+    KmGpuInstance* instances;
+    size_t         inst_count;
+    size_t         inst_cap;
+    KmGpuBatch*    batches;
+    size_t         batch_count;
+    size_t         batch_cap;
 } KmTessellator;
 
 typedef struct {
@@ -69,10 +80,17 @@ struct KmWindow {
     SDL_Window*              window;
     SDL_GPUDevice*           gpu;
     SDL_GPUGraphicsPipeline* pipeline;
+    SDL_GPUGraphicsPipeline* instanced_pipeline;
     SDL_GPUBuffer*           vertex_buf;
     Uint32                   vertex_buf_cap_bytes;
     SDL_GPUTransferBuffer*   transfer_buf;
     Uint32                   transfer_buf_cap_bytes;
+    SDL_GPUBuffer*           unit_quad_buf;
+    bool                     unit_quad_uploaded;
+    SDL_GPUBuffer*           instance_buf;
+    Uint32                   instance_buf_cap_bytes;
+    SDL_GPUTransferBuffer*   instance_transfer_buf;
+    Uint32                   instance_transfer_cap_bytes;
     SDL_GPUTransferBuffer*   tex_transfer_buf;
     Uint32                   tex_transfer_cap_bytes;
     SDL_GPUTexture*          white_tex;
@@ -114,7 +132,10 @@ static const char* const KM_SYS_MONO_FONT_PATHS[] = {
     "/System/Library/Fonts/Menlo.ttc",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
 };
 
 static void km_sdl_set_err(char* err_buf, size_t err_cap, const char* msg) {
@@ -341,17 +362,34 @@ km_tess_push_quad(KmTessellator* t, float x0, float y0, float x1, float y1, floa
     km_tess_push_quad_uv(t, x0, y0, x1, y1, 0.5f, 0.5f, 0.5f, 0.5f, r, g, b, a);
 }
 
-static void km_tess_begin_batch(KmTessellator* t, bool has_clip, KmRect clip, KmTextureId texture_id) {
+static bool km_tess_push_instance(KmTessellator* t, KmGpuInstance inst) {
+    if (t->inst_count + 1u > t->inst_cap) {
+        size_t next = t->inst_cap ? t->inst_cap * 2u : 256u;
+        while (next < t->inst_count + 1u)
+            next *= 2u;
+        KmGpuInstance* grown = realloc(t->instances, next * sizeof(KmGpuInstance));
+        if (!grown)
+            return false;
+        t->instances = grown;
+        t->inst_cap  = next;
+    }
+    t->instances[t->inst_count++] = inst;
+    return true;
+}
+
+static void km_tess_begin_batch(KmTessellator* t, bool has_clip, KmRect clip, KmTextureId texture_id, bool instanced) {
     if (t->batch_count > 0) {
         KmGpuBatch* prev = &t->batches[t->batch_count - 1u];
-        prev->count      = t->vert_count - prev->first;
+        prev->count      = (prev->instanced ? t->inst_count : t->vert_count) - prev->first;
         if (prev->count == 0) {
             prev->has_clip   = has_clip;
             prev->clip       = clip;
             prev->texture_id = texture_id;
+            prev->instanced  = instanced;
+            prev->first      = instanced ? t->inst_count : t->vert_count;
             return;
         }
-        if (prev->has_clip == has_clip &&
+        if (prev->instanced == instanced && prev->has_clip == has_clip &&
             (!has_clip ||
              (prev->clip.x == clip.x && prev->clip.y == clip.y && prev->clip.w == clip.w && prev->clip.h == clip.h)) &&
             prev->texture_id == texture_id) {
@@ -366,18 +404,24 @@ static void km_tess_begin_batch(KmTessellator* t, bool has_clip, KmRect clip, Km
         t->batches   = grown;
         t->batch_cap = next;
     }
-    t->batches[t->batch_count++] =
-        (KmGpuBatch){.first = t->vert_count, .count = 0, .has_clip = has_clip, .clip = clip, .texture_id = texture_id};
+    t->batches[t->batch_count++] = (KmGpuBatch){
+        .first      = instanced ? t->inst_count : t->vert_count,
+        .count      = 0,
+        .has_clip   = has_clip,
+        .clip       = clip,
+        .texture_id = texture_id,
+        .instanced  = instanced,
+    };
 }
 
 static void km_tess_ensure_tex(KmTessellator* t, KmTextureId texture_id) {
     if (t->batch_count == 0) {
-        km_tess_begin_batch(t, false, (KmRect){0.0f, 0.0f, 0.0f, 0.0f}, texture_id);
+        km_tess_begin_batch(t, false, (KmRect){0.0f, 0.0f, 0.0f, 0.0f}, texture_id, false);
         return;
     }
     KmGpuBatch* cur = &t->batches[t->batch_count - 1u];
-    if (cur->texture_id != texture_id) {
-        km_tess_begin_batch(t, cur->has_clip, cur->clip, texture_id);
+    if (cur->instanced || cur->texture_id != texture_id) {
+        km_tess_begin_batch(t, cur->has_clip, cur->clip, texture_id, false);
     }
 }
 
@@ -459,8 +503,9 @@ static void km_tess_cmd(KmWindow* win, KmTessellator* t, const KmEngine* eng, co
     case KM_CMD_CLEAR:
         break;
     case KM_CMD_CLIP: {
-        KmTextureId cur_tex = t->batch_count > 0 ? t->batches[t->batch_count - 1u].texture_id : 0u;
-        km_tess_begin_batch(t, cmd->as.clip.enabled, cmd->as.clip.rect, cur_tex);
+        KmTextureId cur_tex  = t->batch_count > 0 ? t->batches[t->batch_count - 1u].texture_id : 0u;
+        bool        cur_inst = t->batch_count > 0 ? t->batches[t->batch_count - 1u].instanced : false;
+        km_tess_begin_batch(t, cmd->as.clip.enabled, cmd->as.clip.rect, cur_tex, cur_inst);
         break;
     }
     case KM_CMD_RECT: {
@@ -702,6 +747,106 @@ static void km_tess_cmd(KmWindow* win, KmTessellator* t, const KmEngine* eng, co
         }
         break;
     }
+    case KM_CMD_INSTANCES: {
+        size_t off   = cmd->as.instances.offset;
+        size_t count = cmd->as.instances.count;
+        if (off > dl->instance_count || count > dl->instance_count - off || count == 0u)
+            break;
+        KmTextureId      tex_id = cmd->as.instances.texture;
+        const KmTexture* tex    = tex_id != 0u ? km_texture_get(&eng->textures, tex_id) : nullptr;
+        if (tex_id != 0u && (!tex || tex->width == 0u || tex->height == 0u))
+            break;
+        bool   has_clip = t->batch_count > 0 ? t->batches[t->batch_count - 1u].has_clip : false;
+        KmRect clip     = t->batch_count > 0 ? t->batches[t->batch_count - 1u].clip : (KmRect){0.0f, 0.0f, 0.0f, 0.0f};
+        if (win->instanced_pipeline && win->unit_quad_buf) {
+            km_tess_begin_batch(t, has_clip, clip, tex_id, true);
+            for (size_t i = 0u; i < count; ++i) {
+                const KmDrawInstance* inst = &dl->instances[off + i];
+                if (inst->dst.w <= 0.0f || inst->dst.h <= 0.0f)
+                    continue;
+                float ir = (float)inst->color.r / 255.0f;
+                float ig = (float)inst->color.g / 255.0f;
+                float ib = (float)inst->color.b / 255.0f;
+                float ia = (float)inst->color.a / 255.0f;
+                float dx = inst->dst.x;
+                float dy = inst->dst.y;
+                float dw = inst->dst.w;
+                float dh = inst->dst.h;
+                if (tex_id == 0u && inst->rotation == 0.0f) {
+                    float x0 = km_snap_px(dx, dpr);
+                    float y0 = km_snap_px(dy, dpr);
+                    float x1 = km_snap_px(dx + dw, dpr);
+                    float y1 = km_snap_px(dy + dh, dpr);
+                    if (dw > 0.0f && x1 <= x0)
+                        x1 = x0 + 1.0f / dpr;
+                    if (dh > 0.0f && y1 <= y0)
+                        y1 = y0 + 1.0f / dpr;
+                    dx = x0;
+                    dy = y0;
+                    dw = x1 - x0;
+                    dh = y1 - y0;
+                }
+                float u0 = 0.5f, v0 = 0.5f, u1 = 0.5f, v1 = 0.5f;
+                if (tex != nullptr) {
+                    KmRect src = inst->src;
+                    if (!cmd->as.instances.use_src_uv || src.w <= 0.0f || src.h <= 0.0f) {
+                        src = (KmRect){0.0f, 0.0f, (float)tex->width, (float)tex->height};
+                    }
+                    u0 = src.x / (float)tex->width;
+                    v0 = src.y / (float)tex->height;
+                    u1 = (src.x + src.w) / (float)tex->width;
+                    v1 = (src.y + src.h) / (float)tex->height;
+                    if (inst->flags & KM_INSTANCE_FLIP_X) {
+                        float tmp = u0;
+                        u0        = u1;
+                        u1        = tmp;
+                    }
+                    if (inst->flags & KM_INSTANCE_FLIP_Y) {
+                        float tmp = v0;
+                        v0        = v1;
+                        v1        = tmp;
+                    }
+                }
+                float c = inst->rotation == 0.0f ? 1.0f : cosf(inst->rotation);
+                float s = inst->rotation == 0.0f ? 0.0f : sinf(inst->rotation);
+                km_tess_push_instance(
+                    t, (KmGpuInstance){dx, dy, dw, dh, u0, v0, u1, v1, ir, ig, ib, ia, c, s, 0.0f, 0.0f});
+            }
+        } else {
+            km_tess_ensure_tex(t, tex_id);
+            for (size_t i = 0u; i < count; ++i) {
+                const KmDrawInstance* inst = &dl->instances[off + i];
+                if (inst->dst.w <= 0.0f || inst->dst.h <= 0.0f)
+                    continue;
+                float ir = (float)inst->color.r / 255.0f;
+                float ig = (float)inst->color.g / 255.0f;
+                float ib = (float)inst->color.b / 255.0f;
+                float ia = (float)inst->color.a / 255.0f;
+                if (tex != nullptr) {
+                    KmRect src = cmd->as.instances.use_src_uv ? inst->src : (KmRect){0.0f, 0.0f, 0.0f, 0.0f};
+                    km_tess_sprite_quad(t,
+                                        tex,
+                                        tex_id,
+                                        src,
+                                        inst->dst,
+                                        inst->rotation,
+                                        (inst->flags & KM_INSTANCE_FLIP_X) != 0u,
+                                        (inst->flags & KM_INSTANCE_FLIP_Y) != 0u,
+                                        ir,
+                                        ig,
+                                        ib,
+                                        ia);
+                } else {
+                    float x0 = km_snap_px(inst->dst.x, dpr);
+                    float y0 = km_snap_px(inst->dst.y, dpr);
+                    float x1 = km_snap_px(inst->dst.x + inst->dst.w, dpr);
+                    float y1 = km_snap_px(inst->dst.y + inst->dst.h, dpr);
+                    km_tess_push_quad(t, x0, y0, x1, y1, ir, ig, ib, ia);
+                }
+            }
+        }
+        break;
+    }
     }
 }
 
@@ -833,6 +978,88 @@ KmWindow* km_window_open(const char* title, uint32_t width, uint32_t height, cha
         return nullptr;
     }
 
+    {
+        SDL_GPUShader* ivs = km_compile_gpu_shader(
+            win->gpu, SDL_GPU_SHADERSTAGE_VERTEX, km_draw_instanced_vert_shader_scm(), 1u, 0u, err_buf, err_cap);
+        SDL_GPUShader* ifs = km_compile_gpu_shader(
+            win->gpu, SDL_GPU_SHADERSTAGE_FRAGMENT, KM_DEFAULT_FRAG_SCM, 0u, 1u, err_buf, err_cap);
+        if (ivs && ifs) {
+            SDL_GPUVertexBufferDescription ivbd[2] = {
+                {
+                    .slot               = 0,
+                    .pitch              = (Uint32)(sizeof(float) * 2u),
+                    .input_rate         = SDL_GPU_VERTEXINPUTRATE_VERTEX,
+                    .instance_step_rate = 0,
+                },
+                {
+                    .slot               = 1,
+                    .pitch              = (Uint32)sizeof(KmGpuInstance),
+                    .input_rate         = SDL_GPU_VERTEXINPUTRATE_INSTANCE,
+                    .instance_step_rate = 0,
+                },
+            };
+            SDL_GPUVertexAttribute iattrs[5] = {
+                {.location = 0, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = 0},
+                {
+                    .location    = 1,
+                    .buffer_slot = 1,
+                    .format      = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                    .offset      = (Uint32)offsetof(KmGpuInstance, x),
+                },
+                {
+                    .location    = 2,
+                    .buffer_slot = 1,
+                    .format      = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                    .offset      = (Uint32)offsetof(KmGpuInstance, u0),
+                },
+                {
+                    .location    = 3,
+                    .buffer_slot = 1,
+                    .format      = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                    .offset      = (Uint32)offsetof(KmGpuInstance, r),
+                },
+                {
+                    .location    = 4,
+                    .buffer_slot = 1,
+                    .format      = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                    .offset      = (Uint32)offsetof(KmGpuInstance, cos_r),
+                },
+            };
+            SDL_GPUColorTargetDescription itarget = {
+                .format = SDL_GetGPUSwapchainTextureFormat(win->gpu, win->window),
+                .blend_state =
+                    {
+                        .enable_blend          = true,
+                        .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+                        .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                        .color_blend_op        = SDL_GPU_BLENDOP_ADD,
+                        .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
+                        .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                        .alpha_blend_op        = SDL_GPU_BLENDOP_ADD,
+                    },
+            };
+            SDL_GPUGraphicsPipelineCreateInfo ipci             = {0};
+            ipci.vertex_shader                                 = ivs;
+            ipci.fragment_shader                               = ifs;
+            ipci.primitive_type                                = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+            ipci.vertex_input_state.vertex_buffer_descriptions = ivbd;
+            ipci.vertex_input_state.num_vertex_buffers         = 2;
+            ipci.vertex_input_state.vertex_attributes          = iattrs;
+            ipci.vertex_input_state.num_vertex_attributes      = 5;
+            ipci.rasterizer_state.fill_mode                    = SDL_GPU_FILLMODE_FILL;
+            ipci.rasterizer_state.cull_mode                    = SDL_GPU_CULLMODE_NONE;
+            ipci.target_info.color_target_descriptions         = &itarget;
+            ipci.target_info.num_color_targets                 = 1;
+            win->instanced_pipeline                            = SDL_CreateGPUGraphicsPipeline(win->gpu, &ipci);
+        }
+        if (ivs)
+            SDL_ReleaseGPUShader(win->gpu, ivs);
+        if (ifs)
+            SDL_ReleaseGPUShader(win->gpu, ifs);
+        win->unit_quad_buf = SDL_CreateGPUBuffer(
+            win->gpu, &(SDL_GPUBufferCreateInfo){.usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = sizeof(float) * 12u});
+    }
+
     if (SDL_WasInit(SDL_INIT_AUDIO)) {
         SDL_AudioSpec spec = {
             .format   = SDL_AUDIO_F32,
@@ -875,10 +1102,18 @@ void km_window_close(KmWindow* win) {
             SDL_ReleaseGPUSampler(win->gpu, win->linear_sampler);
         if (win->tex_transfer_buf)
             SDL_ReleaseGPUTransferBuffer(win->gpu, win->tex_transfer_buf);
+        if (win->instance_transfer_buf)
+            SDL_ReleaseGPUTransferBuffer(win->gpu, win->instance_transfer_buf);
+        if (win->instance_buf)
+            SDL_ReleaseGPUBuffer(win->gpu, win->instance_buf);
+        if (win->unit_quad_buf)
+            SDL_ReleaseGPUBuffer(win->gpu, win->unit_quad_buf);
         if (win->transfer_buf)
             SDL_ReleaseGPUTransferBuffer(win->gpu, win->transfer_buf);
         if (win->vertex_buf)
             SDL_ReleaseGPUBuffer(win->gpu, win->vertex_buf);
+        if (win->instanced_pipeline)
+            SDL_ReleaseGPUGraphicsPipeline(win->gpu, win->instanced_pipeline);
         if (win->pipeline)
             SDL_ReleaseGPUGraphicsPipeline(win->gpu, win->pipeline);
         if (win->window)
@@ -894,6 +1129,7 @@ void km_window_close(KmWindow* win) {
     if (win->window)
         SDL_DestroyWindow(win->window);
     free(win->tess.verts);
+    free(win->tess.instances);
     free(win->tess.batches);
     free(win);
     SDL_Quit();
@@ -1192,8 +1428,9 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
     win->pixel_scale = dpr;
 
     win->tess.vert_count  = 0;
+    win->tess.inst_count  = 0;
     win->tess.batch_count = 0;
-    km_tess_begin_batch(&win->tess, false, (KmRect){0.0f, 0.0f, 0.0f, 0.0f}, 0u);
+    km_tess_begin_batch(&win->tess, false, (KmRect){0.0f, 0.0f, 0.0f, 0.0f}, 0u, false);
 
     SDL_FColor clear = {0.07f, 0.08f, 0.11f, 1.0f};
     for (size_t i = 0; i < eng->draw.count; ++i) {
@@ -1209,7 +1446,7 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
     }
     if (win->tess.batch_count > 0) {
         KmGpuBatch* last = &win->tess.batches[win->tess.batch_count - 1u];
-        last->count      = win->tess.vert_count - last->first;
+        last->count      = (last->instanced ? win->tess.inst_count : win->tess.vert_count) - last->first;
     }
 
     /* Compute dirty textures to upload */
@@ -1258,8 +1495,10 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
         }
     }
 
-    Uint32 need_bytes = (Uint32)(win->tess.vert_count * sizeof(KmGpuVertex));
-    if (need_bytes > 0 || tex_upload_bytes > 0) {
+    Uint32 need_bytes      = (Uint32)(win->tess.vert_count * sizeof(KmGpuVertex));
+    Uint32 need_inst_bytes = (Uint32)(win->tess.inst_count * sizeof(KmGpuInstance));
+    bool   need_quad_init  = (!win->unit_quad_uploaded && win->unit_quad_buf != nullptr);
+    if (need_bytes > 0 || need_inst_bytes > 0 || need_quad_init || tex_upload_bytes > 0) {
         if (need_bytes > 0 && need_bytes > win->vertex_buf_cap_bytes) {
             Uint32 new_cap = win->vertex_buf_cap_bytes ? win->vertex_buf_cap_bytes * 2u : 65536u;
             while (new_cap < need_bytes)
@@ -1275,6 +1514,22 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
                 &(SDL_GPUTransferBufferCreateInfo){.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = new_cap});
             win->vertex_buf_cap_bytes   = new_cap;
             win->transfer_buf_cap_bytes = new_cap;
+        }
+        if (need_inst_bytes > 0 && need_inst_bytes > win->instance_buf_cap_bytes) {
+            Uint32 new_cap = win->instance_buf_cap_bytes ? win->instance_buf_cap_bytes * 2u : 16384u;
+            while (new_cap < need_inst_bytes)
+                new_cap *= 2u;
+            if (win->instance_buf)
+                SDL_ReleaseGPUBuffer(win->gpu, win->instance_buf);
+            if (win->instance_transfer_buf)
+                SDL_ReleaseGPUTransferBuffer(win->gpu, win->instance_transfer_buf);
+            win->instance_buf = SDL_CreateGPUBuffer(
+                win->gpu, &(SDL_GPUBufferCreateInfo){.usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = new_cap});
+            win->instance_transfer_buf = SDL_CreateGPUTransferBuffer(
+                win->gpu,
+                &(SDL_GPUTransferBufferCreateInfo){.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = new_cap});
+            win->instance_buf_cap_bytes      = new_cap;
+            win->instance_transfer_cap_bytes = new_cap;
         }
         if (tex_upload_bytes > 0 && tex_upload_bytes > win->tex_transfer_cap_bytes) {
             Uint32 new_cap = win->tex_transfer_cap_bytes ? win->tex_transfer_cap_bytes * 2u : 65536u;
@@ -1328,13 +1583,58 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
             }
         }
 
-        if (need_v_copy || tex_mapped) {
+        bool need_i_copy = false;
+        if (need_inst_bytes > 0 && win->instance_transfer_buf && win->instance_buf) {
+            void* mapped = SDL_MapGPUTransferBuffer(win->gpu, win->instance_transfer_buf, true);
+            if (mapped) {
+                memcpy(mapped, win->tess.instances, need_inst_bytes);
+                SDL_UnmapGPUTransferBuffer(win->gpu, win->instance_transfer_buf);
+                need_i_copy = true;
+            }
+        }
+
+        SDL_GPUTransferBuffer* quad_tb = nullptr;
+        if (need_quad_init) {
+            static const float UNIT_QUAD[12] = {
+                0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+            quad_tb = SDL_CreateGPUTransferBuffer(
+                win->gpu,
+                &(SDL_GPUTransferBufferCreateInfo){.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                                                   .size  = sizeof(UNIT_QUAD)});
+            if (quad_tb) {
+                void* qm = SDL_MapGPUTransferBuffer(win->gpu, quad_tb, true);
+                if (qm) {
+                    memcpy(qm, UNIT_QUAD, sizeof(UNIT_QUAD));
+                    SDL_UnmapGPUTransferBuffer(win->gpu, quad_tb);
+                } else {
+                    SDL_ReleaseGPUTransferBuffer(win->gpu, quad_tb);
+                    quad_tb = nullptr;
+                }
+            }
+        }
+
+        if (need_v_copy || need_i_copy || quad_tb || tex_mapped) {
             SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+            if (quad_tb) {
+                SDL_UploadToGPUBuffer(
+                    copy,
+                    &(SDL_GPUTransferBufferLocation){.transfer_buffer = quad_tb, .offset = 0},
+                    &(SDL_GPUBufferRegion){.buffer = win->unit_quad_buf, .offset = 0, .size = sizeof(float) * 12u},
+                    true);
+                win->unit_quad_uploaded = true;
+            }
             if (need_v_copy) {
                 SDL_UploadToGPUBuffer(
                     copy,
                     &(SDL_GPUTransferBufferLocation){.transfer_buffer = win->transfer_buf, .offset = 0},
                     &(SDL_GPUBufferRegion){.buffer = win->vertex_buf, .offset = 0, .size = need_bytes},
+                    true);
+            }
+            if (need_i_copy) {
+                SDL_UploadToGPUBuffer(
+                    copy,
+                    &(SDL_GPUTransferBufferLocation){.transfer_buffer = win->instance_transfer_buf, .offset = 0},
+                    &(SDL_GPUBufferRegion){.buffer = win->instance_buf, .offset = 0, .size = need_inst_bytes},
                     true);
             }
             if (tex_mapped) {
@@ -1404,6 +1704,9 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
             }
             SDL_EndGPUCopyPass(copy);
         }
+        if (quad_tb) {
+            SDL_ReleaseGPUTransferBuffer(win->gpu, quad_tb);
+        }
     }
 
     SDL_GPUColorTargetInfo color_target = {
@@ -1449,11 +1752,20 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
         SDL_PushGPUFragmentUniformData(cmd, 0, frag_u, sizeof(frag_u));
     }
 
-    if (need_bytes > 0 && win->vertex_buf) {
-        SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){.buffer = win->vertex_buf, .offset = 0}, 1);
+    bool has_vert_draws = (need_bytes > 0 && win->vertex_buf);
+    bool has_inst_draws = (need_inst_bytes > 0 && win->instance_buf && win->instanced_pipeline && win->unit_quad_buf);
+    if (has_vert_draws || has_inst_draws) {
+        SDL_GPUGraphicsPipeline* bound_pipe = win->pipeline;
+        if (has_vert_draws) {
+            SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){.buffer = win->vertex_buf, .offset = 0}, 1);
+        }
         for (size_t b = 0; b < win->tess.batch_count; ++b) {
             const KmGpuBatch* batch = &win->tess.batches[b];
             if (batch->count == 0)
+                continue;
+            if (batch->instanced && !has_inst_draws)
+                continue;
+            if (!batch->instanced && !has_vert_draws)
                 continue;
             if (batch->has_clip) {
                 KmIntRect sc = {0};
@@ -1463,7 +1775,22 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
             } else {
                 SDL_SetGPUScissor(pass, &(SDL_Rect){0, 0, (int)swap_w, (int)swap_h});
             }
-            if (win->frag_has_samplers) {
+            if (batch->instanced) {
+                if (bound_pipe != win->instanced_pipeline) {
+                    SDL_BindGPUGraphicsPipeline(pass, win->instanced_pipeline);
+                    bound_pipe = win->instanced_pipeline;
+                }
+                SDL_GPUBufferBinding ibind[2] = {
+                    {.buffer = win->unit_quad_buf, .offset = 0},
+                    {.buffer = win->instance_buf, .offset = (Uint32)(batch->first * sizeof(KmGpuInstance))},
+                };
+                SDL_BindGPUVertexBuffers(pass, 0, ibind, 2);
+            } else if (bound_pipe != win->pipeline) {
+                SDL_BindGPUGraphicsPipeline(pass, win->pipeline);
+                SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){.buffer = win->vertex_buf, .offset = 0}, 1);
+                bound_pipe = win->pipeline;
+            }
+            if (batch->instanced || win->frag_has_samplers) {
                 SDL_GPUTexture* bind_tex = win->white_tex;
                 SDL_GPUSampler* bind_smp = win->nearest_sampler;
                 if (batch->texture_id >= KM_GPU_TEX_DEFAULT_BASE) {
@@ -1484,7 +1811,11 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
                 SDL_BindGPUFragmentSamplers(
                     pass, 0, &(SDL_GPUTextureSamplerBinding){.texture = bind_tex, .sampler = bind_smp}, 1);
             }
-            SDL_DrawGPUPrimitives(pass, (Uint32)batch->count, 1, (Uint32)batch->first, 0);
+            if (batch->instanced) {
+                SDL_DrawGPUPrimitives(pass, 6u, (Uint32)batch->count, 0u, 0u);
+            } else {
+                SDL_DrawGPUPrimitives(pass, (Uint32)batch->count, 1, (Uint32)batch->first, 0);
+            }
         }
     }
 

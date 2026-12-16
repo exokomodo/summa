@@ -760,6 +760,39 @@ static void test_ui_ttf_font_id_measurement_and_ellipsis(void) {
     km_engine_free(&eng);
 }
 
+static void test_scheme_instanced_and_new_ui_ffi(void) {
+    static const char* SRC = "(define tab-idx 0)\n"
+                             "(define scr-y 0.0)\n"
+                             "(define txt \"abc\")\n"
+                             "(define (km-draw)\n"
+                             "  (km/clear 10 12 16 255)\n"
+                             "  (km/draw-rects-instanced '((4.0 4.0 20.0 20.0 220 80 60 255)))\n"
+                             "  (when (km/ui-begin-panel \"F\" 10.0 30.0 180.0 160.0)\n"
+                             "    (km/ui-row 24.0 1)\n"
+                             "    (set! tab-idx (km/ui-tabs \"t\" '(\"One\" \"Two\") tab-idx))\n"
+                             "    (set! txt (km/ui-text-input \"i\" txt))\n"
+                             "    (set! scr-y (km/ui-begin-scroll \"s\" 60.0 scr-y))\n"
+                             "    (km/ui-label \"row1\")\n"
+                             "    (km/ui-label \"row2\")\n"
+                             "    (km/ui-label \"row3\")\n"
+                             "    (set! scr-y (km/ui-end-scroll))\n"
+                             "    (km/ui-end-panel)))\n";
+
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 240, 220, 1));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+
+    char err[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_cstr(cart, SRC, err, sizeof(err)));
+    SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, true, err, sizeof(err)));
+    KmColor inst_px = km_fb_get_pixel(&eng.fb, 10, 10);
+    SUMMA_TEST_ASSERT_EQ(220u, inst_px.r);
+
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_scheme", argc, argv);
     SUMMA_TEST_RUN(test_deterministic_seeded_replay);
@@ -773,5 +806,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_triangle_scheme_binding_and_clip);
     SUMMA_TEST_RUN(test_scheme_ui_theming_and_ellipsis);
     SUMMA_TEST_RUN(test_ui_ttf_font_id_measurement_and_ellipsis);
+    SUMMA_TEST_RUN(test_scheme_instanced_and_new_ui_ffi);
     return summa_test_end();
 }

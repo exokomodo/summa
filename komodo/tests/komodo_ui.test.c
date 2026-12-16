@@ -2,6 +2,7 @@
 #include <komodo/km_engine.h>
 #include <komodo/km_ui.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include <summa/test/test.h>
 
@@ -547,6 +548,156 @@ static void test_ui_font_store_binding_and_fallback(void) {
     km_engine_free(&eng);
 }
 
+typedef struct {
+    char buf[256];
+} MockUiClip;
+
+static char* mock_ui_clip_get(void* ud) {
+    MockUiClip* mc   = ud;
+    size_t      len  = strlen(mc->buf);
+    char*       copy = malloc(len + 1u);
+    if (copy)
+        memcpy(copy, mc->buf, len + 1u);
+    return copy;
+}
+
+static bool mock_ui_clip_set(const char* text, void* ud) {
+    MockUiClip* mc = ud;
+    if (!text)
+        return false;
+    snprintf(mc->buf, sizeof(mc->buf), "%.255s", text);
+    return true;
+}
+
+static void test_ui_scroll_tabs_and_rich_text_input(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 400, 320, 1));
+    MockUiClip clip = {0};
+    km_engine_set_clipboard_hooks(&eng, mock_ui_clip_get, mock_ui_clip_set, &clip);
+
+    /* 1. Scroll container: wheel scroll, clamping, and clip-guarded hit testing */
+    float scroll_y   = 0.0f;
+    int   clicked_id = -1;
+    for (int f = 0; f < 3; ++f) {
+        if (f == 1) {
+            /* Mouse inside scroll area + scroll down */
+            km_engine_inject_mouse(&eng, 60.0f, 80.0f, -1, false);
+            eng.input.scroll_y = -2.0f; /* scrolls content down (+48px) */
+        }
+        if (f == 2) {
+            /* Click well below scroll viewport (y=185) where scrolled items sit -> must NOT trigger hidden button */
+            km_engine_inject_mouse(&eng, 60.0f, 185.0f, KM_MOUSE_LEFT, true);
+        }
+        km_engine_begin_step(&eng, 0.016f);
+        km_ui_begin_panel(&eng.ui, "ScrollPanel", (KmRect){10.0f, 10.0f, 220.0f, 160.0f});
+        km_ui_begin_scroll(&eng.ui, "sc", 90.0f, &scroll_y);
+        km_ui_row(&eng.ui, 24.0f, 1);
+        for (int b = 0; b < 8; ++b) {
+            char bid[16];
+            snprintf(bid, sizeof(bid), "b%d", b);
+            if (km_ui_button(&eng.ui, bid, bid))
+                clicked_id = b;
+        }
+        km_ui_end_scroll(&eng.ui);
+        km_ui_end_panel(&eng.ui);
+        km_engine_end_step(&eng, false);
+    }
+    SUMMA_TEST_ASSERT(scroll_y > 0.0f);
+    SUMMA_TEST_ASSERT_EQ(-1, clicked_id);
+    km_engine_inject_mouse(&eng, 60.0f, 185.0f, KM_MOUSE_LEFT, false);
+    km_engine_begin_step(&eng, 0.016f);
+    km_engine_end_step(&eng, false);
+
+    /* 2. Tabs widget */
+    static const char* TABS[3] = {"Audio", "Mixer", "Rack"};
+    int                active  = 0;
+    km_engine_inject_mouse(&eng, 120.0f, 56.0f, KM_MOUSE_LEFT, true);
+    km_engine_begin_step(&eng, 0.016f);
+    km_ui_begin_panel(&eng.ui, "TabPanel", (KmRect){10.0f, 10.0f, 220.0f, 120.0f});
+    km_ui_row(&eng.ui, 24.0f, 1);
+    km_ui_tabs(&eng.ui, "tabs", TABS, 3u, &active);
+    km_ui_end_panel(&eng.ui);
+    km_engine_end_step(&eng, false);
+
+    km_engine_inject_mouse(&eng, 120.0f, 56.0f, KM_MOUSE_LEFT, false);
+    km_engine_begin_step(&eng, 0.016f);
+    km_ui_begin_panel(&eng.ui, "TabPanel", (KmRect){10.0f, 10.0f, 220.0f, 120.0f});
+    km_ui_row(&eng.ui, 24.0f, 1);
+    bool tab_changed = km_ui_tabs(&eng.ui, "tabs", TABS, 3u, &active);
+    km_ui_end_panel(&eng.ui);
+    km_engine_end_step(&eng, false);
+    SUMMA_TEST_ASSERT(tab_changed);
+    SUMMA_TEST_ASSERT_EQ(1, active);
+
+    /* 3. Text input caret, Shift+Left selection, Ctrl+C copy, Home, Ctrl+V paste */
+    char tbuf[64] = "world";
+    km_engine_inject_mouse(&eng, 180.0f, 56.0f, KM_MOUSE_LEFT, true);
+    km_engine_begin_step(&eng, 0.016f);
+    km_ui_begin_panel(&eng.ui, "TextPanel", (KmRect){10.0f, 10.0f, 220.0f, 100.0f});
+    km_ui_row(&eng.ui, 24.0f, 1);
+    km_ui_text_input(&eng.ui, "ti", tbuf, sizeof(tbuf));
+    km_ui_end_panel(&eng.ui);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_mouse(&eng, 180.0f, 56.0f, KM_MOUSE_LEFT, false);
+    km_engine_begin_step(&eng, 0.016f);
+    km_ui_begin_panel(&eng.ui, "TextPanel", (KmRect){10.0f, 10.0f, 220.0f, 100.0f});
+    km_ui_row(&eng.ui, 24.0f, 1);
+    km_ui_text_input(&eng.ui, "ti", tbuf, sizeof(tbuf));
+    km_ui_end_panel(&eng.ui);
+    km_engine_end_step(&eng, false);
+
+    /* Shift+Left 5 times -> select "world", then Ctrl+C */
+    for (int k = 0; k < 5; ++k) {
+        eng.input.mods = KM_MOD_SHIFT;
+        km_engine_inject_key(&eng, KM_KEY_LEFT, true);
+        km_engine_begin_step(&eng, 0.016f);
+        km_ui_begin_panel(&eng.ui, "TextPanel", (KmRect){10.0f, 10.0f, 220.0f, 100.0f});
+        km_ui_row(&eng.ui, 24.0f, 1);
+        km_ui_text_input(&eng.ui, "ti", tbuf, sizeof(tbuf));
+        km_ui_end_panel(&eng.ui);
+        km_engine_end_step(&eng, false);
+        km_engine_inject_key(&eng, KM_KEY_LEFT, false);
+        eng.input.mods = 0;
+    }
+    eng.input.mods = KM_MOD_CTRL;
+    km_engine_inject_key(&eng, 'c', true);
+    km_engine_begin_step(&eng, 0.016f);
+    km_ui_begin_panel(&eng.ui, "TextPanel", (KmRect){10.0f, 10.0f, 220.0f, 100.0f});
+    km_ui_row(&eng.ui, 24.0f, 1);
+    km_ui_text_input(&eng.ui, "ti", tbuf, sizeof(tbuf));
+    km_ui_end_panel(&eng.ui);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_key(&eng, 'c', false);
+    eng.input.mods = 0;
+    SUMMA_TEST_ASSERT_EQ_STR("world", clip.buf);
+
+    /* Move Home, type "hi ", then Ctrl+V pastes "world" */
+    km_engine_inject_key(&eng, KM_KEY_HOME, true);
+    km_engine_inject_text(&eng, "hi ");
+    km_engine_begin_step(&eng, 0.016f);
+    km_ui_begin_panel(&eng.ui, "TextPanel", (KmRect){10.0f, 10.0f, 220.0f, 100.0f});
+    km_ui_row(&eng.ui, 24.0f, 1);
+    km_ui_text_input(&eng.ui, "ti", tbuf, sizeof(tbuf));
+    km_ui_end_panel(&eng.ui);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_key(&eng, KM_KEY_HOME, false);
+    SUMMA_TEST_ASSERT_EQ_STR("hi world", tbuf);
+
+    eng.input.mods = KM_MOD_CTRL;
+    km_engine_inject_key(&eng, 'v', true);
+    km_engine_begin_step(&eng, 0.016f);
+    km_ui_begin_panel(&eng.ui, "TextPanel", (KmRect){10.0f, 10.0f, 220.0f, 100.0f});
+    km_ui_row(&eng.ui, 24.0f, 1);
+    km_ui_text_input(&eng.ui, "ti", tbuf, sizeof(tbuf));
+    km_ui_end_panel(&eng.ui);
+    km_engine_end_step(&eng, false);
+    km_engine_inject_key(&eng, 'v', false);
+    eng.input.mods = 0;
+    SUMMA_TEST_ASSERT_EQ_STR("hi worldworld", tbuf);
+
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_ui", argc, argv);
     SUMMA_TEST_RUN(test_ui_button_and_pointer_consume);
@@ -556,5 +707,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_ui_text_input_tail_scrolling_and_caret);
     SUMMA_TEST_RUN(test_ui_theme_presets_stack_and_colors);
     SUMMA_TEST_RUN(test_ui_font_store_binding_and_fallback);
+    SUMMA_TEST_RUN(test_ui_scroll_tabs_and_rich_text_input);
     return summa_test_end();
 }

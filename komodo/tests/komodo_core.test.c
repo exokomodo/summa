@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <summa/dron/dron.h>
+#include <summa/spirv/spirv.h>
 #include <summa/test/test.h>
 
 static void test_rng_determinism(void) {
@@ -416,6 +417,115 @@ static void test_default_mono_ttf_cell_fit(void) {
     }
 }
 
+static void test_instanced_draw_parity_and_clip_append(void) {
+    /* Verify instanced vertex shader compiles cleanly to both SPIR-V and MSL */
+    const char*      vsrc = km_draw_instanced_vert_shader_scm();
+    SummaSpirvResult spv  = summa_spirv_compile(vsrc);
+    SUMMA_TEST_ASSERT(spv.ok);
+    SUMMA_TEST_ASSERT(summa_spirv_validate(spv.words, spv.word_count, nullptr));
+    summa_spirv_free(&spv);
+    SummaSpirvTextResult msl = summa_spirv_compile_msl(vsrc);
+    SUMMA_TEST_ASSERT(msl.ok);
+    SUMMA_TEST_ASSERT(msl.len > 0u);
+    summa_spirv_text_free(&msl);
+
+    /* Software rasterizer parity between standard rect/sprite and KM_CMD_INSTANCES */
+    KmTextureStore ts = {0};
+    km_texture_store_init(&ts);
+    static const uint8_t PX[16] = {
+        255,
+        0,
+        0,
+        255,
+        0,
+        255,
+        0,
+        255,
+        0,
+        0,
+        255,
+        255,
+        255,
+        255,
+        0,
+        255,
+    };
+    KmTextureId tid = km_texture_create_rgba(&ts, 2u, 2u, PX, KM_FILTER_NEAREST);
+    SUMMA_TEST_ASSERT(tid != 0u);
+
+    KmFramebuffer fb1 = {0};
+    KmFramebuffer fb2 = {0};
+    SUMMA_TEST_ASSERT(km_fb_init(&fb1, 80, 64));
+    SUMMA_TEST_ASSERT(km_fb_init(&fb2, 80, 64));
+
+    KmDrawList dl1 = {0};
+    KmDrawList dl2 = {0};
+    km_draw_init(&dl1);
+    km_draw_init(&dl2);
+
+    KmRect         rects[2] = {{4.0f, 4.0f, 20.0f, 16.0f}, {28.0f, 6.0f, 14.0f, 20.0f}};
+    KmColor        rcols[2] = {km_color_rgb(200, 60, 40), km_color_rgb(40, 180, 220)};
+    KmDrawInstance sp[2]    = {
+        {.dst      = {8.0f, 30.0f, 16.0f, 16.0f},
+         .src      = {0, 0, 2, 2},
+         .color    = km_color_rgb(255, 255, 255),
+         .rotation = 0.0f,
+         .flags    = 0u},
+        {.dst      = {36.0f, 30.0f, 16.0f, 16.0f},
+         .src      = {0, 0, 2, 2},
+         .color    = km_color_rgb(120, 255, 200),
+         .rotation = 0.35f,
+         .flags    = KM_INSTANCE_FLIP_X},
+    };
+
+    km_clear(&dl1, km_color_rgb(12, 16, 20));
+    km_draw_rect(&dl1, rects[0], rcols[0]);
+    km_draw_rect(&dl1, rects[1], rcols[1]);
+    km_draw_sprite(&dl1, tid, sp[0].src, sp[0].dst, sp[0].rotation, false, false, sp[0].color);
+    km_draw_sprite(&dl1, tid, sp[1].src, sp[1].dst, sp[1].rotation, true, false, sp[1].color);
+
+    km_clear(&dl2, km_color_rgb(12, 16, 20));
+    km_draw_rects_instanced(&dl2, rects, rcols, 2u);
+    km_draw_sprites_instanced(&dl2, tid, sp, 2u);
+
+    km_raster_draw_list_ex(&fb1, &dl1, &ts, nullptr);
+    km_raster_draw_list_ex(&fb2, &dl2, &ts, nullptr);
+    SUMMA_TEST_ASSERT_EQ(km_fb_checksum(&fb1), km_fb_checksum(&fb2));
+
+    /* Clip-sandboxed km_draw_list_append prevents clear & pop-clip from escaping parent clip */
+    KmDrawList parent = {0};
+    KmDrawList child  = {0};
+    km_draw_init(&parent);
+    km_draw_init(&child);
+    km_clear(&parent, km_color_rgb(10, 10, 10));
+    km_draw_push_clip(&parent, (KmRect){30.0f, 10.0f, 20.0f, 20.0f});
+    km_clear(&child, km_color_rgb(240, 240, 240));
+    km_draw_push_clip(&child, (KmRect){0.0f, 0.0f, 80.0f, 64.0f});
+    km_draw_pop_clip(&child);
+    km_draw_pop_clip(&child); /* Extra pop must not escape parent clip */
+    km_draw_rect(&child, (KmRect){0.0f, 0.0f, 80.0f, 64.0f}, km_color_rgb(90, 210, 120));
+    SUMMA_TEST_ASSERT(km_draw_list_append(&parent, &child));
+    km_draw_pop_clip(&parent);
+
+    KmFramebuffer fb3 = {0};
+    SUMMA_TEST_ASSERT(km_fb_init(&fb3, 80, 64));
+    km_raster_draw_list(&fb3, &parent);
+    KmColor outside = km_fb_get_pixel(&fb3, 5, 5);
+    KmColor inside  = km_fb_get_pixel(&fb3, 35, 15);
+    SUMMA_TEST_ASSERT_EQ(10u, outside.r);
+    SUMMA_TEST_ASSERT_EQ(90u, inside.r);
+    SUMMA_TEST_ASSERT_EQ(210u, inside.g);
+
+    km_fb_free(&fb3);
+    km_draw_free(&child);
+    km_draw_free(&parent);
+    km_draw_free(&dl2);
+    km_draw_free(&dl1);
+    km_fb_free(&fb2);
+    km_fb_free(&fb1);
+    km_texture_store_free(&ts);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_core", argc, argv);
     SUMMA_TEST_RUN(test_rng_determinism);
@@ -427,5 +537,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_hidpi_scissor_scaling);
     SUMMA_TEST_RUN(test_font_store_hidpi_pixel_scale_rebake);
     SUMMA_TEST_RUN(test_default_mono_ttf_cell_fit);
+    SUMMA_TEST_RUN(test_instanced_draw_parity_and_clip_append);
     return summa_test_end();
 }
