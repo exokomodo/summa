@@ -1,6 +1,8 @@
 #include <SDL3/SDL.h>
 #include <komodo/km_audio.h>
 #include <komodo/km_font.h>
+#include <komodo/km_jobs.h>
+#include <komodo/km_mcp.h>
 #include <komodo/km_sdl3.h>
 #include <komodo/km_texture.h>
 #include <komodo/km_ttf.h>
@@ -1389,6 +1391,18 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
         while (SDL_GetAudioStreamQueued(win->audio_stream) < target_bytes) {
             float mix_buf[512 * 2];
             km_audio_mix_f32(&eng->audio, mix_buf, 512u);
+            if (eng->stream_ring && eng->stream_ring->channels == 2u) {
+                float    ring_buf[512 * 2];
+                uint32_t got = km_audio_ring_read(eng->stream_ring, ring_buf, 512u);
+                for (uint32_t s = 0; s < got * 2u; ++s) {
+                    float v = mix_buf[s] + ring_buf[s];
+                    if (v > 1.0f)
+                        v = 1.0f;
+                    else if (v < -1.0f)
+                        v = -1.0f;
+                    mix_buf[s] = v;
+                }
+            }
             if (!SDL_PutAudioStreamData(win->audio_stream, mix_buf, (int)sizeof(mix_buf)))
                 break;
         }
@@ -1848,4 +1862,151 @@ static bool km_sdl3_clip_set(const char* text, void* userdata) {
 void km_sdl3_attach_clipboard(KmEngine* eng) {
     if (eng)
         km_engine_set_clipboard_hooks(eng, km_sdl3_clip_get, km_sdl3_clip_set, nullptr);
+}
+
+int km_kernel_run_standalone(const KmAppKernelVTable* vt, int argc, char** argv) {
+    if (!vt)
+        return 1;
+    bool        headless   = false;
+    bool        mcp_mode   = false;
+    uint64_t    max_frames = 0u;
+    uint32_t    width      = 1280u;
+    uint32_t    height     = 800u;
+    const char* open_path  = nullptr;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("%s — Summa/Komodo modular tool (%s)\n"
+                   "Usage: %s [options]\n"
+                   "  --open PATH      Open file on startup\n"
+                   "  --width N        Window width (default: 1280)\n"
+                   "  --height N       Window height (default: 800)\n"
+                   "  --headless       Run without opening an SDL3 window\n"
+                   "  --frames N       Step N frames and exit (headless default: 1)\n"
+                   "  --mcp            Run stdio JSON-RPC 2.0 MCP server\n"
+                   "  --help           Show this help\n",
+                   vt->name ? vt->name : "app",
+                   vt->display_name ? vt->display_name : "Tool",
+                   argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--headless") == 0) {
+            headless = true;
+        } else if (strcmp(argv[i], "--mcp") == 0) {
+            mcp_mode = true;
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            long long n = strtoll(argv[++i], nullptr, 10);
+            if (n > 0)
+                max_frames = (uint64_t)n;
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            long w = strtol(argv[++i], nullptr, 10);
+            if (w >= 64 && w <= 7680)
+                width = (uint32_t)w;
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            long h = strtol(argv[++i], nullptr, 10);
+            if (h >= 64 && h <= 4320)
+                height = (uint32_t)h;
+        } else if (strcmp(argv[i], "--open") == 0 && i + 1 < argc) {
+            open_path = argv[++i];
+        } else if (argv[i][0] != '-' && !open_path) {
+            open_path = argv[i];
+        }
+    }
+    if (headless && max_frames == 0u)
+        max_frames = 1u;
+
+    KmEngine eng = {0};
+    if (!km_engine_init(&eng, width, height, 1ULL)) {
+        fprintf(stderr, "Failed to initialize Komodo engine\n");
+        return 1;
+    }
+
+    KmJobSystem* jobs = km_job_system_create(mcp_mode || headless ? 0u : 2u);
+    KmAppKernel  kern = {0};
+    if (!km_app_kernel_init(&kern, vt, &eng, jobs)) {
+        fprintf(stderr, "Failed to initialize %s kernel\n", vt->name ? vt->name : "app");
+        km_job_system_destroy(jobs);
+        km_engine_free(&eng);
+        return 1;
+    }
+
+    char err[256] = {0};
+    if (open_path && vt->open_file && !vt->open_file(kern.state, open_path, err, sizeof(err))) {
+        fprintf(stderr, "Open '%s': %s\n", open_path, err[0] ? err : "failed");
+    }
+
+    if (mcp_mode) {
+        KmMcpServer srv = {0};
+        km_mcp_init(&srv, &eng, nullptr);
+        km_mcp_set_server_name(&srv, vt->name ? vt->name : "komodo-tool");
+        if (vt->register_mcp)
+            vt->register_mcp(&srv, kern.state, vt->name);
+        int rc = km_mcp_run_stdio(&srv);
+        km_app_kernel_destroy(&kern);
+        km_job_system_destroy(jobs);
+        km_engine_free(&eng);
+        return rc;
+    }
+
+    KmWindow* win = nullptr;
+    if (!headless) {
+        char title[128];
+        snprintf(title, sizeof(title), "Summa — %s", vt->display_name ? vt->display_name : "Tool");
+        win = km_window_open(title, width, height, err, sizeof(err));
+        if (!win) {
+            fprintf(stderr, "Failed to open SDL3 window: %s\n", err[0] ? err : "unknown error");
+            km_app_kernel_destroy(&kern);
+            km_job_system_destroy(jobs);
+            km_engine_free(&eng);
+            return 1;
+        }
+        km_sdl3_attach_clipboard(&eng);
+    }
+
+    KmPaneSurface surf = {0};
+    km_pane_surface_init(&surf, (KmRect){0.0f, 0.0f, (float)eng.width, (float)eng.height}, &eng.fonts);
+
+    uint64_t prev_ticks = win ? SDL_GetTicksNS() : 0u;
+    uint64_t done       = 0u;
+    while (!eng.quit_requested && (max_frames == 0u || done < max_frames)) {
+        float dt = 1.0f / 60.0f;
+        if (win) {
+            uint64_t now = SDL_GetTicksNS();
+            if (prev_ticks > 0u && now > prev_ticks) {
+                double el = (double)(now - prev_ticks) / 1000000000.0;
+                if (el > 0.0 && el < 0.1)
+                    dt = (float)el;
+            }
+            prev_ticks = now;
+            km_window_poll(win, &eng);
+        }
+        km_engine_begin_step(&eng, dt);
+
+        KmRect vp        = {0.0f, 0.0f, (float)eng.width, (float)eng.height};
+        char*  clip_snap = km_engine_clipboard_get(&eng);
+        km_pane_surface_reset_frame(&surf, vp, &eng.fonts, &eng.input, eng.pixel_scale, clip_snap);
+        free(clip_snap);
+
+        if (vt->tick_and_draw) {
+            vt->tick_and_draw(kern.state, &surf, dt, &kern.cancel);
+        }
+        km_ui_end(&surf.ui);
+        km_pane_surface_commit_to_engine(&surf, &eng);
+        km_draw_list_append(&eng.draw, &surf.dl);
+        km_engine_end_step(&eng, headless);
+
+        if (win && !km_window_present(win, &eng, err, sizeof(err))) {
+            fprintf(stderr, "Present failed: %s\n", err[0] ? err : "unknown error");
+            break;
+        }
+        done++;
+        if (win && max_frames == 0u)
+            SDL_Delay(1);
+    }
+
+    km_pane_surface_free(&surf, &eng);
+    km_window_close(win);
+    km_app_kernel_destroy(&kern);
+    km_job_system_destroy(jobs);
+    km_engine_free(&eng);
+    return 0;
 }

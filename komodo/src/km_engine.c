@@ -131,6 +131,11 @@ void km_engine_inject_text(KmEngine* eng, const char* text) {
     km_input_push_text(&eng->input, text);
 }
 
+void km_engine_set_audio_ring(KmEngine* eng, KmAudioRing* ring) {
+    if (eng)
+        eng->stream_ring = ring;
+}
+
 void km_engine_set_clipboard_hooks(KmEngine* eng, KmClipboardGetFn get_fn, KmClipboardSetFn set_fn, void* userdata) {
     if (!eng)
         return;
