@@ -50,7 +50,9 @@ typedef enum {
     BRED_MINI_CONFIRM_DIRED_DELETE,
     BRED_MINI_PROJECT_FIND_FILE,
     BRED_MINI_GREP,
+    BRED_MINI_GREP_REGEXP,
     BRED_MINI_COMPILE,
+    BRED_MINI_ASYNC_SHELL,
     BRED_MINI_STRING_RECTANGLE,
     BRED_MINI_XREF_SELECT,
     BRED_MINI_IMENU,
@@ -151,6 +153,9 @@ typedef struct BredEditor {
     size_t isearch_match_len;
     size_t isearch_match_idx;
     size_t isearch_match_total;
+    bool   isearch_regex;
+    bool   isearch_error;
+    bool   qrepl_regex;
     char   qrepl_from[BRED_PATH_CAP];
     char   qrepl_to[BRED_PATH_CAP];
     size_t qrepl_replaced_count;
@@ -188,20 +193,22 @@ typedef struct BredEditor {
     size_t          bind_count;
     size_t          bind_cap;
 
-    char**          load_paths;
-    size_t          load_path_count;
-    size_t          load_path_cap;
-    char            lisp_dir[BRED_PATH_CAP];
-    char            user_init_path[BRED_PATH_CAP];
-    bool            no_user_init;
-    BredTheme       custom_dark;
-    BredTheme       custom_light;
-    bool            has_custom_theme;
-    BredHookList    hooks[BRED_HOOK_COUNT];
-    int             hook_depth;
-    BredMiniHistory repl_history;
-    int             repl_hist_pos;
-    char            repl_hist_draft[BRED_PATH_CAP];
+    char**                 load_paths;
+    size_t                 load_path_count;
+    size_t                 load_path_cap;
+    char                   lisp_dir[BRED_PATH_CAP];
+    char                   user_init_path[BRED_PATH_CAP];
+    bool                   no_user_init;
+    BredTheme              custom_dark;
+    BredTheme              custom_light;
+    bool                   has_custom_theme;
+    BredHookList           hooks[BRED_HOOK_COUNT];
+    int                    hook_depth;
+    BredMiniHistory        repl_history;
+    int                    repl_hist_pos;
+    char                   repl_hist_draft[BRED_PATH_CAP];
+    struct BredShellState* shells;
+    bool                   windmove_shift_arrows;
 
     char          project_root[BRED_PATH_CAP];
     char          project_active_root[BRED_PATH_CAP];
@@ -325,6 +332,12 @@ bool        bred_editor_split_window(BredEditor* ed, BredSplitDir dir);
 bool        bred_editor_delete_window(BredEditor* ed);
 bool        bred_editor_delete_other_windows(BredEditor* ed);
 bool        bred_editor_other_window(BredEditor* ed);
+bool        bred_editor_windmove(BredEditor* ed, int dx, int dy);
+bool        bred_editor_swap_window(BredEditor* ed);
+bool        bred_editor_rotate_window(BredEditor* ed);
+bool        bred_editor_transpose_frame(BredEditor* ed);
+bool        bred_editor_shrink_window(BredEditor* ed);
+void        bred_editor_tick(BredEditor* ed);
 
 void bred_editor_log(BredEditor* ed, const char* msg);
 bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap);

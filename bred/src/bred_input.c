@@ -1,5 +1,6 @@
 #include <bred/bred_editor.h>
 #include <bred/bred_scheme.h>
+#include <bred/bred_shell.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -411,6 +412,7 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (!ed || !input)
         return;
     ed->update_tick++;
+    bred_shell_poll(ed);
     bred_editor_ensure_layout(ed);
     bred_kmacro_record_input(ed, input);
 
@@ -487,6 +489,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         bred_buffer_set_time_ms(buf, (uint64_t)(ed->engine->elapsed * 1000.0));
     }
     if (bred_repl_handle_key(ed, input))
+        return;
+    if (bred_shell_handle_key(ed, input))
         return;
     if (bred_project_handle_special_key(ed, input))
         return;

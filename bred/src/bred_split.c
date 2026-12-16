@@ -239,3 +239,190 @@ BredSplitNode* bred_split_hit_divider(BredSplitNode* node, float x, float y, flo
     }
     return nullptr;
 }
+
+bool bred_split_swap_panes(BredSplitNode* root, size_t pane_a, size_t pane_b) {
+    if (!root)
+        return false;
+    BredSplitNode* na = bred_split_find_leaf(root, pane_a);
+    BredSplitNode* nb = bred_split_find_leaf(root, pane_b);
+    if (!na || !nb)
+        return false;
+    size_t tmp  = na->pane_id;
+    na->pane_id = nb->pane_id;
+    nb->pane_id = tmp;
+    return true;
+}
+
+static void bred_split_collect_leaf_ptrs(BredSplitNode* node, BredSplitNode*** arr, size_t* count, size_t* cap) {
+    if (!node)
+        return;
+    if (node->dir == BRED_SPLIT_LEAF) {
+        if (*count == *cap) {
+            size_t          nc    = *cap ? (*cap * 2u) : 16u;
+            BredSplitNode** grown = realloc(*arr, nc * sizeof(BredSplitNode*));
+            if (!grown)
+                return;
+            *arr = grown;
+            *cap = nc;
+        }
+        (*arr)[(*count)++] = node;
+        return;
+    }
+    bred_split_collect_leaf_ptrs(node->first, arr, count, cap);
+    bred_split_collect_leaf_ptrs(node->second, arr, count, cap);
+}
+
+bool bred_split_rotate_panes(BredSplitNode* root, bool reverse) {
+    if (!root || root->dir == BRED_SPLIT_LEAF)
+        return false;
+    BredSplitNode** leaves = nullptr;
+    size_t          count  = 0;
+    size_t          cap    = 0;
+    bred_split_collect_leaf_ptrs(root, &leaves, &count, &cap);
+    if (count < 2u) {
+        free(leaves);
+        return false;
+    }
+    if (!reverse) {
+        size_t last = leaves[count - 1u]->pane_id;
+        for (size_t i = count - 1u; i > 0u; --i) {
+            leaves[i]->pane_id = leaves[i - 1u]->pane_id;
+        }
+        leaves[0]->pane_id = last;
+    } else {
+        size_t first = leaves[0]->pane_id;
+        for (size_t i = 0u; i + 1u < count; ++i) {
+            leaves[i]->pane_id = leaves[i + 1u]->pane_id;
+        }
+        leaves[count - 1u]->pane_id = first;
+    }
+    free(leaves);
+    return true;
+}
+
+static bool bred_split_find_parent_of(const BredSplitNode* node, size_t pane_id, BredSplitNode** out_parent) {
+    if (!node || node->dir == BRED_SPLIT_LEAF)
+        return false;
+    if ((node->first && node->first->dir == BRED_SPLIT_LEAF && node->first->pane_id == pane_id) ||
+        (node->second && node->second->dir == BRED_SPLIT_LEAF && node->second->pane_id == pane_id)) {
+        *out_parent = (BredSplitNode*)node;
+        return true;
+    }
+    return bred_split_find_parent_of(node->first, pane_id, out_parent) ||
+           bred_split_find_parent_of(node->second, pane_id, out_parent);
+}
+
+bool bred_split_transpose_parent(BredSplitNode* root, size_t pane_id) {
+    BredSplitNode* parent = nullptr;
+    if (!bred_split_find_parent_of(root, pane_id, &parent) || !parent)
+        return false;
+    parent->dir = (parent->dir == BRED_SPLIT_RIGHT) ? BRED_SPLIT_BELOW : BRED_SPLIT_RIGHT;
+    return true;
+}
+
+static void
+bred_split_collect_const_leaves(const BredSplitNode* node, const BredSplitNode*** arr, size_t* count, size_t* cap) {
+    if (!node)
+        return;
+    if (node->dir == BRED_SPLIT_LEAF) {
+        if (*count == *cap) {
+            size_t                nc    = *cap ? (*cap * 2u) : 16u;
+            const BredSplitNode** grown = realloc((void*)*arr, nc * sizeof(const BredSplitNode*));
+            if (!grown)
+                return;
+            *arr = grown;
+            *cap = nc;
+        }
+        (*arr)[(*count)++] = node;
+        return;
+    }
+    bred_split_collect_const_leaves(node->first, arr, count, cap);
+    bred_split_collect_const_leaves(node->second, arr, count, cap);
+}
+
+bool bred_split_find_neighbor(const BredSplitNode* root, size_t active_pane_id, int dx, int dy, size_t* out_pane_id) {
+    if (!root || (dx == 0 && dy == 0) || !out_pane_id)
+        return false;
+    const BredSplitNode** leaves = nullptr;
+    size_t                count  = 0;
+    size_t                cap    = 0;
+    bred_split_collect_const_leaves(root, &leaves, &count, &cap);
+    const BredSplitNode* cur = nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        if (leaves[i]->pane_id == active_pane_id) {
+            cur = leaves[i];
+            break;
+        }
+    }
+    if (!cur) {
+        free((void*)leaves);
+        return false;
+    }
+
+    KmRect a   = cur->rect;
+    float  acx = a.x + a.w * 0.5f;
+    float  acy = a.y + a.h * 0.5f;
+
+    const BredSplitNode* best      = nullptr;
+    bool                 best_ov   = false;
+    float                best_p    = 1e9f;
+    float                best_orth = 1e9f;
+
+    for (size_t i = 0; i < count; ++i) {
+        const BredSplitNode* cand = leaves[i];
+        if (cand == cur)
+            continue;
+        KmRect b        = cand->rect;
+        float  bcx      = b.x + b.w * 0.5f;
+        float  bcy      = b.y + b.h * 0.5f;
+        bool   ok       = false;
+        float  p_dist   = 1e9f;
+        float  orth_gap = 1e9f;
+        bool   has_ov   = false;
+
+        if (dx > 0 && b.x >= a.x + a.w - 2.0f) {
+            ok       = true;
+            p_dist   = fabsf(b.x - (a.x + a.w));
+            float t  = a.y > b.y ? a.y : b.y;
+            float bt = (a.y + a.h) < (b.y + b.h) ? (a.y + a.h) : (b.y + b.h);
+            has_ov   = (bt > t + 0.5f);
+            orth_gap = fabsf(bcy - acy);
+        } else if (dx < 0 && b.x + b.w <= a.x + 2.0f) {
+            ok       = true;
+            p_dist   = fabsf(a.x - (b.x + b.w));
+            float t  = a.y > b.y ? a.y : b.y;
+            float bt = (a.y + a.h) < (b.y + b.h) ? (a.y + a.h) : (b.y + b.h);
+            has_ov   = (bt > t + 0.5f);
+            orth_gap = fabsf(bcy - acy);
+        } else if (dy > 0 && b.y >= a.y + a.h - 2.0f) {
+            ok       = true;
+            p_dist   = fabsf(b.y - (a.y + a.h));
+            float l  = a.x > b.x ? a.x : b.x;
+            float r  = (a.x + a.w) < (b.x + b.w) ? (a.x + a.w) : (b.x + b.w);
+            has_ov   = (r > l + 0.5f);
+            orth_gap = fabsf(bcx - acx);
+        } else if (dy < 0 && b.y + b.h <= a.y + 2.0f) {
+            ok       = true;
+            p_dist   = fabsf(a.y - (b.y + b.h));
+            float l  = a.x > b.x ? a.x : b.x;
+            float r  = (a.x + a.w) < (b.x + b.w) ? (a.x + a.w) : (b.x + b.w);
+            has_ov   = (r > l + 0.5f);
+            orth_gap = fabsf(bcx - acx);
+        }
+        if (!ok)
+            continue;
+        bool better = !best || (has_ov && !best_ov) ||
+                      (has_ov == best_ov &&
+                       (p_dist < best_p - 0.5f || (fabsf(p_dist - best_p) <= 0.5f && orth_gap < best_orth)));
+        if (better) {
+            best      = cand;
+            best_ov   = has_ov;
+            best_p    = p_dist;
+            best_orth = orth_gap;
+        }
+    }
+    if (best)
+        *out_pane_id = best->pane_id;
+    free((void*)leaves);
+    return best != nullptr;
+}

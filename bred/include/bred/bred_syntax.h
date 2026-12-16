@@ -48,12 +48,32 @@ typedef struct {
 } BredSpanList;
 
 typedef struct {
-    uint8_t block_comment_depth;
-    bool    in_string;
-    char    string_delim;
-    bool    in_triple_quote;
-    bool    in_code_fence;
+    uint16_t block_comment_depth;
+    bool     in_string;
+    char     string_delim;
+    bool     in_triple_quote;
+    bool     in_code_fence;
+    bool     in_preproc_cont;
 } BredLexState;
+
+typedef struct {
+    BredLexState end_state;
+    BredSpanList spans;
+    bool         valid;
+    bool         has_prev_end;
+} BredCachedLine;
+
+typedef struct {
+    BredCachedLine* lines;
+    size_t          count;
+    size_t          cap;
+    size_t          dirty_from;
+    size_t          dirty_to;
+    size_t          lexed_end;
+    bool            has_dirty;
+    BredMajorMode   cached_mode;
+    size_t          last_relexed_count;
+} BredSyntaxCache;
 
 typedef struct {
     KmColor bg;
@@ -104,6 +124,10 @@ const char*   bred_mode_line_comment(BredMajorMode mode);
 void bred_span_list_free(BredSpanList* list);
 void bred_syntax_tokenize_line(
     BredMajorMode mode, const char* text, size_t len, BredLexState* state, BredSpanList* out);
+void bred_syntax_cache_free(BredSyntaxCache* cache);
+void bred_syntax_cache_invalidate(BredBuffer* buf, size_t from_line, size_t to_line, ptrdiff_t line_delta);
+void bred_syntax_cache_prepare(BredBuffer* buf, size_t up_to_line);
+const BredSpanList* bred_syntax_cache_get_line(BredBuffer* buf, size_t line_idx);
 
 BredTheme bred_theme_default(bool dark);
 KmColor   bred_theme_tok_color(const BredTheme* th, BredTokKind kind);

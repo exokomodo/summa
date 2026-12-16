@@ -34,7 +34,7 @@ static const char* bred_basename(const char* s) {
 BredMajorMode bred_mode_detect(const char* name, const char* path) {
     const char* target = (path && *path) ? path : (name ? name : "");
     const char* base   = bred_basename(target);
-    if (name && (strcmp(name, "*scratch*") == 0 || strcmp(name, "*repl*") == 0))
+    if (name && (strcmp(name, "*scratch*") == 0 || strcmp(name, "*repl*") == 0 || strcmp(name, "*scheme-repl*") == 0))
         return BRED_MODE_SCHEME;
     if (strcmp(base, "BUILD") == 0 || strcmp(base, "BUILD.bazel") == 0 || strcmp(base, "MODULE.bazel") == 0 ||
         bred_has_suffix(target, ".bzl")) {
@@ -408,15 +408,28 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
 
     size_t i = 0;
     while (i < len) {
+        if (st->in_preproc_cont) {
+            bred_emit_span(out, i, len - i, BRED_TOK_PREPROC);
+            size_t t = len;
+            while (t > 0 && text[t - 1u] == '\r')
+                t--;
+            st->in_preproc_cont = (t > 0 && text[t - 1u] == '\\');
+            break;
+        }
         if (st->block_comment_depth > 0) {
             size_t start = i;
             while (i < len) {
-                if (i + 1u < len && text[i] == '*' && text[i + 1u] == '/') {
-                    st->block_comment_depth = 0;
+                if (i + 1u < len && text[i] == '/' && text[i + 1u] == '*') {
+                    st->block_comment_depth++;
                     i += 2u;
-                    break;
+                } else if (i + 1u < len && text[i] == '*' && text[i + 1u] == '/') {
+                    st->block_comment_depth--;
+                    i += 2u;
+                    if (st->block_comment_depth == 0)
+                        break;
+                } else {
+                    i++;
                 }
-                i++;
             }
             bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
             continue;
@@ -441,6 +454,10 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
         if (i == 0 || (out->count == 1 && out->items[0].kind == BRED_TOK_DEFAULT)) {
             if (text[i] == '#') {
                 bred_emit_span(out, i, len - i, BRED_TOK_PREPROC);
+                size_t t = len;
+                while (t > 0 && text[t - 1u] == '\r')
+                    t--;
+                st->in_preproc_cont = (t > 0 && text[t - 1u] == '\\');
                 break;
             }
         }
@@ -452,13 +469,18 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
             size_t start            = i;
             st->block_comment_depth = 1;
             i += 2u;
-            while (i < len) {
-                if (i + 1u < len && text[i] == '*' && text[i + 1u] == '/') {
-                    st->block_comment_depth = 0;
+            while (i < len && st->block_comment_depth > 0) {
+                if (i + 1u < len && text[i] == '/' && text[i + 1u] == '*') {
+                    st->block_comment_depth++;
                     i += 2u;
-                    break;
+                } else if (i + 1u < len && text[i] == '*' && text[i + 1u] == '/') {
+                    st->block_comment_depth--;
+                    i += 2u;
+                    if (st->block_comment_depth == 0)
+                        break;
+                } else {
+                    i++;
                 }
-                i++;
             }
             bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
             continue;
@@ -933,6 +955,187 @@ void bred_syntax_tokenize_line(
         bred_span_list_free(&dummy);
 }
 
+static bool bred_lex_state_eq(BredLexState a, BredLexState b) {
+    return a.block_comment_depth == b.block_comment_depth && a.in_string == b.in_string &&
+           a.string_delim == b.string_delim && a.in_triple_quote == b.in_triple_quote &&
+           a.in_code_fence == b.in_code_fence && a.in_preproc_cont == b.in_preproc_cont;
+}
+
+void bred_syntax_cache_free(BredSyntaxCache* cache) {
+    if (!cache)
+        return;
+    for (size_t i = 0; i < cache->count; ++i) {
+        bred_span_list_free(&cache->lines[i].spans);
+    }
+    free(cache->lines);
+    memset(cache, 0, sizeof(*cache));
+}
+
+static bool bred_syntax_cache_ensure_cap(BredSyntaxCache* cache, size_t need) {
+    if (need <= cache->cap)
+        return true;
+    size_t next = cache->cap ? cache->cap : 64u;
+    while (next < need)
+        next *= 2u;
+    BredCachedLine* grown = realloc(cache->lines, next * sizeof(BredCachedLine));
+    if (!grown)
+        return false;
+    memset(&grown[cache->cap], 0, (next - cache->cap) * sizeof(BredCachedLine));
+    cache->lines = grown;
+    cache->cap   = next;
+    return true;
+}
+
+void bred_syntax_cache_invalidate(BredBuffer* buf, size_t from_line, size_t to_line, ptrdiff_t line_delta) {
+    if (!buf)
+        return;
+    BredSyntaxCache* c = &buf->syntax_cache;
+    if (c->count == 0 || c->cached_mode != buf->mode) {
+        bred_syntax_cache_free(c);
+        return;
+    }
+
+    size_t old_count = c->count;
+    size_t new_count = buf->line_count;
+    if (line_delta < 0) {
+        size_t del_cnt = (size_t)(-line_delta);
+        size_t rem_s   = from_line + 1u;
+        size_t rem_e   = rem_s + del_cnt;
+        if (rem_e > old_count)
+            rem_e = old_count;
+        for (size_t i = rem_s; i < rem_e; ++i) {
+            bred_span_list_free(&c->lines[i].spans);
+            memset(&c->lines[i], 0, sizeof(c->lines[i]));
+        }
+        if (rem_e < old_count && rem_s < old_count) {
+            memmove(&c->lines[rem_s], &c->lines[rem_e], (old_count - rem_e) * sizeof(BredCachedLine));
+            size_t cleared = old_count - (rem_s + (old_count - rem_e));
+            if (cleared > 0)
+                memset(&c->lines[old_count - cleared], 0, cleared * sizeof(BredCachedLine));
+        }
+        c->count = new_count;
+        if (c->lexed_end > from_line + 1u) {
+            c->lexed_end = (c->lexed_end > del_cnt) ? (c->lexed_end - del_cnt) : 0u;
+        }
+    } else if (line_delta > 0) {
+        size_t ins_cnt = (size_t)line_delta;
+        if (!bred_syntax_cache_ensure_cap(c, new_count)) {
+            bred_syntax_cache_free(c);
+            return;
+        }
+        size_t ins_at = from_line + 1u;
+        if (ins_at < old_count) {
+            memmove(&c->lines[ins_at + ins_cnt], &c->lines[ins_at], (old_count - ins_at) * sizeof(BredCachedLine));
+        }
+        for (size_t i = ins_at; i < ins_at + ins_cnt && i < new_count; ++i) {
+            memset(&c->lines[i], 0, sizeof(c->lines[i]));
+        }
+        c->count = new_count;
+        if (c->lexed_end > ins_at) {
+            c->lexed_end += ins_cnt;
+        }
+    } else if (new_count != old_count) {
+        bred_syntax_cache_free(c);
+        return;
+    }
+
+    size_t new_to = (line_delta >= 0) ? (to_line + (size_t)line_delta) : from_line;
+    if (new_to >= new_count && new_count > 0)
+        new_to = new_count - 1u;
+
+    if (from_line < c->lexed_end) {
+        if (!c->has_dirty) {
+            c->dirty_from = from_line;
+            c->dirty_to   = new_to;
+            c->has_dirty  = true;
+        } else {
+            if (from_line < c->dirty_from)
+                c->dirty_from = from_line;
+            if (c->dirty_to < from_line)
+                c->dirty_to = from_line;
+            if (line_delta != 0 && c->dirty_to >= from_line) {
+                ptrdiff_t shifted = (ptrdiff_t)c->dirty_to + line_delta;
+                c->dirty_to       = shifted > 0 ? (size_t)shifted : 0u;
+            }
+            if (new_to > c->dirty_to)
+                c->dirty_to = new_to;
+        }
+        if (c->dirty_to >= new_count && new_count > 0)
+            c->dirty_to = new_count - 1u;
+    }
+    if (c->lexed_end > new_count)
+        c->lexed_end = new_count;
+}
+
+void bred_syntax_cache_prepare(BredBuffer* buf, size_t up_to_line) {
+    if (!buf || buf->line_count == 0)
+        return;
+    BredSyntaxCache* c = &buf->syntax_cache;
+    if (c->cached_mode != buf->mode || c->count != buf->line_count) {
+        bred_syntax_cache_free(c);
+        if (!bred_syntax_cache_ensure_cap(c, buf->line_count))
+            return;
+        c->count       = buf->line_count;
+        c->cached_mode = buf->mode;
+        c->lexed_end   = 0;
+        c->has_dirty   = false;
+    }
+
+    size_t target = up_to_line < buf->line_count ? up_to_line : (buf->line_count - 1u);
+    if (!c->has_dirty && target < c->lexed_end)
+        return;
+
+    c->last_relexed_count = 0;
+    size_t li             = c->has_dirty ? c->dirty_from : c->lexed_end;
+    if (li > c->lexed_end)
+        li = c->lexed_end;
+
+    BredLexState st = {0};
+    if (li > 0 && c->lines[li - 1u].valid)
+        st = c->lines[li - 1u].end_state;
+
+    while (li < buf->line_count) {
+        if (!c->has_dirty && li > target)
+            break;
+
+        BredCachedLine* entry   = &c->lines[li];
+        BredLexState    old_end = entry->end_state;
+        bool            had_old = entry->has_prev_end;
+
+        bred_syntax_tokenize_line(buf->mode, buf->lines[li].text, buf->lines[li].len, &st, &entry->spans);
+        entry->end_state    = st;
+        entry->valid        = true;
+        entry->has_prev_end = true;
+        c->last_relexed_count++;
+        if (li + 1u > c->lexed_end)
+            c->lexed_end = li + 1u;
+
+        if (c->has_dirty && li >= c->dirty_to && had_old && bred_lex_state_eq(old_end, st)) {
+            c->has_dirty = false;
+            if (target < c->lexed_end)
+                break;
+            li = c->lexed_end;
+            if (li > 0 && li <= buf->line_count && c->lines[li - 1u].valid)
+                st = c->lines[li - 1u].end_state;
+            continue;
+        }
+        li++;
+    }
+    if (c->has_dirty && li >= c->lexed_end) {
+        c->has_dirty = false;
+    }
+}
+
+const BredSpanList* bred_syntax_cache_get_line(BredBuffer* buf, size_t line_idx) {
+    if (!buf || line_idx >= buf->line_count)
+        return nullptr;
+    bred_syntax_cache_prepare(buf, line_idx);
+    if (line_idx < buf->syntax_cache.count && buf->syntax_cache.lines[line_idx].valid) {
+        return &buf->syntax_cache.lines[line_idx].spans;
+    }
+    return nullptr;
+}
+
 BredTheme bred_theme_default(bool dark) {
     if (dark) {
         return (BredTheme){
@@ -1092,8 +1295,6 @@ bool bred_syntax_find_matching_paren(const BredBuffer* buf,
     if (!have)
         return false;
 
-    BredLexState    st    = {0};
-    BredSpanList    spans = {0};
     BredParenEntry* stack = nullptr;
     size_t          sp    = 0;
     size_t          scap  = 0;
@@ -1106,10 +1307,12 @@ bool bred_syntax_find_matching_paren(const BredBuffer* buf,
     size_t open_depth    = 0;
 
     for (size_t li = 0; li < buf->line_count && !found; ++li) {
-        const BredLine* cur = &buf->lines[li];
-        bred_syntax_tokenize_line(buf->mode, cur->text, cur->len, &st, &spans);
-        for (size_t s = 0; s < spans.count && !found; ++s) {
-            BredTokenSpan span = spans.items[s];
+        const BredLine*     cur       = &buf->lines[li];
+        const BredSpanList* cached_sp = bred_syntax_cache_get_line((BredBuffer*)buf, li);
+        if (!cached_sp)
+            continue;
+        for (size_t s = 0; s < cached_sp->count && !found; ++s) {
+            BredTokenSpan span = cached_sp->items[s];
             if (span.kind != BRED_TOK_OPERATOR)
                 continue;
             for (size_t c = span.start; c < span.start + span.len; ++c) {
@@ -1164,7 +1367,6 @@ bool bred_syntax_find_matching_paren(const BredBuffer* buf,
     }
 
 done:
-    bred_span_list_free(&spans);
     free(stack);
     if (!src_is_delim)
         return false;

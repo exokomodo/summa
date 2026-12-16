@@ -49,6 +49,7 @@ typedef enum {
     BRED_BUF_GREP,
     BRED_BUF_COMPILE,
     BRED_BUF_OCCUR,
+    BRED_BUF_SHELL,
 } BredBufferKind;
 
 typedef struct {
@@ -78,22 +79,23 @@ typedef struct BredBuffer {
     size_t          repl_prompt_line;
     size_t          repl_prompt_col;
 
-    BredEditOp*  undo_ops;
-    size_t       undo_len;
-    size_t       undo_cap;
-    size_t       undo_cursor;
-    uint64_t     revision;
-    uint64_t     saved_revision;
-    uint64_t     next_revision;
-    uint64_t     active_group_id;
-    uint64_t     next_group_id;
-    uint32_t     group_depth;
-    bool         in_group;
-    bool         undo_can_coalesce;
-    BredEditKind undo_last_kind;
-    bool         undo_last_was_space;
-    uint64_t     undo_last_time_ms;
-    uint64_t     current_time_ms;
+    BredEditOp*     undo_ops;
+    size_t          undo_len;
+    size_t          undo_cap;
+    size_t          undo_cursor;
+    uint64_t        revision;
+    uint64_t        saved_revision;
+    uint64_t        next_revision;
+    uint64_t        active_group_id;
+    uint64_t        next_group_id;
+    uint32_t        group_depth;
+    bool            in_group;
+    bool            undo_can_coalesce;
+    BredEditKind    undo_last_kind;
+    bool            undo_last_was_space;
+    uint64_t        undo_last_time_ms;
+    uint64_t        current_time_ms;
+    BredSyntaxCache syntax_cache;
 } BredBuffer;
 
 bool bred_buffer_init(BredBuffer* buf, const char* name);

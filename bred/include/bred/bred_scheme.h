@@ -21,6 +21,7 @@ bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const char* expr);
 bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const char* expr_or_null);
 
 bool bred_repl_open(BredEditor* ed);
+bool bred_scheme_repl_open(BredEditor* ed);
 bool bred_repl_handle_key(BredEditor* ed, const KmInputState* input);
 
 #endif /* BRED_BRED_SCHEME_H */

@@ -2405,6 +2405,75 @@ bool km_cartridge_eval(
     return true;
 }
 
+static void km_read_tmpfile_into(FILE* fp, char* buf, size_t cap) {
+    if (!buf || cap == 0)
+        return;
+    buf[0] = '\0';
+    if (!fp)
+        return;
+    fflush(fp);
+    if (fseek(fp, 0, SEEK_SET) != 0)
+        return;
+    size_t n = fread(buf, 1u, cap - 1u, fp);
+    buf[n]   = '\0';
+}
+
+bool km_cartridge_eval_capture(KmCartridge* cart,
+                               const char*  expr,
+                               char*        result_buf,
+                               size_t       result_cap,
+                               char*        stdout_buf,
+                               size_t       stdout_cap,
+                               char*        stderr_buf,
+                               size_t       stderr_cap,
+                               char*        err_buf,
+                               size_t       err_cap) {
+    if (result_buf && result_cap > 0)
+        result_buf[0] = '\0';
+    if (stdout_buf && stdout_cap > 0)
+        stdout_buf[0] = '\0';
+    if (stderr_buf && stderr_cap > 0)
+        stderr_buf[0] = '\0';
+    if (!cart || !expr) {
+        km_set_err(err_buf, err_cap, "invalid eval argument");
+        return false;
+    }
+
+    FILE* out_fp = (stdout_buf && stdout_cap > 0) ? tmpfile() : nullptr;
+    FILE* err_fp = (stderr_buf && stderr_cap > 0) ? tmpfile() : nullptr;
+    if (out_fp)
+        summa_scheme_set_output(out_fp);
+    if (err_fp)
+        summa_scheme_set_error_output(err_fp);
+
+    SummaSchemeValue res = {};
+    SummaSchemeError err = summa_scheme_eval_cstr(cart->env, expr, &res);
+
+    if (out_fp)
+        summa_scheme_set_output(nullptr);
+    if (err_fp)
+        summa_scheme_set_error_output(nullptr);
+
+    km_read_tmpfile_into(out_fp, stdout_buf, stdout_cap);
+    km_read_tmpfile_into(err_fp, stderr_buf, stderr_cap);
+    if (out_fp)
+        fclose(out_fp);
+    if (err_fp)
+        fclose(err_fp);
+
+    if (err.had) {
+        km_set_err(err_buf, err_cap, err.message);
+        return false;
+    }
+    if (result_buf && result_cap > 0) {
+        result_buf[0] = '\0';
+        KmStrAcc acc  = {.buf = result_buf, .len = 0, .cap = result_cap};
+        km_format_scm_val_rec(&res, &acc, 0);
+    }
+    summa_scheme_value_free(&res);
+    return true;
+}
+
 bool km_cartridge_step(KmCartridge* cart, float dt, bool rasterize, char* err_buf, size_t err_cap) {
     if (!cart || !cart->engine) {
         km_set_err(err_buf, err_cap, "invalid cartridge");

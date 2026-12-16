@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/regex/regex.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1256,7 +1257,86 @@ static bool bred_jump_to_loc(BredEditor* ed, const char* base_dir, const char* f
     return true;
 }
 
-bool bred_project_grep(struct BredEditor* ed, const char* query, const char* root_override) {
+bool bred_project_jump_loc_text(struct BredEditor* ed, const char* line_text) {
+    if (!ed || !line_text || !*line_text)
+        return false;
+    char   file[BRED_PATH_CAP] = {};
+    size_t line = 0, col = 0;
+    if (!bred_parse_diagnostic_line(line_text, file, sizeof(file), &line, &col))
+        return false;
+    const char* base =
+        ed->error_base_dir[0]
+            ? ed->error_base_dir
+            : (ed->project_active_root[0] ? ed->project_active_root : (ed->project_root[0] ? ed->project_root : "."));
+    return bred_jump_to_loc(ed, base, file, line, col);
+}
+
+static bool bred_regex_pat_has_upper(const char* s) {
+    if (!s)
+        return false;
+    for (; *s; ++s) {
+        if (isupper((unsigned char)*s))
+            return true;
+    }
+    return false;
+}
+
+size_t bred_project_expand_capture(const char*   line_text,
+                                   size_t        mstart,
+                                   size_t        mend,
+                                   const size_t* gstarts,
+                                   const size_t* gends,
+                                   uint32_t      gcount,
+                                   const char*   tpl,
+                                   char*         out,
+                                   size_t        cap) {
+    if (!out || cap == 0)
+        return 0u;
+    size_t pos = 0;
+    if (!tpl)
+        tpl = "";
+    for (size_t i = 0; tpl[i] && pos + 1u < cap; ++i) {
+        if (tpl[i] == '$' && tpl[i + 1u] != '\0') {
+            char nxt = tpl[i + 1u];
+            if (nxt == '$') {
+                out[pos++] = '$';
+                i++;
+                continue;
+            }
+            if (nxt == '&' || nxt == '0') {
+                size_t seg = mend > mstart ? (mend - mstart) : 0u;
+                if (seg > cap - 1u - pos)
+                    seg = cap - 1u - pos;
+                if (line_text && seg > 0)
+                    memcpy(out + pos, line_text + mstart, seg);
+                pos += seg;
+                i++;
+                continue;
+            }
+            if (nxt >= '1' && nxt <= '9') {
+                uint32_t gidx = (uint32_t)(nxt - '0');
+                if (gidx < gcount && gstarts && gends && gends[gidx] >= gstarts[gidx]) {
+                    size_t gs  = gstarts[gidx];
+                    size_t ge  = gends[gidx];
+                    size_t seg = ge - gs;
+                    if (seg > cap - 1u - pos)
+                        seg = cap - 1u - pos;
+                    if (line_text && seg > 0)
+                        memcpy(out + pos, line_text + gs, seg);
+                    pos += seg;
+                }
+                i++;
+                continue;
+            }
+        }
+        out[pos++] = tpl[i];
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+static bool
+bred_project_grep_impl(struct BredEditor* ed, const char* query, bool use_regex, const char* root_override) {
     if (!ed || !query || !*query) {
         if (ed) {
             snprintf(ed->echo, sizeof(ed->echo), "Grep query is empty");
@@ -1265,17 +1345,36 @@ bool bred_project_grep(struct BredEditor* ed, const char* query, const char* roo
         return false;
     }
 
+    SummaRegex* re = nullptr;
+    if (use_regex) {
+        SummaRegexError rerr   = {0};
+        uint32_t        rflags = bred_regex_pat_has_upper(query) ? 0u : SUMMA_REGEX_ICASE;
+        re                     = summa_regex_compile(query, rflags, &rerr);
+        if (!re) {
+            snprintf(ed->echo, sizeof(ed->echo), "Invalid regexp: %.180s", rerr.message);
+            ed->bell_triggered = true;
+            return false;
+        }
+    }
+
     char root[BRED_PATH_CAP] = {};
     if (root_override && *root_override) {
-        if (!bred_project_normalize_path(root_override, root, sizeof(root)))
+        if (!bred_project_normalize_path(root_override, root, sizeof(root))) {
+            if (re)
+                summa_regex_free(re);
             return false;
+        }
     } else if (!bred_project_detect_root(ed, root, sizeof(root))) {
+        if (re)
+            summa_regex_free(re);
         return false;
     }
 
     char** files      = nullptr;
     size_t file_count = 0;
     if (!bred_project_collect_files(root, &files, &file_count, BRED_PROJECT_MAX_FILES)) {
+        if (re)
+            summa_regex_free(re);
         snprintf(ed->echo, sizeof(ed->echo), "Grep failed to scan %.180s", root);
         ed->bell_triggered = true;
         return false;
@@ -1286,7 +1385,10 @@ bool bred_project_grep(struct BredEditor* ed, const char* query, const char* roo
     bred_proj_copy(ed->error_base_dir, sizeof(ed->error_base_dir), root);
 
     BredProjText tb = {};
-    bred_tb_appendf(&tb, "; *grep* - \"%.120s\"  (RET/C-x ` jump, n/p step, g rerun, q quit)\n", query);
+    bred_tb_appendf(&tb,
+                    "; *grep* (%s) - \"%.120s\"  (RET/C-x ` jump, n/p step, g rerun, q quit)\n",
+                    use_regex ? "regexp" : "literal",
+                    query);
     bred_tb_appendf(&tb, "; Root: %.240s\n", root);
 
     size_t cur_line    = (size_t)BRED_RESULTS_HEADER_LINES;
@@ -1334,7 +1436,17 @@ bool bred_project_grep(struct BredEditor* ed, const char* query, const char* roo
                 llen--;
 
             size_t mcol = 0;
-            if (bred_search_find_on_line(p, llen, query, 0u, &mcol)) {
+            bool   hit  = false;
+            if (use_regex) {
+                SummaRegexMatch rm = {0};
+                if (summa_regex_find_at(re, p, llen, 0u, nullptr, 0, &rm) && rm.matched) {
+                    mcol = rm.start;
+                    hit  = true;
+                }
+            } else {
+                hit = bred_search_find_on_line(p, llen, query, 0u, &mcol);
+            }
+            if (hit) {
                 size_t snippet_len = llen > 512u ? 512u : llen;
                 char   msg[256]    = {};
                 size_t mlen        = llen < sizeof(msg) ? llen : sizeof(msg) - 1u;
@@ -1356,6 +1468,8 @@ bool bred_project_grep(struct BredEditor* ed, const char* query, const char* roo
         free(data);
     }
     bred_project_files_free(files, file_count);
+    if (re)
+        summa_regex_free(re);
 
     if (match_count == 0) {
         bred_tb_appendf(&tb, "(No matches found)\n");
@@ -1387,6 +1501,86 @@ bool bred_project_grep(struct BredEditor* ed, const char* query, const char* roo
     bred_editor_switch_to_buffer_idx(ed, gidx);
     bred_editor_sync_pane_from_buf(ed);
     snprintf(ed->echo, sizeof(ed->echo), "Grep: %zu match(es) for \"%.100s\"", match_count, query);
+    return true;
+}
+
+bool bred_project_grep(struct BredEditor* ed, const char* query, const char* root_override) {
+    return bred_project_grep_impl(ed, query, false, root_override);
+}
+
+bool bred_project_grep_regexp(struct BredEditor* ed, const char* pattern, const char* root_override) {
+    return bred_project_grep_impl(ed, pattern, true, root_override);
+}
+
+bool bred_project_query_replace_regexp(
+    struct BredEditor* ed, const char* pattern, const char* replacement, bool* out_bad_regex, size_t* out_replaced) {
+    if (out_bad_regex)
+        *out_bad_regex = false;
+    if (out_replaced)
+        *out_replaced = 0u;
+    if (!ed || !pattern || !*pattern)
+        return false;
+    bred_editor_sync_buf_from_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    if (!buf || buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+
+    SummaRegexError rerr   = {0};
+    uint32_t        rflags = bred_regex_pat_has_upper(pattern) ? 0u : SUMMA_REGEX_ICASE;
+    SummaRegex*     re     = summa_regex_compile(pattern, rflags, &rerr);
+    if (!re) {
+        if (out_bad_regex)
+            *out_bad_regex = true;
+        snprintf(ed->echo, sizeof(ed->echo), "Invalid regexp: %.180s", rerr.message);
+        ed->bell_triggered = true;
+        return false;
+    }
+
+    size_t start_line = ap ? ap->cursor_line : buf->cursor_line;
+    size_t start_col  = ap ? ap->cursor_col : buf->cursor_col;
+    size_t count      = 0;
+
+    bred_buffer_undo_begin_group(buf);
+    for (size_t li = start_line; li < buf->line_count; ++li) {
+        size_t col = (li == start_line) ? start_col : 0u;
+        for (;;) {
+            const BredLine* ln = &buf->lines[li];
+            if (col > ln->len)
+                break;
+            SummaRegexMatch rm = {0};
+            if (!summa_regex_find_at(re, ln->text, ln->len, col, nullptr, 0, &rm) || !rm.matched)
+                break;
+
+            size_t gs[10] = {0};
+            size_t ge[10] = {0};
+            for (size_t g = 0; g < rm.group_count && g < 10u; ++g) {
+                if (rm.groups[g].matched) {
+                    gs[g] = rm.groups[g].start;
+                    ge[g] = rm.groups[g].end;
+                }
+            }
+            char   exp[BRED_PATH_CAP * 2u] = {};
+            size_t elen                    = bred_project_expand_capture(
+                ln->text, rm.start, rm.end, gs, ge, (uint32_t)rm.group_count, replacement, exp, sizeof(exp));
+            if (!bred_buffer_replace_range(buf, li, rm.start, li, rm.end, exp, elen, true))
+                break;
+            count++;
+            size_t adv = rm.start + elen;
+            if (rm.end == rm.start)
+                adv++;
+            col = adv;
+        }
+    }
+    bred_buffer_undo_end_group(buf);
+    summa_regex_free(re);
+
+    bred_editor_sync_pane_from_buf(ed);
+    if (out_replaced)
+        *out_replaced = count;
+    snprintf(ed->echo, sizeof(ed->echo), "Replaced %zu regexp occurrence(s)", count);
     return true;
 }
 

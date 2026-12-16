@@ -1,8 +1,10 @@
 #include <bred/bred_editor.h>
 #include <bred/bred_syntax.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/regex/regex.h>
 
 static const char* bred_mini_prompt(const BredEditor* ed) {
     switch (ed->mini_mode) {
@@ -36,8 +38,12 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Find project file: ";
     case BRED_MINI_GREP:
         return "Grep (project): ";
+    case BRED_MINI_GREP_REGEXP:
+        return "Grep regexp (project): ";
     case BRED_MINI_COMPILE:
         return "Compile command: ";
+    case BRED_MINI_ASYNC_SHELL:
+        return "Async shell command: ";
     case BRED_MINI_STRING_RECTANGLE:
         return "String rectangle: ";
     case BRED_MINI_XREF_SELECT:
@@ -49,7 +55,7 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
     case BRED_MINI_REGEX_OCCUR:
         return "Regex occur: ";
     case BRED_MINI_QREPL_FROM:
-        return "Query replace: ";
+        return ed->qrepl_regex ? "Query replace regexp: " : "Query replace: ";
     default:
         return "";
     }
@@ -62,10 +68,13 @@ static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap,
     case BRED_MINI_ISEARCH_FWD:
     case BRED_MINI_ISEARCH_BWD: {
         bool        fwd     = (ed->mini_mode == BRED_MINI_ISEARCH_FWD);
-        const char* dir_lbl = fwd ? "I-search" : "I-search backward";
+        const char* dir_lbl = fwd ? (ed->isearch_regex ? "I-search regexp" : "I-search")
+                                  : (ed->isearch_regex ? "I-search regexp backward" : "I-search backward");
         const char* pfx     = "";
         if (ed->mini_input[0]) {
-            if (!ed->isearch_found)
+            if (ed->isearch_error)
+                pfx = "Invalid regexp ";
+            else if (!ed->isearch_found)
                 pfx = "Failing ";
             else if (ed->isearch_wrapped)
                 pfx = "Wrapped ";
@@ -78,7 +87,7 @@ static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap,
         break;
     }
     case BRED_MINI_QREPL_TO:
-        snprintf(out, cap, "Query replace %.40s with: ", ed->qrepl_from);
+        snprintf(out, cap, "Query replace%s %.40s with: ", ed->qrepl_regex ? " regexp" : "", ed->qrepl_from);
         break;
     case BRED_MINI_QREPL_ACT:
         if (out_show_cursor)
@@ -207,7 +216,8 @@ static void bred_draw_line_slice(const BredEditor*   ed,
                                  size_t              p_dst_col,
                                  bool                draw_cursor,
                                  bool                active,
-                                 size_t              cursor_col) {
+                                 size_t              cursor_col,
+                                 const SummaRegex*   search_re) {
     if (has_region && line_idx >= rl0 && line_idx <= rl1) {
         size_t sel_s = (line_idx == rl0) ? rc0 : 0u;
         size_t sel_e = (line_idx == rl1) ? rc1 : (line->len + 1u);
@@ -223,27 +233,52 @@ static void bred_draw_line_slice(const BredEditor*   ed,
     }
     if (active && (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD ||
                    ed->mini_mode == BRED_MINI_QREPL_ACT)) {
-        const char* sq   = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_from : ed->mini_input;
-        size_t      qlen = strlen(sq);
-        if (qlen > 0) {
-            size_t pos = 0;
-            size_t mc  = 0;
-            while (bred_search_find_on_line(line->text, line->len, sq, pos, &mc)) {
-                size_t ms = mc;
-                size_t me = mc + qlen;
-                if (ms < col_start)
-                    ms = col_start;
-                if (me > col_end)
-                    me = col_end;
-                if (me > ms) {
-                    bool is_cur =
-                        (ed->isearch_found && line_idx == ed->isearch_match_line && mc == ed->isearch_match_col);
-                    KmColor mbg = is_cur ? th->search_cur_bg : th->search_match_bg;
-                    float   x0  = bred_col_x(ed, line, col_start, ms, text_x, char_w);
-                    float   x1  = bred_col_x(ed, line, col_start, me, text_x, char_w);
-                    km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, mbg);
+        const char* sq     = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_from : ed->mini_input;
+        bool        use_rx = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_regex : ed->isearch_regex;
+        if (use_rx && search_re) {
+            size_t          pos = 0;
+            SummaRegexMatch rm  = {0};
+            while (pos <= line->len && summa_regex_find_at(search_re, line->text, line->len, pos, nullptr, 0, &rm) &&
+                   rm.matched) {
+                size_t mlen = rm.end - rm.start;
+                if (mlen > 0) {
+                    size_t ms = rm.start < col_start ? col_start : rm.start;
+                    size_t me = rm.end > col_end ? col_end : rm.end;
+                    if (me > ms) {
+                        bool    is_cur = (ed->isearch_found && line_idx == ed->isearch_match_line &&
+                                          rm.start == ed->isearch_match_col);
+                        KmColor mbg    = is_cur ? th->search_cur_bg : th->search_match_bg;
+                        float   x0     = bred_col_x(ed, line, col_start, ms, text_x, char_w);
+                        float   x1     = bred_col_x(ed, line, col_start, me, text_x, char_w);
+                        km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, mbg);
+                    }
+                    pos = rm.end;
+                } else {
+                    pos = rm.start + 1u;
                 }
-                pos = mc + qlen;
+            }
+        } else if (!use_rx) {
+            size_t qlen = strlen(sq);
+            if (qlen > 0) {
+                size_t pos = 0;
+                size_t mc  = 0;
+                while (bred_search_find_on_line(line->text, line->len, sq, pos, &mc)) {
+                    size_t ms = mc;
+                    size_t me = mc + qlen;
+                    if (ms < col_start)
+                        ms = col_start;
+                    if (me > col_end)
+                        me = col_end;
+                    if (me > ms) {
+                        bool is_cur =
+                            (ed->isearch_found && line_idx == ed->isearch_match_line && mc == ed->isearch_match_col);
+                        KmColor mbg = is_cur ? th->search_cur_bg : th->search_match_bg;
+                        float   x0  = bred_col_x(ed, line, col_start, ms, text_x, char_w);
+                        float   x1  = bred_col_x(ed, line, col_start, me, text_x, char_w);
+                        km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, mbg);
+                    }
+                    pos = mc + qlen;
+                }
             }
         }
     }
@@ -367,9 +402,31 @@ static void bred_render_pane(
     km_draw_rect(dl, text_area, active ? th->bg : th->bg_inactive);
     km_draw_rect(dl, (KmRect){text_area.x, text_area.y, gutter_w, text_area.h}, th->gutter_bg);
 
-    BredLexState lex_st = {0};
-    for (size_t i = 0; i < pane->scroll_line && i < buf->line_count; ++i) {
-        bred_syntax_tokenize_line(buf->mode, buf->lines[i].text, buf->lines[i].len, &lex_st, nullptr);
+    if (buf->line_count > 0) {
+        size_t prep_end = pane->scroll_line + visible_lines;
+        if (prep_end >= buf->line_count)
+            prep_end = buf->line_count - 1u;
+        bred_syntax_cache_prepare((BredBuffer*)buf, prep_end);
+    }
+
+    SummaRegex* search_re = nullptr;
+    if (active && (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD ||
+                   ed->mini_mode == BRED_MINI_QREPL_ACT)) {
+        const char* sq     = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_from : ed->mini_input;
+        bool        use_rx = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_regex : ed->isearch_regex;
+        if (use_rx && sq && *sq) {
+            uint32_t rflags = 0;
+            bool     has_up = false;
+            for (const char* p = sq; *p; ++p) {
+                if (isupper((unsigned char)*p)) {
+                    has_up = true;
+                    break;
+                }
+            }
+            if (!has_up)
+                rflags |= SUMMA_REGEX_ICASE;
+            search_re = summa_regex_compile(sq, rflags, nullptr);
+        }
     }
 
     km_draw_push_clip(dl, text_area);
@@ -391,7 +448,11 @@ static void bred_render_pane(
                 diag_mark = "W";
             }
         }
-        bred_syntax_tokenize_line(buf->mode, line->text, line->len, &lex_st, spans);
+        const BredSpanList* line_spans = bred_syntax_cache_get_line((BredBuffer*)buf, line_idx);
+        if (!line_spans) {
+            spans->count = 0;
+            line_spans   = spans;
+        }
 
         if (!ed->soft_wrap) {
             float ly = text_area.y + 4.0f + (float)vis_row * line_h;
@@ -420,7 +481,7 @@ static void bred_render_pane(
                                  dl,
                                  th,
                                  line,
-                                 spans,
+                                 line_spans,
                                  col_start,
                                  col_end,
                                  text_x,
@@ -442,7 +503,8 @@ static void bred_render_pane(
                                  p_dst_col,
                                  draw_cursor,
                                  active,
-                                 pane->cursor_col);
+                                 pane->cursor_col,
+                                 search_re);
             vis_row++;
         } else {
             size_t chunks = (line->len == 0) ? 1u : ((line->len + visible_cols - 1u) / visible_cols);
@@ -482,7 +544,7 @@ static void bred_render_pane(
                                      dl,
                                      th,
                                      line,
-                                     spans,
+                                     line_spans,
                                      col_start,
                                      col_end,
                                      text_x,
@@ -504,11 +566,14 @@ static void bred_render_pane(
                                      p_dst_col,
                                      draw_cursor,
                                      active,
-                                     pane->cursor_col);
+                                     pane->cursor_col,
+                                     search_re);
                 vis_row++;
             }
         }
     }
+    if (search_re)
+        summa_regex_free(search_re);
     km_draw_pop_clip(dl);
 
     if (buf->line_count > visible_lines) {

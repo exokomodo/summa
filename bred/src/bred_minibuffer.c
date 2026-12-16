@@ -1,13 +1,16 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_editor.h>
+#include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
+#include <bred/bred_shell.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/regex/regex.h>
 #include <sys/stat.h>
 
 static bool bred_has_upper(const char* s) {
@@ -46,14 +49,15 @@ bool bred_search_find_on_line(const char* text, size_t len, const char* query, s
     return false;
 }
 
-static bool bred_search_run(BredEditor* ed,
-                            const char* query,
-                            size_t      from_line,
-                            size_t      from_col,
-                            bool        forward,
-                            bool        allow_same,
-                            bool        allow_wrap,
-                            bool        cursor_at_end) {
+static bool bred_search_run_impl(BredEditor* ed,
+                                 const char* query,
+                                 bool        use_regex,
+                                 size_t      from_line,
+                                 size_t      from_col,
+                                 bool        forward,
+                                 bool        allow_same,
+                                 bool        allow_wrap,
+                                 bool        cursor_at_end) {
     BredPane*   ap  = bred_editor_active_pane(ed);
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (!ap || !buf)
@@ -61,63 +65,99 @@ static bool bred_search_run(BredEditor* ed,
 
     ed->isearch_found       = false;
     ed->isearch_wrapped     = false;
+    ed->isearch_error       = false;
     ed->isearch_match_idx   = 0;
     ed->isearch_match_total = 0;
     ed->isearch_match_len   = 0;
 
     if (!query || !*query)
         return false;
-    size_t qlen = strlen(query);
+
+    SummaRegex* re = nullptr;
+    if (use_regex) {
+        uint32_t rflags = bred_has_upper(query) ? 0u : SUMMA_REGEX_ICASE;
+        re              = summa_regex_compile(query, rflags, nullptr);
+        if (!re) {
+            ed->isearch_error = true;
+            return false;
+        }
+    }
+    size_t lit_len = strlen(query);
 
     bool   has_first_any = false, has_last_any = false, has_after = false, has_before = false;
-    size_t first_any_l = 0, first_any_c = 0, last_any_l = 0, last_any_c = 0;
-    size_t after_l = 0, after_c = 0, after_idx = 0;
-    size_t before_l = 0, before_c = 0, before_idx = 0;
+    size_t first_any_l = 0, first_any_c = 0, first_any_len = 0;
+    size_t last_any_l = 0, last_any_c = 0, last_any_len = 0;
+    size_t after_l = 0, after_c = 0, after_len = 0, after_idx = 0;
+    size_t before_l = 0, before_c = 0, before_len = 0, before_idx = 0;
 
     for (size_t li = 0; li < buf->line_count; ++li) {
         const BredLine* ln  = &buf->lines[li];
         size_t          col = 0;
-        size_t          mc  = 0;
-        while (bred_search_find_on_line(ln->text, ln->len, query, col, &mc)) {
+        for (;;) {
+            size_t mc   = 0;
+            size_t mlen = 0;
+            if (use_regex) {
+                if (col > ln->len)
+                    break;
+                SummaRegexMatch rm = {0};
+                if (!summa_regex_find_at(re, ln->text, ln->len, col, nullptr, 0, &rm) || !rm.matched)
+                    break;
+                mc   = rm.start;
+                mlen = rm.end - rm.start;
+            } else {
+                if (!bred_search_find_on_line(ln->text, ln->len, query, col, &mc))
+                    break;
+                mlen = lit_len;
+            }
             ed->isearch_match_total++;
             if (!has_first_any) {
                 has_first_any = true;
                 first_any_l   = li;
                 first_any_c   = mc;
+                first_any_len = mlen;
             }
             has_last_any = true;
             last_any_l   = li;
             last_any_c   = mc;
+            last_any_len = mlen;
 
             if (!has_after && (li > from_line || (li == from_line && (allow_same ? mc >= from_col : mc > from_col)))) {
                 has_after = true;
                 after_l   = li;
                 after_c   = mc;
+                after_len = mlen;
                 after_idx = ed->isearch_match_total;
             }
             if (li < from_line || (li == from_line && (allow_same ? mc <= from_col : mc < from_col))) {
                 has_before = true;
                 before_l   = li;
                 before_c   = mc;
+                before_len = mlen;
                 before_idx = ed->isearch_match_total;
             }
-            col = mc + (qlen > 0 ? qlen : 1u);
+            col = mc + (mlen > 0 ? mlen : 1u);
+            if (col > ln->len)
+                break;
         }
     }
+    if (re)
+        summa_regex_free(re);
 
     if (ed->isearch_match_total == 0)
         return false;
 
-    size_t ml = 0, mc = 0, midx = 0;
+    size_t ml = 0, mc = 0, mlen = 0, midx = 0;
     if (forward) {
         if (has_after) {
             ml                  = after_l;
             mc                  = after_c;
+            mlen                = after_len;
             midx                = after_idx;
             ed->isearch_wrapped = false;
         } else if (allow_wrap && has_first_any) {
             ml                  = first_any_l;
             mc                  = first_any_c;
+            mlen                = first_any_len;
             midx                = 1;
             ed->isearch_wrapped = true;
         } else {
@@ -127,11 +167,13 @@ static bool bred_search_run(BredEditor* ed,
         if (has_before) {
             ml                  = before_l;
             mc                  = before_c;
+            mlen                = before_len;
             midx                = before_idx;
             ed->isearch_wrapped = false;
         } else if (allow_wrap && has_last_any) {
             ml                  = last_any_l;
             mc                  = last_any_c;
+            mlen                = last_any_len;
             midx                = ed->isearch_match_total;
             ed->isearch_wrapped = true;
         } else {
@@ -142,15 +184,28 @@ static bool bred_search_run(BredEditor* ed,
     ed->isearch_found      = true;
     ed->isearch_match_line = ml;
     ed->isearch_match_col  = mc;
-    ed->isearch_match_len  = qlen;
+    ed->isearch_match_len  = mlen;
     ed->isearch_match_idx  = midx;
 
     ap->cursor_line           = ml;
-    ap->cursor_col            = cursor_at_end ? (mc + qlen) : mc;
+    ap->cursor_col            = cursor_at_end ? (mc + mlen) : mc;
     ap->goal_col              = ap->cursor_col;
     ap->ensure_cursor_visible = true;
     bred_editor_load_pane_cursor(ed);
     return true;
+}
+
+static bool bred_search_run(BredEditor* ed,
+                            const char* query,
+                            size_t      from_line,
+                            size_t      from_col,
+                            bool        forward,
+                            bool        allow_same,
+                            bool        allow_wrap,
+                            bool        cursor_at_end) {
+    bool use_rx = (ed->mini_mode == BRED_MINI_QREPL_ACT) ? ed->qrepl_regex : ed->isearch_regex;
+    return bred_search_run_impl(
+        ed, query, use_rx, from_line, from_col, forward, allow_same, allow_wrap, cursor_at_end);
 }
 
 static char* bred_mb_strdup(const char* s) {
@@ -499,8 +554,12 @@ static void bred_mb_submit(BredEditor* ed) {
         }
     } else if (mode == BRED_MINI_GREP) {
         bred_project_grep(ed, arg, nullptr);
+    } else if (mode == BRED_MINI_GREP_REGEXP) {
+        bred_project_grep_regexp(ed, arg, nullptr);
     } else if (mode == BRED_MINI_COMPILE) {
         bred_project_compile(ed, arg, nullptr);
+    } else if (mode == BRED_MINI_ASYNC_SHELL) {
+        bred_shell_exec_async(ed, arg, "*async-shell*", nullptr);
     } else if (mode == BRED_MINI_STRING_RECTANGLE) {
         bred_rect_string_apply(ed, arg);
     } else if (mode == BRED_MINI_OCCUR) {
@@ -605,12 +664,40 @@ static void bred_mb_submit(BredEditor* ed) {
         BredPane* ap             = bred_editor_active_pane(ed);
         size_t    fl             = ap ? ap->cursor_line : 0;
         size_t    fc             = ap ? ap->cursor_col : 0;
-        if (!bred_search_run(ed, ed->qrepl_from, fl, fc, true, true, false, false)) {
-            snprintf(ed->echo, sizeof(ed->echo), "Replaced 0 occurrences");
+        if (!bred_search_run_impl(ed, ed->qrepl_from, ed->qrepl_regex, fl, fc, true, true, false, false)) {
+            if (ed->isearch_error)
+                snprintf(ed->echo, sizeof(ed->echo), "Invalid regexp: %.120s", ed->qrepl_from);
+            else
+                snprintf(ed->echo, sizeof(ed->echo), "Replaced 0 occurrences");
             return;
         }
         bred_minibuffer_open(ed, BRED_MINI_QREPL_ACT, "");
     }
+}
+
+static bool
+bred_replace_current_match(BredEditor* ed, BredBuffer* buf, size_t ml, size_t mc, size_t mlen, SummaRegex* re) {
+    if (!ed->qrepl_regex || !re) {
+        size_t tlen = strlen(ed->qrepl_to);
+        return bred_buffer_replace_range(buf, ml, mc, ml, mc + mlen, ed->qrepl_to, tlen, true);
+    }
+    if (ml >= buf->line_count)
+        return false;
+    const BredLine* ln = &buf->lines[ml];
+    SummaRegexMatch rm = {0};
+    if (!summa_regex_find_at(re, ln->text, ln->len, mc, nullptr, 0, &rm) || !rm.matched || rm.start != mc)
+        return false;
+    size_t gs[10] = {0}, ge[10] = {0};
+    for (size_t g = 0; g < rm.group_count && g < 10u; ++g) {
+        if (rm.groups[g].matched) {
+            gs[g] = rm.groups[g].start;
+            ge[g] = rm.groups[g].end;
+        }
+    }
+    char   exp[BRED_PATH_CAP * 2u] = {};
+    size_t elen                    = bred_project_expand_capture(
+        ln->text, rm.start, rm.end, gs, ge, (uint32_t)rm.group_count, ed->qrepl_to, exp, sizeof(exp));
+    return bred_buffer_replace_range(buf, ml, rm.start, ml, rm.end, exp, elen, true);
 }
 
 static bool bred_handle_qrepl_act(BredEditor* ed, const KmInputState* input, bool ctrl) {
@@ -645,13 +732,17 @@ static bool bred_handle_qrepl_act(BredEditor* ed, const KmInputState* input, boo
         return true;
     }
 
-    size_t flen = strlen(ed->qrepl_from);
-    size_t tlen = strlen(ed->qrepl_to);
+    SummaRegex* re = nullptr;
+    if (ed->qrepl_regex) {
+        uint32_t rflags = bred_has_upper(ed->qrepl_from) ? 0u : SUMMA_REGEX_ICASE;
+        re              = summa_regex_compile(ed->qrepl_from, rflags, nullptr);
+    }
 
     if (act == 'y' || act == ' ') {
-        size_t ml = ed->isearch_match_line;
-        size_t mc = ed->isearch_match_col;
-        if (bred_buffer_replace_range(buf, ml, mc, ml, mc + flen, ed->qrepl_to, tlen, true)) {
+        size_t ml   = ed->isearch_match_line;
+        size_t mc   = ed->isearch_match_col;
+        size_t mlen = ed->isearch_regex || ed->qrepl_regex ? ed->isearch_match_len : strlen(ed->qrepl_from);
+        if (bred_replace_current_match(ed, buf, ml, mc, mlen, re)) {
             ed->qrepl_replaced_count++;
             if (ap) {
                 ap->cursor_line           = buf->cursor_line;
@@ -662,23 +753,29 @@ static bool bred_handle_qrepl_act(BredEditor* ed, const KmInputState* input, boo
                 bred_editor_load_pane_cursor(ed);
             }
         }
-        if (!bred_search_run(ed, ed->qrepl_from, buf->cursor_line, buf->cursor_col, true, true, false, false)) {
+        size_t next_line = buf->cursor_line;
+        size_t next_col  = (mlen == 0) ? (buf->cursor_col + 1u) : buf->cursor_col;
+        if (!bred_search_run_impl(
+                ed, ed->qrepl_from, ed->qrepl_regex, next_line, next_col, true, true, false, false)) {
             ed->mini_mode = BRED_MINI_NONE;
             snprintf(ed->echo, sizeof(ed->echo), "Replaced %zu occurrences", ed->qrepl_replaced_count);
         }
     } else if (act == 'n') {
-        size_t ml = ed->isearch_match_line;
-        size_t mc = ed->isearch_match_col;
-        if (!bred_search_run(ed, ed->qrepl_from, ml, mc + flen, true, true, false, false)) {
+        size_t ml   = ed->isearch_match_line;
+        size_t mc   = ed->isearch_match_col;
+        size_t mlen = ed->qrepl_regex ? ed->isearch_match_len : strlen(ed->qrepl_from);
+        size_t step = mlen > 0 ? mlen : 1u;
+        if (!bred_search_run_impl(ed, ed->qrepl_from, ed->qrepl_regex, ml, mc + step, true, true, false, false)) {
             ed->mini_mode = BRED_MINI_NONE;
             snprintf(ed->echo, sizeof(ed->echo), "Replaced %zu occurrences", ed->qrepl_replaced_count);
         }
     } else if (act == '!') {
         bred_buffer_undo_begin_group(buf);
         for (;;) {
-            size_t ml = ed->isearch_match_line;
-            size_t mc = ed->isearch_match_col;
-            if (!bred_buffer_replace_range(buf, ml, mc, ml, mc + flen, ed->qrepl_to, tlen, true))
+            size_t ml   = ed->isearch_match_line;
+            size_t mc   = ed->isearch_match_col;
+            size_t mlen = ed->qrepl_regex ? ed->isearch_match_len : strlen(ed->qrepl_from);
+            if (!bred_replace_current_match(ed, buf, ml, mc, mlen, re))
                 break;
             ed->qrepl_replaced_count++;
             if (ap) {
@@ -689,13 +786,17 @@ static bool bred_handle_qrepl_act(BredEditor* ed, const KmInputState* input, boo
                 bred_pane_clamp_cursor(buf, ap);
                 bred_editor_load_pane_cursor(ed);
             }
-            if (!bred_search_run(ed, ed->qrepl_from, buf->cursor_line, buf->cursor_col, true, true, false, false))
+            size_t next_col = (mlen == 0) ? (buf->cursor_col + 1u) : buf->cursor_col;
+            if (!bred_search_run_impl(
+                    ed, ed->qrepl_from, ed->qrepl_regex, buf->cursor_line, next_col, true, true, false, false))
                 break;
         }
         bred_buffer_undo_end_group(buf);
         ed->mini_mode = BRED_MINI_NONE;
         snprintf(ed->echo, sizeof(ed->echo), "Replaced %zu occurrences", ed->qrepl_replaced_count);
     }
+    if (re)
+        summa_regex_free(re);
     return true;
 }
 
