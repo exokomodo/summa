@@ -6,6 +6,6 @@ cc_library(
     hdrs = glob(["include/summa/**/*.h"]),
     copts = SUMMA_COPTS,
     includes = ["include"],
-    linkopts = ["-lm", "-ldl"],
+    linkopts = ["-lm", "-ldl", "-pthread"],
     visibility = ["//visibility:public"],
 )
