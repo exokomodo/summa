@@ -68,6 +68,9 @@ typedef struct SummaSchemeRecord_t*       SummaSchemeRecord;
 typedef struct SummaSchemePort_t*         SummaSchemePort;
 typedef struct SummaSchemeEnvSpec_t*      SummaSchemeEnvSpec;
 typedef struct SummaSchemeLibRegistry_t*  SummaSchemeLibRegistry;
+typedef struct SummaSchemeVmBox_t*        SummaSchemeVmBox;
+typedef struct SummaSchemeVmProto_t*      SummaSchemeVmProto;
+typedef struct SummaSchemeVmUpval_t       SummaSchemeVmUpval;
 
 SUMMA_ARRAY_GENERATE_TYPE_DEF(SummaList, list, SummaSchemeValue)
 
@@ -93,6 +96,7 @@ typedef enum {
     SUMMA_GC_PORT,
     SUMMA_GC_ENV_SPEC,
     SUMMA_GC_LIB_REGISTRY,
+    SUMMA_GC_VM_BOX,
 } SummaSchemeGCNodeKind;
 
 typedef struct SummaSchemeGCNode {
@@ -356,6 +360,10 @@ struct SummaSchemeProcedure_t {
     bool                     is_static;
     bool                     body_is_simple;
     bool                     params_unique;
+    SummaSchemeVmProto       vm_proto;
+    SummaSchemeVmUpval*      vm_upvals;
+    uint16_t                 vm_upval_count;
+    uint8_t                  vm_compile_state; /* 0 = uncompiled, 1 = compiled, 2 = rejected (CEK) */
 };
 
 SummaSchemeValue
@@ -471,6 +479,7 @@ typedef union {
     SummaSchemeSyntax       syntax;
     SummaList               values_list;
     SummaSchemeVector       vector;
+    SummaSchemeVmBox        vm_box;
 } SummaSchemeValueUnion;
 
 #define summa_make_scheme_eof() ((SummaSchemeValue){.type = SummaSchemeEofType})
@@ -524,6 +533,7 @@ struct SummaSchemeEnvironment_t {
     SummaSchemeLibRegistry   lib_registry;
     uint32_t*                hash_slots; /* binding_idx + 1, 0 = empty */
     size_t                   hash_cap;   /* power of 2 when hash_slots != nullptr, else 0 */
+    uint64_t                 env_id;
     bool                     immutable;
     SummaSchemeBinding       inline_bindings[SUMMA_SCHEME_ENV_INLINE_CAP];
 };
@@ -634,16 +644,64 @@ static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_LAMBDA     = nullptr;
 static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_ELLIPSIS   = nullptr;
 static SummaSchemeSymbolName SUMMA_SCHEME_SYMBOL_UNDERSCORE = nullptr;
 
-static FILE*                SUMMA_SCHEME_OUTPUT           = nullptr;
-static uint64_t             SUMMA_SCHEME_HYG_MARK_COUNTER = 0;
-static uint64_t             SUMMA_SCHEME_PROC_ID_COUNTER  = 0;
-static uint64_t             SUMMA_SCHEME_SYNTAX_EPOCH     = 1u;
-static int                  SUMMA_SCHEME_CMD_ARGC         = 0;
-static const char* const*   SUMMA_SCHEME_CMD_ARGV         = nullptr;
-static const char* const*   SUMMA_SCHEME_ENVP             = nullptr;
-static bool                 SUMMA_SCHEME_EXITED           = false;
-static int                  SUMMA_SCHEME_EXIT_CODE        = 0;
-static SummaSchemeErrorKind SUMMA_SCHEME_LAST_ERR_KIND    = SUMMA_ERR_GENERAL;
+static FILE*    SUMMA_SCHEME_OUTPUT            = nullptr;
+static uint64_t SUMMA_SCHEME_HYG_MARK_COUNTER  = 0;
+static uint64_t SUMMA_SCHEME_PROC_ID_COUNTER   = 0;
+static uint64_t SUMMA_SCHEME_SYNTAX_EPOCH      = 1u;
+static uint64_t SUMMA_SCHEME_NEXT_ENV_ID       = 0u;
+static uint64_t SUMMA_SCHEME_ENV_STRUCT_EPOCH  = 1u;
+static uint64_t SUMMA_SCHEME_FAST_OP_EPOCH     = 1u;
+static uint64_t SUMMA_SCHEME_PROC_REBIND_EPOCH = 1u;
+
+/* Internal-only tag for VM mutable capture boxes (stored strictly in VM stack
+ * slots and reified VM frames; never exposed to Scheme or public callers).
+ * Kept out of SummaSchemeValueType so downstream exhaustive switches stay clean. */
+#define SUMMA_SCHEME_VM_BOX_TYPE ((SummaSchemeValueType)((int)SummaSchemeVectorType + 1))
+
+typedef enum {
+    SUMMA_VM_FSYM_ADD = 0,
+    SUMMA_VM_FSYM_SUB,
+    SUMMA_VM_FSYM_MUL,
+    SUMMA_VM_FSYM_REM,
+    SUMMA_VM_FSYM_NUM_EQ,
+    SUMMA_VM_FSYM_LT,
+    SUMMA_VM_FSYM_GT,
+    SUMMA_VM_FSYM_LE,
+    SUMMA_VM_FSYM_GE,
+    SUMMA_VM_FSYM_ZERO_P,
+    SUMMA_VM_FSYM_NOT,
+    SUMMA_VM_FSYM_EQ_P,
+    SUMMA_VM_FSYM_NULL_P,
+    SUMMA_VM_FSYM_PAIR_P,
+    SUMMA_VM_FSYM_CAR,
+    SUMMA_VM_FSYM_CDR,
+    SUMMA_VM_FSYM_CONS,
+    SUMMA_VM_FSYM_LIST,
+    SUMMA_VM_FSYM_VEC_REF,
+    SUMMA_VM_FSYM_VEC_SET,
+    SUMMA_VM_FSYM_COUNT,
+} SummaSchemeVmFastSymIdx;
+
+static SummaSchemeSymbolName SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_COUNT];
+static bool                  SUMMA_SCHEME_SYMBOLS_READY = false;
+
+static bool summa_scheme_vm_is_fast_op_sym(const SummaSchemeSymbolName sym) {
+    if (!sym || !SUMMA_SCHEME_SYMBOLS_READY) {
+        return false;
+    }
+    for (size_t i = 0; i < (size_t)SUMMA_VM_FSYM_COUNT; i++) {
+        if (SUMMA_SCHEME_VM_FAST_SYMS[i] == sym) {
+            return true;
+        }
+    }
+    return false;
+}
+static int                  SUMMA_SCHEME_CMD_ARGC      = 0;
+static const char* const*   SUMMA_SCHEME_CMD_ARGV      = nullptr;
+static const char* const*   SUMMA_SCHEME_ENVP          = nullptr;
+static bool                 SUMMA_SCHEME_EXITED        = false;
+static int                  SUMMA_SCHEME_EXIT_CODE     = 0;
+static SummaSchemeErrorKind SUMMA_SCHEME_LAST_ERR_KIND = SUMMA_ERR_GENERAL;
 
 void summa_scheme_set_output(FILE* out) {
     SUMMA_SCHEME_OUTPUT = out;
@@ -3555,6 +3613,7 @@ typedef enum {
     SUMMA_CONT_QQ,
     SUMMA_CONT_CALL_WITH_PORT,
     SUMMA_CONT_EXIT_UNWIND,
+    SUMMA_CONT_VM_FRAME,
 } SummaSchemeContKind;
 
 typedef struct SummaSchemeContFrame_t*   SummaSchemeContFrame;
@@ -4614,6 +4673,53 @@ static void              summa_scheme_list_free_deep(SummaList list);
 static void              summa_scheme_symbols_ensure(void);
 static SummaSchemeSyntax summa_scheme_static_syntax_find(SummaSchemeSymbolName name, SummaSchemeBuiltinFormId id);
 
+struct SummaSchemeVmBox_t {
+    SummaSchemeGCNode gc;
+    SummaSchemeValue  value;
+};
+
+struct SummaSchemeVmUpval_t {
+    SummaSchemeVmBox box; /* non-null iff captured mutable/letrec box */
+    SummaSchemeValue val; /* valid iff box == nullptr */
+};
+
+static void summa_scheme_vm_proto_release(SummaSchemeVmProto proto);
+
+static RefCount summa_scheme_vm_box_ref(const SummaSchemeVmBox b) {
+    return (RefCount)(void*)b - 1;
+}
+
+static void summa_scheme_vm_box_destroy(void* payload) {
+    const SummaSchemeVmBox b = (SummaSchemeVmBox)payload;
+    summa_scheme_gc_unregister(&b->gc);
+    SummaSchemeValue v = b->value;
+    b->value           = summa_make_scheme_null();
+    summa_scheme_value_free_fast(&v);
+}
+
+static SummaSchemeVmBox summa_scheme_vm_box_make(SummaSchemeValue moved_val) {
+    summa_scheme_gc_collect_if_due();
+    const RefCount ref = ref_count_make_with_destructor(struct SummaSchemeVmBox_t, summa_scheme_vm_box_destroy);
+    assert(ref);
+    const SummaSchemeVmBox b = ref_count_as(ref, SummaSchemeVmBox);
+    b->value                 = moved_val;
+    summa_scheme_gc_register(&b->gc, SUMMA_GC_VM_BOX, b);
+    return b;
+}
+
+static SummaSchemeVmBox summa_scheme_vm_box_retain(const SummaSchemeVmBox b) {
+    if (b) {
+        ref_count_acquire(summa_scheme_vm_box_ref(b));
+    }
+    return b;
+}
+
+static void summa_scheme_vm_box_release(const SummaSchemeVmBox b) {
+    if (b) {
+        ref_count_release(summa_scheme_vm_box_ref(b));
+    }
+}
+
 static RefCount summa_scheme_procedure_ref(const SummaSchemeProcedure proc) {
     return (RefCount)(void*)proc - 1;
 }
@@ -4625,6 +4731,24 @@ static RefCount summa_scheme_syntax_ref(const SummaSchemeSyntax syn) {
 static void summa_scheme_procedure_destroy(void* payload) {
     const SummaSchemeProcedure p = (SummaSchemeProcedure)payload;
     summa_scheme_gc_unregister(&p->gc);
+    if (p->vm_proto) {
+        summa_scheme_vm_proto_release(p->vm_proto);
+        p->vm_proto = nullptr;
+    }
+    if (p->vm_upvals) {
+        for (uint16_t i = 0; i < p->vm_upval_count; i++) {
+            if (p->vm_upvals[i].box) {
+                summa_scheme_vm_box_release(p->vm_upvals[i].box);
+                p->vm_upvals[i].box = nullptr;
+            } else {
+                summa_scheme_value_free_fast(&p->vm_upvals[i].val);
+                p->vm_upvals[i].val = summa_make_scheme_null();
+            }
+        }
+        free(p->vm_upvals);
+        p->vm_upvals      = nullptr;
+        p->vm_upval_count = 0;
+    }
     const SummaSchemeEnvironment closure = p->closure;
     p->closure                           = nullptr;
     summa_scheme_environment_release(closure);
@@ -4822,6 +4946,13 @@ void summa_scheme_list_release(const SummaList list) {
     if (list) {
         ref_count_release(summa_scheme_list_ref(list));
     }
+}
+
+static SummaSchemeSymbolList summa_scheme_symbol_list_retain(const SummaSchemeSymbolList bindings) {
+    if (bindings) {
+        ref_count_acquire(summa_scheme_symbol_list_ref(bindings));
+    }
+    return bindings;
 }
 
 static void summa_scheme_symbol_list_release(const SummaSchemeSymbolList bindings) {
@@ -5039,6 +5170,10 @@ static void summa_scheme_list_free_deep(SummaList list) {
 static SummaSchemeError summa_scheme_value_copy_heap(SummaSchemeValue* dest, const SummaSchemeValue* src) {
     const SummaSchemeValueType type = src->type;
     dest->type                      = type;
+    if ((int)type == (int)SUMMA_SCHEME_VM_BOX_TYPE) {
+        dest->value.vm_box = summa_scheme_vm_box_retain(src->value.vm_box);
+        return summa_success();
+    }
     switch (type) {
     case SummaSchemeBooleanType:
     case SummaSchemeCharacterType:
@@ -5132,6 +5267,10 @@ SummaSchemeError summa_scheme_value_copy(SummaSchemeValue* dest, const SummaSche
     } while (0)
 
 static void summa_scheme_value_free_heap(SummaSchemeValue* value) {
+    if ((int)value->type == (int)SUMMA_SCHEME_VM_BOX_TYPE) {
+        SUMMA_SCHEME_FREE_HANDLE(value->value.vm_box, summa_scheme_vm_box_release);
+        return;
+    }
     switch (value->type) {
     case SummaSchemeBooleanType:
     case SummaSchemeCharacterType:
@@ -5488,6 +5627,10 @@ static void summa_scheme_gc_visit_val_handle(SummaSchemeValue*     val,
 }
 
 static void summa_scheme_gc_visit_value(SummaSchemeValue* val, SummaSchemeGCOp op, SummaSchemeGCNodeList worklist) {
+    if ((int)val->type == (int)SUMMA_SCHEME_VM_BOX_TYPE) {
+        summa_scheme_gc_visit_val_handle(val, val->value.vm_box ? &val->value.vm_box->gc : nullptr, op, worklist);
+        return;
+    }
     switch (val->type) {
     case SummaSchemePairType: {
         summa_scheme_gc_visit_val_handle(val, val->value.pair ? &val->value.pair->gc : nullptr, op, worklist);
@@ -5592,6 +5735,15 @@ static void summa_scheme_gc_visit_node(SummaSchemeGCNode* node, SummaSchemeGCOp 
     case SUMMA_GC_PROC: {
         const SummaSchemeProcedure p = (SummaSchemeProcedure)node->payload_base;
         SUMMA_SCHEME_GC_VISIT_PTR(p->closure, &p->closure->gc, op, worklist);
+        if (p->vm_upvals) {
+            for (uint16_t i = 0; i < p->vm_upval_count; i++) {
+                if (p->vm_upvals[i].box) {
+                    SUMMA_SCHEME_GC_VISIT_PTR(p->vm_upvals[i].box, &p->vm_upvals[i].box->gc, op, worklist);
+                } else {
+                    summa_scheme_gc_visit_value(&p->vm_upvals[i].val, op, worklist);
+                }
+            }
+        }
         if (p->body) {
             if (p->body_counted) {
                 SummaSchemeCountedList_t* cl     = (SummaSchemeCountedList_t*)p->body;
@@ -5722,6 +5874,10 @@ static void summa_scheme_gc_visit_node(SummaSchemeGCNode* node, SummaSchemeGCOp 
             SUMMA_SCHEME_GC_VISIT_PTR(r->entries[i].exports_env, &r->entries[i].exports_env->gc, op, worklist);
             SUMMA_SCHEME_GC_VISIT_PTR(r->entries[i].body_env, &r->entries[i].body_env->gc, op, worklist);
         }
+    } break;
+    case SUMMA_GC_VM_BOX: {
+        const SummaSchemeVmBox b = (SummaSchemeVmBox)node->payload_base;
+        summa_scheme_gc_visit_value(&b->value, op, worklist);
     } break;
     }
 }
@@ -6510,6 +6666,7 @@ summa_scheme_env_acquire_pooled(SummaSchemeEnvPool* pool, SummaSchemeEnvironment
         env->lib_registry                = nullptr;
         env->hash_slots                  = nullptr;
         env->hash_cap                    = 0u;
+        env->env_id                      = ++SUMMA_SCHEME_NEXT_ENV_ID;
         env->immutable                   = false;
         summa_scheme_gc_register(&env->gc, SUMMA_GC_ENV, env);
         return env;
@@ -6647,7 +6804,7 @@ summa_scheme_env_find_local(const SummaSchemeEnvironment scope, SummaSchemeSymbo
     return nullptr;
 }
 
-static void summa_scheme_env_append_binding(SummaSchemeEnvironment env, const SummaSchemeBinding* b) {
+static void summa_scheme_env_append_binding_raw(SummaSchemeEnvironment env, const SummaSchemeBinding* b) {
     if (env->bindings.length >= env->bindings.capacity) {
         if (env->bindings.value == nullptr) {
             env->bindings.value    = env->inline_bindings;
@@ -6685,6 +6842,11 @@ static void summa_scheme_env_append_binding(SummaSchemeEnvironment env, const Su
     } else if (env->bindings.length >= SUMMA_SCHEME_ENV_HASH_THRESHOLD) {
         summa_scheme_env_hash_rehash(env, env->bindings.length);
     }
+}
+
+static void summa_scheme_env_append_binding(SummaSchemeEnvironment env, const SummaSchemeBinding* b) {
+    summa_scheme_env_append_binding_raw(env, b);
+    SUMMA_SCHEME_ENV_STRUCT_EPOCH++;
 }
 
 static void summa_scheme_environment_dispose_storage(SummaSchemeEnvironment env) {
@@ -6765,6 +6927,7 @@ SummaSchemeEnvironment summa_scheme_environment_make_with_capacity(SummaSchemeEn
     env->lib_registry = nullptr;
     env->hash_slots   = nullptr;
     env->hash_cap     = 0;
+    env->env_id       = ++SUMMA_SCHEME_NEXT_ENV_ID;
     env->immutable    = false;
     if (count >= SUMMA_SCHEME_ENV_HASH_THRESHOLD) {
         summa_scheme_env_hash_rehash(env, count);
@@ -6880,7 +7043,7 @@ void summa_scheme_environment_init_global(SummaSchemeEnvironment env) {
         const SummaSchemeValue     proc_val = {.type = SummaSchemeProcedureType, .value.procedure = bproc};
         const SummaSchemeBinding   b        = summa_scheme_binding_make(bproc->name, proc_val);
         if (was_empty) {
-            summa_scheme_env_append_binding(env, &b);
+            summa_scheme_env_append_binding_raw(env, &b);
         } else {
             summa_scheme_environment_set(env, b);
         }
@@ -6890,7 +7053,7 @@ void summa_scheme_environment_init_global(SummaSchemeEnvironment env) {
         const SummaSchemeValue   syn_val = {.type = SummaSchemeSyntaxType, .value.syntax = bsyn};
         const SummaSchemeBinding b       = summa_scheme_binding_make(bsyn->name, syn_val);
         if (was_empty) {
-            summa_scheme_env_append_binding(env, &b);
+            summa_scheme_env_append_binding_raw(env, &b);
         } else {
             summa_scheme_environment_set(env, b);
         }
@@ -6908,9 +7071,9 @@ void summa_scheme_environment_init_global(SummaSchemeEnvironment env) {
     const SummaSchemeBinding    out_b   = summa_scheme_binding_make(out_sym, out_pv);
     const SummaSchemeBinding    err_b   = summa_scheme_binding_make(err_sym, err_pv);
     if (was_empty) {
-        summa_scheme_env_append_binding(env, &in_b);
-        summa_scheme_env_append_binding(env, &out_b);
-        summa_scheme_env_append_binding(env, &err_b);
+        summa_scheme_env_append_binding_raw(env, &in_b);
+        summa_scheme_env_append_binding_raw(env, &out_b);
+        summa_scheme_env_append_binding_raw(env, &err_b);
     } else {
         summa_scheme_environment_set(env, in_b);
         summa_scheme_environment_set(env, out_b);
@@ -6918,19 +7081,42 @@ void summa_scheme_environment_init_global(SummaSchemeEnvironment env) {
     }
 }
 
-SummaSchemeError summa_scheme_environment_set(const SummaSchemeEnvironment env, SummaSchemeBinding newBinding) {
-    if (newBinding.value.type == SummaSchemeSyntaxType) {
+static void summa_scheme_env_notify_mutate(const SummaSchemeEnvironment env,
+                                           const SummaSchemeSymbolName  name,
+                                           const SummaSchemeValue*      old_val,
+                                           const SummaSchemeValue*      new_val) {
+    const bool old_is_syntax = (old_val != nullptr && old_val->type == SummaSchemeSyntaxType);
+    const bool new_is_syntax = (new_val != nullptr && new_val->type == SummaSchemeSyntaxType);
+    if (old_is_syntax || new_is_syntax) {
         SUMMA_SCHEME_SYNTAX_EPOCH++;
     }
+    const bool old_is_static_proc = (old_val != nullptr && old_val->type == SummaSchemeProcedureType &&
+                                     old_val->value.procedure != nullptr && old_val->value.procedure->is_static);
+    const bool new_is_static_proc = (new_val != nullptr && new_val->type == SummaSchemeProcedureType &&
+                                     new_val->value.procedure != nullptr && new_val->value.procedure->is_static);
+    if (old_is_syntax || new_is_syntax || old_is_static_proc || new_is_static_proc ||
+        summa_scheme_vm_is_fast_op_sym(name)) {
+        SUMMA_SCHEME_FAST_OP_EPOCH++;
+    }
+    if (old_val != nullptr && old_val->type == SummaSchemeProcedureType) {
+        SUMMA_SCHEME_PROC_REBIND_EPOCH++;
+    } else if (old_val == nullptr && env != nullptr && env->parent != nullptr) {
+        const SummaSchemeBinding* anc = summa_scheme_env_lookup_sym_fast(env->parent, name);
+        if (anc != nullptr && anc->value.type == SummaSchemeProcedureType) {
+            SUMMA_SCHEME_PROC_REBIND_EPOCH++;
+        }
+    }
+}
+
+SummaSchemeError summa_scheme_environment_set(const SummaSchemeEnvironment env, SummaSchemeBinding newBinding) {
     SummaSchemeBinding* existing = summa_scheme_env_find_local(env, newBinding.name, newBinding.mark);
     if (existing) {
-        if (existing->value.type == SummaSchemeSyntaxType) {
-            SUMMA_SCHEME_SYNTAX_EPOCH++;
-        }
+        summa_scheme_env_notify_mutate(env, newBinding.name, &existing->value, &newBinding.value);
         summa_scheme_value_free_fast(&existing->value);
         existing->value = newBinding.value;
         return summa_success();
     }
+    summa_scheme_env_notify_mutate(env, newBinding.name, nullptr, &newBinding.value);
     summa_scheme_env_append_binding(env, &newBinding);
     return summa_success();
 }
@@ -6977,9 +7163,7 @@ SummaSchemeError summa_scheme_environment_assign(const SummaSchemeEnvironment en
                          name->value);
                 return summa_make_error(ERROR_MESSAGE);
             }
-            if (binding->value.type == SummaSchemeSyntaxType || value.type == SummaSchemeSyntaxType) {
-                SUMMA_SCHEME_SYNTAX_EPOCH++;
-            }
+            summa_scheme_env_notify_mutate(scope, name, &binding->value, &value);
             summa_scheme_value_free_fast(&binding->value);
             binding->value = value;
             return summa_success();
@@ -7070,9 +7254,7 @@ static SummaSchemeError summa_scheme_environment_assign_id(const SummaSchemeEnvi
                      name ? name->value : "");
             return summa_make_error(ERROR_MESSAGE);
         }
-        if (binding->value.type == SummaSchemeSyntaxType || value.type == SummaSchemeSyntaxType) {
-            SUMMA_SCHEME_SYNTAX_EPOCH++;
-        }
+        summa_scheme_env_notify_mutate(owner, summa_scheme_id_sym(id_val), &binding->value, &value);
         summa_scheme_value_free_fast(&binding->value);
         binding->value = value;
         return summa_success();
@@ -16093,13 +16275,32 @@ static SummaSchemeFastOp summa_scheme_fast_op_for_name(const char* name) {
     return SUMMA_FAST_OP_NONE;
 }
 
-static bool SUMMA_SCHEME_SYMBOLS_READY = false;
-
 static void summa_scheme_symbols_ensure(void) {
     if (SUMMA_SCHEME_SYMBOLS_READY) {
         return;
     }
     SUMMA_SCHEME_SYMBOLS_READY = true;
+
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ADD]     = summa_scheme_symbol_intern("+");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_SUB]     = summa_scheme_symbol_intern("-");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_MUL]     = summa_scheme_symbol_intern("*");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_REM]     = summa_scheme_symbol_intern("remainder");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NUM_EQ]  = summa_scheme_symbol_intern("=");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LT]      = summa_scheme_symbol_intern("<");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GT]      = summa_scheme_symbol_intern(">");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LE]      = summa_scheme_symbol_intern("<=");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GE]      = summa_scheme_symbol_intern(">=");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ZERO_P]  = summa_scheme_symbol_intern("zero?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NOT]     = summa_scheme_symbol_intern("not");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_EQ_P]    = summa_scheme_symbol_intern("eq?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NULL_P]  = summa_scheme_symbol_intern("null?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_PAIR_P]  = summa_scheme_symbol_intern("pair?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CAR]     = summa_scheme_symbol_intern("car");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CDR]     = summa_scheme_symbol_intern("cdr");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CONS]    = summa_scheme_symbol_intern("cons");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LIST]    = summa_scheme_symbol_intern("list");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_REF] = summa_scheme_symbol_intern("vector-ref");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_SET] = summa_scheme_symbol_intern("vector-set!");
 
     for (size_t i = 0; i < SUMMA_SCHEME_SYNTAX_KEYWORD_COUNT; i++) {
         const SummaSchemeSymbolName sym        = summa_scheme_symbol_intern(SUMMA_SCHEME_SYNTAX_KEYWORDS[i].name);
@@ -21063,6 +21264,5342 @@ static SummaSchemeError summa_scheme_format_uncaught_error(const SummaSchemeValu
     return summa_make_error(ERROR_MESSAGE);
 }
 
+#pragma region Register Bytecode VM
+
+typedef struct {
+    uint8_t index;
+    bool    is_local;
+    bool    is_boxed;
+} SummaSchemeVmUpvalDesc;
+
+typedef struct {
+    SummaSchemeSymbolName  name;
+    uint64_t               base_env_id;
+    uint64_t               struct_epoch;
+    SummaSchemeEnvironment owner; /* non-owning; valid iff struct_epoch and base_env_id match */
+    uint32_t               slot;
+} SummaSchemeVmGlobalCache;
+
+typedef struct {
+    SummaSchemeSymbolName* names;
+    uint8_t*               slots;
+    bool*                  is_boxed;
+    uint32_t               count;
+    bool                   materialize;
+} SummaSchemeVmScopeDesc;
+
+struct SummaSchemeVmProto_t {
+    uint32_t                  refcount;
+    SummaSchemeSymbolName     name;
+    SummaSchemeSymbolList     source_bindings;
+    SummaSchemeSymbolName     rest_param;
+    SummaList                 source_body;
+    uint32_t*                 code;
+    uint32_t                  code_len;
+    SummaSchemeValue*         consts;
+    uint32_t                  const_count;
+    SummaSchemeVmProto*       children;
+    uint32_t                  child_count;
+    SummaSchemeVmUpvalDesc*   upvals;
+    uint16_t                  upval_count;
+    SummaSchemeVmScopeDesc    enclosing_scope;
+    SummaSchemeVmGlobalCache* globals;
+    uint32_t                  global_count;
+    uint16_t                  arity;
+    bool                      has_rest;
+    uint16_t                  max_regs;
+    bool                      uses_fast_ops;
+    bool                      uses_global_self;
+    bool                      is_child_proto;
+    uint16_t                  self_global_idx;
+    uint64_t                  compiled_syntax_epoch;
+    uint64_t                  compiled_fast_op_epoch;
+    uint64_t                  compiled_proc_rebind_epoch;
+    uint64_t                  compiled_base_env_id;
+};
+
+static SummaSchemeVmProto summa_scheme_vm_proto_retain(const SummaSchemeVmProto proto) {
+    if (proto) {
+        proto->refcount++;
+    }
+    return proto;
+}
+
+static void summa_scheme_vm_proto_release(SummaSchemeVmProto proto) {
+    if (!proto) {
+        return;
+    }
+    assert(proto->refcount > 0u);
+    if (--proto->refcount > 0u) {
+        return;
+    }
+    free(proto->code);
+    for (uint32_t i = 0; i < proto->const_count; i++) {
+        summa_scheme_value_free_fast(&proto->consts[i]);
+    }
+    free(proto->consts);
+    for (uint32_t i = 0; i < proto->child_count; i++) {
+        summa_scheme_vm_proto_release(proto->children[i]);
+    }
+    free(proto->children);
+    free(proto->upvals);
+    free(proto->enclosing_scope.names);
+    free(proto->enclosing_scope.slots);
+    free(proto->enclosing_scope.is_boxed);
+    free(proto->globals);
+    if (proto->source_bindings) {
+        summa_scheme_symbol_list_release(proto->source_bindings);
+    }
+    if (proto->source_body) {
+        summa_scheme_list_release(proto->source_body);
+    }
+    free(proto);
+}
+
+typedef enum {
+    VM_OP_MOVE = 0,
+    VM_OP_LOAD_K,
+    VM_OP_LOAD_SI,
+    VM_OP_LOAD_BOOL,
+    VM_OP_LOAD_NULL,
+    VM_OP_LOAD_UNSPEC,
+    VM_OP_MAKE_BOX,
+    VM_OP_GET_BOX,
+    VM_OP_SET_BOX,
+    VM_OP_GET_UPVAL,
+    VM_OP_SET_UPVAL,
+    VM_OP_GET_GLOBAL,
+    VM_OP_SET_GLOBAL,
+    VM_OP_ADD_RR,
+    VM_OP_ADD_RI,
+    VM_OP_SUB_RR,
+    VM_OP_SUB_RI,
+    VM_OP_NEG_R,
+    VM_OP_MUL_RR,
+    VM_OP_REM_RR,
+    VM_OP_NUM_EQ_RR,
+    VM_OP_LT_RR,
+    VM_OP_GT_RR,
+    VM_OP_LE_RR,
+    VM_OP_GE_RR,
+    VM_OP_ZERO_P,
+    VM_OP_NOT,
+    VM_OP_EQ_P,
+    VM_OP_CAR,
+    VM_OP_CDR,
+    VM_OP_CADR,
+    VM_OP_CDDR,
+    VM_OP_CONS,
+    VM_OP_LIST,
+    VM_OP_NULL_P,
+    VM_OP_PAIR_P,
+    VM_OP_VEC_REF,
+    VM_OP_VEC_SET,
+    VM_OP_JMP,
+    VM_OP_JMP_FALSE,
+    VM_OP_JMP_TRUE,
+    VM_OP_JMP_NULL,
+    VM_OP_JMP_NOT_NULL,
+    VM_OP_JMP_NOT_PAIR,
+    VM_OP_JMP_PAIR,
+    VM_OP_JMP_ZERO,
+    VM_OP_JMP_NOT_ZERO,
+    VM_OP_JEQ_RI,
+    VM_OP_JNE_RI,
+    VM_OP_JLT_RI,
+    VM_OP_JNOT_LT_RI,
+    VM_OP_JGT_RI,
+    VM_OP_JNOT_GT_RI,
+    VM_OP_JLE_RI,
+    VM_OP_JNOT_LE_RI,
+    VM_OP_JGE_RI,
+    VM_OP_JNOT_GE_RI,
+    VM_OP_JEQ_RR,
+    VM_OP_JNE_RR,
+    VM_OP_JLT_RR,
+    VM_OP_JNOT_LT_RR,
+    VM_OP_JGT_RR,
+    VM_OP_JNOT_GT_RR,
+    VM_OP_JLE_RR,
+    VM_OP_JNOT_LE_RR,
+    VM_OP_JGE_RR,
+    VM_OP_JNOT_GE_RR,
+    VM_OP_MAKE_CLOSURE,
+    VM_OP_CALL,
+    VM_OP_TAIL_CALL,
+    VM_OP_CALL_SELF,
+    VM_OP_TAIL_SELF,
+    VM_OP_RET,
+} SummaSchemeVmOp;
+
+inline static uint32_t summa_vm_ins_abc(uint8_t op, uint8_t a, uint8_t b, uint8_t c) {
+    return (uint32_t)op | ((uint32_t)a << 8) | ((uint32_t)b << 16) | ((uint32_t)c << 24);
+}
+
+inline static uint32_t summa_vm_ins_abx(uint8_t op, uint8_t a, uint16_t bx) {
+    return (uint32_t)op | ((uint32_t)a << 8) | ((uint32_t)bx << 16);
+}
+
+inline static uint32_t summa_vm_ins_asbx(uint8_t op, uint8_t a, int32_t sbx) {
+    const uint16_t ubx = (uint16_t)(int16_t)sbx;
+    return (uint32_t)op | ((uint32_t)a << 8) | ((uint32_t)ubx << 16);
+}
+
+inline static uint32_t summa_vm_ins_sjx(uint8_t op, int32_t sjx) {
+    const uint32_t u = ((uint32_t)sjx) & 0x00FFFFFFu;
+    return (uint32_t)op | (u << 8);
+}
+
+inline static uint8_t summa_vm_op(uint32_t ins) {
+    return (uint8_t)(ins & 0xFFu);
+}
+
+inline static uint8_t summa_vm_a(uint32_t ins) {
+    return (uint8_t)((ins >> 8) & 0xFFu);
+}
+
+inline static uint8_t summa_vm_b(uint32_t ins) {
+    return (uint8_t)((ins >> 16) & 0xFFu);
+}
+
+inline static uint8_t summa_vm_c(uint32_t ins) {
+    return (uint8_t)((ins >> 24) & 0xFFu);
+}
+
+inline static uint16_t summa_vm_bx(uint32_t ins) {
+    return (uint16_t)((ins >> 16) & 0xFFFFu);
+}
+
+inline static int32_t summa_vm_sb(uint32_t ins) {
+    const uint32_t v = (ins >> 16) & 0xFFu;
+    return (v & 0x80u) ? (int32_t)(v | 0xFFFFFF00u) : (int32_t)v;
+}
+
+inline static int32_t summa_vm_sc(uint32_t ins) {
+    const uint32_t v = (ins >> 24) & 0xFFu;
+    return (v & 0x80u) ? (int32_t)(v | 0xFFFFFF00u) : (int32_t)v;
+}
+
+inline static int32_t summa_vm_sbx(uint32_t ins) {
+    const uint32_t v = (ins >> 16) & 0xFFFFu;
+    return (v & 0x8000u) ? (int32_t)(v | 0xFFFF0000u) : (int32_t)v;
+}
+
+inline static int32_t summa_vm_sjx(uint32_t ins) {
+    const uint32_t v = (ins >> 8) & 0x00FFFFFFu;
+    return (v & 0x00800000u) ? (int32_t)(v | 0xFF000000u) : (int32_t)v;
+}
+
+/* ── Single-Pass Register Bytecode Compiler ──────────────────────────────── */
+
+#define SUMMA_SCHEME_VM_MAX_REGS 240u
+#define SUMMA_SCHEME_VM_MAX_CODE 32000u
+#define SUMMA_SCHEME_VM_SCAN_MAX_DEPTH 256u
+
+typedef struct {
+    const SummaSchemeValue** items;
+    size_t                   len;
+    size_t                   cap;
+    const SummaSchemeValue*  inline_items[16];
+} SummaVmExprList;
+
+static void vm_expr_list_init(SummaVmExprList* l) {
+    l->items = l->inline_items;
+    l->len   = 0u;
+    l->cap   = 16u;
+}
+
+static void vm_expr_list_dispose(SummaVmExprList* l) {
+    if (l->items != l->inline_items) {
+        free((void*)l->items);
+    }
+    l->items = nullptr;
+    l->len   = 0u;
+    l->cap   = 0u;
+}
+
+static void vm_expr_list_push(SummaVmExprList* l, const SummaSchemeValue* item) {
+    if (l->len == l->cap) {
+        const size_t             new_cap = l->cap * 2u;
+        const SummaSchemeValue** nitems  = malloc(new_cap * sizeof(const SummaSchemeValue*));
+        assert(nitems);
+        memcpy((void*)nitems, l->items, l->len * sizeof(const SummaSchemeValue*));
+        if (l->items != l->inline_items) {
+            free((void*)l->items);
+        }
+        l->items = nitems;
+        l->cap   = new_cap;
+    }
+    l->items[l->len++] = item;
+}
+
+static bool vm_flatten_proper_list(const SummaSchemeValue* v, SummaVmExprList* out) {
+    vm_expr_list_init(out);
+    const SummaSchemeValue* cur  = v;
+    const SummaSchemeValue* slow = v;
+    const SummaSchemeValue* fast = v;
+    bool                    adv  = false;
+    while (cur->type == SummaSchemePairType && cur->value.pair) {
+        vm_expr_list_push(out, &cur->value.pair->car);
+        cur = &cur->value.pair->cdr;
+        if (fast->type == SummaSchemePairType && fast->value.pair) {
+            fast = &fast->value.pair->cdr;
+        }
+        if (adv) {
+            if (slow->type == SummaSchemePairType && slow->value.pair) {
+                slow = &slow->value.pair->cdr;
+            }
+            if (fast->type == SummaSchemePairType && slow->type == SummaSchemePairType &&
+                fast->value.pair == slow->value.pair) {
+                vm_expr_list_dispose(out);
+                return false;
+            }
+        }
+        adv = !adv;
+    }
+    if (cur->type != SummaSchemeNullType) {
+        vm_expr_list_dispose(out);
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
+    SummaSchemeSymbolName name;
+    const void*           ast_key;
+} SummaVmFormal;
+
+typedef struct {
+    SummaVmFormal* fixed;
+    size_t         fixed_len;
+    size_t         fixed_cap;
+    SummaVmFormal  inline_fixed[16];
+    bool           has_rest;
+    SummaVmFormal  rest;
+} SummaVmFormals;
+
+static void vm_formals_init(SummaVmFormals* f) {
+    f->fixed     = f->inline_fixed;
+    f->fixed_len = 0u;
+    f->fixed_cap = 16u;
+    f->has_rest  = false;
+    f->rest      = (SummaVmFormal){};
+}
+
+static void vm_formals_dispose(SummaVmFormals* f) {
+    if (f->fixed != f->inline_fixed) {
+        free(f->fixed);
+    }
+    f->fixed     = nullptr;
+    f->fixed_len = 0u;
+    f->fixed_cap = 0u;
+}
+
+static void vm_formals_push(SummaVmFormals* f, SummaSchemeSymbolName name, const void* ast_key) {
+    if (f->fixed_len == f->fixed_cap) {
+        const size_t   new_cap = f->fixed_cap * 2u;
+        SummaVmFormal* n       = malloc(new_cap * sizeof(SummaVmFormal));
+        assert(n);
+        memcpy(n, f->fixed, f->fixed_len * sizeof(SummaVmFormal));
+        if (f->fixed != f->inline_fixed) {
+            free(f->fixed);
+        }
+        f->fixed     = n;
+        f->fixed_cap = new_cap;
+    }
+    f->fixed[f->fixed_len++] = (SummaVmFormal){.name = name, .ast_key = ast_key};
+}
+
+static bool vm_parse_lambda_formals(const SummaSchemeValue* formals_val, SummaVmFormals* out) {
+    vm_formals_init(out);
+    const SummaSchemeValue* cur  = formals_val;
+    const SummaSchemeValue* slow = formals_val;
+    const SummaSchemeValue* fast = formals_val;
+    bool                    adv  = false;
+    while (cur->type == SummaSchemePairType && cur->value.pair) {
+        const SummaSchemeValue* item = &cur->value.pair->car;
+        if (item->type != SummaSchemeSymbolType) {
+            vm_formals_dispose(out);
+            return false;
+        }
+        const SummaSchemeSymbolName sname = item->value.symbol.value;
+        for (size_t i = 0; i < out->fixed_len; i++) {
+            if (out->fixed[i].name == sname) {
+                vm_formals_dispose(out);
+                return false;
+            }
+        }
+        vm_formals_push(out, sname, item);
+        cur = &cur->value.pair->cdr;
+        if (fast->type == SummaSchemePairType && fast->value.pair) {
+            fast = &fast->value.pair->cdr;
+        }
+        if (adv) {
+            if (slow->type == SummaSchemePairType && slow->value.pair) {
+                slow = &slow->value.pair->cdr;
+            }
+            if (fast->type == SummaSchemePairType && slow->type == SummaSchemePairType &&
+                fast->value.pair == slow->value.pair) {
+                vm_formals_dispose(out);
+                return false;
+            }
+        }
+        adv = !adv;
+    }
+    if (cur->type == SummaSchemeSymbolType) {
+        const SummaSchemeSymbolName rname = cur->value.symbol.value;
+        for (size_t i = 0; i < out->fixed_len; i++) {
+            if (out->fixed[i].name == rname) {
+                vm_formals_dispose(out);
+                return false;
+            }
+        }
+        out->has_rest = true;
+        out->rest     = (SummaVmFormal){.name = rname, .ast_key = cur};
+        return true;
+    }
+    if (cur->type != SummaSchemeNullType) {
+        vm_formals_dispose(out);
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
+    const void*           ast_key;
+    SummaSchemeSymbolName name;
+    uint32_t              func_id;
+    uint32_t              self_lambda_func_id;
+    bool                  is_letrec;
+    bool                  is_self_lambda;
+    bool                  is_mutated;
+    bool                  is_captured;
+    bool                  used_as_value;
+    bool                  needs_box;
+} SummaVmScanVar;
+
+typedef struct {
+    SummaSchemeEnvironment base_env;
+    SummaVmScanVar*        vars;
+    uint32_t               var_len;
+    uint32_t               var_cap;
+    uint32_t*              active;
+    uint32_t               active_len;
+    uint32_t               active_cap;
+    uint32_t               next_func_id;
+} SummaVmScanState;
+
+static void vm_scan_init(SummaVmScanState* s, SummaSchemeEnvironment base_env) {
+    *s = (SummaVmScanState){
+        .base_env     = base_env,
+        .next_func_id = 1u,
+    };
+}
+
+static void vm_scan_dispose(SummaVmScanState* s) {
+    free(s->vars);
+    free(s->active);
+    s->vars   = nullptr;
+    s->active = nullptr;
+}
+
+static uint32_t vm_scan_push_var(
+    SummaVmScanState* s, const void* ast_key, SummaSchemeSymbolName name, uint32_t func_id, bool is_letrec) {
+    if (s->var_len == s->var_cap) {
+        s->var_cap = s->var_cap ? s->var_cap * 2u : 64u;
+        s->vars    = realloc(s->vars, s->var_cap * sizeof(SummaVmScanVar));
+        assert(s->vars);
+    }
+    const uint32_t idx = s->var_len++;
+    s->vars[idx]       = (SummaVmScanVar){
+        .ast_key   = ast_key,
+        .name      = name,
+        .func_id   = func_id,
+        .is_letrec = is_letrec,
+    };
+    if (s->active_len == s->active_cap) {
+        s->active_cap = s->active_cap ? s->active_cap * 2u : 64u;
+        s->active     = realloc(s->active, s->active_cap * sizeof(uint32_t));
+        assert(s->active);
+    }
+    s->active[s->active_len++] = idx;
+    return idx;
+}
+
+static SummaVmScanVar* vm_scan_lookup_active(const SummaVmScanState* s, SummaSchemeSymbolName sym) {
+    for (uint32_t i = s->active_len; i > 0u; i--) {
+        SummaVmScanVar* v = &s->vars[s->active[i - 1u]];
+        if (v->name == sym) {
+            return v;
+        }
+    }
+    return nullptr;
+}
+
+static const SummaVmScanVar* vm_scan_find_by_key(const SummaVmScanState* s, const void* ast_key) {
+    for (uint32_t i = 0; i < s->var_len; i++) {
+        if (s->vars[i].ast_key == ast_key) {
+            return &s->vars[i];
+        }
+    }
+    return nullptr;
+}
+
+static bool vm_scan_resolve_static_syntax(const SummaVmScanState*   s,
+                                          SummaSchemeSymbolName     sym,
+                                          SummaSchemeBuiltinFormId* out_fid) {
+    if (vm_scan_lookup_active(s, sym) != nullptr) {
+        return false;
+    }
+    const SummaSchemeBinding* b = summa_scheme_env_lookup_sym_fast(s->base_env, sym);
+    if (!b || b->value.type != SummaSchemeSyntaxType || !b->value.value.syntax) {
+        return false;
+    }
+    const SummaSchemeSyntax syn = b->value.value.syntax;
+    if (!syn->is_static) {
+        *out_fid = SUMMA_SYNTAX_MACRO;
+        return true;
+    }
+    *out_fid = syn->form_id;
+    return true;
+}
+
+static bool vm_scan_expr(SummaVmScanState*       s,
+                         const SummaSchemeValue* expr,
+                         uint32_t                func_id,
+                         bool                    in_call_head,
+                         uint32_t                depth,
+                         int32_t                 self_target_idx);
+
+static bool vm_scan_begin_has_define(const SummaVmScanState* s, const SummaSchemeValue* expr, uint32_t depth) {
+    if (depth > 64u) {
+        return true;
+    }
+    if (expr->type != SummaSchemePairType || !expr->value.pair) {
+        return false;
+    }
+    SummaVmExprList list;
+    if (!vm_flatten_proper_list(expr, &list)) {
+        return true;
+    }
+    bool found = false;
+    if (list.len > 0u && list.items[0]->type == SummaSchemeSymbolType) {
+        SummaSchemeBuiltinFormId fid = SUMMA_SYNTAX_MACRO;
+        if (vm_scan_resolve_static_syntax(s, list.items[0]->value.symbol.value, &fid)) {
+            if (fid == SUMMA_SYNTAX_DEFINE || fid == SUMMA_SYNTAX_DEFINE_VALUES ||
+                fid == SUMMA_SYNTAX_DEFINE_RECORD_TYPE || fid == SUMMA_SYNTAX_DEFINE_SYNTAX ||
+                fid == SUMMA_SYNTAX_COND_EXPAND || fid == SUMMA_SYNTAX_INCLUDE || fid == SUMMA_SYNTAX_INCLUDE_CI ||
+                fid == SUMMA_SYNTAX_MACRO) {
+                found = true;
+            } else if (fid == SUMMA_SYNTAX_BEGIN) {
+                for (size_t i = 1u; i < list.len; i++) {
+                    if (vm_scan_begin_has_define(s, list.items[i], depth + 1u)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    vm_expr_list_dispose(&list);
+    return found;
+}
+
+typedef struct {
+    SummaSchemeSymbolName          name;
+    const void*                    ast_key;
+    bool                           is_proc;
+    const SummaSchemeValue*        formals;
+    const SummaSchemeValue* const* rhs_or_body;
+    size_t                         rhs_count;
+} SummaVmScanDef;
+
+static bool vm_scan_body(SummaVmScanState*              s,
+                         const SummaSchemeValue* const* exprs,
+                         size_t                         count,
+                         uint32_t                       func_id,
+                         uint32_t                       depth,
+                         uint32_t                       scope_floor) {
+    if (count == 0u || depth > SUMMA_SCHEME_VM_SCAN_MAX_DEPTH) {
+        return false;
+    }
+    SummaVmScanDef*   defs      = nullptr;
+    size_t            def_len   = 0u;
+    size_t            def_cap   = 0u;
+    SummaVmExprList** def_lists = nullptr;
+    size_t            pos       = 0u;
+    bool              ok        = true;
+
+    while (pos < count) {
+        const SummaSchemeValue* item = exprs[pos];
+        if (item->type != SummaSchemePairType || !item->value.pair) {
+            break;
+        }
+        const SummaSchemeValue* h = &item->value.pair->car;
+        if (h->type == SummaSchemeSynIdType) {
+            ok = false;
+            break;
+        }
+        if (h->type != SummaSchemeSymbolType) {
+            break;
+        }
+        const SummaSchemeSymbolName hsym = h->value.symbol.value;
+        /* Check if shadowed in current or any enclosing lexical scope (or already defined in defs) */
+        bool shadowed = (vm_scan_lookup_active(s, hsym) != nullptr);
+        for (size_t i = 0; !shadowed && i < def_len; i++) {
+            if (defs[i].name == hsym) {
+                shadowed = true;
+            }
+        }
+        if (shadowed) {
+            break;
+        }
+        const SummaSchemeBinding* b = summa_scheme_env_lookup_sym_fast(s->base_env, hsym);
+        if (!b || b->value.type != SummaSchemeSyntaxType || !b->value.value.syntax) {
+            break;
+        }
+        const SummaSchemeSyntax syn = b->value.value.syntax;
+        if (!syn->is_static || syn->form_id == SUMMA_SYNTAX_MACRO || syn->form_id == SUMMA_SYNTAX_COND_EXPAND ||
+            syn->form_id == SUMMA_SYNTAX_INCLUDE || syn->form_id == SUMMA_SYNTAX_INCLUDE_CI ||
+            syn->form_id == SUMMA_SYNTAX_DEFINE_VALUES || syn->form_id == SUMMA_SYNTAX_DEFINE_RECORD_TYPE ||
+            syn->form_id == SUMMA_SYNTAX_DEFINE_SYNTAX) {
+            ok = false;
+            break;
+        }
+        if (syn->form_id == SUMMA_SYNTAX_BEGIN) {
+            if (vm_scan_begin_has_define(s, item, depth + 1u)) {
+                ok = false;
+            }
+            break;
+        }
+        if (syn->form_id != SUMMA_SYNTAX_DEFINE) {
+            break;
+        }
+
+        if (def_len == def_cap) {
+            def_cap   = def_cap ? def_cap * 2u : 8u;
+            defs      = realloc(defs, def_cap * sizeof(SummaVmScanDef));
+            def_lists = realloc(def_lists, def_cap * sizeof(SummaVmExprList*));
+            assert(defs && def_lists);
+        }
+        SummaVmExprList* fv = malloc(sizeof(SummaVmExprList));
+        assert(fv);
+        if (!vm_flatten_proper_list(item, fv) || fv->len < 3u) {
+            vm_expr_list_dispose(fv);
+            free(fv);
+            ok = false;
+            break;
+        }
+        SummaVmScanDef def = {};
+        if (fv->items[1]->type == SummaSchemePairType && fv->items[1]->value.pair) {
+            const SummaSchemePair sig = fv->items[1]->value.pair;
+            if (sig->car.type != SummaSchemeSymbolType) {
+                vm_expr_list_dispose(fv);
+                free(fv);
+                ok = false;
+                break;
+            }
+            def.name        = sig->car.value.symbol.value;
+            def.ast_key     = &sig->car;
+            def.is_proc     = true;
+            def.formals     = &sig->cdr;
+            def.rhs_or_body = fv->items + 2u;
+            def.rhs_count   = fv->len - 2u;
+        } else if (fv->items[1]->type == SummaSchemeSymbolType && fv->len == 3u) {
+            def.name        = fv->items[1]->value.symbol.value;
+            def.ast_key     = fv->items[1];
+            def.is_proc     = false;
+            def.rhs_or_body = fv->items + 2u;
+            def.rhs_count   = 1u;
+        } else {
+            vm_expr_list_dispose(fv);
+            free(fv);
+            ok = false;
+            break;
+        }
+        /* Reject internal define colliding with params/locals of this exact scope block or sibling internal defines */
+        for (uint32_t i = scope_floor; i < s->active_len; i++) {
+            if (s->vars[s->active[i]].name == def.name) {
+                ok = false;
+                break;
+            }
+        }
+        for (size_t i = 0; i < def_len; i++) {
+            if (defs[i].name == def.name) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            vm_expr_list_dispose(fv);
+            free(fv);
+            break;
+        }
+        def_lists[def_len] = fv;
+        defs[def_len++]    = def;
+        pos++;
+    }
+
+    if (ok && pos >= count) {
+        ok = false;
+    }
+
+    const uint32_t saved_active = s->active_len;
+    if (ok) {
+        uint32_t* def_var_idxs = def_len ? malloc(def_len * sizeof(uint32_t)) : nullptr;
+        for (size_t i = 0; i < def_len; i++) {
+            def_var_idxs[i] = vm_scan_push_var(s, defs[i].ast_key, defs[i].name, func_id, true);
+        }
+        for (size_t i = 0; ok && i < def_len; i++) {
+            if (defs[i].is_proc) {
+                SummaVmFormals formals;
+                if (!vm_parse_lambda_formals(defs[i].formals, &formals)) {
+                    ok = false;
+                    break;
+                }
+                const uint32_t lam_fid                       = s->next_func_id++;
+                s->vars[def_var_idxs[i]].is_self_lambda      = true;
+                s->vars[def_var_idxs[i]].self_lambda_func_id = lam_fid;
+                const uint32_t p_saved                       = s->active_len;
+                for (size_t p = 0; p < formals.fixed_len; p++) {
+                    vm_scan_push_var(s, formals.fixed[p].ast_key, formals.fixed[p].name, lam_fid, false);
+                }
+                if (formals.has_rest) {
+                    vm_scan_push_var(s, formals.rest.ast_key, formals.rest.name, lam_fid, false);
+                }
+                ok            = vm_scan_body(s, defs[i].rhs_or_body, defs[i].rhs_count, lam_fid, depth + 1u, p_saved);
+                s->active_len = p_saved;
+                vm_formals_dispose(&formals);
+            } else {
+                ok = vm_scan_expr(s, defs[i].rhs_or_body[0], func_id, false, depth + 1u, (int32_t)def_var_idxs[i]);
+            }
+        }
+        free(def_var_idxs);
+        for (size_t i = pos; ok && i < count; i++) {
+            ok = vm_scan_expr(s, exprs[i], func_id, false, depth + 1u, -1);
+        }
+    }
+
+    s->active_len = saved_active;
+    for (size_t i = 0; i < def_len; i++) {
+        vm_expr_list_dispose(def_lists[i]);
+        free(def_lists[i]);
+    }
+    free(def_lists);
+    free(defs);
+    return ok;
+}
+
+static bool vm_scan_expr(SummaVmScanState*       s,
+                         const SummaSchemeValue* expr,
+                         uint32_t                func_id,
+                         bool                    in_call_head,
+                         uint32_t                depth,
+                         int32_t                 self_target_idx) {
+    if (depth > SUMMA_SCHEME_VM_SCAN_MAX_DEPTH) {
+        return false;
+    }
+    if (expr->type == SummaSchemeSynIdType) {
+        return false;
+    }
+    if (expr->type == SummaSchemeSymbolType) {
+        SummaVmScanVar* v = vm_scan_lookup_active(s, expr->value.symbol.value);
+        if (v) {
+            if (v->func_id != func_id) {
+                if (v->is_self_lambda && func_id == v->self_lambda_func_id && in_call_head) {
+                    return true;
+                }
+                v->is_captured = true;
+                if (!in_call_head) {
+                    v->used_as_value = true;
+                }
+            } else if (!in_call_head) {
+                v->used_as_value = true;
+            }
+        }
+        return true;
+    }
+    if (expr->type != SummaSchemePairType) {
+        return true;
+    }
+    if (!expr->value.pair) {
+        return false;
+    }
+    SummaVmExprList list;
+    if (!vm_flatten_proper_list(expr, &list) || list.len == 0u) {
+        vm_expr_list_dispose(&list);
+        return false;
+    }
+
+    const SummaSchemeValue* head = list.items[0];
+    if (head->type == SummaSchemeSynIdType) {
+        vm_expr_list_dispose(&list);
+        return false;
+    }
+
+    SummaSchemeBuiltinFormId fid = SUMMA_SYNTAX_MACRO;
+    if (head->type == SummaSchemeSymbolType && vm_scan_resolve_static_syntax(s, head->value.symbol.value, &fid)) {
+        bool ok = true;
+        switch (fid) {
+        case SUMMA_SYNTAX_QUOTE: {
+            ok = (list.len == 2u);
+        } break;
+        case SUMMA_SYNTAX_IF: {
+            if (list.len < 3u || list.len > 4u) {
+                ok = false;
+            } else {
+                for (size_t i = 1u; ok && i < list.len; i++) {
+                    ok = vm_scan_expr(s, list.items[i], func_id, false, depth + 1u, -1);
+                }
+            }
+        } break;
+        case SUMMA_SYNTAX_BEGIN:
+        case SUMMA_SYNTAX_AND:
+        case SUMMA_SYNTAX_OR: {
+            for (size_t i = 1u; ok && i < list.len; i++) {
+                ok = vm_scan_expr(s, list.items[i], func_id, false, depth + 1u, -1);
+            }
+        } break;
+        case SUMMA_SYNTAX_WHEN:
+        case SUMMA_SYNTAX_UNLESS: {
+            if (list.len < 2u) {
+                ok = false;
+            } else {
+                for (size_t i = 1u; ok && i < list.len; i++) {
+                    ok = vm_scan_expr(s, list.items[i], func_id, false, depth + 1u, -1);
+                }
+            }
+        } break;
+        case SUMMA_SYNTAX_COND: {
+            for (size_t i = 1u; ok && i < list.len; i++) {
+                SummaVmExprList cl;
+                if (!vm_flatten_proper_list(list.items[i], &cl) || cl.len == 0u) {
+                    vm_expr_list_dispose(&cl);
+                    ok = false;
+                    break;
+                }
+                SummaSchemeBuiltinFormId c0_fid = SUMMA_SYNTAX_MACRO;
+                if (cl.items[0]->type == SummaSchemeSymbolType &&
+                    vm_scan_resolve_static_syntax(s, cl.items[0]->value.symbol.value, &c0_fid) &&
+                    c0_fid == SUMMA_SYNTAX_ELSE) {
+                    if (i + 1u != list.len || cl.len < 2u) {
+                        ok = false;
+                    } else {
+                        for (size_t j = 1u; ok && j < cl.len; j++) {
+                            ok = vm_scan_expr(s, cl.items[j], func_id, false, depth + 1u, -1);
+                        }
+                    }
+                } else {
+                    ok = vm_scan_expr(s, cl.items[0], func_id, false, depth + 1u, -1);
+                    if (ok && cl.len > 1u) {
+                        SummaSchemeBuiltinFormId c1_fid = SUMMA_SYNTAX_MACRO;
+                        if (cl.items[1]->type == SummaSchemeSymbolType &&
+                            vm_scan_resolve_static_syntax(s, cl.items[1]->value.symbol.value, &c1_fid) &&
+                            c1_fid == SUMMA_SYNTAX_ARROW) {
+                            if (cl.len != 3u) {
+                                ok = false;
+                            } else {
+                                ok = vm_scan_expr(s, cl.items[2], func_id, false, depth + 1u, -1);
+                            }
+                        } else {
+                            for (size_t j = 1u; ok && j < cl.len; j++) {
+                                ok = vm_scan_expr(s, cl.items[j], func_id, false, depth + 1u, -1);
+                            }
+                        }
+                    }
+                }
+                vm_expr_list_dispose(&cl);
+            }
+        } break;
+        case SUMMA_SYNTAX_SET: {
+            if (list.len != 3u || list.items[1]->type != SummaSchemeSymbolType) {
+                ok = false;
+            } else {
+                ok = vm_scan_expr(s, list.items[2], func_id, false, depth + 1u, -1);
+                if (ok) {
+                    SummaVmScanVar* v = vm_scan_lookup_active(s, list.items[1]->value.symbol.value);
+                    if (v) {
+                        v->is_mutated = true;
+                        if (v->func_id != func_id) {
+                            v->is_captured = true;
+                        }
+                    }
+                }
+            }
+        } break;
+        case SUMMA_SYNTAX_LAMBDA: {
+            if (list.len < 3u) {
+                ok = false;
+                break;
+            }
+            SummaVmFormals formals;
+            if (!vm_parse_lambda_formals(list.items[1], &formals)) {
+                ok = false;
+                break;
+            }
+            const uint32_t lam_fid = s->next_func_id++;
+            if (self_target_idx >= 0) {
+                s->vars[self_target_idx].is_self_lambda      = true;
+                s->vars[self_target_idx].self_lambda_func_id = lam_fid;
+            }
+            const uint32_t saved_act = s->active_len;
+            for (size_t i = 0; i < formals.fixed_len; i++) {
+                vm_scan_push_var(s, formals.fixed[i].ast_key, formals.fixed[i].name, lam_fid, false);
+            }
+            if (formals.has_rest) {
+                vm_scan_push_var(s, formals.rest.ast_key, formals.rest.name, lam_fid, false);
+            }
+            ok            = vm_scan_body(s, list.items + 2u, list.len - 2u, lam_fid, depth + 1u, saved_act);
+            s->active_len = saved_act;
+            vm_formals_dispose(&formals);
+        } break;
+        case SUMMA_SYNTAX_LET:
+        case SUMMA_SYNTAX_LET_STAR:
+        case SUMMA_SYNTAX_LETREC:
+        case SUMMA_SYNTAX_LETREC_STAR: {
+            const bool is_named =
+                (fid == SUMMA_SYNTAX_LET && list.len >= 4u && list.items[1]->type == SummaSchemeSymbolType);
+            const size_t clauses_idx = is_named ? 2u : 1u;
+            const size_t body_idx    = is_named ? 3u : 2u;
+            if (list.len <= body_idx) {
+                ok = false;
+                break;
+            }
+            SummaVmExprList clauses;
+            if (!vm_flatten_proper_list(list.items[clauses_idx], &clauses)) {
+                ok = false;
+                break;
+            }
+            const size_t             cn    = clauses.len;
+            const SummaSchemeValue** names = cn ? malloc(cn * sizeof(const SummaSchemeValue*)) : nullptr;
+            const SummaSchemeValue** inits = cn ? malloc(cn * sizeof(const SummaSchemeValue*)) : nullptr;
+            for (size_t i = 0; ok && i < cn; i++) {
+                SummaVmExprList cl;
+                if (!vm_flatten_proper_list(clauses.items[i], &cl) || cl.len != 2u ||
+                    cl.items[0]->type != SummaSchemeSymbolType) {
+                    ok = false;
+                } else {
+                    names[i] = cl.items[0];
+                    inits[i] = cl.items[1];
+                }
+                vm_expr_list_dispose(&cl);
+            }
+            vm_expr_list_dispose(&clauses);
+
+            if (ok && fid != SUMMA_SYNTAX_LET_STAR) {
+                for (size_t i = 0; ok && i < cn; i++) {
+                    for (size_t j = i + 1u; j < cn; j++) {
+                        if (names[i]->value.symbol.value == names[j]->value.symbol.value) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (ok) {
+                const uint32_t saved_act = s->active_len;
+                if (is_named) {
+                    for (size_t i = 0; ok && i < cn; i++) {
+                        ok = vm_scan_expr(s, inits[i], func_id, false, depth + 1u, -1);
+                    }
+                    if (ok) {
+                        const uint32_t loop_fid = s->next_func_id++;
+                        const uint32_t nidx =
+                            vm_scan_push_var(s, list.items[1], list.items[1]->value.symbol.value, func_id, true);
+                        s->vars[nidx].is_self_lambda      = true;
+                        s->vars[nidx].self_lambda_func_id = loop_fid;
+                        const uint32_t param_floor        = s->active_len;
+                        for (size_t i = 0; i < cn; i++) {
+                            vm_scan_push_var(s, names[i], names[i]->value.symbol.value, loop_fid, false);
+                        }
+                        ok = vm_scan_body(
+                            s, list.items + body_idx, list.len - body_idx, loop_fid, depth + 1u, param_floor);
+                    }
+                } else if (fid == SUMMA_SYNTAX_LET) {
+                    for (size_t i = 0; ok && i < cn; i++) {
+                        ok = vm_scan_expr(s, inits[i], func_id, false, depth + 1u, -1);
+                    }
+                    if (ok) {
+                        const uint32_t let_floor = s->active_len;
+                        for (size_t i = 0; i < cn; i++) {
+                            vm_scan_push_var(s, names[i], names[i]->value.symbol.value, func_id, false);
+                        }
+                        ok = vm_scan_body(
+                            s, list.items + body_idx, list.len - body_idx, func_id, depth + 1u, let_floor);
+                    }
+                } else if (fid == SUMMA_SYNTAX_LET_STAR) {
+                    for (size_t i = 0; ok && i < cn; i++) {
+                        ok = vm_scan_expr(s, inits[i], func_id, false, depth + 1u, -1);
+                        if (ok) {
+                            vm_scan_push_var(s, names[i], names[i]->value.symbol.value, func_id, false);
+                        }
+                    }
+                    if (ok) {
+                        const uint32_t let_star_floor = (cn > 0u) ? (s->active_len - 1u) : s->active_len;
+                        ok                            = vm_scan_body(
+                            s, list.items + body_idx, list.len - body_idx, func_id, depth + 1u, let_star_floor);
+                    }
+                } else {
+                    /* letrec / letrec* */
+                    const uint32_t rec_floor = s->active_len;
+                    uint32_t*      vidxs     = cn ? malloc(cn * sizeof(uint32_t)) : nullptr;
+                    for (size_t i = 0; i < cn; i++) {
+                        vidxs[i] = vm_scan_push_var(s, names[i], names[i]->value.symbol.value, func_id, true);
+                    }
+                    for (size_t i = 0; ok && i < cn; i++) {
+                        ok = vm_scan_expr(s, inits[i], func_id, false, depth + 1u, (int32_t)vidxs[i]);
+                    }
+                    free(vidxs);
+                    if (ok) {
+                        ok = vm_scan_body(
+                            s, list.items + body_idx, list.len - body_idx, func_id, depth + 1u, rec_floor);
+                    }
+                }
+                s->active_len = saved_act;
+            }
+            free((void*)names);
+            free((void*)inits);
+        } break;
+        default: {
+            ok = false;
+        } break;
+        }
+        vm_expr_list_dispose(&list);
+        return ok;
+    }
+
+    /* Normal procedure call */
+    if (list.len - 1u > 127u) {
+        vm_expr_list_dispose(&list);
+        return false;
+    }
+    bool ok = vm_scan_expr(s, list.items[0], func_id, true, depth + 1u, -1);
+    for (size_t i = 1u; ok && i < list.len; i++) {
+        ok = vm_scan_expr(s, list.items[i], func_id, false, depth + 1u, -1);
+    }
+    vm_expr_list_dispose(&list);
+    return ok;
+}
+
+static void vm_scan_finalize_boxes(SummaVmScanState* s) {
+    for (uint32_t i = 0; i < s->var_len; i++) {
+        SummaVmScanVar* v = &s->vars[i];
+        v->needs_box      = v->is_mutated || (v->is_letrec && v->is_captured);
+    }
+}
+
+/* ── Bytecode Emitter ────────────────────────────────────────────────────── */
+
+typedef enum {
+    VM_CTX_VALUE = 0,
+    VM_CTX_TAIL,
+    VM_CTX_EFFECT,
+} SummaVmCtx;
+
+typedef struct {
+    SummaSchemeSymbolName name;
+    const void*           ast_key;
+    uint8_t               reg;
+    bool                  is_boxed;
+    bool                  in_scope_desc;
+} SummaVmLocal;
+
+typedef struct {
+    uint32_t local_start;
+    uint32_t local_count;
+    bool     materialize;
+} SummaVmScope;
+
+typedef struct {
+    uint32_t* ips;
+    size_t    len;
+    size_t    cap;
+    uint32_t  inline_ips[8];
+} SummaVmJumpList;
+
+static void vm_jlist_init(SummaVmJumpList* jl) {
+    jl->ips = jl->inline_ips;
+    jl->len = 0u;
+    jl->cap = 8u;
+}
+
+static void vm_jlist_dispose(SummaVmJumpList* jl) {
+    if (jl->ips != jl->inline_ips) {
+        free(jl->ips);
+    }
+    jl->ips = nullptr;
+    jl->len = 0u;
+    jl->cap = 0u;
+}
+
+static void vm_jlist_push(SummaVmJumpList* jl, uint32_t ip) {
+    if (jl->len == jl->cap) {
+        const size_t new_cap = jl->cap * 2u;
+        uint32_t*    n       = malloc(new_cap * sizeof(uint32_t));
+        assert(n);
+        memcpy(n, jl->ips, jl->len * sizeof(uint32_t));
+        if (jl->ips != jl->inline_ips) {
+            free(jl->ips);
+        }
+        jl->ips = n;
+        jl->cap = new_cap;
+    }
+    jl->ips[jl->len++] = ip;
+}
+
+typedef struct {
+    SummaSchemeEnvironment base_env;
+    SummaVmScanState*      scan;
+    SummaSchemeProcedure   target_proc;
+    bool                   allow_fused_short_jumps;
+    bool                   short_branch_overflow;
+    bool                   failed;
+} SummaVmCompileRoot;
+
+typedef struct SummaVmFuncCompiler {
+    SummaVmCompileRoot*         root;
+    struct SummaVmFuncCompiler* parent;
+    SummaSchemeSymbolName       name;
+    SummaSchemeSymbolName       self_letrec_sym;
+    SummaSchemeSymbolName       self_global_sym;
+    uint16_t                    arity;
+    bool                        has_rest;
+    uint16_t                    param_slots;
+    uint16_t                    reg_top;
+    uint16_t                    max_regs;
+    uint32_t*                   code;
+    uint32_t                    code_len;
+    uint32_t                    code_cap;
+    SummaSchemeValue*           consts;
+    uint32_t                    const_len;
+    uint32_t                    const_cap;
+    SummaSchemeVmProto*         children;
+    uint32_t                    child_len;
+    uint32_t                    child_cap;
+    SummaSchemeVmUpvalDesc*     upvals;
+    const void**                upval_keys;
+    uint16_t                    upval_len;
+    uint16_t                    upval_cap;
+    SummaSchemeVmGlobalCache*   globals;
+    uint32_t                    global_len;
+    uint32_t                    global_cap;
+    SummaVmLocal*               locals;
+    uint32_t                    local_len;
+    uint32_t                    local_cap;
+    SummaVmScope*               scopes;
+    uint32_t                    scope_len;
+    uint32_t                    scope_cap;
+    bool                        uses_fast_ops;
+    bool                        uses_global_self;
+    uint16_t                    self_global_idx;
+} SummaVmFuncCompiler;
+
+static void vm_fc_init(SummaVmFuncCompiler*  fc,
+                       SummaVmCompileRoot*   root,
+                       SummaVmFuncCompiler*  parent,
+                       SummaSchemeSymbolName name,
+                       uint16_t              arity,
+                       bool                  has_rest) {
+    *fc = (SummaVmFuncCompiler){
+        .root        = root,
+        .parent      = parent,
+        .name        = name,
+        .arity       = arity,
+        .has_rest    = has_rest,
+        .param_slots = (uint16_t)(arity + (has_rest ? 1u : 0u)),
+        .reg_top     = (uint16_t)(arity + (has_rest ? 1u : 0u)),
+        .max_regs    = (uint16_t)(arity + (has_rest ? 1u : 0u)),
+    };
+    if (fc->param_slots > SUMMA_SCHEME_VM_MAX_REGS) {
+        root->failed = true;
+    }
+}
+
+static void vm_fc_dispose_buffers(SummaVmFuncCompiler* fc, bool release_children) {
+    free(fc->code);
+    for (uint32_t i = 0; i < fc->const_len; i++) {
+        summa_scheme_value_free_fast(&fc->consts[i]);
+    }
+    free(fc->consts);
+    if (release_children) {
+        for (uint32_t i = 0; i < fc->child_len; i++) {
+            summa_scheme_vm_proto_release(fc->children[i]);
+        }
+    }
+    free(fc->children);
+    free(fc->upvals);
+    free((void*)fc->upval_keys);
+    free(fc->globals);
+    free(fc->locals);
+    free(fc->scopes);
+}
+
+static uint8_t vm_alloc_temp(SummaVmFuncCompiler* fc) {
+    if (fc->root->failed) {
+        return 0u;
+    }
+    if (fc->reg_top >= SUMMA_SCHEME_VM_MAX_REGS) {
+        fc->root->failed = true;
+        return 0u;
+    }
+    const uint8_t r = (uint8_t)fc->reg_top++;
+    if (fc->reg_top > fc->max_regs) {
+        fc->max_regs = fc->reg_top;
+    }
+    return r;
+}
+
+static uint8_t vm_alloc_temp_block(SummaVmFuncCompiler* fc, uint32_t count) {
+    if (fc->root->failed) {
+        return 0u;
+    }
+    if ((uint32_t)fc->reg_top + count > SUMMA_SCHEME_VM_MAX_REGS) {
+        fc->root->failed = true;
+        return 0u;
+    }
+    const uint8_t base = (uint8_t)fc->reg_top;
+    fc->reg_top        = (uint16_t)(fc->reg_top + count);
+    if (fc->reg_top > fc->max_regs) {
+        fc->max_regs = fc->reg_top;
+    }
+    return base;
+}
+
+static uint32_t vm_emit(SummaVmFuncCompiler* fc, uint32_t ins) {
+    if (fc->root->failed) {
+        return 0u;
+    }
+    if (fc->code_len >= SUMMA_SCHEME_VM_MAX_CODE) {
+        fc->root->failed = true;
+        return 0u;
+    }
+    if (fc->code_len == fc->code_cap) {
+        fc->code_cap = fc->code_cap ? fc->code_cap * 2u : 64u;
+        fc->code     = realloc(fc->code, fc->code_cap * sizeof(uint32_t));
+        assert(fc->code);
+    }
+    const uint32_t ip = fc->code_len++;
+    fc->code[ip]      = ins;
+    return ip;
+}
+
+static void vm_patch_jumps(SummaVmFuncCompiler* fc, const SummaVmJumpList* list, uint32_t target_ip) {
+    if (fc->root->failed) {
+        return;
+    }
+    for (size_t i = 0; i < list->len; i++) {
+        const uint32_t ip  = list->ips[i];
+        const uint32_t ins = fc->code[ip];
+        const uint8_t  op  = summa_vm_op(ins);
+        const int32_t  off = (int32_t)target_ip - (int32_t)(ip + 1u);
+        if (op >= VM_OP_JEQ_RI && op <= VM_OP_JNOT_GE_RR) {
+            if (off < 0 || off > 255) {
+                fc->root->short_branch_overflow = true;
+                fc->root->failed                = true;
+                return;
+            }
+            fc->code[ip] = summa_vm_ins_abc(op, summa_vm_a(ins), summa_vm_b(ins), (uint8_t)off);
+        } else if (op == VM_OP_JMP) {
+            if (off < -8388607 || off > 8388607) {
+                fc->root->failed = true;
+                return;
+            }
+            fc->code[ip] = summa_vm_ins_sjx(VM_OP_JMP, off);
+        } else {
+            if (off < -32767 || off > 32767) {
+                fc->root->failed = true;
+                return;
+            }
+            fc->code[ip] = summa_vm_ins_asbx(op, summa_vm_a(ins), off);
+        }
+    }
+}
+
+static uint16_t vm_add_const(SummaVmFuncCompiler* fc, const SummaSchemeValue* val) {
+    if (fc->root->failed) {
+        return 0u;
+    }
+    for (uint32_t i = 0; i < fc->const_len; i++) {
+        const SummaSchemeValue* ex = &fc->consts[i];
+        if (ex->type != val->type) {
+            continue;
+        }
+        if (val->type == SummaSchemeIntegerType && ex->value.integer.value == val->value.integer.value) {
+            return (uint16_t)i;
+        }
+        if (val->type == SummaSchemeSymbolType && ex->value.symbol.value == val->value.symbol.value) {
+            return (uint16_t)i;
+        }
+        if (val->type == SummaSchemeFloatingType &&
+            memcmp(&ex->value.floating.value, &val->value.floating.value, sizeof(double)) == 0) {
+            return (uint16_t)i;
+        }
+    }
+    if (fc->const_len >= 65535u) {
+        fc->root->failed = true;
+        return 0u;
+    }
+    if (fc->const_len == fc->const_cap) {
+        fc->const_cap = fc->const_cap ? fc->const_cap * 2u : 16u;
+        fc->consts    = realloc(fc->consts, fc->const_cap * sizeof(SummaSchemeValue));
+        assert(fc->consts);
+    }
+    SummaSchemeValue cp = {};
+    summa_scheme_value_copy_fast(&cp, val);
+    const uint16_t idx = (uint16_t)fc->const_len++;
+    fc->consts[idx]    = cp;
+    return idx;
+}
+
+static void vm_emit_const(SummaVmFuncCompiler* fc, uint8_t dst, const SummaSchemeValue* val) {
+    if (val->type == SummaSchemeIntegerType) {
+        const int64_t iv = val->value.integer.value;
+        if (iv >= -32768 && iv <= 32767) {
+            vm_emit(fc, summa_vm_ins_asbx(VM_OP_LOAD_SI, dst, (int32_t)iv));
+            return;
+        }
+    } else if (val->type == SummaSchemeBooleanType) {
+        vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_BOOL, dst, val->value.boolean.value ? 1u : 0u, 0u));
+        return;
+    } else if (val->type == SummaSchemeNullType) {
+        vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_NULL, dst, 0u, 0u));
+        return;
+    } else if (val->type == SummaSchemeUnspecifiedType) {
+        vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, dst, 0u, 0u));
+        return;
+    }
+    const uint16_t kidx = vm_add_const(fc, val);
+    vm_emit(fc, summa_vm_ins_abx(VM_OP_LOAD_K, dst, kidx));
+}
+
+static uint16_t vm_add_global(SummaVmFuncCompiler* fc, SummaSchemeSymbolName sym) {
+    if (fc->root->failed) {
+        return 0u;
+    }
+    for (uint32_t i = 0; i < fc->global_len; i++) {
+        if (fc->globals[i].name == sym) {
+            return (uint16_t)i;
+        }
+    }
+    if (fc->global_len >= 65535u) {
+        fc->root->failed = true;
+        return 0u;
+    }
+    if (fc->global_len == fc->global_cap) {
+        fc->global_cap = fc->global_cap ? fc->global_cap * 2u : 8u;
+        fc->globals    = realloc(fc->globals, fc->global_cap * sizeof(SummaSchemeVmGlobalCache));
+        assert(fc->globals);
+    }
+    const uint16_t idx = (uint16_t)fc->global_len++;
+    fc->globals[idx]   = (SummaSchemeVmGlobalCache){.name = sym};
+    return idx;
+}
+
+static void vm_push_scope(SummaVmFuncCompiler* fc, bool materialize) {
+    if (fc->scope_len == fc->scope_cap) {
+        fc->scope_cap = fc->scope_cap ? fc->scope_cap * 2u : 16u;
+        fc->scopes    = realloc(fc->scopes, fc->scope_cap * sizeof(SummaVmScope));
+        assert(fc->scopes);
+    }
+    fc->scopes[fc->scope_len++] = (SummaVmScope){
+        .local_start = fc->local_len,
+        .local_count = 0u,
+        .materialize = materialize,
+    };
+}
+
+static void vm_add_local(SummaVmFuncCompiler*  fc,
+                         SummaSchemeSymbolName name,
+                         const void*           ast_key,
+                         uint8_t               reg,
+                         bool                  is_boxed,
+                         bool                  in_scope_desc) {
+    if (fc->local_len == fc->local_cap) {
+        fc->local_cap = fc->local_cap ? fc->local_cap * 2u : 16u;
+        fc->locals    = realloc(fc->locals, fc->local_cap * sizeof(SummaVmLocal));
+        assert(fc->locals);
+    }
+    fc->locals[fc->local_len++] = (SummaVmLocal){
+        .name          = name,
+        .ast_key       = ast_key,
+        .reg           = reg,
+        .is_boxed      = is_boxed,
+        .in_scope_desc = in_scope_desc,
+    };
+    if (in_scope_desc && fc->scope_len > 0u) {
+        fc->scopes[fc->scope_len - 1u].local_count++;
+    }
+}
+
+static void vm_pop_scope(SummaVmFuncCompiler* fc) {
+    assert(fc->scope_len > 0u);
+    const SummaVmScope sc = fc->scopes[--fc->scope_len];
+    fc->local_len         = sc.local_start;
+}
+
+static const SummaVmLocal* vm_find_local(const SummaVmFuncCompiler* fc, SummaSchemeSymbolName sym) {
+    for (uint32_t i = fc->local_len; i > 0u; i--) {
+        if (fc->locals[i - 1u].name == sym) {
+            return &fc->locals[i - 1u];
+        }
+    }
+    return nullptr;
+}
+
+static const SummaVmLocal*
+vm_find_lexical_var(const SummaVmFuncCompiler* fc, SummaSchemeSymbolName sym, const SummaVmFuncCompiler** out_owner) {
+    for (const SummaVmFuncCompiler* cur = fc; cur; cur = cur->parent) {
+        const SummaVmLocal* loc = vm_find_local(cur, sym);
+        if (loc) {
+            if (out_owner) {
+                *out_owner = cur;
+            }
+            return loc;
+        }
+    }
+    return nullptr;
+}
+
+static bool vm_resolve_upval(SummaVmFuncCompiler* fc, const SummaVmLocal* target_loc, uint8_t* out_idx) {
+    if (fc->root->failed || !fc->parent) {
+        fc->root->failed = true;
+        return false;
+    }
+    for (uint16_t i = 0; i < fc->upval_len; i++) {
+        if (fc->upval_keys[i] == target_loc->ast_key) {
+            *out_idx = (uint8_t)i;
+            return true;
+        }
+    }
+    uint8_t idx_in_parent = 0u;
+    bool    is_local      = false;
+    bool    found_local   = false;
+    for (uint32_t i = fc->parent->local_len; i > 0u; i--) {
+        if (fc->parent->locals[i - 1u].ast_key == target_loc->ast_key) {
+            idx_in_parent = fc->parent->locals[i - 1u].reg;
+            is_local      = true;
+            found_local   = true;
+            break;
+        }
+    }
+    if (!found_local) {
+        if (!vm_resolve_upval(fc->parent, target_loc, &idx_in_parent)) {
+            return false;
+        }
+        is_local = false;
+    }
+    if (fc->upval_len >= 255u) {
+        fc->root->failed = true;
+        return false;
+    }
+    if (fc->upval_len == fc->upval_cap) {
+        fc->upval_cap  = fc->upval_cap ? (uint16_t)(fc->upval_cap * 2u) : 8u;
+        fc->upvals     = realloc(fc->upvals, fc->upval_cap * sizeof(SummaSchemeVmUpvalDesc));
+        fc->upval_keys = realloc((void*)fc->upval_keys, fc->upval_cap * sizeof(const void*));
+        assert(fc->upvals && fc->upval_keys);
+    }
+    const uint16_t u = fc->upval_len++;
+    fc->upvals[u]    = (SummaSchemeVmUpvalDesc){
+        .index    = idx_in_parent,
+        .is_local = is_local,
+        .is_boxed = target_loc->is_boxed,
+    };
+    fc->upval_keys[u] = target_loc->ast_key;
+    *out_idx          = (uint8_t)u;
+    return true;
+}
+
+static bool
+vm_is_static_syntax(const SummaVmFuncCompiler* fc, SummaSchemeSymbolName sym, SummaSchemeBuiltinFormId expected) {
+    if (vm_find_lexical_var(fc, sym, nullptr) != nullptr) {
+        return false;
+    }
+    const SummaSchemeBinding* b = summa_scheme_env_lookup_sym_fast(fc->root->base_env, sym);
+    return b && b->value.type == SummaSchemeSyntaxType && b->value.value.syntax && b->value.value.syntax->is_static &&
+           b->value.value.syntax->form_id == expected;
+}
+
+static bool vm_is_static_fastop(SummaVmFuncCompiler* fc, SummaSchemeSymbolName sym, SummaSchemeVmFastSymIdx fsym) {
+    if (sym != SUMMA_SCHEME_VM_FAST_SYMS[fsym] || vm_find_lexical_var(fc, sym, nullptr) != nullptr) {
+        return false;
+    }
+    const SummaSchemeBinding* b = summa_scheme_env_lookup_sym_fast(fc->root->base_env, sym);
+    if (b && b->value.type == SummaSchemeProcedureType && b->value.value.procedure &&
+        b->value.value.procedure->is_static && b->value.value.procedure->name == SUMMA_SCHEME_VM_FAST_SYMS[fsym]) {
+        fc->uses_fast_ops = true;
+        return true;
+    }
+    return false;
+}
+
+static bool vm_is_imm8_int(const SummaSchemeValue* v, int8_t* out) {
+    if (v->type == SummaSchemeIntegerType && v->value.integer.value >= -128 && v->value.integer.value <= 127) {
+        *out = (int8_t)v->value.integer.value;
+        return true;
+    }
+    return false;
+}
+
+static SummaSchemeVmProto vm_fc_build_proto(SummaVmFuncCompiler*       fc,
+                                            const SummaVmFuncCompiler* parent,
+                                            SummaSchemeSymbolList      source_bindings,
+                                            SummaSchemeSymbolName      rest_param,
+                                            SummaList                  source_body) {
+    SummaSchemeVmProto p = calloc(1u, sizeof(struct SummaSchemeVmProto_t));
+    assert(p);
+    p->refcount                   = 1u;
+    p->name                       = fc->name;
+    p->source_bindings            = source_bindings;
+    p->rest_param                 = rest_param;
+    p->source_body                = source_body;
+    p->code                       = fc->code;
+    p->code_len                   = fc->code_len;
+    p->consts                     = fc->consts;
+    p->const_count                = fc->const_len;
+    p->children                   = fc->children;
+    p->child_count                = fc->child_len;
+    p->upvals                     = fc->upvals;
+    p->upval_count                = fc->upval_len;
+    p->globals                    = fc->globals;
+    p->global_count               = fc->global_len;
+    p->arity                      = fc->arity;
+    p->has_rest                   = fc->has_rest;
+    p->max_regs                   = fc->max_regs > 0u ? fc->max_regs : 1u;
+    p->uses_fast_ops              = fc->uses_fast_ops;
+    p->uses_global_self           = fc->uses_global_self;
+    p->is_child_proto             = (parent != nullptr);
+    p->self_global_idx            = fc->self_global_idx;
+    p->compiled_syntax_epoch      = SUMMA_SCHEME_SYNTAX_EPOCH;
+    p->compiled_fast_op_epoch     = SUMMA_SCHEME_FAST_OP_EPOCH;
+    p->compiled_proc_rebind_epoch = SUMMA_SCHEME_PROC_REBIND_EPOCH;
+    p->compiled_base_env_id       = fc->root->base_env->env_id;
+
+    if (parent && parent->scope_len > 0u) {
+        const SummaVmScope* sc = &parent->scopes[parent->scope_len - 1u];
+        if (sc->materialize) {
+            p->enclosing_scope.materialize = true;
+            uint32_t cnt                   = 0u;
+            for (uint32_t i = sc->local_start; i < parent->local_len; i++) {
+                if (parent->locals[i].in_scope_desc) {
+                    cnt++;
+                }
+            }
+            p->enclosing_scope.count = cnt;
+            if (cnt > 0u) {
+                p->enclosing_scope.names    = malloc(cnt * sizeof(SummaSchemeSymbolName));
+                p->enclosing_scope.slots    = malloc(cnt * sizeof(uint8_t));
+                p->enclosing_scope.is_boxed = malloc(cnt * sizeof(bool));
+                assert(p->enclosing_scope.names && p->enclosing_scope.slots && p->enclosing_scope.is_boxed);
+                uint32_t out_i = 0u;
+                for (uint32_t i = sc->local_start; i < parent->local_len; i++) {
+                    if (parent->locals[i].in_scope_desc) {
+                        p->enclosing_scope.names[out_i]    = parent->locals[i].name;
+                        p->enclosing_scope.slots[out_i]    = parent->locals[i].reg;
+                        p->enclosing_scope.is_boxed[out_i] = parent->locals[i].is_boxed;
+                        out_i++;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Transfer ownership of dynamic buffers into proto */
+    fc->code     = nullptr;
+    fc->consts   = nullptr;
+    fc->children = nullptr;
+    fc->upvals   = nullptr;
+    fc->globals  = nullptr;
+    free((void*)fc->upval_keys);
+    fc->upval_keys = nullptr;
+    free(fc->locals);
+    fc->locals = nullptr;
+    free(fc->scopes);
+    fc->scopes = nullptr;
+    return p;
+}
+
+static void vm_compile_expr(SummaVmFuncCompiler* fc, const SummaSchemeValue* expr, SummaVmCtx ctx, uint8_t dest);
+
+static void vm_compile_body(
+    SummaVmFuncCompiler* fc, const SummaSchemeValue* const* exprs, size_t count, SummaVmCtx ctx, uint8_t dest);
+
+static void vm_compile_branch(SummaVmFuncCompiler*    fc,
+                              const SummaSchemeValue* expr,
+                              SummaVmJumpList*        jmp_list,
+                              bool                    jump_if_true) {
+    if (fc->root->failed) {
+        return;
+    }
+    if (expr->type == SummaSchemePairType && expr->value.pair) {
+        SummaVmExprList list;
+        if (!vm_flatten_proper_list(expr, &list) || list.len == 0u) {
+            vm_expr_list_dispose(&list);
+            fc->root->failed = true;
+            return;
+        }
+        const SummaSchemeValue* head = list.items[0];
+        if (head->type == SummaSchemeSymbolType) {
+            const SummaSchemeSymbolName sym  = head->value.symbol.value;
+            const size_t                argc = list.len - 1u;
+            if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_NOT) && argc == 1u) {
+                const SummaSchemeValue* arg = list.items[1];
+                vm_compile_branch(fc, arg, jmp_list, !jump_if_true);
+                vm_expr_list_dispose(&list);
+                return;
+            }
+            if (vm_is_static_syntax(fc, sym, SUMMA_SYNTAX_AND)) {
+                if (argc == 0u) {
+                    if (jump_if_true) {
+                        vm_jlist_push(jmp_list, vm_emit(fc, summa_vm_ins_sjx(VM_OP_JMP, 0)));
+                    }
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                if (!jump_if_true) {
+                    for (size_t i = 1u; i < list.len; i++) {
+                        vm_compile_branch(fc, list.items[i], jmp_list, false);
+                    }
+                } else {
+                    SummaVmJumpList false_jmps;
+                    vm_jlist_init(&false_jmps);
+                    for (size_t i = 1u; i + 1u < list.len; i++) {
+                        vm_compile_branch(fc, list.items[i], &false_jmps, false);
+                    }
+                    vm_compile_branch(fc, list.items[list.len - 1u], jmp_list, true);
+                    vm_patch_jumps(fc, &false_jmps, fc->code_len);
+                    vm_jlist_dispose(&false_jmps);
+                }
+                vm_expr_list_dispose(&list);
+                return;
+            }
+            if (vm_is_static_syntax(fc, sym, SUMMA_SYNTAX_OR)) {
+                if (argc == 0u) {
+                    if (!jump_if_true) {
+                        vm_jlist_push(jmp_list, vm_emit(fc, summa_vm_ins_sjx(VM_OP_JMP, 0)));
+                    }
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                if (jump_if_true) {
+                    for (size_t i = 1u; i < list.len; i++) {
+                        vm_compile_branch(fc, list.items[i], jmp_list, true);
+                    }
+                } else {
+                    SummaVmJumpList true_jmps;
+                    vm_jlist_init(&true_jmps);
+                    for (size_t i = 1u; i + 1u < list.len; i++) {
+                        vm_compile_branch(fc, list.items[i], &true_jmps, true);
+                    }
+                    vm_compile_branch(fc, list.items[list.len - 1u], jmp_list, false);
+                    vm_patch_jumps(fc, &true_jmps, fc->code_len);
+                    vm_jlist_dispose(&true_jmps);
+                }
+                vm_expr_list_dispose(&list);
+                return;
+            }
+            if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_NULL_P) && argc == 1u) {
+                const uint16_t saved = fc->reg_top;
+                const uint8_t  t     = vm_alloc_temp(fc);
+                vm_compile_expr(fc, list.items[1], VM_CTX_VALUE, t);
+                vm_jlist_push(
+                    jmp_list,
+                    vm_emit(fc, summa_vm_ins_asbx(jump_if_true ? VM_OP_JMP_NULL : VM_OP_JMP_NOT_NULL, t, 0)));
+                fc->reg_top = saved;
+                vm_expr_list_dispose(&list);
+                return;
+            }
+            if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_PAIR_P) && argc == 1u) {
+                const uint16_t saved = fc->reg_top;
+                const uint8_t  t     = vm_alloc_temp(fc);
+                vm_compile_expr(fc, list.items[1], VM_CTX_VALUE, t);
+                vm_jlist_push(
+                    jmp_list,
+                    vm_emit(fc, summa_vm_ins_asbx(jump_if_true ? VM_OP_JMP_PAIR : VM_OP_JMP_NOT_PAIR, t, 0)));
+                fc->reg_top = saved;
+                vm_expr_list_dispose(&list);
+                return;
+            }
+            if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_ZERO_P) && argc == 1u) {
+                const uint16_t saved = fc->reg_top;
+                const uint8_t  t     = vm_alloc_temp(fc);
+                vm_compile_expr(fc, list.items[1], VM_CTX_VALUE, t);
+                vm_jlist_push(
+                    jmp_list,
+                    vm_emit(fc, summa_vm_ins_asbx(jump_if_true ? VM_OP_JMP_ZERO : VM_OP_JMP_NOT_ZERO, t, 0)));
+                fc->reg_top = saved;
+                vm_expr_list_dispose(&list);
+                return;
+            }
+            if (fc->root->allow_fused_short_jumps && argc == 2u) {
+                int cmp_kind = -1; /* 0: =, 1: <, 2: >, 3: <=, 4: >= */
+                if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_NUM_EQ)) {
+                    cmp_kind = 0;
+                } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_LT)) {
+                    cmp_kind = 1;
+                } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_GT)) {
+                    cmp_kind = 2;
+                } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_LE)) {
+                    cmp_kind = 3;
+                } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_GE)) {
+                    cmp_kind = 4;
+                }
+                if (cmp_kind >= 0) {
+                    const uint16_t saved = fc->reg_top;
+                    int8_t         imm8  = 0;
+                    if (vm_is_imm8_int(list.items[2], &imm8)) {
+                        static const uint8_t false_ri[5] = {
+                            VM_OP_JNE_RI, VM_OP_JNOT_LT_RI, VM_OP_JNOT_GT_RI, VM_OP_JNOT_LE_RI, VM_OP_JNOT_GE_RI};
+                        static const uint8_t true_ri[5] = {
+                            VM_OP_JEQ_RI, VM_OP_JLT_RI, VM_OP_JGT_RI, VM_OP_JLE_RI, VM_OP_JGE_RI};
+                        const uint8_t op = jump_if_true ? true_ri[cmp_kind] : false_ri[cmp_kind];
+                        const uint8_t r  = vm_alloc_temp(fc);
+                        vm_compile_expr(fc, list.items[1], VM_CTX_VALUE, r);
+                        vm_jlist_push(jmp_list, vm_emit(fc, summa_vm_ins_abc(op, r, (uint8_t)imm8, 0u)));
+                        fc->reg_top = saved;
+                        vm_expr_list_dispose(&list);
+                        return;
+                    }
+                    const uint8_t r1 = vm_alloc_temp(fc);
+                    const uint8_t r2 = vm_alloc_temp(fc);
+                    vm_compile_expr(fc, list.items[1], VM_CTX_VALUE, r1);
+                    vm_compile_expr(fc, list.items[2], VM_CTX_VALUE, r2);
+                    static const uint8_t false_rr[5] = {
+                        VM_OP_JNE_RR, VM_OP_JNOT_LT_RR, VM_OP_JNOT_GT_RR, VM_OP_JNOT_LE_RR, VM_OP_JNOT_GE_RR};
+                    static const uint8_t true_rr[5] = {
+                        VM_OP_JEQ_RR, VM_OP_JLT_RR, VM_OP_JGT_RR, VM_OP_JLE_RR, VM_OP_JGE_RR};
+                    const uint8_t op = jump_if_true ? true_rr[cmp_kind] : false_rr[cmp_kind];
+                    vm_jlist_push(jmp_list, vm_emit(fc, summa_vm_ins_abc(op, r1, r2, 0u)));
+                    fc->reg_top = saved;
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+            }
+        }
+        vm_expr_list_dispose(&list);
+    }
+    const uint16_t saved = fc->reg_top;
+    const uint8_t  t     = vm_alloc_temp(fc);
+    vm_compile_expr(fc, expr, VM_CTX_VALUE, t);
+    vm_jlist_push(jmp_list, vm_emit(fc, summa_vm_ins_asbx(jump_if_true ? VM_OP_JMP_TRUE : VM_OP_JMP_FALSE, t, 0)));
+    fc->reg_top = saved;
+}
+
+static uint32_t vm_compile_lambda_node(SummaVmFuncCompiler*           parent,
+                                       SummaSchemeSymbolName          name,
+                                       SummaSchemeSymbolName          self_letrec_sym,
+                                       const SummaVmFormals*          formals,
+                                       const SummaSchemeValue* const* body_exprs,
+                                       size_t                         body_count,
+                                       SummaSchemeVmProto*            out_proto) {
+    SummaVmFuncCompiler child;
+    vm_fc_init(&child, parent->root, parent, name, (uint16_t)formals->fixed_len, formals->has_rest);
+    if (parent->root->failed) {
+        vm_fc_dispose_buffers(&child, true);
+        return 0u;
+    }
+
+    /* Only set self_letrec_sym if not shadowed by child's own parameters */
+    if (self_letrec_sym) {
+        bool shadowed = (formals->has_rest && formals->rest.name == self_letrec_sym);
+        for (size_t i = 0; !shadowed && i < formals->fixed_len; i++) {
+            if (formals->fixed[i].name == self_letrec_sym) {
+                shadowed = true;
+            }
+        }
+        if (!shadowed) {
+            child.self_letrec_sym = self_letrec_sym;
+        }
+    }
+
+    vm_push_scope(&child, true);
+    for (size_t i = 0; i < formals->fixed_len; i++) {
+        const SummaVmScanVar* sv       = vm_scan_find_by_key(parent->root->scan, formals->fixed[i].ast_key);
+        const bool            is_boxed = sv ? sv->needs_box : false;
+        vm_add_local(&child, formals->fixed[i].name, formals->fixed[i].ast_key, (uint8_t)i, is_boxed, true);
+        if (is_boxed) {
+            vm_emit(&child, summa_vm_ins_abc(VM_OP_MAKE_BOX, (uint8_t)i, 0u, 0u));
+        }
+    }
+    if (formals->has_rest) {
+        const uint8_t         rslot    = (uint8_t)formals->fixed_len;
+        const SummaVmScanVar* sv       = vm_scan_find_by_key(parent->root->scan, formals->rest.ast_key);
+        const bool            is_boxed = sv ? sv->needs_box : false;
+        vm_add_local(&child, formals->rest.name, formals->rest.ast_key, rslot, is_boxed, true);
+        if (is_boxed) {
+            vm_emit(&child, summa_vm_ins_abc(VM_OP_MAKE_BOX, rslot, 0u, 0u));
+        }
+    }
+
+    vm_compile_body(&child, body_exprs, body_count, VM_CTX_TAIL, 0u);
+    vm_pop_scope(&child);
+
+    if (parent->root->failed) {
+        vm_fc_dispose_buffers(&child, true);
+        return 0u;
+    }
+
+    /* Build source_bindings and source_body for procedure metadata / introspection */
+    const RefCount bref = ref_count_make_with_destructor(SummaSchemeSymbolList_t, summa_scheme_symbol_list_destroy);
+    assert(bref);
+    const SummaSchemeSymbolList sb = ref_count_as(bref, SummaSchemeSymbolList);
+    summa_symbol_list_init_with_capacity(sb, formals->fixed_len);
+    for (size_t i = 0; i < formals->fixed_len; i++) {
+        SummaSchemeMarkedSymbol ms = {.value = formals->fixed[i].name, .mark = 0u};
+        summa_symbol_list_push(sb, &ms);
+    }
+    const SummaList body_list = summa_scheme_list_make_with_capacity(body_count);
+    for (size_t i = 0; i < body_count; i++) {
+        SummaSchemeValue cp = {};
+        summa_scheme_value_copy_fast(&cp, body_exprs[i]);
+        summa_list_push(body_list, &cp);
+    }
+
+    SummaSchemeVmProto cproto =
+        vm_fc_build_proto(&child, parent, sb, formals->has_rest ? formals->rest.name : nullptr, body_list);
+    if (parent->child_len >= 65535u) {
+        summa_scheme_vm_proto_release(cproto);
+        parent->root->failed = true;
+        return 0u;
+    }
+    if (parent->child_len == parent->child_cap) {
+        parent->child_cap = parent->child_cap ? parent->child_cap * 2u : 8u;
+        parent->children  = realloc(parent->children, parent->child_cap * sizeof(SummaSchemeVmProto));
+        assert(parent->children);
+    }
+    const uint32_t cidx    = parent->child_len++;
+    parent->children[cidx] = cproto;
+    if (out_proto) {
+        *out_proto = cproto;
+    }
+    return cidx;
+}
+
+static void vm_emit_store_var(SummaVmFuncCompiler*       fc,
+                              const SummaVmLocal*        loc,
+                              const SummaVmFuncCompiler* owner,
+                              uint8_t                    val_reg) {
+    if (owner == fc) {
+        if (loc->is_boxed) {
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_SET_BOX, loc->reg, val_reg, 0u));
+        } else if (loc->reg != val_reg) {
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_MOVE, loc->reg, val_reg, 0u));
+        }
+    } else {
+        uint8_t uidx = 0u;
+        if (vm_resolve_upval(fc, loc, &uidx)) {
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_SET_UPVAL, uidx, val_reg, 0u));
+        }
+    }
+}
+
+static void
+vm_emit_load_var(SummaVmFuncCompiler* fc, const SummaVmLocal* loc, const SummaVmFuncCompiler* owner, uint8_t dst) {
+    if (owner == fc) {
+        if (loc->is_boxed) {
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_GET_BOX, dst, loc->reg, 0u));
+        } else if (loc->reg != dst) {
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_MOVE, dst, loc->reg, 0u));
+        }
+    } else {
+        uint8_t uidx = 0u;
+        if (vm_resolve_upval(fc, loc, &uidx)) {
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_GET_UPVAL, dst, uidx, loc->is_boxed ? 1u : 0u));
+        }
+    }
+}
+
+static void vm_compile_letrec_init(SummaVmFuncCompiler*    fc,
+                                   const SummaSchemeValue* init,
+                                   SummaSchemeSymbolName   var_name,
+                                   const SummaVmScanVar*   sv,
+                                   uint8_t                 dst) {
+    if (sv && sv->is_self_lambda && !sv->needs_box && init->type == SummaSchemePairType && init->value.pair) {
+        SummaVmExprList ilist;
+        if (vm_flatten_proper_list(init, &ilist) && ilist.len >= 3u && ilist.items[0]->type == SummaSchemeSymbolType &&
+            vm_is_static_syntax(fc, ilist.items[0]->value.symbol.value, SUMMA_SYNTAX_LAMBDA)) {
+            SummaVmFormals formals;
+            if (vm_parse_lambda_formals(ilist.items[1], &formals)) {
+                const uint32_t cidx = vm_compile_lambda_node(
+                    fc, var_name, var_name, &formals, ilist.items + 2u, ilist.len - 2u, nullptr);
+                vm_formals_dispose(&formals);
+                vm_emit(fc, summa_vm_ins_abx(VM_OP_MAKE_CLOSURE, dst, (uint16_t)cidx));
+                vm_expr_list_dispose(&ilist);
+                return;
+            }
+        }
+        vm_expr_list_dispose(&ilist);
+    }
+    vm_compile_expr(fc, init, VM_CTX_VALUE, dst);
+}
+
+static void vm_compile_body(
+    SummaVmFuncCompiler* fc, const SummaSchemeValue* const* exprs, size_t count, SummaVmCtx ctx, uint8_t dest) {
+    if (fc->root->failed || count == 0u) {
+        return;
+    }
+    SummaVmScanDef*   defs      = nullptr;
+    size_t            def_len   = 0u;
+    size_t            def_cap   = 0u;
+    SummaVmExprList** def_lists = nullptr;
+    size_t            pos       = 0u;
+
+    while (pos < count) {
+        const SummaSchemeValue* item = exprs[pos];
+        if (item->type != SummaSchemePairType || !item->value.pair) {
+            break;
+        }
+        const SummaSchemeValue* h = &item->value.pair->car;
+        if (h->type != SummaSchemeSymbolType) {
+            break;
+        }
+        const SummaSchemeSymbolName hsym     = h->value.symbol.value;
+        bool                        shadowed = (vm_find_lexical_var(fc, hsym, nullptr) != nullptr);
+        for (size_t i = 0; !shadowed && i < def_len; i++) {
+            if (defs[i].name == hsym) {
+                shadowed = true;
+            }
+        }
+        if (shadowed || !vm_is_static_syntax(fc, hsym, SUMMA_SYNTAX_DEFINE)) {
+            break;
+        }
+        if (def_len == def_cap) {
+            def_cap   = def_cap ? def_cap * 2u : 8u;
+            defs      = realloc(defs, def_cap * sizeof(SummaVmScanDef));
+            def_lists = realloc(def_lists, def_cap * sizeof(SummaVmExprList*));
+            assert(defs && def_lists);
+        }
+        SummaVmExprList* fv = malloc(sizeof(SummaVmExprList));
+        assert(fv);
+        if (!vm_flatten_proper_list(item, fv) || fv->len < 3u) {
+            vm_expr_list_dispose(fv);
+            free(fv);
+            fc->root->failed = true;
+            break;
+        }
+        SummaVmScanDef def = {};
+        if (fv->items[1]->type == SummaSchemePairType && fv->items[1]->value.pair) {
+            const SummaSchemePair sig = fv->items[1]->value.pair;
+            def.name                  = sig->car.value.symbol.value;
+            def.ast_key               = &sig->car;
+            def.is_proc               = true;
+            def.formals               = &sig->cdr;
+            def.rhs_or_body           = fv->items + 2u;
+            def.rhs_count             = fv->len - 2u;
+        } else {
+            def.name        = fv->items[1]->value.symbol.value;
+            def.ast_key     = fv->items[1];
+            def.is_proc     = false;
+            def.rhs_or_body = fv->items + 2u;
+            def.rhs_count   = 1u;
+        }
+        def_lists[def_len] = fv;
+        defs[def_len++]    = def;
+        pos++;
+    }
+
+    if (!fc->root->failed && def_len > 0u) {
+        /* Pass A: allocate register slots + Unspecified + optional Box into current scope */
+        uint8_t* def_regs  = malloc(def_len * sizeof(uint8_t));
+        bool*    def_boxed = malloc(def_len * sizeof(bool));
+        for (size_t i = 0; i < def_len; i++) {
+            const SummaVmScanVar* sv = vm_scan_find_by_key(fc->root->scan, defs[i].ast_key);
+            def_boxed[i]             = sv ? sv->needs_box : false;
+            def_regs[i]              = vm_alloc_temp(fc);
+            vm_add_local(fc, defs[i].name, defs[i].ast_key, def_regs[i], def_boxed[i], true);
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, def_regs[i], 0u, 0u));
+            if (def_boxed[i]) {
+                vm_emit(fc, summa_vm_ins_abc(VM_OP_MAKE_BOX, def_regs[i], 0u, 0u));
+            }
+        }
+        /* Pass B: emit closures for internal `(define (f ...) ...)` */
+        for (size_t i = 0; !fc->root->failed && i < def_len; i++) {
+            if (!defs[i].is_proc) {
+                continue;
+            }
+            SummaVmFormals formals;
+            if (!vm_parse_lambda_formals(defs[i].formals, &formals)) {
+                fc->root->failed = true;
+                break;
+            }
+            const SummaVmScanVar* sv       = vm_scan_find_by_key(fc->root->scan, defs[i].ast_key);
+            const bool            pure_rec = (sv && sv->is_self_lambda && !sv->needs_box);
+            const uint32_t        cidx     = vm_compile_lambda_node(fc,
+                                                                    defs[i].name,
+                                                                    pure_rec ? defs[i].name : nullptr,
+                                                                    &formals,
+                                                                    defs[i].rhs_or_body,
+                                                                    defs[i].rhs_count,
+                                                                    nullptr);
+            vm_formals_dispose(&formals);
+            const uint16_t saved = fc->reg_top;
+            const uint8_t  dst   = def_boxed[i] ? vm_alloc_temp(fc) : def_regs[i];
+            vm_emit(fc, summa_vm_ins_abx(VM_OP_MAKE_CLOSURE, dst, (uint16_t)cidx));
+            if (def_boxed[i]) {
+                vm_emit(fc, summa_vm_ins_abc(VM_OP_SET_BOX, def_regs[i], dst, 0u));
+            }
+            fc->reg_top = saved;
+        }
+        /* Pass C: evaluate value internal defines in source order */
+        for (size_t i = 0; !fc->root->failed && i < def_len; i++) {
+            if (defs[i].is_proc) {
+                continue;
+            }
+            const SummaVmScanVar* sv    = vm_scan_find_by_key(fc->root->scan, defs[i].ast_key);
+            const uint16_t        saved = fc->reg_top;
+            const uint8_t         dst   = def_boxed[i] ? vm_alloc_temp(fc) : def_regs[i];
+            vm_compile_letrec_init(fc, defs[i].rhs_or_body[0], defs[i].name, sv, dst);
+            if (def_boxed[i]) {
+                vm_emit(fc, summa_vm_ins_abc(VM_OP_SET_BOX, def_regs[i], dst, 0u));
+            }
+            fc->reg_top = saved;
+        }
+        free(def_regs);
+        free(def_boxed);
+    }
+
+    for (size_t i = pos; !fc->root->failed && i < count; i++) {
+        if (i + 1u == count) {
+            vm_compile_expr(fc, exprs[i], ctx, dest);
+        } else {
+            const uint16_t saved = fc->reg_top;
+            const uint8_t  t     = vm_alloc_temp(fc);
+            vm_compile_expr(fc, exprs[i], VM_CTX_EFFECT, t);
+            fc->reg_top = saved;
+        }
+    }
+
+    for (size_t i = 0; i < def_len; i++) {
+        vm_expr_list_dispose(def_lists[i]);
+        free(def_lists[i]);
+    }
+    free(def_lists);
+    free(defs);
+}
+
+static bool vm_try_compile_fast_call(
+    SummaVmFuncCompiler* fc, const SummaVmExprList* list, SummaVmCtx ctx, uint8_t dest, bool* out_handled) {
+    *out_handled                 = false;
+    const SummaSchemeValue* head = list->items[0];
+    if (head->type != SummaSchemeSymbolType) {
+        return false;
+    }
+    const SummaSchemeSymbolName sym  = head->value.symbol.value;
+    const size_t                argc = list->len - 1u;
+
+    /* Helper macro to emit unary/binary result + optional tail ret */
+#define VM_FINISH_FAST(out_reg_)                                          \
+    do {                                                                  \
+        if (ctx == VM_CTX_TAIL) {                                         \
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, (out_reg_), 0u, 0u)); \
+        }                                                                 \
+        fc->reg_top  = outer_saved;                                       \
+        *out_handled = true;                                              \
+        return true;                                                      \
+    } while (0)
+
+    const uint16_t outer_saved = fc->reg_top;
+    const uint8_t  out_reg     = (ctx == VM_CTX_TAIL) ? vm_alloc_temp(fc) : dest;
+
+    if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_ADD)) {
+        if (argc == 0u) {
+            vm_emit(fc, summa_vm_ins_asbx(VM_OP_LOAD_SI, out_reg, 0));
+            VM_FINISH_FAST(out_reg);
+        }
+        if (argc == 2u) {
+            int8_t imm8 = 0;
+            if (vm_is_imm8_int(list->items[2], &imm8)) {
+                const uint8_t t = vm_alloc_temp(fc);
+                vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, t);
+                vm_emit(fc, summa_vm_ins_abc(VM_OP_ADD_RI, out_reg, t, (uint8_t)imm8));
+                fc->reg_top = outer_saved;
+                VM_FINISH_FAST(out_reg);
+            }
+            const uint8_t t0 = vm_alloc_temp(fc);
+            const uint8_t t1 = vm_alloc_temp(fc);
+            vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, t0);
+            vm_compile_expr(fc, list->items[2], VM_CTX_VALUE, t1);
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_ADD_RR, out_reg, t0, t1));
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+        if (argc >= 3u) {
+            const uint8_t base = vm_alloc_temp_block(fc, (uint32_t)argc);
+            for (size_t i = 0; i < argc; i++) {
+                vm_compile_expr(fc, list->items[i + 1u], VM_CTX_VALUE, (uint8_t)(base + i));
+            }
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_ADD_RR, out_reg, base, (uint8_t)(base + 1u)));
+            for (size_t i = 2u; i < argc; i++) {
+                vm_emit(fc, summa_vm_ins_abc(VM_OP_ADD_RR, out_reg, out_reg, (uint8_t)(base + i)));
+            }
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+        fc->reg_top = outer_saved;
+        return false;
+    }
+
+    if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_SUB)) {
+        if (argc == 1u) {
+            const uint8_t t = vm_alloc_temp(fc);
+            vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, t);
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_NEG_R, out_reg, t, 0u));
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+        if (argc == 2u) {
+            int8_t imm8 = 0;
+            if (vm_is_imm8_int(list->items[2], &imm8)) {
+                const uint8_t t = vm_alloc_temp(fc);
+                vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, t);
+                vm_emit(fc, summa_vm_ins_abc(VM_OP_SUB_RI, out_reg, t, (uint8_t)imm8));
+                fc->reg_top = outer_saved;
+                VM_FINISH_FAST(out_reg);
+            }
+            const uint8_t t0 = vm_alloc_temp(fc);
+            const uint8_t t1 = vm_alloc_temp(fc);
+            vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, t0);
+            vm_compile_expr(fc, list->items[2], VM_CTX_VALUE, t1);
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_SUB_RR, out_reg, t0, t1));
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+        if (argc >= 3u) {
+            const uint8_t base = vm_alloc_temp_block(fc, (uint32_t)argc);
+            for (size_t i = 0; i < argc; i++) {
+                vm_compile_expr(fc, list->items[i + 1u], VM_CTX_VALUE, (uint8_t)(base + i));
+            }
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_SUB_RR, out_reg, base, (uint8_t)(base + 1u)));
+            for (size_t i = 2u; i < argc; i++) {
+                vm_emit(fc, summa_vm_ins_abc(VM_OP_SUB_RR, out_reg, out_reg, (uint8_t)(base + i)));
+            }
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+        fc->reg_top = outer_saved;
+        return false;
+    }
+
+    if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_MUL)) {
+        if (argc == 0u) {
+            vm_emit(fc, summa_vm_ins_asbx(VM_OP_LOAD_SI, out_reg, 1));
+            VM_FINISH_FAST(out_reg);
+        }
+        if (argc >= 2u) {
+            const uint8_t base = vm_alloc_temp_block(fc, (uint32_t)argc);
+            for (size_t i = 0; i < argc; i++) {
+                vm_compile_expr(fc, list->items[i + 1u], VM_CTX_VALUE, (uint8_t)(base + i));
+            }
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_MUL_RR, out_reg, base, (uint8_t)(base + 1u)));
+            for (size_t i = 2u; i < argc; i++) {
+                vm_emit(fc, summa_vm_ins_abc(VM_OP_MUL_RR, out_reg, out_reg, (uint8_t)(base + i)));
+            }
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+        fc->reg_top = outer_saved;
+        return false;
+    }
+
+    if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_REM) && argc == 2u) {
+        const uint8_t t0 = vm_alloc_temp(fc);
+        const uint8_t t1 = vm_alloc_temp(fc);
+        vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, t0);
+        vm_compile_expr(fc, list->items[2], VM_CTX_VALUE, t1);
+        vm_emit(fc, summa_vm_ins_abc(VM_OP_REM_RR, out_reg, t0, t1));
+        fc->reg_top = outer_saved;
+        VM_FINISH_FAST(out_reg);
+    }
+
+    if (argc == 2u) {
+        uint8_t bin_op = 0u;
+        bool    is_bin = false;
+        if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_NUM_EQ)) {
+            bin_op = VM_OP_NUM_EQ_RR;
+            is_bin = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_LT)) {
+            bin_op = VM_OP_LT_RR;
+            is_bin = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_GT)) {
+            bin_op = VM_OP_GT_RR;
+            is_bin = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_LE)) {
+            bin_op = VM_OP_LE_RR;
+            is_bin = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_GE)) {
+            bin_op = VM_OP_GE_RR;
+            is_bin = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_EQ_P)) {
+            bin_op = VM_OP_EQ_P;
+            is_bin = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_CONS)) {
+            bin_op = VM_OP_CONS;
+            is_bin = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_VEC_REF)) {
+            bin_op = VM_OP_VEC_REF;
+            is_bin = true;
+        }
+        if (is_bin) {
+            const uint8_t t0 = vm_alloc_temp(fc);
+            const uint8_t t1 = vm_alloc_temp(fc);
+            vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, t0);
+            vm_compile_expr(fc, list->items[2], VM_CTX_VALUE, t1);
+            vm_emit(fc, summa_vm_ins_abc(bin_op, out_reg, t0, t1));
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+    }
+
+    if (argc == 1u) {
+        if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_CAR) || vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_CDR)) {
+            const bool              is_car = (sym == SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CAR]);
+            const SummaSchemeValue* inner  = list->items[1];
+            if (inner->type == SummaSchemePairType && inner->value.pair) {
+                SummaVmExprList sub;
+                if (vm_flatten_proper_list(inner, &sub)) {
+                    if (sub.len == 2u && sub.items[0]->type == SummaSchemeSymbolType &&
+                        vm_is_static_fastop(fc, sub.items[0]->value.symbol.value, SUMMA_VM_FSYM_CDR)) {
+                        const uint8_t t = vm_alloc_temp(fc);
+                        vm_compile_expr(fc, sub.items[1], VM_CTX_VALUE, t);
+                        vm_emit(fc, summa_vm_ins_abc(is_car ? VM_OP_CADR : VM_OP_CDDR, out_reg, t, 0u));
+                        vm_expr_list_dispose(&sub);
+                        fc->reg_top = outer_saved;
+                        VM_FINISH_FAST(out_reg);
+                    }
+                    vm_expr_list_dispose(&sub);
+                }
+            }
+            const uint8_t t = vm_alloc_temp(fc);
+            vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, t);
+            vm_emit(fc, summa_vm_ins_abc(is_car ? VM_OP_CAR : VM_OP_CDR, out_reg, t, 0u));
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+        uint8_t un_op = 0u;
+        bool    is_un = false;
+        if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_ZERO_P)) {
+            un_op = VM_OP_ZERO_P;
+            is_un = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_NOT)) {
+            un_op = VM_OP_NOT;
+            is_un = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_NULL_P)) {
+            un_op = VM_OP_NULL_P;
+            is_un = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_PAIR_P)) {
+            un_op = VM_OP_PAIR_P;
+            is_un = true;
+        }
+        if (is_un) {
+            const uint8_t t = vm_alloc_temp(fc);
+            vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, t);
+            vm_emit(fc, summa_vm_ins_abc(un_op, out_reg, t, 0u));
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+    }
+
+    if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_VEC_SET) && argc == 3u) {
+        const uint8_t tv = vm_alloc_temp(fc);
+        const uint8_t ti = vm_alloc_temp(fc);
+        const uint8_t tx = vm_alloc_temp(fc);
+        vm_compile_expr(fc, list->items[1], VM_CTX_VALUE, tv);
+        vm_compile_expr(fc, list->items[2], VM_CTX_VALUE, ti);
+        vm_compile_expr(fc, list->items[3], VM_CTX_VALUE, tx);
+        vm_emit(fc, summa_vm_ins_abc(VM_OP_VEC_SET, tv, ti, tx));
+        if (ctx != VM_CTX_EFFECT) {
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, out_reg, 0u, 0u));
+        }
+        fc->reg_top = outer_saved;
+        VM_FINISH_FAST(out_reg);
+    }
+
+    if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_LIST)) {
+        if (argc == 0u) {
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_NULL, out_reg, 0u, 0u));
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+        const uint8_t base = vm_alloc_temp_block(fc, (uint32_t)argc);
+        for (size_t i = 0; i < argc; i++) {
+            vm_compile_expr(fc, list->items[i + 1u], VM_CTX_VALUE, (uint8_t)(base + i));
+        }
+        vm_emit(fc, summa_vm_ins_abc(VM_OP_LIST, out_reg, base, (uint8_t)argc));
+        fc->reg_top = outer_saved;
+        VM_FINISH_FAST(out_reg);
+    }
+
+#undef VM_FINISH_FAST
+    fc->reg_top = outer_saved;
+    return false;
+}
+
+static void vm_compile_expr(SummaVmFuncCompiler* fc, const SummaSchemeValue* expr, SummaVmCtx ctx, uint8_t dest) {
+    if (fc->root->failed) {
+        return;
+    }
+    if (ctx == VM_CTX_TAIL && expr->type != SummaSchemePairType) {
+        const uint16_t saved = fc->reg_top;
+        const uint8_t  t     = vm_alloc_temp(fc);
+        vm_compile_expr(fc, expr, VM_CTX_VALUE, t);
+        vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, t, 0u, 0u));
+        fc->reg_top = saved;
+        return;
+    }
+    if (expr->type == SummaSchemeSymbolType) {
+        const SummaSchemeSymbolName sym   = expr->value.symbol.value;
+        const SummaVmFuncCompiler*  owner = nullptr;
+        const SummaVmLocal*         loc   = vm_find_lexical_var(fc, sym, &owner);
+        if (loc) {
+            vm_emit_load_var(fc, loc, owner, dest);
+            return;
+        }
+        const uint16_t gidx = vm_add_global(fc, sym);
+        vm_emit(fc, summa_vm_ins_abx(VM_OP_GET_GLOBAL, dest, gidx));
+        return;
+    }
+    if (expr->type != SummaSchemePairType) {
+        if (ctx != VM_CTX_EFFECT) {
+            vm_emit_const(fc, dest, expr);
+        }
+        return;
+    }
+
+    SummaVmExprList list;
+    if (!vm_flatten_proper_list(expr, &list) || list.len == 0u) {
+        vm_expr_list_dispose(&list);
+        fc->root->failed = true;
+        return;
+    }
+
+    const SummaSchemeValue* head = list.items[0];
+    if (head->type == SummaSchemeSymbolType) {
+        const SummaSchemeSymbolName hsym = head->value.symbol.value;
+        if (vm_find_lexical_var(fc, hsym, nullptr) == nullptr) {
+            const SummaSchemeBinding* sb = summa_scheme_env_lookup_sym_fast(fc->root->base_env, hsym);
+            if (sb && sb->value.type == SummaSchemeSyntaxType && sb->value.value.syntax &&
+                sb->value.value.syntax->is_static) {
+                const SummaSchemeBuiltinFormId fid = sb->value.value.syntax->form_id;
+                switch (fid) {
+                case SUMMA_SYNTAX_QUOTE: {
+                    if (ctx != VM_CTX_EFFECT) {
+                        SummaSchemeValue       stripped = {};
+                        const SummaSchemeError serr     = summa_scheme_strip_syntax(list.items[1], &stripped);
+                        if (serr.had) {
+                            fc->root->failed = true;
+                        } else {
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  d     = (ctx == VM_CTX_TAIL) ? vm_alloc_temp(fc) : dest;
+                            vm_emit_const(fc, d, &stripped);
+                            if (ctx == VM_CTX_TAIL) {
+                                vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, d, 0u, 0u));
+                                fc->reg_top = saved;
+                            }
+                            summa_scheme_value_free_fast(&stripped);
+                        }
+                    }
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                case SUMMA_SYNTAX_IF: {
+                    SummaVmJumpList false_jmps;
+                    vm_jlist_init(&false_jmps);
+                    vm_compile_branch(fc, list.items[1], &false_jmps, false);
+                    vm_compile_expr(fc, list.items[2], ctx, dest);
+                    if (ctx == VM_CTX_TAIL) {
+                        vm_patch_jumps(fc, &false_jmps, fc->code_len);
+                        if (list.len == 4u) {
+                            vm_compile_expr(fc, list.items[3], VM_CTX_TAIL, 0u);
+                        } else {
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  t     = vm_alloc_temp(fc);
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, t, 0u, 0u));
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, t, 0u, 0u));
+                            fc->reg_top = saved;
+                        }
+                    } else {
+                        SummaVmJumpList end_jmps;
+                        vm_jlist_init(&end_jmps);
+                        vm_jlist_push(&end_jmps, vm_emit(fc, summa_vm_ins_sjx(VM_OP_JMP, 0)));
+                        vm_patch_jumps(fc, &false_jmps, fc->code_len);
+                        if (list.len == 4u) {
+                            vm_compile_expr(fc, list.items[3], ctx, dest);
+                        } else if (ctx != VM_CTX_EFFECT) {
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, dest, 0u, 0u));
+                        }
+                        vm_patch_jumps(fc, &end_jmps, fc->code_len);
+                        vm_jlist_dispose(&end_jmps);
+                    }
+                    vm_jlist_dispose(&false_jmps);
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                case SUMMA_SYNTAX_BEGIN: {
+                    if (list.len == 1u) {
+                        if (ctx == VM_CTX_TAIL) {
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  t     = vm_alloc_temp(fc);
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, t, 0u, 0u));
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, t, 0u, 0u));
+                            fc->reg_top = saved;
+                        } else if (ctx != VM_CTX_EFFECT) {
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, dest, 0u, 0u));
+                        }
+                    } else {
+                        for (size_t i = 1u; i < list.len; i++) {
+                            if (i + 1u == list.len) {
+                                vm_compile_expr(fc, list.items[i], ctx, dest);
+                            } else {
+                                const uint16_t saved = fc->reg_top;
+                                const uint8_t  t     = vm_alloc_temp(fc);
+                                vm_compile_expr(fc, list.items[i], VM_CTX_EFFECT, t);
+                                fc->reg_top = saved;
+                            }
+                        }
+                    }
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                case SUMMA_SYNTAX_AND:
+                case SUMMA_SYNTAX_OR: {
+                    const bool   is_or = (fid == SUMMA_SYNTAX_OR);
+                    const size_t n     = list.len - 1u;
+                    if (n == 0u) {
+                        if (ctx == VM_CTX_TAIL) {
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  t     = vm_alloc_temp(fc);
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_BOOL, t, is_or ? 0u : 1u, 0u));
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, t, 0u, 0u));
+                            fc->reg_top = saved;
+                        } else if (ctx != VM_CTX_EFFECT) {
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_BOOL, dest, is_or ? 0u : 1u, 0u));
+                        }
+                        vm_expr_list_dispose(&list);
+                        return;
+                    }
+                    if (n == 1u) {
+                        vm_compile_expr(fc, list.items[1], ctx, dest);
+                        vm_expr_list_dispose(&list);
+                        return;
+                    }
+                    const uint16_t  saved = fc->reg_top;
+                    const uint8_t   tmp   = (ctx == VM_CTX_VALUE) ? dest : vm_alloc_temp(fc);
+                    SummaVmJumpList end_jmps;
+                    vm_jlist_init(&end_jmps);
+                    for (size_t i = 1u; i + 1u < list.len; i++) {
+                        vm_compile_expr(fc, list.items[i], VM_CTX_VALUE, tmp);
+                        vm_jlist_push(
+                            &end_jmps,
+                            vm_emit(fc, summa_vm_ins_asbx(is_or ? VM_OP_JMP_TRUE : VM_OP_JMP_FALSE, tmp, 0)));
+                    }
+                    vm_compile_expr(fc, list.items[list.len - 1u], ctx, dest);
+                    vm_patch_jumps(fc, &end_jmps, fc->code_len);
+                    if (ctx == VM_CTX_TAIL) {
+                        vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, tmp, 0u, 0u));
+                    }
+                    fc->reg_top = saved;
+                    vm_jlist_dispose(&end_jmps);
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                case SUMMA_SYNTAX_WHEN:
+                case SUMMA_SYNTAX_UNLESS: {
+                    const bool      is_unless = (fid == SUMMA_SYNTAX_UNLESS);
+                    SummaVmJumpList skip_jmps;
+                    vm_jlist_init(&skip_jmps);
+                    vm_compile_branch(fc, list.items[1], &skip_jmps, is_unless);
+                    if (list.len == 2u) {
+                        if (ctx == VM_CTX_TAIL) {
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  t     = vm_alloc_temp(fc);
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, t, 0u, 0u));
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, t, 0u, 0u));
+                            fc->reg_top = saved;
+                        } else if (ctx != VM_CTX_EFFECT) {
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, dest, 0u, 0u));
+                        }
+                    } else {
+                        for (size_t i = 2u; i < list.len; i++) {
+                            if (i + 1u == list.len) {
+                                vm_compile_expr(fc, list.items[i], ctx, dest);
+                            } else {
+                                const uint16_t saved = fc->reg_top;
+                                const uint8_t  t     = vm_alloc_temp(fc);
+                                vm_compile_expr(fc, list.items[i], VM_CTX_EFFECT, t);
+                                fc->reg_top = saved;
+                            }
+                        }
+                    }
+                    if (ctx == VM_CTX_TAIL) {
+                        vm_patch_jumps(fc, &skip_jmps, fc->code_len);
+                        const uint16_t saved = fc->reg_top;
+                        const uint8_t  t     = vm_alloc_temp(fc);
+                        vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, t, 0u, 0u));
+                        vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, t, 0u, 0u));
+                        fc->reg_top = saved;
+                    } else {
+                        SummaVmJumpList end_jmps;
+                        vm_jlist_init(&end_jmps);
+                        vm_jlist_push(&end_jmps, vm_emit(fc, summa_vm_ins_sjx(VM_OP_JMP, 0)));
+                        vm_patch_jumps(fc, &skip_jmps, fc->code_len);
+                        if (ctx != VM_CTX_EFFECT) {
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, dest, 0u, 0u));
+                        }
+                        vm_patch_jumps(fc, &end_jmps, fc->code_len);
+                        vm_jlist_dispose(&end_jmps);
+                    }
+                    vm_jlist_dispose(&skip_jmps);
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                case SUMMA_SYNTAX_COND: {
+                    if (list.len == 1u) {
+                        if (ctx == VM_CTX_TAIL) {
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  t     = vm_alloc_temp(fc);
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, t, 0u, 0u));
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, t, 0u, 0u));
+                            fc->reg_top = saved;
+                        } else if (ctx != VM_CTX_EFFECT) {
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, dest, 0u, 0u));
+                        }
+                        vm_expr_list_dispose(&list);
+                        return;
+                    }
+                    SummaVmJumpList end_jmps;
+                    vm_jlist_init(&end_jmps);
+                    bool had_else = false;
+                    for (size_t i = 1u; i < list.len; i++) {
+                        SummaVmExprList cl;
+                        vm_flatten_proper_list(list.items[i], &cl);
+                        if (cl.items[0]->type == SummaSchemeSymbolType &&
+                            vm_is_static_syntax(fc, cl.items[0]->value.symbol.value, SUMMA_SYNTAX_ELSE)) {
+                            had_else = true;
+                            for (size_t j = 1u; j < cl.len; j++) {
+                                if (j + 1u == cl.len) {
+                                    vm_compile_expr(fc, cl.items[j], ctx, dest);
+                                } else {
+                                    const uint16_t saved = fc->reg_top;
+                                    const uint8_t  t     = vm_alloc_temp(fc);
+                                    vm_compile_expr(fc, cl.items[j], VM_CTX_EFFECT, t);
+                                    fc->reg_top = saved;
+                                }
+                            }
+                            vm_expr_list_dispose(&cl);
+                            break;
+                        }
+                        SummaVmJumpList false_jmps;
+                        vm_jlist_init(&false_jmps);
+                        if (cl.len == 1u) {
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  t     = (ctx == VM_CTX_VALUE) ? dest : vm_alloc_temp(fc);
+                            vm_compile_expr(fc, cl.items[0], VM_CTX_VALUE, t);
+                            vm_jlist_push(&false_jmps, vm_emit(fc, summa_vm_ins_asbx(VM_OP_JMP_FALSE, t, 0)));
+                            if (ctx == VM_CTX_TAIL) {
+                                vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, t, 0u, 0u));
+                            } else {
+                                vm_jlist_push(&end_jmps, vm_emit(fc, summa_vm_ins_sjx(VM_OP_JMP, 0)));
+                            }
+                            fc->reg_top = saved;
+                        } else if (cl.items[1]->type == SummaSchemeSymbolType &&
+                                   vm_is_static_syntax(fc, cl.items[1]->value.symbol.value, SUMMA_SYNTAX_ARROW)) {
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  tv    = vm_alloc_temp(fc);
+                            vm_compile_expr(fc, cl.items[0], VM_CTX_VALUE, tv);
+                            vm_jlist_push(&false_jmps, vm_emit(fc, summa_vm_ins_asbx(VM_OP_JMP_FALSE, tv, 0)));
+                            const uint8_t callee = vm_alloc_temp(fc);
+                            const uint8_t arg    = vm_alloc_temp(fc);
+                            vm_compile_expr(fc, cl.items[2], VM_CTX_VALUE, callee);
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_MOVE, arg, tv, 0u));
+                            if (ctx == VM_CTX_TAIL) {
+                                vm_emit(fc, summa_vm_ins_abc(VM_OP_TAIL_CALL, callee, 1u, 0u));
+                            } else {
+                                const uint8_t multi = (ctx == VM_CTX_EFFECT) ? 0x80u : 0u;
+                                vm_emit(fc, summa_vm_ins_abc(VM_OP_CALL, dest, callee, (uint8_t)(1u | multi)));
+                                vm_jlist_push(&end_jmps, vm_emit(fc, summa_vm_ins_sjx(VM_OP_JMP, 0)));
+                            }
+                            fc->reg_top = saved;
+                        } else {
+                            vm_compile_branch(fc, cl.items[0], &false_jmps, false);
+                            for (size_t j = 1u; j < cl.len; j++) {
+                                if (j + 1u == cl.len) {
+                                    vm_compile_expr(fc, cl.items[j], ctx, dest);
+                                } else {
+                                    const uint16_t saved = fc->reg_top;
+                                    const uint8_t  t     = vm_alloc_temp(fc);
+                                    vm_compile_expr(fc, cl.items[j], VM_CTX_EFFECT, t);
+                                    fc->reg_top = saved;
+                                }
+                            }
+                            if (ctx != VM_CTX_TAIL) {
+                                vm_jlist_push(&end_jmps, vm_emit(fc, summa_vm_ins_sjx(VM_OP_JMP, 0)));
+                            }
+                        }
+                        vm_patch_jumps(fc, &false_jmps, fc->code_len);
+                        vm_jlist_dispose(&false_jmps);
+                        vm_expr_list_dispose(&cl);
+                    }
+                    if (!had_else) {
+                        if (ctx == VM_CTX_TAIL) {
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  t     = vm_alloc_temp(fc);
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, t, 0u, 0u));
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, t, 0u, 0u));
+                            fc->reg_top = saved;
+                        } else if (ctx != VM_CTX_EFFECT) {
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, dest, 0u, 0u));
+                        }
+                    }
+                    vm_patch_jumps(fc, &end_jmps, fc->code_len);
+                    vm_jlist_dispose(&end_jmps);
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                case SUMMA_SYNTAX_SET: {
+                    const uint16_t saved = fc->reg_top;
+                    const uint8_t  t     = vm_alloc_temp(fc);
+                    vm_compile_expr(fc, list.items[2], VM_CTX_VALUE, t);
+                    const SummaSchemeSymbolName sym   = list.items[1]->value.symbol.value;
+                    const SummaVmFuncCompiler*  owner = nullptr;
+                    const SummaVmLocal*         loc   = vm_find_lexical_var(fc, sym, &owner);
+                    if (loc) {
+                        vm_emit_store_var(fc, loc, owner, t);
+                    } else {
+                        const uint16_t gidx = vm_add_global(fc, sym);
+                        vm_emit(fc, summa_vm_ins_abx(VM_OP_SET_GLOBAL, t, gidx));
+                    }
+                    fc->reg_top = saved;
+                    if (ctx == VM_CTX_TAIL) {
+                        const uint8_t u = vm_alloc_temp(fc);
+                        vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, u, 0u, 0u));
+                        vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, u, 0u, 0u));
+                        fc->reg_top = saved;
+                    } else if (ctx != VM_CTX_EFFECT) {
+                        vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, dest, 0u, 0u));
+                    }
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                case SUMMA_SYNTAX_LAMBDA: {
+                    if (ctx != VM_CTX_EFFECT) {
+                        SummaVmFormals formals;
+                        if (!vm_parse_lambda_formals(list.items[1], &formals)) {
+                            fc->root->failed = true;
+                        } else {
+                            const uint32_t cidx = vm_compile_lambda_node(fc,
+                                                                         SUMMA_SCHEME_SYMBOL_LAMBDA,
+                                                                         nullptr,
+                                                                         &formals,
+                                                                         list.items + 2u,
+                                                                         list.len - 2u,
+                                                                         nullptr);
+                            vm_formals_dispose(&formals);
+                            const uint16_t saved = fc->reg_top;
+                            const uint8_t  d     = (ctx == VM_CTX_TAIL) ? vm_alloc_temp(fc) : dest;
+                            vm_emit(fc, summa_vm_ins_abx(VM_OP_MAKE_CLOSURE, d, (uint16_t)cidx));
+                            if (ctx == VM_CTX_TAIL) {
+                                vm_emit(fc, summa_vm_ins_abc(VM_OP_RET, d, 0u, 0u));
+                            }
+                            fc->reg_top = saved;
+                        }
+                    }
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                case SUMMA_SYNTAX_LET:
+                case SUMMA_SYNTAX_LET_STAR:
+                case SUMMA_SYNTAX_LETREC:
+                case SUMMA_SYNTAX_LETREC_STAR: {
+                    const bool is_named =
+                        (fid == SUMMA_SYNTAX_LET && list.len >= 4u && list.items[1]->type == SummaSchemeSymbolType);
+                    const size_t    clauses_idx = is_named ? 2u : 1u;
+                    const size_t    body_idx    = is_named ? 3u : 2u;
+                    SummaVmExprList clauses;
+                    vm_flatten_proper_list(list.items[clauses_idx], &clauses);
+                    const size_t             cn    = clauses.len;
+                    const SummaSchemeValue** names = cn ? malloc(cn * sizeof(const SummaSchemeValue*)) : nullptr;
+                    const SummaSchemeValue** inits = cn ? malloc(cn * sizeof(const SummaSchemeValue*)) : nullptr;
+                    for (size_t i = 0; i < cn; i++) {
+                        SummaVmExprList cl;
+                        vm_flatten_proper_list(clauses.items[i], &cl);
+                        names[i] = cl.items[0];
+                        inits[i] = cl.items[1];
+                        vm_expr_list_dispose(&cl);
+                    }
+                    vm_expr_list_dispose(&clauses);
+
+                    const uint16_t outer_saved = fc->reg_top;
+
+                    if (is_named) {
+                        const SummaSchemeSymbolName lsym = list.items[1]->value.symbol.value;
+                        const SummaVmScanVar*       sv   = vm_scan_find_by_key(fc->root->scan, list.items[1]);
+                        const bool                  lbox = sv ? sv->needs_box : false;
+                        SummaVmFormals              formals;
+                        vm_formals_init(&formals);
+                        for (size_t i = 0; i < cn; i++) {
+                            vm_formals_push(&formals, names[i]->value.symbol.value, names[i]);
+                        }
+                        uint8_t box_reg = 0u;
+                        if (lbox) {
+                            box_reg = vm_alloc_temp(fc);
+                            vm_push_scope(fc, false);
+                            vm_add_local(fc, lsym, list.items[1], box_reg, true, false);
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, box_reg, 0u, 0u));
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_MAKE_BOX, box_reg, 0u, 0u));
+                        }
+                        const uint32_t cidx = vm_compile_lambda_node(fc,
+                                                                     lsym,
+                                                                     !lbox ? lsym : nullptr,
+                                                                     &formals,
+                                                                     list.items + body_idx,
+                                                                     list.len - body_idx,
+                                                                     nullptr);
+                        vm_formals_dispose(&formals);
+
+                        const uint8_t callee_reg = vm_alloc_temp_block(fc, (uint32_t)(1u + cn));
+                        vm_emit(fc, summa_vm_ins_abx(VM_OP_MAKE_CLOSURE, callee_reg, (uint16_t)cidx));
+                        if (lbox) {
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_SET_BOX, box_reg, callee_reg, 0u));
+                            vm_pop_scope(fc);
+                        }
+                        for (size_t i = 0; i < cn; i++) {
+                            vm_compile_expr(fc, inits[i], VM_CTX_VALUE, (uint8_t)(callee_reg + 1u + i));
+                        }
+                        if (ctx == VM_CTX_TAIL) {
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_TAIL_CALL, callee_reg, (uint8_t)cn, 0u));
+                        } else {
+                            const uint8_t multi = (ctx == VM_CTX_EFFECT) ? 0x80u : 0u;
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_CALL, dest, callee_reg, (uint8_t)(cn | multi)));
+                        }
+                    } else if (fid == SUMMA_SYNTAX_LET) {
+                        uint8_t* tmp_regs = cn ? malloc(cn * sizeof(uint8_t)) : nullptr;
+                        for (size_t i = 0; i < cn; i++) {
+                            tmp_regs[i] = vm_alloc_temp(fc);
+                            vm_compile_expr(fc, inits[i], VM_CTX_VALUE, tmp_regs[i]);
+                        }
+                        vm_push_scope(fc, true);
+                        for (size_t i = 0; i < cn; i++) {
+                            const SummaVmScanVar* sv    = vm_scan_find_by_key(fc->root->scan, names[i]);
+                            const bool            boxed = sv ? sv->needs_box : false;
+                            vm_add_local(fc, names[i]->value.symbol.value, names[i], tmp_regs[i], boxed, true);
+                            if (boxed) {
+                                vm_emit(fc, summa_vm_ins_abc(VM_OP_MAKE_BOX, tmp_regs[i], 0u, 0u));
+                            }
+                        }
+                        free(tmp_regs);
+                        vm_compile_body(fc, list.items + body_idx, list.len - body_idx, ctx, dest);
+                        vm_pop_scope(fc);
+                    } else if (fid == SUMMA_SYNTAX_LET_STAR) {
+                        if (cn == 0u) {
+                            vm_push_scope(fc, true);
+                            vm_compile_body(fc, list.items + body_idx, list.len - body_idx, ctx, dest);
+                            vm_pop_scope(fc);
+                        } else {
+                            for (size_t i = 0; i < cn; i++) {
+                                const uint8_t r = vm_alloc_temp(fc);
+                                vm_compile_expr(fc, inits[i], VM_CTX_VALUE, r);
+                                vm_push_scope(fc, true);
+                                const SummaVmScanVar* sv    = vm_scan_find_by_key(fc->root->scan, names[i]);
+                                const bool            boxed = sv ? sv->needs_box : false;
+                                vm_add_local(fc, names[i]->value.symbol.value, names[i], r, boxed, true);
+                                if (boxed) {
+                                    vm_emit(fc, summa_vm_ins_abc(VM_OP_MAKE_BOX, r, 0u, 0u));
+                                }
+                            }
+                            vm_compile_body(fc, list.items + body_idx, list.len - body_idx, ctx, dest);
+                            for (size_t i = 0; i < cn; i++) {
+                                vm_pop_scope(fc);
+                            }
+                        }
+                    } else {
+                        /* letrec / letrec* */
+                        const bool is_star = (fid == SUMMA_SYNTAX_LETREC_STAR);
+                        uint8_t*   vregs   = cn ? malloc(cn * sizeof(uint8_t)) : nullptr;
+                        bool*      vboxed  = cn ? malloc(cn * sizeof(bool)) : nullptr;
+                        vm_push_scope(fc, true);
+                        for (size_t i = 0; i < cn; i++) {
+                            const SummaVmScanVar* sv = vm_scan_find_by_key(fc->root->scan, names[i]);
+                            vboxed[i]                = sv ? sv->needs_box : false;
+                            vregs[i]                 = vm_alloc_temp(fc);
+                            vm_add_local(fc, names[i]->value.symbol.value, names[i], vregs[i], vboxed[i], true);
+                            vm_emit(fc, summa_vm_ins_abc(VM_OP_LOAD_UNSPEC, vregs[i], 0u, 0u));
+                            if (vboxed[i]) {
+                                vm_emit(fc, summa_vm_ins_abc(VM_OP_MAKE_BOX, vregs[i], 0u, 0u));
+                            }
+                        }
+                        if (is_star) {
+                            for (size_t i = 0; !fc->root->failed && i < cn; i++) {
+                                const SummaVmScanVar* sv    = vm_scan_find_by_key(fc->root->scan, names[i]);
+                                const uint16_t        saved = fc->reg_top;
+                                const uint8_t         dst   = vboxed[i] ? vm_alloc_temp(fc) : vregs[i];
+                                vm_compile_letrec_init(fc, inits[i], names[i]->value.symbol.value, sv, dst);
+                                if (vboxed[i]) {
+                                    vm_emit(fc, summa_vm_ins_abc(VM_OP_SET_BOX, vregs[i], dst, 0u));
+                                }
+                                fc->reg_top = saved;
+                            }
+                        } else {
+                            uint8_t* tregs = cn ? malloc(cn * sizeof(uint8_t)) : nullptr;
+                            for (size_t i = 0; !fc->root->failed && i < cn; i++) {
+                                const SummaVmScanVar* sv = vm_scan_find_by_key(fc->root->scan, names[i]);
+                                tregs[i]                 = vm_alloc_temp(fc);
+                                vm_compile_letrec_init(fc, inits[i], names[i]->value.symbol.value, sv, tregs[i]);
+                            }
+                            for (size_t i = 0; !fc->root->failed && i < cn; i++) {
+                                if (vboxed[i]) {
+                                    vm_emit(fc, summa_vm_ins_abc(VM_OP_SET_BOX, vregs[i], tregs[i], 0u));
+                                } else {
+                                    vm_emit(fc, summa_vm_ins_abc(VM_OP_MOVE, vregs[i], tregs[i], 0u));
+                                }
+                            }
+                            free(tregs);
+                        }
+                        free(vregs);
+                        free(vboxed);
+                        vm_compile_body(fc, list.items + body_idx, list.len - body_idx, ctx, dest);
+                        vm_pop_scope(fc);
+                    }
+
+                    fc->reg_top = outer_saved;
+                    free((void*)names);
+                    free((void*)inits);
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                default: {
+                    fc->root->failed = true;
+                    vm_expr_list_dispose(&list);
+                    return;
+                }
+                }
+            }
+        }
+    }
+
+    /* Try fast-op inline compilation */
+    bool fast_handled = false;
+    if (vm_try_compile_fast_call(fc, &list, ctx, dest, &fast_handled) && fast_handled) {
+        vm_expr_list_dispose(&list);
+        return;
+    }
+
+    const size_t   argc  = list.len - 1u;
+    const uint16_t saved = fc->reg_top;
+
+    /* Check self-recursion: letrec / named-let self OR global self */
+    bool is_self = false;
+    if (head->type == SummaSchemeSymbolType) {
+        const SummaSchemeSymbolName sym      = head->value.symbol.value;
+        const bool                  arity_ok = fc->has_rest ? (argc >= fc->arity) : (argc == fc->arity);
+        if (arity_ok && vm_find_local(fc, sym) == nullptr) {
+            if (fc->self_letrec_sym && sym == fc->self_letrec_sym) {
+                is_self = true;
+            } else if (fc->self_global_sym && sym == fc->self_global_sym &&
+                       vm_find_lexical_var(fc, sym, nullptr) == nullptr) {
+                const SummaSchemeBinding* gb = summa_scheme_env_lookup_sym_fast(fc->root->base_env, sym);
+                if (gb && gb->value.type == SummaSchemeProcedureType &&
+                    gb->value.value.procedure == fc->root->target_proc) {
+                    is_self              = true;
+                    fc->uses_global_self = true;
+                    fc->self_global_idx  = vm_add_global(fc, sym);
+                }
+            }
+        }
+    }
+
+    if (is_self) {
+        const uint8_t arg_base = vm_alloc_temp_block(fc, (uint32_t)argc);
+        for (size_t i = 0; i < argc; i++) {
+            vm_compile_expr(fc, list.items[i + 1u], VM_CTX_VALUE, (uint8_t)(arg_base + i));
+        }
+        if (ctx == VM_CTX_TAIL) {
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_TAIL_SELF, arg_base, (uint8_t)argc, 0u));
+        } else {
+            const uint8_t multi = (ctx == VM_CTX_EFFECT) ? 0x80u : 0u;
+            vm_emit(fc, summa_vm_ins_abc(VM_OP_CALL_SELF, dest, arg_base, (uint8_t)(argc | multi)));
+        }
+        fc->reg_top = saved;
+        vm_expr_list_dispose(&list);
+        return;
+    }
+
+    /* General call */
+    const uint8_t callee_reg = vm_alloc_temp_block(fc, (uint32_t)(1u + argc));
+    vm_compile_expr(fc, head, VM_CTX_VALUE, callee_reg);
+    for (size_t i = 0; i < argc; i++) {
+        vm_compile_expr(fc, list.items[i + 1u], VM_CTX_VALUE, (uint8_t)(callee_reg + 1u + i));
+    }
+    if (ctx == VM_CTX_TAIL) {
+        vm_emit(fc, summa_vm_ins_abc(VM_OP_TAIL_CALL, callee_reg, (uint8_t)argc, 0u));
+    } else {
+        const uint8_t multi = (ctx == VM_CTX_EFFECT) ? 0x80u : 0u;
+        vm_emit(fc, summa_vm_ins_abc(VM_OP_CALL, dest, callee_reg, (uint8_t)(argc | multi)));
+    }
+    fc->reg_top = saved;
+    vm_expr_list_dispose(&list);
+}
+
+static bool summa_scheme_vm_compile_proc(SummaSchemeProcedure proc, SummaSchemeEnvironment base_env) {
+    if (!proc || !base_env || !proc->body || proc->body->length == 0u || !proc->params_unique ||
+        proc->rest_mark != 0u) {
+        if (proc) {
+            proc->vm_compile_state = 2u;
+        }
+        return false;
+    }
+    const size_t fixed = proc->bindings ? proc->bindings->length : 0u;
+    for (size_t i = 0; i < fixed; i++) {
+        if (proc->bindings->value[i].mark != 0u) {
+            proc->vm_compile_state = 2u;
+            return false;
+        }
+    }
+    const bool has_rest = (proc->rest_param != nullptr);
+    if (fixed + (has_rest ? 1u : 0u) > SUMMA_SCHEME_VM_MAX_REGS) {
+        proc->vm_compile_state = 2u;
+        return false;
+    }
+
+    SummaVmScanState scan;
+    vm_scan_init(&scan, base_env);
+    const uint32_t root_fid = scan.next_func_id++;
+    for (size_t i = 0; i < fixed; i++) {
+        vm_scan_push_var(&scan, &proc->bindings->value[i], proc->bindings->value[i].value, root_fid, false);
+    }
+    if (has_rest) {
+        vm_scan_push_var(&scan, proc, proc->rest_param, root_fid, false);
+    }
+
+    const SummaSchemeValue** body_ptrs = malloc(proc->body->length * sizeof(const SummaSchemeValue*));
+    assert(body_ptrs);
+    for (size_t i = 0; i < proc->body->length; i++) {
+        body_ptrs[i] = &proc->body->value[i];
+    }
+    const bool scan_ok = vm_scan_body(&scan, body_ptrs, proc->body->length, root_fid, 0u, 0u);
+    if (!scan_ok) {
+        free((void*)body_ptrs);
+        vm_scan_dispose(&scan);
+        proc->vm_compile_state = 2u;
+        return false;
+    }
+    vm_scan_finalize_boxes(&scan);
+
+    /* Check if proc is top-level global self-recursive */
+    SummaSchemeSymbolName self_global_sym = nullptr;
+    if (proc->name && proc->name != SUMMA_SCHEME_SYMBOL_LAMBDA) {
+        bool shadowed_by_param = (has_rest && proc->rest_param == proc->name);
+        for (size_t i = 0; !shadowed_by_param && i < fixed; i++) {
+            if (proc->bindings->value[i].value == proc->name) {
+                shadowed_by_param = true;
+            }
+        }
+        if (!shadowed_by_param) {
+            const SummaSchemeBinding* gb = summa_scheme_env_lookup_sym_fast(base_env, proc->name);
+            if (gb && gb->value.type == SummaSchemeProcedureType && gb->value.value.procedure == proc) {
+                self_global_sym = proc->name;
+            }
+        }
+    }
+
+    SummaSchemeVmProto proto = nullptr;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        SummaVmCompileRoot root = {
+            .base_env                = base_env,
+            .scan                    = &scan,
+            .target_proc             = proc,
+            .allow_fused_short_jumps = (attempt == 0),
+        };
+        SummaVmFuncCompiler fc;
+        vm_fc_init(&fc, &root, nullptr, proc->name, (uint16_t)fixed, has_rest);
+        fc.self_global_sym = self_global_sym;
+        vm_push_scope(&fc, true);
+        for (size_t i = 0; i < fixed; i++) {
+            const SummaVmScanVar* sv       = vm_scan_find_by_key(&scan, &proc->bindings->value[i]);
+            const bool            is_boxed = sv ? sv->needs_box : false;
+            vm_add_local(&fc, proc->bindings->value[i].value, &proc->bindings->value[i], (uint8_t)i, is_boxed, true);
+            if (is_boxed) {
+                vm_emit(&fc, summa_vm_ins_abc(VM_OP_MAKE_BOX, (uint8_t)i, 0u, 0u));
+            }
+        }
+        if (has_rest) {
+            const uint8_t         rslot    = (uint8_t)fixed;
+            const SummaVmScanVar* sv       = vm_scan_find_by_key(&scan, proc);
+            const bool            is_boxed = sv ? sv->needs_box : false;
+            vm_add_local(&fc, proc->rest_param, proc, rslot, is_boxed, true);
+            if (is_boxed) {
+                vm_emit(&fc, summa_vm_ins_abc(VM_OP_MAKE_BOX, rslot, 0u, 0u));
+            }
+        }
+        vm_compile_body(&fc, body_ptrs, proc->body->length, VM_CTX_TAIL, 0u);
+        vm_pop_scope(&fc);
+        if (!root.failed) {
+            proto = vm_fc_build_proto(&fc, nullptr, nullptr, nullptr, nullptr);
+            break;
+        }
+        vm_fc_dispose_buffers(&fc, true);
+        if (!root.short_branch_overflow) {
+            break;
+        }
+    }
+
+    free((void*)body_ptrs);
+    vm_scan_dispose(&scan);
+    if (!proto) {
+        proc->vm_compile_state = 2u;
+        return false;
+    }
+    proc->vm_proto         = proto;
+    proc->vm_compile_state = 1u;
+    return true;
+}
+
+static SummaSchemeVmProto summa_scheme_vm_compile_expr(const SummaSchemeValue* expr, SummaSchemeEnvironment base_env) {
+    if (!expr || !base_env) {
+        return nullptr;
+    }
+    SummaVmScanState scan;
+    vm_scan_init(&scan, base_env);
+    const uint32_t root_fid = scan.next_func_id++;
+    if (!vm_scan_expr(&scan, expr, root_fid, false, 0u, -1)) {
+        vm_scan_dispose(&scan);
+        return nullptr;
+    }
+    vm_scan_finalize_boxes(&scan);
+
+    SummaSchemeVmProto proto = nullptr;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        SummaVmCompileRoot root = {
+            .base_env                = base_env,
+            .scan                    = &scan,
+            .target_proc             = nullptr,
+            .allow_fused_short_jumps = (attempt == 0),
+        };
+        SummaVmFuncCompiler fc;
+        vm_fc_init(&fc, &root, nullptr, SUMMA_SCHEME_SYMBOL_LAMBDA, 0u, false);
+        vm_push_scope(&fc, false);
+        vm_compile_expr(&fc, expr, VM_CTX_TAIL, 0u);
+        vm_pop_scope(&fc);
+        if (!root.failed) {
+            proto = vm_fc_build_proto(&fc, nullptr, nullptr, nullptr, nullptr);
+            break;
+        }
+        vm_fc_dispose_buffers(&fc, true);
+        if (!root.short_branch_overflow) {
+            break;
+        }
+    }
+    vm_scan_dispose(&scan);
+    return proto;
+}
+
+/* ── Contiguous Value Stack & Register VM Runtime ────────────────────────── */
+
+#define SUMMA_SCHEME_VM_INLINE_STACK 512u
+#define SUMMA_SCHEME_VM_INLINE_FRAMES 64u
+
+typedef struct {
+    SummaSchemeProcedure   proc;
+    SummaSchemeVmProto     proto;
+    SummaSchemeEnvironment base_env;
+    uint32_t               bp;
+    uint32_t               saved_pc;
+    int16_t                dest_reg;
+    bool                   expect_single;
+} SummaSchemeVmFrame;
+
+typedef struct {
+    SummaSchemeValue*   stack;
+    uint32_t            stack_cap;
+    SummaSchemeVmFrame* frames;
+    uint32_t            frames_cap;
+    uint32_t            fp;
+    SummaSchemeValue    inline_stack[SUMMA_SCHEME_VM_INLINE_STACK];
+    SummaSchemeVmFrame  inline_frames[SUMMA_SCHEME_VM_INLINE_FRAMES];
+} SummaSchemeVmState;
+
+typedef enum {
+    SUMMA_VM_EXIT_RETURN = 0,
+    SUMMA_VM_EXIT_HANDOFF_APPLY,
+    SUMMA_VM_EXIT_ERROR,
+    SUMMA_VM_EXIT_HARD_ERROR,
+} SummaSchemeVmExit;
+
+inline static void summa_scheme_vm_set_reg(SummaSchemeValue* slot, SummaSchemeValue val) {
+    if ((unsigned)slot->type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
+        summa_scheme_value_free_fast(slot);
+    }
+    *slot = val;
+}
+
+static void summa_scheme_vm_state_init(SummaSchemeVmState* vm) {
+    vm->stack      = vm->inline_stack;
+    vm->stack_cap  = SUMMA_SCHEME_VM_INLINE_STACK;
+    vm->frames     = vm->inline_frames;
+    vm->frames_cap = SUMMA_SCHEME_VM_INLINE_FRAMES;
+    vm->fp         = 0u;
+}
+
+static void summa_scheme_vm_state_dispose(SummaSchemeVmState* vm) {
+    if (vm->stack != vm->inline_stack) {
+        free(vm->stack);
+    }
+    if (vm->frames != vm->inline_frames) {
+        free(vm->frames);
+    }
+    vm->stack      = nullptr;
+    vm->frames     = nullptr;
+    vm->stack_cap  = 0u;
+    vm->frames_cap = 0u;
+}
+
+static void summa_scheme_vm_ensure_stack(SummaSchemeVmState* vm, uint32_t needed) {
+    if (needed <= vm->stack_cap) {
+        return;
+    }
+    uint32_t new_cap = vm->stack_cap ? vm->stack_cap : SUMMA_SCHEME_VM_INLINE_STACK;
+    while (new_cap < needed) {
+        new_cap *= 2u;
+    }
+    if (vm->stack == vm->inline_stack) {
+        SummaSchemeValue* ns = malloc((size_t)new_cap * sizeof(SummaSchemeValue));
+        assert(ns);
+        memcpy(ns, vm->inline_stack, (size_t)vm->stack_cap * sizeof(SummaSchemeValue));
+        vm->stack = ns;
+    } else {
+        SummaSchemeValue* ns = realloc(vm->stack, (size_t)new_cap * sizeof(SummaSchemeValue));
+        assert(ns);
+        vm->stack = ns;
+    }
+    vm->stack_cap = new_cap;
+}
+
+static void summa_scheme_vm_ensure_frames(SummaSchemeVmState* vm, uint32_t needed) {
+    if (needed <= vm->frames_cap) {
+        return;
+    }
+    uint32_t new_cap = vm->frames_cap ? vm->frames_cap : SUMMA_SCHEME_VM_INLINE_FRAMES;
+    while (new_cap < needed) {
+        new_cap *= 2u;
+    }
+    if (vm->frames == vm->inline_frames) {
+        SummaSchemeVmFrame* nf = malloc((size_t)new_cap * sizeof(SummaSchemeVmFrame));
+        assert(nf);
+        memcpy(nf, vm->inline_frames, (size_t)vm->frames_cap * sizeof(SummaSchemeVmFrame));
+        vm->frames = nf;
+    } else {
+        SummaSchemeVmFrame* nf = realloc(vm->frames, (size_t)new_cap * sizeof(SummaSchemeVmFrame));
+        assert(nf);
+        vm->frames = nf;
+    }
+    vm->frames_cap = new_cap;
+}
+
+static void summa_scheme_vm_pop_top_frame(SummaSchemeVmState* vm, SummaSchemeEnvPool* env_pool) {
+    SummaSchemeVmFrame* const fr   = &vm->frames[vm->fp];
+    const uint32_t            regs = fr->proto->max_regs;
+    SummaSchemeValue* const   base = vm->stack + fr->bp;
+    for (uint32_t i = 0; i < regs; i++) {
+        summa_scheme_value_free_fast(&base[i]);
+        base[i] = summa_make_scheme_unspecified();
+    }
+    summa_scheme_procedure_release(fr->proc);
+    summa_scheme_vm_proto_release(fr->proto);
+    summa_scheme_env_recycle(env_pool, fr->base_env);
+    *fr = (SummaSchemeVmFrame){};
+}
+
+static void summa_scheme_vm_clear_all(SummaSchemeVmState* vm, SummaSchemeEnvPool* env_pool) {
+    for (;;) {
+        summa_scheme_vm_pop_top_frame(vm, env_pool);
+        if (vm->fp == 0u) {
+            break;
+        }
+        vm->fp--;
+    }
+}
+
+static void summa_scheme_vm_reify_frames(SummaSchemeVmState*       vm,
+                                         SummaSchemeContFramePool* frame_pool,
+                                         SummaSchemeWindNode       winds,
+                                         SummaSchemeParamFrame     params,
+                                         SummaSchemeHandlerNode    handlers,
+                                         SummaSchemeContFrame*     io_k,
+                                         uint32_t                  top_fp) {
+    for (uint32_t i = 0; i <= top_fp; i++) {
+        SummaSchemeVmFrame* const fr = &vm->frames[i];
+        SummaSchemeProcedure      fp = fr->proc;
+        if (fp) {
+            summa_scheme_procedure_retain(fp);
+        } else {
+            fp                   = summa_scheme_procedure_alloc();
+            fp->name             = fr->proto->name;
+            fp->vm_proto         = summa_scheme_vm_proto_retain(fr->proto);
+            fp->vm_compile_state = 1u;
+            fp->body_counted     = true;
+            fp->closure          = summa_scheme_environment_acquire(fr->base_env);
+        }
+        const SummaSchemeContFrame cf = summa_scheme_cont_frame_acquire(
+            frame_pool, SUMMA_CONT_VM_FRAME, *io_k, fr->base_env, winds, params, handlers);
+        cf->a                         = (SummaSchemeValue){.type = SummaSchemeProcedureType, .value.procedure = fp};
+        cf->idx                       = (size_t)fr->saved_pc;
+        cf->count                     = (fr->dest_reg >= 0) ? (size_t)fr->dest_reg : 0u;
+        cf->substate                  = (fr->dest_reg < 0) ? 1u : 0u;
+        cf->flag                      = fr->expect_single;
+        const uint32_t          nregs = fr->proto->max_regs;
+        SummaSchemeValue* const base  = vm->stack + fr->bp;
+        summa_scheme_cont_list0_init(cf, nregs);
+        for (uint32_t r = 0; r < nregs; r++) {
+            summa_scheme_cont_list0_push(cf, &base[r]);
+            base[r] = summa_make_scheme_unspecified();
+        }
+        summa_scheme_rc_release(*io_k);
+        *io_k = cf;
+        summa_scheme_procedure_release(fr->proc);
+        summa_scheme_vm_proto_release(fr->proto);
+        summa_scheme_environment_release(fr->base_env);
+        *fr = (SummaSchemeVmFrame){};
+    }
+    vm->fp = 0u;
+}
+
+static bool summa_scheme_vm_is_direct_c_proc(const SummaSchemeProcedure target) {
+    if (!target) {
+        return false;
+    }
+    if (target->role == SUMMA_SCHEME_PROC_RECORD_CTOR || target->role == SUMMA_SCHEME_PROC_RECORD_PRED ||
+        target->role == SUMMA_SCHEME_PROC_RECORD_GET || target->role == SUMMA_SCHEME_PROC_RECORD_SET) {
+        return true;
+    }
+    if (target->native != nullptr) {
+        return true;
+    }
+    return !target->body && target->role == SUMMA_SCHEME_PROC_NORMAL &&
+           summa_scheme_cek_intrinsic_for_proc(target) == SUMMA_CEK_INTR_NONE;
+}
+
+static SummaSchemeError summa_scheme_vm_call_direct_c(SummaSchemeEnvironment env,
+                                                      SummaSchemeProcedure   target,
+                                                      const SummaList        args,
+                                                      SummaSchemeParamFrame  params,
+                                                      SummaSchemeValue*      out) {
+    *out = summa_scheme_unspecified();
+    if (target->role == SUMMA_SCHEME_PROC_RECORD_CTOR || target->role == SUMMA_SCHEME_PROC_RECORD_PRED ||
+        target->role == SUMMA_SCHEME_PROC_RECORD_GET || target->role == SUMMA_SCHEME_PROC_RECORD_SET) {
+        return summa_scheme_apply_record_proc(target, args, out);
+    }
+    const SummaSchemeParamFrame prev = SUMMA_SCHEME_ACTIVE_PARAMS;
+    SUMMA_SCHEME_ACTIVE_PARAMS       = params;
+    const SummaSchemeError err       = target->native ? target->native(env, args, target->native_userdata, out)
+                                                      : summa_scheme_procedure_dispatch_global(env, target, args, out);
+    SUMMA_SCHEME_ACTIVE_PARAMS       = prev;
+    return err;
+}
+
+static SummaSchemeError summa_scheme_vm_builtin_eq_fn([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                      const SummaList                               args,
+                                                      SummaSchemeValue*                             out) {
+    return summa_scheme_builtin_eq(env, args, out);
+}
+
+static void summa_scheme_vm_sync_cur_env(SummaSchemeEnvPool*     env_pool,
+                                         SummaSchemeEnvironment  new_env,
+                                         SummaSchemeEnvironment* io_cur_env) {
+    if (*io_cur_env != new_env) {
+        const SummaSchemeEnvironment acq = summa_scheme_environment_acquire(new_env);
+        summa_scheme_env_recycle(env_pool, *io_cur_env);
+        *io_cur_env = acq;
+    }
+}
+
+static SummaSchemeVmExit summa_scheme_vm_handoff_to_cek(SummaSchemeVmState*       vm,
+                                                        SummaSchemeEnvPool*       env_pool,
+                                                        SummaSchemeContFramePool* frame_pool,
+                                                        SummaSchemeContFrame*     io_k,
+                                                        SummaSchemeWindNode       winds,
+                                                        SummaSchemeParamFrame     params,
+                                                        SummaSchemeHandlerNode    handlers,
+                                                        SummaSchemeEnvironment*   io_cur_env,
+                                                        SummaSchemeValue          callee_moved,
+                                                        SummaSchemeValue*         args_ptr,
+                                                        size_t                    argc,
+                                                        bool                      args_are_copied,
+                                                        uint32_t                  resume_pc,
+                                                        int16_t                   dest_reg,
+                                                        bool                      expect_single,
+                                                        bool                      is_tail,
+                                                        SummaSchemeValue*         out_handoff_proc,
+                                                        SummaList_t*              out_handoff_args,
+                                                        SummaSchemeValue*         inline_call_args,
+                                                        SummaSchemeError*         out_err) {
+    if (!is_tail) {
+        const size_t cur_k_depth = (*io_k) ? (size_t)(*io_k)->depth : 0u;
+        if (cur_k_depth + SUMMA_SCHEME_DEPTH + (size_t)vm->fp + 1u >= SUMMA_SCHEME_MAX_DEPTH) {
+            summa_scheme_value_free_fast(&callee_moved);
+            summa_scheme_vm_clear_all(vm, env_pool);
+            *out_err = summa_make_error(
+                "summa_scheme_evaluate - recursion limit exceeded (non-tail recursion needs a C frame per level)");
+            return SUMMA_VM_EXIT_HARD_ERROR;
+        }
+    }
+    SummaSchemeVmFrame* const fr = &vm->frames[vm->fp];
+    summa_scheme_vm_sync_cur_env(env_pool, fr->base_env, io_cur_env);
+
+    *out_handoff_proc = callee_moved;
+    summa_scheme_call_args_init(out_handoff_args, inline_call_args, argc);
+    for (size_t i = 0; i < argc; i++) {
+        if (args_are_copied) {
+            SummaSchemeValue cp = {};
+            summa_scheme_value_copy_fast(&cp, &args_ptr[i]);
+            out_handoff_args->value[out_handoff_args->length++] = cp;
+        } else {
+            out_handoff_args->value[out_handoff_args->length++] = args_ptr[i];
+            args_ptr[i]                                         = summa_make_scheme_unspecified();
+        }
+    }
+
+    if (is_tail) {
+        summa_scheme_vm_pop_top_frame(vm, env_pool);
+        if (vm->fp == 0u) {
+            return SUMMA_VM_EXIT_HANDOFF_APPLY;
+        }
+        vm->fp--;
+    } else {
+        fr->saved_pc      = resume_pc;
+        fr->dest_reg      = dest_reg;
+        fr->expect_single = expect_single;
+    }
+    summa_scheme_vm_reify_frames(vm, frame_pool, winds, params, handlers, io_k, vm->fp);
+    return SUMMA_VM_EXIT_HANDOFF_APPLY;
+}
+
+static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
+                                             SummaSchemeEnvPool*       env_pool,
+                                             SummaSchemeContFramePool* frame_pool,
+                                             SummaSchemeContFrame*     io_k,
+                                             SummaSchemeWindNode       winds,
+                                             SummaSchemeParamFrame     params,
+                                             SummaSchemeHandlerNode    handlers,
+                                             SummaSchemeEnvironment*   io_cur_env,
+                                             SummaSchemeValue*         io_cur_val,
+                                             SummaSchemeValue*         out_handoff_proc,
+                                             SummaList_t*              out_handoff_args,
+                                             SummaSchemeValue*         inline_call_args,
+                                             SummaSchemeError*         out_err) {
+    const size_t        base_k_depth = (*io_k) ? (size_t)(*io_k)->depth : 0u;
+    SummaSchemeVmFrame* fr           = &vm->frames[vm->fp];
+    SummaSchemeVmProto  proto        = fr->proto;
+    const uint32_t*     code         = proto->code;
+    const uint32_t*     pc           = code + fr->saved_pc;
+    SummaSchemeValue*   base         = vm->stack + fr->bp;
+    bool fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+    bool self_ok = (!proto->uses_global_self || proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+    SummaSchemeError        err         = summa_success();
+    SummaSchemeVmFastSymIdx dyn_fsym    = SUMMA_VM_FSYM_ADD;
+    SummaSchemeBuiltinFn    builtin_fn  = nullptr;
+    int16_t                 dyn_dst     = 0;
+    bool                    dyn_effect  = false;
+    SummaSchemeValue        dyn_argv[3] = {};
+    const SummaSchemeValue* dyn_ptr     = dyn_argv;
+    size_t                  dyn_argc    = 0u;
+    bool                    br_is_not   = false;
+    int32_t                 br_off      = 0;
+
+    for (;;) {
+        const uint32_t ins = *pc++;
+        const uint8_t  op  = summa_vm_op(ins);
+        switch ((SummaSchemeVmOp)op) {
+        case VM_OP_MOVE: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (a != b) {
+                SummaSchemeValue v = {};
+                summa_scheme_value_copy_fast(&v, &base[b]);
+                summa_scheme_vm_set_reg(&base[a], v);
+            }
+            continue;
+        }
+        case VM_OP_LOAD_K: {
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint16_t   bx = summa_vm_bx(ins);
+            SummaSchemeValue v  = {};
+            summa_scheme_value_copy_fast(&v, &proto->consts[bx]);
+            summa_scheme_vm_set_reg(&base[a], v);
+            continue;
+        }
+        case VM_OP_LOAD_SI: {
+            const uint8_t a   = summa_vm_a(ins);
+            const int32_t sbx = summa_vm_sbx(ins);
+            summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(sbx));
+            continue;
+        }
+        case VM_OP_LOAD_BOOL: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            summa_scheme_vm_set_reg(&base[a], summa_make_scheme_boolean(b != 0u));
+            continue;
+        }
+        case VM_OP_LOAD_NULL: {
+            summa_scheme_vm_set_reg(&base[summa_vm_a(ins)], summa_make_scheme_null());
+            continue;
+        }
+        case VM_OP_LOAD_UNSPEC: {
+            summa_scheme_vm_set_reg(&base[summa_vm_a(ins)], summa_make_scheme_unspecified());
+            continue;
+        }
+        case VM_OP_MAKE_BOX: {
+            const uint8_t          a     = summa_vm_a(ins);
+            const SummaSchemeValue inner = base[a];
+            base[a]                      = summa_make_scheme_unspecified();
+            const SummaSchemeVmBox bx    = summa_scheme_vm_box_make(inner);
+            base[a]                      = (SummaSchemeValue){.type = SUMMA_SCHEME_VM_BOX_TYPE, .value.vm_box = bx};
+            continue;
+        }
+        case VM_OP_GET_BOX: {
+            const uint8_t    a = summa_vm_a(ins);
+            const uint8_t    b = summa_vm_b(ins);
+            SummaSchemeValue v = {};
+            summa_scheme_value_copy_fast(&v, &base[b].value.vm_box->value);
+            summa_scheme_vm_set_reg(&base[a], v);
+            continue;
+        }
+        case VM_OP_SET_BOX: {
+            const uint8_t    a = summa_vm_a(ins);
+            const uint8_t    b = summa_vm_b(ins);
+            SummaSchemeValue v = {};
+            summa_scheme_value_copy_fast(&v, &base[b]);
+            const SummaSchemeVmBox bx  = base[a].value.vm_box;
+            SummaSchemeValue       old = bx->value;
+            bx->value                  = v;
+            summa_scheme_value_free_fast(&old);
+            continue;
+        }
+        case VM_OP_GET_UPVAL: {
+            const uint8_t             a   = summa_vm_a(ins);
+            const uint8_t             b   = summa_vm_b(ins);
+            const uint8_t             c   = summa_vm_c(ins);
+            const SummaSchemeVmUpval* uv  = &fr->proc->vm_upvals[b];
+            const SummaSchemeValue*   src = c ? &uv->box->value : &uv->val;
+            SummaSchemeValue          v   = {};
+            summa_scheme_value_copy_fast(&v, src);
+            summa_scheme_vm_set_reg(&base[a], v);
+            continue;
+        }
+        case VM_OP_SET_UPVAL: {
+            const uint8_t    a = summa_vm_a(ins);
+            const uint8_t    b = summa_vm_b(ins);
+            SummaSchemeValue v = {};
+            summa_scheme_value_copy_fast(&v, &base[b]);
+            const SummaSchemeVmBox bx  = fr->proc->vm_upvals[a].box;
+            SummaSchemeValue       old = bx->value;
+            bx->value                  = v;
+            summa_scheme_value_free_fast(&old);
+            continue;
+        }
+        case VM_OP_GET_GLOBAL: {
+            const uint8_t                   a  = summa_vm_a(ins);
+            const uint16_t                  bx = summa_vm_bx(ins);
+            SummaSchemeVmGlobalCache* const gc = &proto->globals[bx];
+            const SummaSchemeValue*         gv = nullptr;
+            if (gc->struct_epoch == SUMMA_SCHEME_ENV_STRUCT_EPOCH && gc->base_env_id == fr->base_env->env_id) {
+                gv = &gc->owner->bindings.value[gc->slot].value;
+            } else {
+                SummaSchemeEnvironment owner = nullptr;
+                SummaSchemeBinding*    found = nullptr;
+                for (SummaSchemeEnvironment sc = fr->base_env; sc; sc = sc->parent) {
+                    found = summa_scheme_env_find_local(sc, gc->name, 0u);
+                    if (found) {
+                        owner = sc;
+                        break;
+                    }
+                }
+                if (!found) {
+                    snprintf(ERROR_MESSAGE,
+                             ERROR_MESSAGE_LENGTH,
+                             "Unbound variable: %.960s",
+                             gc->name ? gc->name->value : "");
+                    err = summa_make_error(ERROR_MESSAGE);
+                    goto vm_error_label;
+                }
+                gc->owner        = owner;
+                gc->slot         = (uint32_t)(found - owner->bindings.value);
+                gc->base_env_id  = fr->base_env->env_id;
+                gc->struct_epoch = SUMMA_SCHEME_ENV_STRUCT_EPOCH;
+                gv               = &found->value;
+            }
+            if (gv->type == SummaSchemeSyntaxType) {
+                snprintf(ERROR_MESSAGE,
+                         ERROR_MESSAGE_LENGTH,
+                         "Syntax keyword used as expression: %.960s",
+                         gc->name ? gc->name->value : "");
+                err = summa_make_error(ERROR_MESSAGE);
+                goto vm_error_label;
+            }
+            SummaSchemeValue v = {};
+            summa_scheme_value_copy_fast(&v, gv);
+            summa_scheme_vm_set_reg(&base[a], v);
+            continue;
+        }
+        case VM_OP_SET_GLOBAL: {
+            const uint8_t                   a  = summa_vm_a(ins);
+            const uint16_t                  bx = summa_vm_bx(ins);
+            SummaSchemeVmGlobalCache* const gc = &proto->globals[bx];
+            SummaSchemeValue                v  = {};
+            summa_scheme_value_copy_fast(&v, &base[a]);
+            err = summa_scheme_environment_assign(fr->base_env, gc->name, v);
+            if (err.had) {
+                summa_scheme_value_free_fast(&v);
+                goto vm_error_label;
+            }
+            fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+            self_ok =
+                (!proto->uses_global_self || proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+            continue;
+        }
+
+        /* ── Fast Arithmetic & Predicates ──────────────────────────────── */
+        case VM_OP_ADD_RR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+                int64_t r = 0;
+                if (summa_scheme_i64_add_checked(base[b].value.integer.value, base[c].value.integer.value, &r)) {
+                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+                    continue;
+                }
+            }
+            SummaSchemeValue argv[2] = {base[b], base[c]};
+            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
+            if (fast_ops_ok) {
+                SummaSchemeValue res = {};
+                err                  = summa_scheme_builtin_add(fr->base_env, &av, &res);
+                if (err.had) {
+                    goto vm_error_label;
+                }
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            goto vm_dyn_fastop_2args_add;
+        }
+        case VM_OP_ADD_RI: {
+            const uint8_t a   = summa_vm_a(ins);
+            const uint8_t b   = summa_vm_b(ins);
+            const int64_t imm = (int64_t)summa_vm_sc(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType) {
+                int64_t r = 0;
+                if (summa_scheme_i64_add_checked(base[b].value.integer.value, imm, &r)) {
+                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+                    continue;
+                }
+            }
+            SummaSchemeValue argv[2] = {base[b], summa_make_scheme_integer(imm)};
+            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
+            if (fast_ops_ok) {
+                SummaSchemeValue res = {};
+                err                  = summa_scheme_builtin_add(fr->base_env, &av, &res);
+                if (err.had) {
+                    goto vm_error_label;
+                }
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            goto vm_dyn_fastop_imm_add;
+        }
+        case VM_OP_SUB_RR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+                int64_t r = 0;
+                if (summa_scheme_i64_sub_checked(base[b].value.integer.value, base[c].value.integer.value, &r)) {
+                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+                    continue;
+                }
+            }
+            SummaSchemeValue argv[2] = {base[b], base[c]};
+            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
+            if (fast_ops_ok) {
+                SummaSchemeValue res = {};
+                err                  = summa_scheme_builtin_subtract(fr->base_env, &av, &res);
+                if (err.had) {
+                    goto vm_error_label;
+                }
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            goto vm_dyn_fastop_2args_sub;
+        }
+        case VM_OP_SUB_RI: {
+            const uint8_t a   = summa_vm_a(ins);
+            const uint8_t b   = summa_vm_b(ins);
+            const int64_t imm = (int64_t)summa_vm_sc(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType) {
+                int64_t r = 0;
+                if (summa_scheme_i64_sub_checked(base[b].value.integer.value, imm, &r)) {
+                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+                    continue;
+                }
+            }
+            SummaSchemeValue argv[2] = {base[b], summa_make_scheme_integer(imm)};
+            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
+            if (fast_ops_ok) {
+                SummaSchemeValue res = {};
+                err                  = summa_scheme_builtin_subtract(fr->base_env, &av, &res);
+                if (err.had) {
+                    goto vm_error_label;
+                }
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            goto vm_dyn_fastop_imm_sub;
+        }
+        case VM_OP_NEG_R: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[b].value.integer.value != INT64_MIN) {
+                summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(-base[b].value.integer.value));
+                continue;
+            }
+            SummaSchemeValue argv[1] = {base[b]};
+            SummaList_t av = {.value = argv, .length = 1u, .capacity = 1u, .element_size = sizeof(SummaSchemeValue)};
+            if (fast_ops_ok) {
+                SummaSchemeValue res = {};
+                err                  = summa_scheme_builtin_subtract(fr->base_env, &av, &res);
+                if (err.had) {
+                    goto vm_error_label;
+                }
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            goto vm_dyn_fastop_1arg_sub;
+        }
+        case VM_OP_MUL_RR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+                int64_t r = 0;
+                if (summa_scheme_i64_mul_checked(base[b].value.integer.value, base[c].value.integer.value, &r)) {
+                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+                    continue;
+                }
+            }
+            SummaSchemeValue argv[2] = {base[b], base[c]};
+            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
+            if (fast_ops_ok) {
+                SummaSchemeValue res = {};
+                err                  = summa_scheme_builtin_multiply(fr->base_env, &av, &res);
+                if (err.had) {
+                    goto vm_error_label;
+                }
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            goto vm_dyn_fastop_2args_mul;
+        }
+        case VM_OP_REM_RR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+                const int64_t x = base[b].value.integer.value;
+                const int64_t y = base[c].value.integer.value;
+                if (y != 0 && !(x == INT64_MIN && y == -1)) {
+                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(x % y));
+                    continue;
+                }
+            }
+            SummaSchemeValue argv[2] = {base[b], base[c]};
+            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
+            if (fast_ops_ok) {
+                SummaSchemeValue res = {};
+                err                  = summa_scheme_builtin_remainder(fr->base_env, &av, &res);
+                if (err.had) {
+                    goto vm_error_label;
+                }
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            goto vm_dyn_fastop_2args_rem;
+        }
+        case VM_OP_NUM_EQ_RR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+                summa_scheme_vm_set_reg(
+                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value == base[c].value.integer.value));
+                continue;
+            }
+            goto vm_slow_bin_eq;
+        }
+        case VM_OP_LT_RR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+                summa_scheme_vm_set_reg(
+                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value < base[c].value.integer.value));
+                continue;
+            }
+            goto vm_slow_bin_lt;
+        }
+        case VM_OP_GT_RR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+                summa_scheme_vm_set_reg(
+                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value > base[c].value.integer.value));
+                continue;
+            }
+            goto vm_slow_bin_gt;
+        }
+        case VM_OP_LE_RR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+                summa_scheme_vm_set_reg(
+                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value <= base[c].value.integer.value));
+                continue;
+            }
+            goto vm_slow_bin_le;
+        }
+        case VM_OP_GE_RR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+                summa_scheme_vm_set_reg(
+                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value >= base[c].value.integer.value));
+                continue;
+            }
+            goto vm_slow_bin_ge;
+        }
+        case VM_OP_ZERO_P: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType) {
+                summa_scheme_vm_set_reg(&base[a], summa_make_scheme_boolean(base[b].value.integer.value == 0));
+                continue;
+            }
+            goto vm_slow_un_zero;
+        }
+        case VM_OP_NOT: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (fast_ops_ok) {
+                summa_scheme_vm_set_reg(&base[a], summa_make_scheme_boolean(!summa_scheme_truthy(&base[b])));
+                continue;
+            }
+            goto vm_slow_un_not;
+        }
+        case VM_OP_EQ_P: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok) {
+                summa_scheme_vm_set_reg(&base[a],
+                                        summa_make_scheme_boolean(summa_scheme_value_eq(&base[b], &base[c])));
+                continue;
+            }
+            goto vm_slow_bin_eqp;
+        }
+        case VM_OP_CAR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemePairType && base[b].value.pair != nullptr) {
+                SummaSchemeValue res = {};
+                summa_scheme_value_copy_fast(&res, &base[b].value.pair->car);
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            goto vm_slow_un_car;
+        }
+        case VM_OP_CDR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemePairType && base[b].value.pair != nullptr) {
+                SummaSchemeValue res = {};
+                summa_scheme_value_copy_fast(&res, &base[b].value.pair->cdr);
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            goto vm_slow_un_cdr;
+        }
+        case VM_OP_CADR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemePairType && base[b].value.pair != nullptr) {
+                const SummaSchemeValue* d = &base[b].value.pair->cdr;
+                if (d->type == SummaSchemePairType && d->value.pair != nullptr) {
+                    SummaSchemeValue res = {};
+                    summa_scheme_value_copy_fast(&res, &d->value.pair->car);
+                    summa_scheme_vm_set_reg(&base[a], res);
+                    continue;
+                }
+            }
+            goto vm_slow_cadr;
+        }
+        case VM_OP_CDDR: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemePairType && base[b].value.pair != nullptr) {
+                const SummaSchemeValue* d = &base[b].value.pair->cdr;
+                if (d->type == SummaSchemePairType && d->value.pair != nullptr) {
+                    SummaSchemeValue res = {};
+                    summa_scheme_value_copy_fast(&res, &d->value.pair->cdr);
+                    summa_scheme_vm_set_reg(&base[a], res);
+                    continue;
+                }
+            }
+            goto vm_slow_cddr;
+        }
+        case VM_OP_CONS: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok) {
+                SummaSchemeValue car_v = {}, cdr_v = {};
+                summa_scheme_value_copy_fast(&car_v, &base[b]);
+                summa_scheme_value_copy_fast(&cdr_v, &base[c]);
+                summa_scheme_vm_set_reg(&base[a], summa_scheme_pair_make(car_v, cdr_v));
+                continue;
+            }
+            goto vm_slow_bin_cons;
+        }
+        case VM_OP_LIST: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok) {
+                SummaSchemeValue head = summa_make_scheme_null();
+                for (size_t i = c; i > 0u; i--) {
+                    SummaSchemeValue el = {};
+                    summa_scheme_value_copy_fast(&el, &base[b + i - 1u]);
+                    head = summa_scheme_pair_make(el, head);
+                }
+                summa_scheme_vm_set_reg(&base[a], head);
+                continue;
+            }
+            goto vm_slow_list;
+        }
+        case VM_OP_NULL_P: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (fast_ops_ok) {
+                summa_scheme_vm_set_reg(&base[a], summa_make_scheme_boolean(base[b].type == SummaSchemeNullType));
+                continue;
+            }
+            goto vm_slow_un_null;
+        }
+        case VM_OP_PAIR_P: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            if (fast_ops_ok) {
+                summa_scheme_vm_set_reg(
+                    &base[a],
+                    summa_make_scheme_boolean(base[b].type == SummaSchemePairType && base[b].value.pair != nullptr));
+                continue;
+            }
+            goto vm_slow_un_pair;
+        }
+        case VM_OP_VEC_REF: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[b].type == SummaSchemeVectorType && base[c].type == SummaSchemeIntegerType) {
+                const SummaList vec = base[b].value.vector.value;
+                const int64_t   idx = base[c].value.integer.value;
+                if (vec && idx >= 0 && (size_t)idx < vec->length) {
+                    SummaSchemeValue res = {};
+                    summa_scheme_value_copy_fast(&res, &vec->value[idx]);
+                    summa_scheme_vm_set_reg(&base[a], res);
+                    continue;
+                }
+            }
+            goto vm_slow_vec_ref;
+        }
+        case VM_OP_VEC_SET: {
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            const uint8_t c = summa_vm_c(ins);
+            if (fast_ops_ok && base[a].type == SummaSchemeVectorType && base[b].type == SummaSchemeIntegerType) {
+                const SummaList vec = base[a].value.vector.value;
+                const int64_t   idx = base[b].value.integer.value;
+                if (vec && idx >= 0 && (size_t)idx < vec->length) {
+                    SummaSchemeValue nv = {};
+                    summa_scheme_value_copy_fast(&nv, &base[c]);
+                    SummaSchemeValue old_el = vec->value[idx];
+                    vec->value[idx]         = nv;
+                    summa_scheme_value_free_fast(&old_el);
+                    continue;
+                }
+            }
+            goto vm_slow_vec_set;
+        }
+
+        /* ── Control Flow & Fused Compare-and-Jumps ────────────────────── */
+        case VM_OP_JMP: {
+            pc += summa_vm_sjx(ins);
+            continue;
+        }
+        case VM_OP_JMP_FALSE: {
+            if (!summa_scheme_truthy(&base[summa_vm_a(ins)])) {
+                pc += summa_vm_sbx(ins);
+            }
+            continue;
+        }
+        case VM_OP_JMP_TRUE: {
+            if (summa_scheme_truthy(&base[summa_vm_a(ins)])) {
+                pc += summa_vm_sbx(ins);
+            }
+            continue;
+        }
+        case VM_OP_JMP_NULL: {
+            if (fast_ops_ok) {
+                if (base[summa_vm_a(ins)].type == SummaSchemeNullType) {
+                    pc += summa_vm_sbx(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_un;
+        }
+        case VM_OP_JMP_NOT_NULL: {
+            if (fast_ops_ok) {
+                if (base[summa_vm_a(ins)].type != SummaSchemeNullType) {
+                    pc += summa_vm_sbx(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_un;
+        }
+        case VM_OP_JMP_PAIR: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok) {
+                if (v->type == SummaSchemePairType && v->value.pair != nullptr) {
+                    pc += summa_vm_sbx(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_un;
+        }
+        case VM_OP_JMP_NOT_PAIR: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok) {
+                if (v->type != SummaSchemePairType || v->value.pair == nullptr) {
+                    pc += summa_vm_sbx(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_un;
+        }
+        case VM_OP_JMP_ZERO: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (v->value.integer.value == 0) {
+                    pc += summa_vm_sbx(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_un;
+        }
+        case VM_OP_JMP_NOT_ZERO: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (v->value.integer.value != 0) {
+                    pc += summa_vm_sbx(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_un;
+        }
+
+        case VM_OP_JEQ_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (v->value.integer.value == (int64_t)summa_vm_sb(ins)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+        case VM_OP_JNE_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (v->value.integer.value != (int64_t)summa_vm_sb(ins)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+        case VM_OP_JLT_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (v->value.integer.value < (int64_t)summa_vm_sb(ins)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+        case VM_OP_JNOT_LT_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (!(v->value.integer.value < (int64_t)summa_vm_sb(ins))) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+        case VM_OP_JGT_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (v->value.integer.value > (int64_t)summa_vm_sb(ins)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+        case VM_OP_JNOT_GT_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (!(v->value.integer.value > (int64_t)summa_vm_sb(ins))) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+        case VM_OP_JLE_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (v->value.integer.value <= (int64_t)summa_vm_sb(ins)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+        case VM_OP_JNOT_LE_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (!(v->value.integer.value <= (int64_t)summa_vm_sb(ins))) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+        case VM_OP_JGE_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (v->value.integer.value >= (int64_t)summa_vm_sb(ins)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+        case VM_OP_JNOT_GE_RI: {
+            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
+            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
+                if (!(v->value.integer.value >= (int64_t)summa_vm_sb(ins))) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_ri;
+        }
+
+        case VM_OP_JEQ_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (v1->value.integer.value == v2->value.integer.value) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+        case VM_OP_JNE_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (v1->value.integer.value != v2->value.integer.value) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+        case VM_OP_JLT_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (v1->value.integer.value < v2->value.integer.value) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+        case VM_OP_JNOT_LT_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (!(v1->value.integer.value < v2->value.integer.value)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+        case VM_OP_JGT_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (v1->value.integer.value > v2->value.integer.value) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+        case VM_OP_JNOT_GT_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (!(v1->value.integer.value > v2->value.integer.value)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+        case VM_OP_JLE_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (v1->value.integer.value <= v2->value.integer.value) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+        case VM_OP_JNOT_LE_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (!(v1->value.integer.value <= v2->value.integer.value)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+        case VM_OP_JGE_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (v1->value.integer.value >= v2->value.integer.value) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+        case VM_OP_JNOT_GE_RR: {
+            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
+            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
+            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
+                if (!(v1->value.integer.value >= v2->value.integer.value)) {
+                    pc += summa_vm_c(ins);
+                }
+                continue;
+            }
+            goto vm_slow_branch_rr;
+        }
+
+        /* ── Closures, Calls & Return ──────────────────────────────────── */
+        case VM_OP_MAKE_CLOSURE: {
+            const uint8_t            a     = summa_vm_a(ins);
+            const uint16_t           bx    = summa_vm_bx(ins);
+            const SummaSchemeVmProto child = proto->children[bx];
+            SummaSchemeVmUpval*      uvals = nullptr;
+            if (child->upval_count > 0u) {
+                uvals = calloc(child->upval_count, sizeof(SummaSchemeVmUpval));
+                assert(uvals);
+                for (uint16_t i = 0; i < child->upval_count; i++) {
+                    const SummaSchemeVmUpvalDesc ud = child->upvals[i];
+                    if (ud.is_local) {
+                        if (ud.is_boxed) {
+                            uvals[i].box = summa_scheme_vm_box_retain(base[ud.index].value.vm_box);
+                        } else {
+                            summa_scheme_value_copy_fast(&uvals[i].val, &base[ud.index]);
+                        }
+                    } else {
+                        const SummaSchemeVmUpval* puv = &fr->proc->vm_upvals[ud.index];
+                        if (ud.is_boxed) {
+                            uvals[i].box = summa_scheme_vm_box_retain(puv->box);
+                        } else {
+                            summa_scheme_value_copy_fast(&uvals[i].val, &puv->val);
+                        }
+                    }
+                }
+            }
+            SummaSchemeEnvironment cenv = nullptr;
+            if (child->enclosing_scope.materialize) {
+                const uint32_t cnt = child->enclosing_scope.count;
+                cenv               = summa_scheme_env_acquire_pooled(env_pool, fr->base_env, cnt);
+                for (uint32_t i = 0; i < cnt; i++) {
+                    const uint8_t           slot = child->enclosing_scope.slots[i];
+                    const SummaSchemeValue* src =
+                        child->enclosing_scope.is_boxed[i] ? &base[slot].value.vm_box->value : &base[slot];
+                    SummaSchemeValue cp = {};
+                    summa_scheme_value_copy_fast(&cp, src);
+                    cenv->bindings.value[i] = (SummaSchemeBinding){
+                        .name  = child->enclosing_scope.names[i],
+                        .mark  = 0u,
+                        .value = cp,
+                    };
+                }
+                cenv->bindings.length = cnt;
+                if (cnt >= SUMMA_SCHEME_ENV_HASH_THRESHOLD) {
+                    summa_scheme_env_hash_rehash(cenv, cnt);
+                }
+            } else {
+                cenv = summa_scheme_environment_acquire(fr->base_env);
+            }
+            const SummaSchemeProcedure cp = summa_scheme_procedure_alloc();
+            cp->name                      = child->name;
+            cp->bindings                  = summa_scheme_symbol_list_retain(child->source_bindings);
+            cp->rest_param                = child->rest_param;
+            cp->body                      = summa_scheme_list_retain(child->source_body);
+            cp->closure                   = cenv;
+            cp->proc_id                   = ++SUMMA_SCHEME_PROC_ID_COUNTER;
+            cp->body_counted              = true;
+            cp->params_unique             = true;
+            cp->vm_proto                  = summa_scheme_vm_proto_retain(child);
+            cp->vm_upvals                 = uvals;
+            cp->vm_upval_count            = child->upval_count;
+            cp->vm_compile_state          = 1u;
+            summa_scheme_vm_set_reg(&base[a],
+                                    (SummaSchemeValue){.type = SummaSchemeProcedureType, .value.procedure = cp});
+            continue;
+        }
+        case VM_OP_TAIL_SELF: {
+            if (!self_ok) {
+                goto vm_slow_tail_self;
+            }
+        vm_do_tail_self:
+            if (true) {
+                const uint8_t  arg_start = summa_vm_a(ins);
+                const uint8_t  argc      = summa_vm_b(ins);
+                const uint16_t fixed     = proto->arity;
+                if (proto->has_rest ? (argc < fixed) : (argc != fixed)) {
+                    snprintf(ERROR_MESSAGE,
+                             ERROR_MESSAGE_LENGTH,
+                             proto->has_rest ? "%.900s - expects at least %zu argument(s), got %zu"
+                                             : "%.900s - expects %zu argument(s), got %zu",
+                             (fr->proc && fr->proc->name) ? fr->proc->name->value : "lambda",
+                             (size_t)fixed,
+                             (size_t)argc);
+                    err = summa_make_error(ERROR_MESSAGE);
+                    goto vm_error_label;
+                }
+                if (proto->has_rest) {
+                    SummaSchemeValue rest_list = summa_make_scheme_null();
+                    for (size_t i = argc; i > fixed; i--) {
+                        SummaSchemeValue el      = base[arg_start + i - 1u];
+                        base[arg_start + i - 1u] = summa_make_scheme_unspecified();
+                        rest_list                = summa_scheme_pair_make(el, rest_list);
+                    }
+                    for (size_t i = 0; i < fixed; i++) {
+                        SummaSchemeValue v  = base[arg_start + i];
+                        base[arg_start + i] = summa_make_scheme_unspecified();
+                        summa_scheme_vm_set_reg(&base[i], v);
+                    }
+                    summa_scheme_vm_set_reg(&base[fixed], rest_list);
+                } else {
+                    for (size_t i = 0; i < fixed; i++) {
+                        SummaSchemeValue v  = base[arg_start + i];
+                        base[arg_start + i] = summa_make_scheme_unspecified();
+                        summa_scheme_vm_set_reg(&base[i], v);
+                    }
+                }
+                const uint32_t pslots = (uint32_t)fixed + (proto->has_rest ? 1u : 0u);
+                for (uint32_t i = pslots; i < proto->max_regs; i++) {
+                    summa_scheme_value_free_fast(&base[i]);
+                    base[i] = summa_make_scheme_unspecified();
+                }
+                pc = code;
+                continue;
+            }
+        }
+        case VM_OP_CALL_SELF: {
+            if (!self_ok) {
+                goto vm_slow_call_self;
+            }
+        vm_do_call_self:
+            if (true) {
+                const uint8_t  dest      = summa_vm_a(ins);
+                const uint8_t  arg_start = summa_vm_b(ins);
+                const uint8_t  c_raw     = summa_vm_c(ins);
+                const uint8_t  argc      = (uint8_t)(c_raw & 0x7Fu);
+                const bool     multi_ok  = (c_raw & 0x80u) != 0u;
+                const uint16_t fixed     = proto->arity;
+                if (proto->has_rest ? (argc < fixed) : (argc != fixed)) {
+                    snprintf(ERROR_MESSAGE,
+                             ERROR_MESSAGE_LENGTH,
+                             proto->has_rest ? "%.900s - expects at least %zu argument(s), got %zu"
+                                             : "%.900s - expects %zu argument(s), got %zu",
+                             (fr->proc && fr->proc->name) ? fr->proc->name->value : "lambda",
+                             (size_t)fixed,
+                             (size_t)argc);
+                    err = summa_make_error(ERROR_MESSAGE);
+                    goto vm_error_label;
+                }
+                if (base_k_depth + SUMMA_SCHEME_DEPTH + (size_t)vm->fp + 1u >= SUMMA_SCHEME_MAX_DEPTH) {
+                    summa_scheme_vm_clear_all(vm, env_pool);
+                    *out_err = summa_make_error("summa_scheme_evaluate - recursion limit exceeded (non-tail recursion "
+                                                "needs a C frame per level)");
+                    return SUMMA_VM_EXIT_HARD_ERROR;
+                }
+                fr->saved_pc          = (uint32_t)(pc - code);
+                fr->dest_reg          = (int16_t)dest;
+                fr->expect_single     = !multi_ok;
+                const uint32_t new_bp = fr->bp + proto->max_regs;
+                summa_scheme_vm_ensure_stack(vm, new_bp + proto->max_regs);
+                summa_scheme_vm_ensure_frames(vm, vm->fp + 2u);
+                fr                      = &vm->frames[vm->fp];
+                base                    = vm->stack + fr->bp;
+                SummaSchemeValue* cbase = vm->stack + new_bp;
+                if (proto->has_rest) {
+                    SummaSchemeValue rest_list = summa_make_scheme_null();
+                    for (size_t i = argc; i > fixed; i--) {
+                        SummaSchemeValue el      = base[arg_start + i - 1u];
+                        base[arg_start + i - 1u] = summa_make_scheme_unspecified();
+                        rest_list                = summa_scheme_pair_make(el, rest_list);
+                    }
+                    for (size_t i = 0; i < fixed; i++) {
+                        cbase[i]            = base[arg_start + i];
+                        base[arg_start + i] = summa_make_scheme_unspecified();
+                    }
+                    cbase[fixed] = rest_list;
+                } else {
+                    for (size_t i = 0; i < fixed; i++) {
+                        cbase[i]            = base[arg_start + i];
+                        base[arg_start + i] = summa_make_scheme_unspecified();
+                    }
+                }
+                const uint32_t pslots = (uint32_t)fixed + (proto->has_rest ? 1u : 0u);
+                for (uint32_t i = pslots; i < proto->max_regs; i++) {
+                    cbase[i] = summa_make_scheme_unspecified();
+                }
+                const SummaSchemeProcedure   tproc = summa_scheme_procedure_retain(fr->proc);
+                const SummaSchemeVmProto     tp    = summa_scheme_vm_proto_retain(proto);
+                const SummaSchemeEnvironment tenv  = summa_scheme_environment_acquire(tproc->closure);
+                vm->fp++;
+                fr  = &vm->frames[vm->fp];
+                *fr = (SummaSchemeVmFrame){
+                    .proc     = tproc,
+                    .proto    = tp,
+                    .base_env = tenv,
+                    .bp       = new_bp,
+                    .saved_pc = 0u,
+                };
+                proto = tp;
+                code  = proto->code;
+                pc    = code;
+                base  = cbase;
+                continue;
+            }
+        case VM_OP_CALL: {
+            const uint8_t dest       = summa_vm_a(ins);
+            const uint8_t callee_reg = summa_vm_b(ins);
+            const uint8_t c_raw      = summa_vm_c(ins);
+            const uint8_t argc       = (uint8_t)(c_raw & 0x7Fu);
+            const bool    multi_ok   = (c_raw & 0x80u) != 0u;
+            const uint8_t arg_start  = (uint8_t)(callee_reg + 1u);
+            if (base[callee_reg].type == SummaSchemeProcedureType) {
+                SummaSchemeProcedure target = base[callee_reg].value.procedure;
+                if (target && target->role == SUMMA_SCHEME_PROC_NORMAL && target->body != nullptr) {
+                    if (target->vm_compile_state == 1u && target->vm_upval_count == 0u && target->vm_proto &&
+                        !target->vm_proto->is_child_proto) {
+                        const SummaSchemeVmProto tp = target->vm_proto;
+                        if (tp->compiled_syntax_epoch != SUMMA_SCHEME_SYNTAX_EPOCH ||
+                            (tp->uses_fast_ops && tp->compiled_fast_op_epoch != SUMMA_SCHEME_FAST_OP_EPOCH) ||
+                            (tp->uses_global_self &&
+                             tp->compiled_proc_rebind_epoch != SUMMA_SCHEME_PROC_REBIND_EPOCH)) {
+                            summa_scheme_vm_proto_release(tp);
+                            target->vm_proto         = nullptr;
+                            target->vm_compile_state = 0u;
+                        }
+                    }
+                    if (target->vm_compile_state == 0u) {
+                        summa_scheme_vm_compile_proc(target, target->closure);
+                    }
+                    if (target->vm_compile_state == 1u && target->vm_proto != nullptr) {
+                        const SummaSchemeVmProto tp    = target->vm_proto;
+                        const uint16_t           fixed = tp->arity;
+                        if (tp->has_rest ? (argc < fixed) : (argc != fixed)) {
+                            snprintf(ERROR_MESSAGE,
+                                     ERROR_MESSAGE_LENGTH,
+                                     tp->has_rest ? "%.900s - expects at least %zu argument(s), got %zu"
+                                                  : "%.900s - expects %zu argument(s), got %zu",
+                                     target->name ? target->name->value : "lambda",
+                                     (size_t)fixed,
+                                     (size_t)argc);
+                            err = summa_make_error(ERROR_MESSAGE);
+                            goto vm_error_label;
+                        }
+                        if (base_k_depth + SUMMA_SCHEME_DEPTH + (size_t)vm->fp + 1u >= SUMMA_SCHEME_MAX_DEPTH) {
+                            summa_scheme_vm_clear_all(vm, env_pool);
+                            *out_err = summa_make_error(
+                                "summa_scheme_evaluate - recursion limit exceeded (non-tail recursion needs a C frame "
+                                "per level)");
+                            return SUMMA_VM_EXIT_HARD_ERROR;
+                        }
+                        fr->saved_pc          = (uint32_t)(pc - code);
+                        fr->dest_reg          = dest;
+                        fr->expect_single     = !multi_ok;
+                        const uint32_t new_bp = fr->bp + proto->max_regs;
+                        summa_scheme_vm_ensure_stack(vm, new_bp + tp->max_regs);
+                        summa_scheme_vm_ensure_frames(vm, vm->fp + 2u);
+                        fr                      = &vm->frames[vm->fp];
+                        base                    = vm->stack + fr->bp;
+                        SummaSchemeValue* cbase = vm->stack + new_bp;
+                        if (tp->has_rest) {
+                            SummaSchemeValue rest_list = summa_make_scheme_null();
+                            for (size_t i = argc; i > fixed; i--) {
+                                SummaSchemeValue el      = base[arg_start + i - 1u];
+                                base[arg_start + i - 1u] = summa_make_scheme_unspecified();
+                                rest_list                = summa_scheme_pair_make(el, rest_list);
+                            }
+                            for (size_t i = 0; i < fixed; i++) {
+                                cbase[i]            = base[arg_start + i];
+                                base[arg_start + i] = summa_make_scheme_unspecified();
+                            }
+                            cbase[fixed] = rest_list;
+                        } else {
+                            for (size_t i = 0; i < fixed; i++) {
+                                cbase[i]            = base[arg_start + i];
+                                base[arg_start + i] = summa_make_scheme_unspecified();
+                            }
+                        }
+                        const uint32_t pslots = (uint32_t)fixed + (tp->has_rest ? 1u : 0u);
+                        for (uint32_t i = pslots; i < tp->max_regs; i++) {
+                            cbase[i] = summa_make_scheme_unspecified();
+                        }
+                        summa_scheme_procedure_retain(target);
+                        summa_scheme_vm_proto_retain(tp);
+                        const SummaSchemeEnvironment tenv = summa_scheme_environment_acquire(target->closure);
+                        summa_scheme_value_free_fast(&base[callee_reg]);
+                        base[callee_reg] = summa_make_scheme_unspecified();
+                        vm->fp++;
+                        fr  = &vm->frames[vm->fp];
+                        *fr = (SummaSchemeVmFrame){
+                            .proc     = target,
+                            .proto    = tp,
+                            .base_env = tenv,
+                            .bp       = new_bp,
+                            .saved_pc = 0u,
+                        };
+                        proto = tp;
+                        code  = proto->code;
+                        pc    = code;
+                        base  = cbase;
+                        fast_ops_ok =
+                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        self_ok = (!proto->uses_global_self ||
+                                   proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                        continue;
+                    }
+                } else if (summa_scheme_vm_is_direct_c_proc(target)) {
+                    SummaList_t av = {
+                        .value        = &base[arg_start],
+                        .length       = argc,
+                        .capacity     = argc,
+                        .element_size = sizeof(SummaSchemeValue),
+                    };
+                    const SummaSchemeProcedure keep = summa_scheme_procedure_retain(target);
+                    SummaSchemeValue           res  = {};
+                    err = summa_scheme_vm_call_direct_c(fr->base_env, keep, &av, params, &res);
+                    summa_scheme_procedure_release(keep);
+                    fast_ops_ok =
+                        (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                    self_ok = (!proto->uses_global_self ||
+                               proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                    if (err.had) {
+                        summa_scheme_value_free_fast(&res);
+                        goto vm_error_label;
+                    }
+                    if (!multi_ok && res.type == SummaSchemeValuesType) {
+                        const size_t nvals = res.value.values_list ? res.value.values_list->length : 0u;
+                        summa_scheme_value_free_fast(&res);
+                        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
+                        err = summa_make_error(ERROR_MESSAGE);
+                        goto vm_error_label;
+                    }
+                    summa_scheme_value_free_fast(&base[callee_reg]);
+                    base[callee_reg] = summa_make_scheme_unspecified();
+                    for (uint8_t i = 0; i < argc; i++) {
+                        summa_scheme_value_free_fast(&base[arg_start + i]);
+                        base[arg_start + i] = summa_make_scheme_unspecified();
+                    }
+                    summa_scheme_vm_set_reg(&base[dest], res);
+                    continue;
+                }
+            }
+            const SummaSchemeValue callee_mv = base[callee_reg];
+            base[callee_reg]                 = summa_make_scheme_unspecified();
+            return summa_scheme_vm_handoff_to_cek(vm,
+                                                  env_pool,
+                                                  frame_pool,
+                                                  io_k,
+                                                  winds,
+                                                  params,
+                                                  handlers,
+                                                  io_cur_env,
+                                                  callee_mv,
+                                                  &base[arg_start],
+                                                  argc,
+                                                  false,
+                                                  (uint32_t)(pc - code),
+                                                  dest,
+                                                  !multi_ok,
+                                                  false,
+                                                  out_handoff_proc,
+                                                  out_handoff_args,
+                                                  inline_call_args,
+                                                  out_err);
+        }
+        case VM_OP_TAIL_CALL: {
+            const uint8_t callee_reg = summa_vm_a(ins);
+            const uint8_t argc       = summa_vm_b(ins);
+            const uint8_t arg_start  = (uint8_t)(callee_reg + 1u);
+            if (base[callee_reg].type == SummaSchemeProcedureType) {
+                SummaSchemeProcedure target = base[callee_reg].value.procedure;
+                if (target && target->role == SUMMA_SCHEME_PROC_NORMAL && target->body != nullptr) {
+                    if (target->vm_compile_state == 1u && target->vm_upval_count == 0u && target->vm_proto &&
+                        !target->vm_proto->is_child_proto) {
+                        const SummaSchemeVmProto tp = target->vm_proto;
+                        if (tp->compiled_syntax_epoch != SUMMA_SCHEME_SYNTAX_EPOCH ||
+                            (tp->uses_fast_ops && tp->compiled_fast_op_epoch != SUMMA_SCHEME_FAST_OP_EPOCH) ||
+                            (tp->uses_global_self &&
+                             tp->compiled_proc_rebind_epoch != SUMMA_SCHEME_PROC_REBIND_EPOCH)) {
+                            summa_scheme_vm_proto_release(tp);
+                            target->vm_proto         = nullptr;
+                            target->vm_compile_state = 0u;
+                        }
+                    }
+                    if (target->vm_compile_state == 0u) {
+                        summa_scheme_vm_compile_proc(target, target->closure);
+                    }
+                    if (target->vm_compile_state == 1u && target->vm_proto != nullptr) {
+                        const SummaSchemeVmProto tp    = target->vm_proto;
+                        const uint16_t           fixed = tp->arity;
+                        if (tp->has_rest ? (argc < fixed) : (argc != fixed)) {
+                            snprintf(ERROR_MESSAGE,
+                                     ERROR_MESSAGE_LENGTH,
+                                     tp->has_rest ? "%.900s - expects at least %zu argument(s), got %zu"
+                                                  : "%.900s - expects %zu argument(s), got %zu",
+                                     target->name ? target->name->value : "lambda",
+                                     (size_t)fixed,
+                                     (size_t)argc);
+                            err = summa_make_error(ERROR_MESSAGE);
+                            goto vm_error_label;
+                        }
+                        summa_scheme_procedure_retain(target);
+                        summa_scheme_vm_proto_retain(tp);
+                        const SummaSchemeEnvironment tenv    = summa_scheme_environment_acquire(target->closure);
+                        const uint32_t               old_max = proto->max_regs;
+                        const uint32_t               new_max = tp->max_regs;
+                        if (new_max > old_max) {
+                            summa_scheme_vm_ensure_stack(vm, fr->bp + new_max);
+                            fr   = &vm->frames[vm->fp];
+                            base = vm->stack + fr->bp;
+                        }
+                        summa_scheme_value_free_fast(&base[callee_reg]);
+                        base[callee_reg] = summa_make_scheme_unspecified();
+                        if (tp->has_rest) {
+                            SummaSchemeValue rest_list = summa_make_scheme_null();
+                            for (size_t i = argc; i > fixed; i--) {
+                                SummaSchemeValue el      = base[arg_start + i - 1u];
+                                base[arg_start + i - 1u] = summa_make_scheme_unspecified();
+                                rest_list                = summa_scheme_pair_make(el, rest_list);
+                            }
+                            for (size_t i = 0; i < fixed; i++) {
+                                SummaSchemeValue v  = base[arg_start + i];
+                                base[arg_start + i] = summa_make_scheme_unspecified();
+                                summa_scheme_vm_set_reg(&base[i], v);
+                            }
+                            summa_scheme_vm_set_reg(&base[fixed], rest_list);
+                        } else {
+                            for (size_t i = 0; i < fixed; i++) {
+                                SummaSchemeValue v  = base[arg_start + i];
+                                base[arg_start + i] = summa_make_scheme_unspecified();
+                                summa_scheme_vm_set_reg(&base[i], v);
+                            }
+                        }
+                        const uint32_t pslots = (uint32_t)fixed + (tp->has_rest ? 1u : 0u);
+                        for (uint32_t i = pslots; i < old_max; i++) {
+                            summa_scheme_value_free_fast(&base[i]);
+                            base[i] = summa_make_scheme_unspecified();
+                        }
+                        for (uint32_t i = old_max; i < new_max; i++) {
+                            base[i] = summa_make_scheme_unspecified();
+                        }
+                        summa_scheme_procedure_release(fr->proc);
+                        summa_scheme_vm_proto_release(fr->proto);
+                        summa_scheme_env_recycle(env_pool, fr->base_env);
+                        fr->proc     = target;
+                        fr->proto    = tp;
+                        fr->base_env = tenv;
+                        fr->saved_pc = 0u;
+                        proto        = tp;
+                        code         = proto->code;
+                        pc           = code;
+                        fast_ops_ok =
+                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        self_ok = (!proto->uses_global_self ||
+                                   proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                        continue;
+                    }
+                } else if (summa_scheme_vm_is_direct_c_proc(target)) {
+                    SummaList_t av = {
+                        .value        = &base[arg_start],
+                        .length       = argc,
+                        .capacity     = argc,
+                        .element_size = sizeof(SummaSchemeValue),
+                    };
+                    const SummaSchemeProcedure keep = summa_scheme_procedure_retain(target);
+                    SummaSchemeValue           ret  = {};
+                    err = summa_scheme_vm_call_direct_c(fr->base_env, keep, &av, params, &ret);
+                    summa_scheme_procedure_release(keep);
+                    if (err.had) {
+                        summa_scheme_value_free_fast(&ret);
+                        fast_ops_ok =
+                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        self_ok = (!proto->uses_global_self ||
+                                   proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                        goto vm_error_label;
+                    }
+                    summa_scheme_vm_pop_top_frame(vm, env_pool);
+                    if (vm->fp == 0u) {
+                        summa_scheme_value_free_fast(io_cur_val);
+                        *io_cur_val = ret;
+                        return SUMMA_VM_EXIT_RETURN;
+                    }
+                    vm->fp--;
+                    fr    = &vm->frames[vm->fp];
+                    proto = fr->proto;
+                    code  = proto->code;
+                    pc    = code + fr->saved_pc;
+                    base  = vm->stack + fr->bp;
+                    if (fr->expect_single && ret.type == SummaSchemeValuesType) {
+                        const size_t nvals = ret.value.values_list ? ret.value.values_list->length : 0u;
+                        summa_scheme_value_free_fast(&ret);
+                        snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
+                        err = summa_make_error(ERROR_MESSAGE);
+                        fast_ops_ok =
+                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        self_ok = (!proto->uses_global_self ||
+                                   proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                        goto vm_error_label;
+                    }
+                    summa_scheme_vm_set_reg(&base[fr->dest_reg], ret);
+                    fast_ops_ok =
+                        (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                    self_ok = (!proto->uses_global_self ||
+                               proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                    continue;
+                }
+            }
+            const SummaSchemeValue callee_mv = base[callee_reg];
+            base[callee_reg]                 = summa_make_scheme_unspecified();
+            return summa_scheme_vm_handoff_to_cek(vm,
+                                                  env_pool,
+                                                  frame_pool,
+                                                  io_k,
+                                                  winds,
+                                                  params,
+                                                  handlers,
+                                                  io_cur_env,
+                                                  callee_mv,
+                                                  &base[arg_start],
+                                                  argc,
+                                                  false,
+                                                  0u,
+                                                  0u,
+                                                  false,
+                                                  true,
+                                                  out_handoff_proc,
+                                                  out_handoff_args,
+                                                  inline_call_args,
+                                                  out_err);
+        }
+        case VM_OP_RET: {
+            const uint8_t    a   = summa_vm_a(ins);
+            SummaSchemeValue ret = base[a];
+            base[a]              = summa_make_scheme_unspecified();
+            summa_scheme_vm_pop_top_frame(vm, env_pool);
+            if (vm->fp == 0u) {
+                summa_scheme_value_free_fast(io_cur_val);
+                *io_cur_val = ret;
+                return SUMMA_VM_EXIT_RETURN;
+            }
+            vm->fp--;
+            fr    = &vm->frames[vm->fp];
+            proto = fr->proto;
+            code  = proto->code;
+            pc    = code + fr->saved_pc;
+            base  = vm->stack + fr->bp;
+            if (fr->expect_single && ret.type == SummaSchemeValuesType) {
+                const size_t nvals = ret.value.values_list ? ret.value.values_list->length : 0u;
+                summa_scheme_value_free_fast(&ret);
+                snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
+                err         = summa_make_error(ERROR_MESSAGE);
+                fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                self_ok =
+                    (!proto->uses_global_self || proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                goto vm_error_label;
+            }
+            summa_scheme_vm_set_reg(&base[fr->dest_reg], ret);
+            fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+            self_ok =
+                (!proto->uses_global_self || proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+            continue;
+        }
+        }
+        }
+
+        /* ── Slow Paths & Dynamic Fast-Op Fallbacks (never hit in fast loops) ── */
+    vm_slow_bin_eq:
+        dyn_fsym    = SUMMA_VM_FSYM_NUM_EQ;
+        builtin_fn  = summa_scheme_builtin_numeric_equal;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_bin_lt:
+        dyn_fsym    = SUMMA_VM_FSYM_LT;
+        builtin_fn  = summa_scheme_builtin_less;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_bin_gt:
+        dyn_fsym    = SUMMA_VM_FSYM_GT;
+        builtin_fn  = summa_scheme_builtin_greater;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_bin_le:
+        dyn_fsym    = SUMMA_VM_FSYM_LE;
+        builtin_fn  = summa_scheme_builtin_less_equal;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_bin_ge:
+        dyn_fsym    = SUMMA_VM_FSYM_GE;
+        builtin_fn  = summa_scheme_builtin_greater_equal;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_un_zero:
+        dyn_fsym    = SUMMA_VM_FSYM_ZERO_P;
+        builtin_fn  = summa_scheme_builtin_is_zero;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 1u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_un_not:
+        dyn_fsym    = SUMMA_VM_FSYM_NOT;
+        builtin_fn  = summa_scheme_builtin_not;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 1u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_bin_eqp:
+        dyn_fsym    = SUMMA_VM_FSYM_EQ_P;
+        builtin_fn  = summa_scheme_vm_builtin_eq_fn;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_un_car:
+        dyn_fsym    = SUMMA_VM_FSYM_CAR;
+        builtin_fn  = summa_scheme_builtin_car;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 1u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_un_cdr:
+        dyn_fsym    = SUMMA_VM_FSYM_CDR;
+        builtin_fn  = summa_scheme_builtin_cdr;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 1u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_bin_cons:
+        dyn_fsym    = SUMMA_VM_FSYM_CONS;
+        builtin_fn  = summa_scheme_builtin_cons;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_list:
+        dyn_fsym   = SUMMA_VM_FSYM_LIST;
+        builtin_fn = summa_scheme_builtin_list;
+        dyn_dst    = (int16_t)summa_vm_a(ins);
+        dyn_ptr    = &base[summa_vm_b(ins)];
+        dyn_argc   = summa_vm_c(ins);
+        dyn_effect = false;
+        goto vm_slow_exec_op;
+    vm_slow_un_null:
+        dyn_fsym    = SUMMA_VM_FSYM_NULL_P;
+        builtin_fn  = summa_scheme_builtin_is_null;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 1u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_un_pair:
+        dyn_fsym    = SUMMA_VM_FSYM_PAIR_P;
+        builtin_fn  = summa_scheme_builtin_is_pair;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 1u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_vec_ref:
+        dyn_fsym    = SUMMA_VM_FSYM_VEC_REF;
+        builtin_fn  = summa_scheme_builtin_vector_ref;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_slow_vec_set:
+        dyn_fsym    = SUMMA_VM_FSYM_VEC_SET;
+        builtin_fn  = summa_scheme_builtin_vector_set;
+        dyn_argv[0] = base[summa_vm_a(ins)];
+        dyn_argv[1] = base[summa_vm_b(ins)];
+        dyn_argv[2] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 3u;
+        if (!fast_ops_ok && summa_vm_op(*pc) == VM_OP_LOAD_UNSPEC) {
+            dyn_dst = (int16_t)summa_vm_a(*pc);
+            pc++;
+            dyn_effect = false;
+        } else {
+            dyn_dst    = -1;
+            dyn_effect = true;
+        }
+        goto vm_slow_exec_op;
+    vm_dyn_fastop_2args_add:
+        dyn_fsym    = SUMMA_VM_FSYM_ADD;
+        builtin_fn  = summa_scheme_builtin_add;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_dyn_fastop_imm_add:
+        dyn_fsym    = SUMMA_VM_FSYM_ADD;
+        builtin_fn  = summa_scheme_builtin_add;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = summa_make_scheme_integer(summa_vm_sc(ins));
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_dyn_fastop_2args_sub:
+        dyn_fsym    = SUMMA_VM_FSYM_SUB;
+        builtin_fn  = summa_scheme_builtin_subtract;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_dyn_fastop_imm_sub:
+        dyn_fsym    = SUMMA_VM_FSYM_SUB;
+        builtin_fn  = summa_scheme_builtin_subtract;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = summa_make_scheme_integer(summa_vm_sc(ins));
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_dyn_fastop_1arg_sub:
+        dyn_fsym    = SUMMA_VM_FSYM_SUB;
+        builtin_fn  = summa_scheme_builtin_subtract;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 1u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_dyn_fastop_2args_mul:
+        dyn_fsym    = SUMMA_VM_FSYM_MUL;
+        builtin_fn  = summa_scheme_builtin_multiply;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+    vm_dyn_fastop_2args_rem:
+        dyn_fsym    = SUMMA_VM_FSYM_REM;
+        builtin_fn  = summa_scheme_builtin_remainder;
+        dyn_dst     = (int16_t)summa_vm_a(ins);
+        dyn_argv[0] = base[summa_vm_b(ins)];
+        dyn_argv[1] = base[summa_vm_c(ins)];
+        dyn_ptr     = dyn_argv;
+        dyn_argc    = 2u;
+        dyn_effect  = false;
+        goto vm_slow_exec_op;
+
+    vm_slow_cadr:
+    vm_slow_cddr:
+        if (true) {
+            const uint8_t a      = summa_vm_a(ins);
+            const uint8_t b      = summa_vm_b(ins);
+            const bool    is_car = (op == VM_OP_CADR);
+            if (fast_ops_ok) {
+                SummaSchemeValue a1  = base[b];
+                SummaList_t      av1 = {
+                    .value = &a1, .length = 1u, .capacity = 1u, .element_size = sizeof(SummaSchemeValue)};
+                SummaSchemeValue mid = {};
+                err                  = summa_scheme_builtin_cdr(fr->base_env, &av1, &mid);
+                if (err.had) {
+                    summa_scheme_value_free_fast(&mid);
+                    goto vm_error_label;
+                }
+                SummaList_t av2 = {
+                    .value = &mid, .length = 1u, .capacity = 1u, .element_size = sizeof(SummaSchemeValue)};
+                SummaSchemeValue res = {};
+                err                  = is_car ? summa_scheme_builtin_car(fr->base_env, &av2, &res)
+                                              : summa_scheme_builtin_cdr(fr->base_env, &av2, &res);
+                summa_scheme_value_free_fast(&mid);
+                if (err.had) {
+                    summa_scheme_value_free_fast(&res);
+                    goto vm_error_label;
+                }
+                summa_scheme_vm_set_reg(&base[a], res);
+                continue;
+            }
+            /* !fast_ops_ok: dynamically resolve cdr then car/cdr */
+            const SummaSchemeBinding* cdr_b =
+                summa_scheme_env_lookup_sym_fast(fr->base_env, SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CDR]);
+            if (!cdr_b || cdr_b->value.type == SummaSchemeSyntaxType) {
+                snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "Unbound variable: cdr");
+                err = summa_make_error(ERROR_MESSAGE);
+                goto vm_error_label;
+            }
+            if (cdr_b->value.type != SummaSchemeProcedureType) {
+                err = summa_scheme_wrong_type_to_apply(&cdr_b->value);
+                goto vm_error_label;
+            }
+            SummaSchemeValue a1 = base[b];
+            SummaList_t av1 = {.value = &a1, .length = 1u, .capacity = 1u, .element_size = sizeof(SummaSchemeValue)};
+            SummaSchemeValue            mid  = {};
+            const SummaSchemeParamFrame prev = SUMMA_SCHEME_ACTIVE_PARAMS;
+            SUMMA_SCHEME_ACTIVE_PARAMS       = params;
+            err = summa_scheme_call_procedure(fr->base_env, cdr_b->value.value.procedure, &av1, &mid);
+            SUMMA_SCHEME_ACTIVE_PARAMS = prev;
+            if (err.had) {
+                summa_scheme_value_free_fast(&mid);
+                goto vm_error_label;
+            }
+            const SummaSchemeVmFastSymIdx second_fsym = is_car ? SUMMA_VM_FSYM_CAR : SUMMA_VM_FSYM_CDR;
+            const SummaSchemeBinding*     sb =
+                summa_scheme_env_lookup_sym_fast(fr->base_env, SUMMA_SCHEME_VM_FAST_SYMS[second_fsym]);
+            if (!sb || sb->value.type == SummaSchemeSyntaxType) {
+                summa_scheme_value_free_fast(&mid);
+                snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "Unbound variable: %s", is_car ? "car" : "cdr");
+                err = summa_make_error(ERROR_MESSAGE);
+                goto vm_error_label;
+            }
+            if (sb->value.type != SummaSchemeProcedureType) {
+                err = summa_scheme_wrong_type_to_apply(&sb->value);
+                summa_scheme_value_free_fast(&mid);
+                goto vm_error_label;
+            }
+            SummaList_t av2 = {.value = &mid, .length = 1u, .capacity = 1u, .element_size = sizeof(SummaSchemeValue)};
+            SummaSchemeValue res       = {};
+            SUMMA_SCHEME_ACTIVE_PARAMS = params;
+            err = summa_scheme_call_procedure(fr->base_env, sb->value.value.procedure, &av2, &res);
+            SUMMA_SCHEME_ACTIVE_PARAMS = prev;
+            summa_scheme_value_free_fast(&mid);
+            fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+            self_ok =
+                (!proto->uses_global_self || proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+            if (err.had) {
+                summa_scheme_value_free_fast(&res);
+                goto vm_error_label;
+            }
+            summa_scheme_vm_set_reg(&base[a], res);
+            continue;
+        }
+
+    vm_slow_exec_op:
+        if (true) {
+            const bool want_effect = dyn_effect;
+            dyn_effect             = false;
+            SummaList_t av         = {
+                .value        = (SummaSchemeValue*)dyn_ptr,
+                .length       = dyn_argc,
+                .capacity     = dyn_argc,
+                .element_size = sizeof(SummaSchemeValue),
+            };
+            SummaSchemeValue res = {};
+            if (fast_ops_ok) {
+                err = builtin_fn(fr->base_env, &av, &res);
+                if (err.had) {
+                    summa_scheme_value_free_fast(&res);
+                    goto vm_error_label;
+                }
+            } else {
+                const SummaSchemeBinding* b =
+                    summa_scheme_env_lookup_sym_fast(fr->base_env, SUMMA_SCHEME_VM_FAST_SYMS[dyn_fsym]);
+                if (!b || b->value.type == SummaSchemeSyntaxType) {
+                    snprintf(ERROR_MESSAGE,
+                             ERROR_MESSAGE_LENGTH,
+                             "Unbound variable: %.900s",
+                             SUMMA_SCHEME_VM_FAST_SYMS[dyn_fsym]->value);
+                    err = summa_make_error(ERROR_MESSAGE);
+                    goto vm_error_label;
+                }
+                if (b->value.type != SummaSchemeProcedureType) {
+                    err = summa_scheme_wrong_type_to_apply(&b->value);
+                    goto vm_error_label;
+                }
+                const SummaSchemeProcedure target = b->value.value.procedure;
+                if (summa_scheme_vm_is_direct_c_proc(target)) {
+                    const SummaSchemeProcedure keep = summa_scheme_procedure_retain(target);
+                    err = summa_scheme_vm_call_direct_c(fr->base_env, keep, &av, params, &res);
+                    summa_scheme_procedure_release(keep);
+                    fast_ops_ok =
+                        (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                    self_ok = (!proto->uses_global_self ||
+                               proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                    if (err.had) {
+                        summa_scheme_value_free_fast(&res);
+                        goto vm_error_label;
+                    }
+                } else {
+                    SummaSchemeValue callee_cp = {};
+                    summa_scheme_value_copy_fast(&callee_cp, &b->value);
+                    return summa_scheme_vm_handoff_to_cek(vm,
+                                                          env_pool,
+                                                          frame_pool,
+                                                          io_k,
+                                                          winds,
+                                                          params,
+                                                          handlers,
+                                                          io_cur_env,
+                                                          callee_cp,
+                                                          (SummaSchemeValue*)dyn_ptr,
+                                                          dyn_argc,
+                                                          true,
+                                                          (uint32_t)(pc - code),
+                                                          dyn_dst,
+                                                          !want_effect,
+                                                          false,
+                                                          out_handoff_proc,
+                                                          out_handoff_args,
+                                                          inline_call_args,
+                                                          out_err);
+                }
+            }
+            if (want_effect) {
+                summa_scheme_value_free_fast(&res);
+            } else {
+                if (res.type == SummaSchemeValuesType) {
+                    const size_t nvals = res.value.values_list ? res.value.values_list->length : 0u;
+                    summa_scheme_value_free_fast(&res);
+                    snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
+                    err = summa_make_error(ERROR_MESSAGE);
+                    goto vm_error_label;
+                }
+                summa_scheme_vm_set_reg(&base[dyn_dst], res);
+            }
+            continue;
+        }
+
+    vm_slow_branch_un:
+        if (true) {
+            dyn_argv[0] = base[summa_vm_a(ins)];
+            dyn_ptr     = dyn_argv;
+            dyn_argc    = 1u;
+            br_off      = summa_vm_sbx(ins);
+            if (op == VM_OP_JMP_NULL || op == VM_OP_JMP_NOT_NULL) {
+                dyn_fsym   = SUMMA_VM_FSYM_NULL_P;
+                builtin_fn = summa_scheme_builtin_is_null;
+                br_is_not  = (op == VM_OP_JMP_NOT_NULL);
+            } else if (op == VM_OP_JMP_PAIR || op == VM_OP_JMP_NOT_PAIR) {
+                dyn_fsym   = SUMMA_VM_FSYM_PAIR_P;
+                builtin_fn = summa_scheme_builtin_is_pair;
+                br_is_not  = (op == VM_OP_JMP_NOT_PAIR);
+            } else {
+                dyn_fsym   = SUMMA_VM_FSYM_ZERO_P;
+                builtin_fn = summa_scheme_builtin_is_zero;
+                br_is_not  = (op == VM_OP_JMP_NOT_ZERO);
+            }
+            goto vm_slow_branch_exec;
+        }
+
+    vm_slow_branch_ri:
+        if (true) {
+            static const SummaSchemeVmFastSymIdx cmp_fsyms[5] = {
+                SUMMA_VM_FSYM_NUM_EQ, SUMMA_VM_FSYM_LT, SUMMA_VM_FSYM_GT, SUMMA_VM_FSYM_LE, SUMMA_VM_FSYM_GE};
+            static const SummaSchemeBuiltinFn cmp_fns[5] = {
+                summa_scheme_builtin_numeric_equal,
+                summa_scheme_builtin_less,
+                summa_scheme_builtin_greater,
+                summa_scheme_builtin_less_equal,
+                summa_scheme_builtin_greater_equal,
+            };
+            const uint32_t cidx = (uint32_t)(op - VM_OP_JEQ_RI);
+            dyn_fsym            = cmp_fsyms[cidx >> 1];
+            builtin_fn          = cmp_fns[cidx >> 1];
+            br_is_not           = (cidx & 1u) != 0u;
+            dyn_argv[0]         = base[summa_vm_a(ins)];
+            dyn_argv[1]         = summa_make_scheme_integer(summa_vm_sb(ins));
+            dyn_ptr             = dyn_argv;
+            dyn_argc            = 2u;
+            br_off              = (int32_t)summa_vm_c(ins);
+            goto vm_slow_branch_exec;
+        }
+
+    vm_slow_branch_rr:
+        if (true) {
+            static const SummaSchemeVmFastSymIdx cmp_fsyms[5] = {
+                SUMMA_VM_FSYM_NUM_EQ, SUMMA_VM_FSYM_LT, SUMMA_VM_FSYM_GT, SUMMA_VM_FSYM_LE, SUMMA_VM_FSYM_GE};
+            static const SummaSchemeBuiltinFn cmp_fns[5] = {
+                summa_scheme_builtin_numeric_equal,
+                summa_scheme_builtin_less,
+                summa_scheme_builtin_greater,
+                summa_scheme_builtin_less_equal,
+                summa_scheme_builtin_greater_equal,
+            };
+            const uint32_t cidx = (uint32_t)(op - VM_OP_JEQ_RR);
+            dyn_fsym            = cmp_fsyms[cidx >> 1];
+            builtin_fn          = cmp_fns[cidx >> 1];
+            br_is_not           = (cidx & 1u) != 0u;
+            dyn_argv[0]         = base[summa_vm_a(ins)];
+            dyn_argv[1]         = base[summa_vm_b(ins)];
+            dyn_ptr             = dyn_argv;
+            dyn_argc            = 2u;
+            br_off              = (int32_t)summa_vm_c(ins);
+        }
+
+    vm_slow_branch_exec:
+        if (true) {
+            SummaList_t av = {
+                .value        = (SummaSchemeValue*)dyn_ptr,
+                .length       = dyn_argc,
+                .capacity     = dyn_argc,
+                .element_size = sizeof(SummaSchemeValue),
+            };
+            SummaSchemeValue res = {};
+            if (fast_ops_ok) {
+                err = builtin_fn(fr->base_env, &av, &res);
+                if (err.had) {
+                    summa_scheme_value_free_fast(&res);
+                    goto vm_error_label;
+                }
+            } else {
+                const SummaSchemeBinding* b =
+                    summa_scheme_env_lookup_sym_fast(fr->base_env, SUMMA_SCHEME_VM_FAST_SYMS[dyn_fsym]);
+                if (!b || b->value.type == SummaSchemeSyntaxType) {
+                    snprintf(ERROR_MESSAGE,
+                             ERROR_MESSAGE_LENGTH,
+                             "Unbound variable: %.900s",
+                             SUMMA_SCHEME_VM_FAST_SYMS[dyn_fsym]->value);
+                    err = summa_make_error(ERROR_MESSAGE);
+                    goto vm_error_label;
+                }
+                if (b->value.type != SummaSchemeProcedureType) {
+                    err = summa_scheme_wrong_type_to_apply(&b->value);
+                    goto vm_error_label;
+                }
+                const SummaSchemeProcedure target = b->value.value.procedure;
+                const SummaSchemeProcedure keep   = summa_scheme_procedure_retain(target);
+                if (summa_scheme_vm_is_direct_c_proc(keep)) {
+                    err = summa_scheme_vm_call_direct_c(fr->base_env, keep, &av, params, &res);
+                } else {
+                    const SummaSchemeParamFrame prev = SUMMA_SCHEME_ACTIVE_PARAMS;
+                    SUMMA_SCHEME_ACTIVE_PARAMS       = params;
+                    err                              = summa_scheme_call_procedure(fr->base_env, keep, &av, &res);
+                    SUMMA_SCHEME_ACTIVE_PARAMS       = prev;
+                }
+                summa_scheme_procedure_release(keep);
+                fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                self_ok =
+                    (!proto->uses_global_self || proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                if (err.had) {
+                    summa_scheme_value_free_fast(&res);
+                    goto vm_error_label;
+                }
+            }
+            if (res.type == SummaSchemeValuesType) {
+                const size_t nvals = res.value.values_list ? res.value.values_list->length : 0u;
+                summa_scheme_value_free_fast(&res);
+                snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
+                err = summa_make_error(ERROR_MESSAGE);
+                goto vm_error_label;
+            }
+            const bool truthy = summa_scheme_truthy(&res);
+            summa_scheme_value_free_fast(&res);
+            if (br_is_not ? !truthy : truthy) {
+                pc += br_off;
+            }
+            continue;
+        }
+
+    vm_slow_tail_self:
+    vm_slow_call_self:
+        if (true) {
+            const bool                  is_tail = (op == VM_OP_TAIL_SELF);
+            const SummaSchemeSymbolName sname   = proto->globals[proto->self_global_idx].name;
+            const SummaSchemeBinding*   sb      = summa_scheme_env_lookup_sym_fast(fr->base_env, sname);
+            if (!sb || sb->value.type == SummaSchemeSyntaxType) {
+                snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "Unbound variable: %.900s", sname ? sname->value : "");
+                err = summa_make_error(ERROR_MESSAGE);
+                goto vm_error_label;
+            }
+            if (sb->value.type == SummaSchemeProcedureType && sb->value.value.procedure == fr->proc) {
+                if (fr->base_env->env_id == proto->compiled_base_env_id) {
+                    proto->compiled_proc_rebind_epoch = SUMMA_SCHEME_PROC_REBIND_EPOCH;
+                    self_ok                           = true;
+                }
+                if (is_tail) {
+                    goto vm_do_tail_self;
+                }
+                goto vm_do_call_self;
+            }
+            SummaSchemeValue callee_cp = {};
+            summa_scheme_value_copy_fast(&callee_cp, &sb->value);
+            if (is_tail) {
+                const uint8_t arg_start = summa_vm_a(ins);
+                const uint8_t argc      = summa_vm_b(ins);
+                return summa_scheme_vm_handoff_to_cek(vm,
+                                                      env_pool,
+                                                      frame_pool,
+                                                      io_k,
+                                                      winds,
+                                                      params,
+                                                      handlers,
+                                                      io_cur_env,
+                                                      callee_cp,
+                                                      &base[arg_start],
+                                                      argc,
+                                                      false,
+                                                      0u,
+                                                      0,
+                                                      false,
+                                                      true,
+                                                      out_handoff_proc,
+                                                      out_handoff_args,
+                                                      inline_call_args,
+                                                      out_err);
+            }
+            const uint8_t dest      = summa_vm_a(ins);
+            const uint8_t arg_start = summa_vm_b(ins);
+            const uint8_t c_raw     = summa_vm_c(ins);
+            const uint8_t argc      = (uint8_t)(c_raw & 0x7Fu);
+            const bool    multi_ok  = (c_raw & 0x80u) != 0u;
+            return summa_scheme_vm_handoff_to_cek(vm,
+                                                  env_pool,
+                                                  frame_pool,
+                                                  io_k,
+                                                  winds,
+                                                  params,
+                                                  handlers,
+                                                  io_cur_env,
+                                                  callee_cp,
+                                                  &base[arg_start],
+                                                  argc,
+                                                  false,
+                                                  (uint32_t)(pc - code),
+                                                  (int16_t)dest,
+                                                  !multi_ok,
+                                                  false,
+                                                  out_handoff_proc,
+                                                  out_handoff_args,
+                                                  inline_call_args,
+                                                  out_err);
+        }
+
+    vm_error_label:
+        if (handlers != nullptr) {
+            fr->saved_pc      = (uint32_t)(pc - code);
+            fr->dest_reg      = 0;
+            fr->expect_single = false;
+            summa_scheme_vm_sync_cur_env(env_pool, fr->base_env, io_cur_env);
+            summa_scheme_vm_reify_frames(vm, frame_pool, winds, params, handlers, io_k, vm->fp);
+        } else {
+            summa_scheme_vm_clear_all(vm, env_pool);
+        }
+        *out_err = err;
+        return SUMMA_VM_EXIT_ERROR;
+    }
+}
+
 static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry_env,
                                               const SummaSchemeValue*      entry_expr,
                                               const SummaSchemeProcedure   entry_proc,
@@ -21084,11 +26621,13 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
         SUMMA_SCHEME_EXIT_CODE = 0;
     }
 
-    SummaSchemeValue          cur_proc  = summa_make_scheme_unspecified();
-    SummaList_t               call_args = {.element_size = sizeof(SummaSchemeValue)};
-    SummaSchemeValue          inline_call_args[SUMMA_SCHEME_INLINE_CALL_ARGS];
-    SummaSchemeEnvPool        env_pool            = {};
-    SummaSchemeContFramePool  frame_pool          = {.env_pool = &env_pool};
+    SummaSchemeValue         cur_proc  = summa_make_scheme_unspecified();
+    SummaList_t              call_args = {.element_size = sizeof(SummaSchemeValue)};
+    SummaSchemeValue         inline_call_args[SUMMA_SCHEME_INLINE_CALL_ARGS];
+    SummaSchemeEnvPool       env_pool   = {};
+    SummaSchemeContFramePool frame_pool = {.env_pool = &env_pool};
+    SummaSchemeVmState       vm_state;
+    summa_scheme_vm_state_init(&vm_state);
     const SummaSchemeBinding* prefetched_head_b   = nullptr;
     bool                      has_prefetched_head = false;
     bool                      do_apply            = false;
@@ -21582,6 +27121,80 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             }
 
             /* User Scheme procedure with body */
+            if (proc->role == SUMMA_SCHEME_PROC_NORMAL && proc->body != nullptr) {
+                if (proc->vm_compile_state == 1u && proc->vm_upval_count == 0u && proc->vm_proto &&
+                    !proc->vm_proto->is_child_proto) {
+                    const SummaSchemeVmProto tp = proc->vm_proto;
+                    if (tp->compiled_syntax_epoch != SUMMA_SCHEME_SYNTAX_EPOCH ||
+                        (tp->uses_fast_ops && tp->compiled_fast_op_epoch != SUMMA_SCHEME_FAST_OP_EPOCH) ||
+                        (tp->uses_global_self && tp->compiled_proc_rebind_epoch != SUMMA_SCHEME_PROC_REBIND_EPOCH)) {
+                        summa_scheme_vm_proto_release(tp);
+                        proc->vm_proto         = nullptr;
+                        proc->vm_compile_state = 0u;
+                    }
+                }
+                if (proc->vm_compile_state == 0u) {
+                    summa_scheme_vm_compile_proc(proc, proc->closure);
+                }
+                if (proc->vm_compile_state == 1u && proc->vm_proto != nullptr) {
+                    const SummaSchemeVmProto tp    = proc->vm_proto;
+                    const uint16_t           fixed = tp->arity;
+                    if (tp->has_rest ? (call_args.length < fixed) : (call_args.length != fixed)) {
+                        snprintf(ERROR_MESSAGE,
+                                 ERROR_MESSAGE_LENGTH,
+                                 tp->has_rest ? "%.900s - expects at least %zu argument(s), got %zu"
+                                              : "%.900s - expects %zu argument(s), got %zu",
+                                 proc->name ? proc->name->value : "lambda",
+                                 (size_t)fixed,
+                                 call_args.length);
+                        summa_scheme_call_args_dispose(&call_args, inline_call_args);
+                        summa_scheme_value_free_fast(&cur_proc);
+                        result_err = summa_make_error(ERROR_MESSAGE);
+                        goto raise_err_label;
+                    }
+                    summa_scheme_vm_ensure_stack(&vm_state, tp->max_regs);
+                    summa_scheme_vm_ensure_frames(&vm_state, 1u);
+                    SummaSchemeValue* const cbase = vm_state.stack;
+                    if (tp->has_rest) {
+                        SummaSchemeValue rest_list = summa_make_scheme_null();
+                        for (size_t i = call_args.length; i > fixed; i--) {
+                            SummaSchemeValue el     = call_args.value[i - 1u];
+                            call_args.value[i - 1u] = summa_make_scheme_unspecified();
+                            rest_list               = summa_scheme_pair_make(el, rest_list);
+                        }
+                        for (size_t i = 0; i < fixed; i++) {
+                            cbase[i]           = call_args.value[i];
+                            call_args.value[i] = summa_make_scheme_unspecified();
+                        }
+                        cbase[fixed] = rest_list;
+                    } else {
+                        for (size_t i = 0; i < fixed; i++) {
+                            cbase[i]           = call_args.value[i];
+                            call_args.value[i] = summa_make_scheme_unspecified();
+                        }
+                    }
+                    call_args.length = 0u;
+                    summa_scheme_call_args_release_buf(&call_args, inline_call_args);
+                    const uint32_t pslots = (uint32_t)fixed + (tp->has_rest ? 1u : 0u);
+                    for (uint32_t i = pslots; i < tp->max_regs; i++) {
+                        cbase[i] = summa_make_scheme_unspecified();
+                    }
+                    const SummaSchemeProcedure fproc    = proc;
+                    cur_proc                            = summa_make_scheme_unspecified();
+                    const SummaSchemeVmProto     fproto = summa_scheme_vm_proto_retain(tp);
+                    const SummaSchemeEnvironment fenv   = summa_scheme_environment_acquire(fproc->closure);
+                    vm_state.fp                         = 0u;
+                    vm_state.frames[0]                  = (SummaSchemeVmFrame){
+                        .proc     = fproc,
+                        .proto    = fproto,
+                        .base_env = fenv,
+                        .bp       = 0u,
+                        .saved_pc = 0u,
+                    };
+                    goto run_vm_label;
+                }
+            }
+
             const size_t           fixed      = proc->bindings ? proc->bindings->length : 0u;
             SummaSchemeEnvironment call_frame = nullptr;
             bool                   can_reuse_env =
@@ -21797,6 +27410,30 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                                 continue;
                             }
                         }
+                    }
+                }
+
+                if (syn->is_static && (sid == (int)SUMMA_SYNTAX_LET || sid == (int)SUMMA_SYNTAX_LET_STAR ||
+                                       sid == (int)SUMMA_SYNTAX_LETREC || sid == (int)SUMMA_SYNTAX_LETREC_STAR)) {
+                    const SummaSchemeVmProto expr_proto = summa_scheme_vm_compile_expr(&cur_expr, cur_env);
+                    if (expr_proto != nullptr) {
+                        summa_scheme_value_free_fast(&cur_expr);
+                        cur_expr = summa_make_scheme_unspecified();
+                        summa_scheme_vm_ensure_stack(&vm_state, expr_proto->max_regs);
+                        summa_scheme_vm_ensure_frames(&vm_state, 1u);
+                        for (uint32_t i = 0; i < expr_proto->max_regs; i++) {
+                            vm_state.stack[i] = summa_make_scheme_unspecified();
+                        }
+                        const SummaSchemeEnvironment fenv = summa_scheme_environment_acquire(cur_env);
+                        vm_state.fp                       = 0u;
+                        vm_state.frames[0]                = (SummaSchemeVmFrame){
+                            .proc     = nullptr,
+                            .proto    = expr_proto,
+                            .base_env = fenv,
+                            .bp       = 0u,
+                            .saved_pc = 0u,
+                        };
+                        goto run_vm_label;
                     }
                 }
 
@@ -24933,6 +30570,79 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             }
             continue;
         }
+        case SUMMA_CONT_VM_FRAME: {
+            if (k->substate == 0u && k->flag) {
+                result_err = summa_scheme_require_single_value(&cur_val);
+                if (result_err.had) {
+                    goto raise_err_label;
+                }
+            }
+            const SummaSchemeProcedure   rproc  = summa_scheme_procedure_retain(k->a.value.procedure);
+            const SummaSchemeVmProto     rproto = summa_scheme_vm_proto_retain(rproc->vm_proto);
+            const SummaSchemeEnvironment renv   = summa_scheme_environment_acquire(k->env);
+            const uint32_t               nregs  = rproto->max_regs;
+            summa_scheme_vm_ensure_stack(&vm_state, nregs);
+            summa_scheme_vm_ensure_frames(&vm_state, 1u);
+            SummaSchemeValue* const cbase = vm_state.stack;
+            for (uint32_t r = 0; r < nregs; r++) {
+                SummaSchemeValue cp = {};
+                summa_scheme_value_copy_fast(&cp, &k->list0.value[r]);
+                cbase[r] = cp;
+            }
+            if (k->substate == 0u) {
+                SummaSchemeValue res = cur_val;
+                cur_val              = summa_make_scheme_unspecified();
+                summa_scheme_vm_set_reg(&cbase[k->count], res);
+            } else {
+                summa_scheme_value_free_fast(&cur_val);
+                cur_val = summa_make_scheme_unspecified();
+            }
+            const uint32_t             resume_pc = (uint32_t)k->idx;
+            const SummaSchemeContFrame next      = summa_scheme_rc_retain(k->next);
+            summa_scheme_cont_frame_recycle(&frame_pool, k);
+            k                  = next;
+            vm_state.fp        = 0u;
+            vm_state.frames[0] = (SummaSchemeVmFrame){
+                .proc     = rproc,
+                .proto    = rproto,
+                .base_env = renv,
+                .bp       = 0u,
+                .saved_pc = resume_pc,
+            };
+            goto run_vm_label;
+        }
+        }
+
+    run_vm_label:
+        if (true) {
+            SummaSchemeError  vm_err  = summa_success();
+            SummaSchemeVmExit vm_exit = summa_scheme_vm_run(&vm_state,
+                                                            &env_pool,
+                                                            &frame_pool,
+                                                            &k,
+                                                            winds,
+                                                            params,
+                                                            handlers,
+                                                            &cur_env,
+                                                            &cur_val,
+                                                            &cur_proc,
+                                                            &call_args,
+                                                            inline_call_args,
+                                                            &vm_err);
+            switch (vm_exit) {
+            case SUMMA_VM_EXIT_RETURN:
+                evaluating = false;
+                continue;
+            case SUMMA_VM_EXIT_HANDOFF_APPLY:
+                do_apply = true;
+                goto apply_proc_label;
+            case SUMMA_VM_EXIT_ERROR:
+                result_err = vm_err;
+                goto raise_err_label;
+            case SUMMA_VM_EXIT_HARD_ERROR:
+                result_err = vm_err;
+                goto cleanup_exit;
+            }
         }
 
     raise_err_label:
@@ -24996,6 +30706,7 @@ cleanup_exit:
     summa_scheme_rc_release(winds);
     summa_scheme_rc_release(params);
     summa_scheme_rc_release(handlers);
+    summa_scheme_vm_state_dispose(&vm_state);
     return result_err;
 }
 
