@@ -166,19 +166,19 @@ bool summa_term_pty_resize(SummaTermPty* pty, uint32_t cols, uint32_t rows) {
     return ioctl(pty->master_fd, TIOCSWINSZ, &ws) == 0;
 }
 
-ssize_t summa_term_pty_write(SummaTermPty* pty, const void* data, size_t len) {
+ptrdiff_t summa_term_pty_write(SummaTermPty* pty, const void* data, size_t len) {
     if (!pty || pty->master_fd < 0 || !data || len == 0u)
         return -1;
-    return write(pty->master_fd, data, len);
+    return (ptrdiff_t)write(pty->master_fd, data, len);
 }
 
-ssize_t summa_term_pty_read(SummaTermPty* pty, void* out, size_t cap) {
+ptrdiff_t summa_term_pty_read(SummaTermPty* pty, void* out, size_t cap) {
     if (!pty || pty->master_fd < 0 || !out || cap == 0u)
         return -1;
     ssize_t n = read(pty->master_fd, out, cap);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
         return 0;
-    return n;
+    return (ptrdiff_t)n;
 }
 
 bool summa_term_pty_is_alive(SummaTermPty* pty, int* out_exit_code) {

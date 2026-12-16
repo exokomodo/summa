@@ -58,22 +58,29 @@ typedef struct {
     bool         eng_ok;
 } ScopedCart;
 
-static ScopedCart make_cart(uint32_t w, uint32_t h) {
-    ScopedCart c = {0};
-    c.eng_ok     = km_engine_init(&c.eng, w, h, 1ULL);
-    if (c.eng_ok)
-        c.cart = km_cartridge_create(&c.eng);
+typedef ScopedCart* ScopedCartPtr;
+
+static ScopedCartPtr make_cart(uint32_t w, uint32_t h) {
+    ScopedCartPtr c = calloc(1u, sizeof(*c));
+    if (!c)
+        return nullptr;
+    c->eng_ok = km_engine_init(&c->eng, w, h, 1ULL);
+    if (c->eng_ok)
+        c->cart = km_cartridge_create(&c->eng);
     return c;
 }
 
-static void free_cart(ScopedCart c) {
-    if (c.cart)
-        km_cartridge_destroy(c.cart);
-    if (c.eng_ok)
-        km_engine_free(&c.eng);
+static void free_cart(ScopedCartPtr c) {
+    if (!c)
+        return;
+    if (c->cart)
+        km_cartridge_destroy(c->cart);
+    if (c->eng_ok)
+        km_engine_free(&c->eng);
+    free(c);
 }
 
-#define SCOPED_CART(var, w, h) SUMMA_TEST_SCOPED_VALUE(ScopedCart, var, make_cart(w, h), free_cart)
+#define SCOPED_CART(var, w, h) SUMMA_TEST_SCOPED_VALUE(ScopedCartPtr, var, make_cart(w, h), free_cart)
 
 static void rm_tree_test_dir(const char* dir) {
     char cmd[1024];
@@ -314,16 +321,16 @@ void test_studio_ai_agent_mcp_build_export_and_boot(void) {
 
     /* 5. Boot extracted cartridge on fresh KmEngine + KmCartridge */
     SCOPED_CART(boot, 800u, 600u) {
-        SUMMA_TEST_ASSERT(boot.eng_ok && boot.cart != nullptr);
+        SUMMA_TEST_ASSERT(boot != nullptr && boot->eng_ok && boot->cart != nullptr);
         char main_path[512];
         snprintf(main_path, sizeof(main_path), "%s/main.scm", extract_dir);
         char err[256] = {0};
-        SUMMA_TEST_ASSERT(km_cartridge_load_file(boot.cart, main_path, err, sizeof(err)));
+        SUMMA_TEST_ASSERT(km_cartridge_load_file(boot->cart, main_path, err, sizeof(err)));
         for (int f = 0; f < 5; ++f) {
-            SUMMA_TEST_ASSERT(km_cartridge_step(boot.cart, 1.0f / 60.0f, f == 4, err, sizeof(err)));
+            SUMMA_TEST_ASSERT(km_cartridge_step(boot->cart, 1.0f / 60.0f, f == 4, err, sizeof(err)));
         }
-        SUMMA_TEST_ASSERT(boot.eng.draw.count >= 3u);
-        SUMMA_TEST_ASSERT(boot.eng.fb.pixels != nullptr);
+        SUMMA_TEST_ASSERT(boot->eng.draw.count >= 3u);
+        SUMMA_TEST_ASSERT(boot->eng.fb.pixels != nullptr);
     }
 
     rm_tree_test_dir(proj_dir);

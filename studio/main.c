@@ -121,8 +121,8 @@ int main(int argc, char** argv) {
 
     KmWindow* win = nullptr;
     if (!headless) {
-        char title[192];
-        snprintf(title, sizeof(title), "Summa Studio — %s [%s]", app->project.name, app->dock.current_layout);
+        char title[256];
+        snprintf(title, sizeof(title), "Summa Studio — %.120s [%.60s]", app->project.name, app->dock.current_layout);
         win = km_window_open(title, width, height, err, sizeof(err));
         if (!win) {
             fprintf(stderr, "Failed to open Studio window: %s\n", err[0] ? err : "unknown error");

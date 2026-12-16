@@ -935,6 +935,11 @@ static size_t summa_scheme_utf8_len(const char* s, size_t bytes) {
     size_t count = 0;
     size_t i     = 0;
     while (i < bytes) {
+        if ((unsigned char)s[i] < 0x80u) {
+            i++;
+            count++;
+            continue;
+        }
         uint32_t cp = 0;
         i += summa_scheme_utf8_decode_one(s + i, bytes - i, &cp);
         count++;
@@ -946,6 +951,11 @@ static size_t summa_scheme_utf8_offset(const char* s, size_t bytes, size_t cp_in
     size_t count = 0;
     size_t i     = 0;
     while (i < bytes && count < cp_index) {
+        if ((unsigned char)s[i] < 0x80u) {
+            i++;
+            count++;
+            continue;
+        }
         uint32_t cp = 0;
         i += summa_scheme_utf8_decode_one(s + i, bytes - i, &cp);
         count++;

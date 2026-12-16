@@ -380,7 +380,7 @@ static void mod_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
 
     snprintf(surf->status_line,
              sizeof(surf->status_line),
-             "modeler V:%u F:%u HE:%u%s | %s",
+             "modeler V:%u F:%u HE:%u%.24s | %.140s",
              st->evaluated.vert_count,
              st->evaluated.face_count,
              st->evaluated.half_edge_count,

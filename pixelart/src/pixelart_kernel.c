@@ -510,7 +510,7 @@ static void pa_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmC
 
     snprintf(surf->status_line,
              sizeof(surf->status_line),
-             "pixelart %ux%u | L%u F%u/%zu | %s",
+             "pixelart %ux%u | L%u F%u/%zu | %.120s",
              st->sprite.width,
              st->sprite.height,
              st->sprite.active_layer + 1u,

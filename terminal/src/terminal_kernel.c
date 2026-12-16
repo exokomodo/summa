@@ -86,7 +86,7 @@ void terminal_kernel_pump(TerminalKernelState* st) {
         return;
     char buf[4096];
     for (int iter = 0; iter < 8; ++iter) {
-        ssize_t n = summa_term_pty_read(st->pty, buf, sizeof(buf));
+        ptrdiff_t n = summa_term_pty_read(st->pty, buf, sizeof(buf));
         if (n > 0)
             summa_terminal_feed(&st->term, buf, (size_t)n);
         else

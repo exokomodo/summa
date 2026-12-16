@@ -452,7 +452,7 @@ static void tex_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
 
     snprintf(surf->status_line,
              sizeof(surf->status_line),
-             "texture %zu nodes | ch=%s | %s",
+             "texture %zu nodes | ch=%.20s | %.160s",
              st->graph.node_count,
              summa_texture_channel_name(st->active_channel),
              st->file_path);
