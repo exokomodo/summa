@@ -182,6 +182,33 @@ static bool studio_mcp_scene_set_transform(
     return true;
 }
 
+static bool studio_mcp_sync_scene_to_bred(
+    const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
+    (void)args;
+    StudioApp* app          = userdata;
+    char       summary[256] = "";
+    bool       ok           = studio_app_sync_scene_to_bred(app, summary, sizeof(summary));
+    *out_is_error           = !ok;
+    if (!ok) {
+        snprintf(out_text, out_cap, "failed syncing Scene to Bred main.scm");
+        return true;
+    }
+    char   esc[512];
+    size_t w = 0u;
+    for (size_t i = 0u; summary[i] != '\0' && w + 2u < sizeof(esc); ++i) {
+        unsigned char c = (unsigned char)summary[i];
+        if (c == '"' || c == '\\') {
+            esc[w++] = '\\';
+            esc[w++] = (char)c;
+        } else if (c >= 0x20u) {
+            esc[w++] = (char)c;
+        }
+    }
+    esc[w] = '\0';
+    snprintf(out_text, out_cap, "{\"synced\":true,\"summary\":\"%s\"}", esc);
+    return true;
+}
+
 static bool
 studio_mcp_play(const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
     (void)args;
@@ -399,6 +426,10 @@ void studio_app_init_mcp(StudioApp* app, const char* namespace_filter_or_null) {
          "\"type\":\"number\"},\"z\":{\"type\":\"number\"},\"sx\":{\"type\":\"number\"},\"sy\":{\"type\":\"number\"},"
          "\"sz\":{\"type\":\"number\"}}}",
          studio_mcp_scene_set_transform},
+        {"studio/sync_scene_to_bred",
+         "Surgically patch Bred's main.scm to reflect current Stage entity transforms, additions, and deletions.",
+         "{\"type\":\"object\"}",
+         studio_mcp_sync_scene_to_bred},
         {"studio/play", "Start live Scene simulation playback.", "{\"type\":\"object\"}", studio_mcp_play},
         {"studio/pause", "Pause Scene simulation playback.", "{\"type\":\"object\"}", studio_mcp_pause},
         {"studio/step",

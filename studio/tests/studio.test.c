@@ -439,6 +439,245 @@ void test_studio_ai_agent_mcp_build_export_and_boot(void) {
     remove(bundle_zip);
 }
 
+typedef char* ScopedCstr;
+
+static void free_cstr(ScopedCstr s) {
+    free(s);
+}
+
+#define SCOPED_CSTR(var, init) SUMMA_TEST_SCOPED_VALUE(ScopedCstr, var, (init), free_cstr)
+
+typedef StudioSceneState* ScopedScenePtr;
+
+static ScopedScenePtr make_scoped_scene(void) {
+    return calloc(1u, sizeof(StudioSceneState));
+}
+
+static void free_scoped_scene(ScopedScenePtr st) {
+    free(st);
+}
+
+#define SCOPED_SCENE(var) SUMMA_TEST_SCOPED_VALUE(ScopedScenePtr, var, make_scoped_scene(), free_scoped_scene)
+
+void test_studio_scene_surgical_script_sync(void) {
+    /* 1 & 2 & 5: Starter script surgical patching, custom user code, undo group, add/delete, Cartridge boot */
+    SCOPED_STUDIO(app, 0u, nullptr) {
+        SUMMA_TEST_ASSERT(app != nullptr);
+        StudioSceneState* sc  = app->workspaces[STUDIO_WS_SCENE].kernel.state;
+        BredKernelState*  bks = app->workspaces[STUDIO_WS_BRED].kernel.state;
+        BredEditor*       ed  = bred_kernel_editor(bks);
+        SUMMA_TEST_ASSERT(sc != nullptr && ed != nullptr);
+
+        size_t idx = bred_editor_find_or_create_buffer(ed, "main.scm");
+        SUMMA_TEST_ASSERT(idx != BRED_INVALID_IDX);
+        BredBuffer* buf = &ed->buffers[idx];
+
+        /* Insert custom user helper right before (define (km-init) */
+        size_t init_line = 0u;
+        bool   found_fn  = false;
+        for (size_t l = 0u; l < buf->line_count; ++l) {
+            if (buf->lines[l].text && strstr(buf->lines[l].text, "(define (km-init)") != nullptr) {
+                init_line = l;
+                found_fn  = true;
+                break;
+            }
+        }
+        SUMMA_TEST_ASSERT(found_fn);
+        static const char CUSTOM_USER_SNIPPET[] = "; custom user logic\n(define (my-custom-bonus x) (+ x 99))\n\n";
+        SUMMA_TEST_ASSERT(bred_buffer_replace_range(
+            buf, init_line, 0u, init_line, 0u, CUSTOM_USER_SNIPPET, strlen(CUSTOM_USER_SNIPPET), true));
+
+        char resp[4096];
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/scene_set_transform\","
+                 "\"arguments\":{\"entity\":\"Coin\",\"x\":480,\"y\":180,\"sx\":40,\"sy\":40,\"sz\":1}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\\\"ok\\\":true") != nullptr);
+
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/sync_scene_to_bred\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\\\"synced\\\":true") != nullptr);
+
+        SCOPED_CSTR(after_coin, studio_app_copy_live_script(app)) {
+            SUMMA_TEST_ASSERT(after_coin != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_coin, "(define coin-x 480.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_coin, "(define coin-y 180.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_coin, "(define coin-r 20.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_coin, "(define (my-custom-bonus x) (+ x 99))") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_coin, "(define floor-x 400.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_coin, "(define player-x 140.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_coin, "400.00") == nullptr);
+        }
+
+        /* Cursor jumped cleanly to the modified @scene:entity Coin block */
+        SUMMA_TEST_ASSERT(buf->cursor_line > 5u);
+
+        /* Second sync without moves is a clean no-op */
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/sync_scene_to_bred\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "already up to date") != nullptr);
+
+        /* Patched script compiles & runs cleanly in Komodo cartridge */
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/play\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\\\"ok\\\":true") != nullptr);
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":105,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/step\",\"arguments\":{\"frames\":3,\"rasterize\":true}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(sc->playing && sc->runtime_err[0] == '\0');
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":106,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/pause\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+
+        /* Atomic single Bred undo restores all 3 synced Coin changes at once */
+        SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+        SCOPED_CSTR(after_undo, studio_app_copy_live_script(app)) {
+            SUMMA_TEST_ASSERT(after_undo != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_undo, "(define coin-x 560.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_undo, "(define coin-y 268.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_undo, "(define coin-r 14.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(after_undo, "(define (my-custom-bonus x) (+ x 99))") != nullptr);
+        }
+
+        /* Restore Coin back & sync baseline, then test adding & deleting a new entity */
+        studio_scene_record_sync_baseline(sc);
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":107,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/scene_add_entity\","
+                 "\"arguments\":{\"name\":\"Crate\",\"kind\":\"box\",\"x\":320,\"y\":360,\"sx\":90,\"sy\":20,\"r\":"
+                 "200,\"g\":130,\"b\":60}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\\\"ok\\\":true") != nullptr);
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":108,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/sync_scene_to_bred\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\\\"synced\\\":true") != nullptr);
+
+        SCOPED_CSTR(with_crate, studio_app_copy_live_script(app)) {
+            SUMMA_TEST_ASSERT(with_crate != nullptr);
+            SUMMA_TEST_ASSERT(strstr(with_crate, "; @scene:entity Crate box") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(with_crate, "(define crate-x 320.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(with_crate, "(land-on crate-x crate-y crate-w crate-h)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(with_crate, "(draw-box crate-x crate-y crate-w crate-h") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(with_crate, "(define (my-custom-bonus x) (+ x 99))") != nullptr);
+        }
+
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":109,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/play\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\\\"ok\\\":true") != nullptr);
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/pause\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+
+        /* Delete Crate and re-sync: only Crate spans are removed, user code stays intact */
+        for (size_t i = 0u; i < sc->entity_count; ++i) {
+            if (strcmp(sc->entities[i].name, "Crate") == 0)
+                sc->entities[i].active = false;
+        }
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":111,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/sync_scene_to_bred\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\\\"synced\\\":true") != nullptr);
+
+        SCOPED_CSTR(without_crate, studio_app_copy_live_script(app)) {
+            SUMMA_TEST_ASSERT(without_crate != nullptr);
+            SUMMA_TEST_ASSERT(strstr(without_crate, "crate-x") == nullptr);
+            SUMMA_TEST_ASSERT(strstr(without_crate, "@scene:entity Crate") == nullptr);
+            SUMMA_TEST_ASSERT(strstr(without_crate, "(define (my-custom-bonus x) (+ x 99))") != nullptr);
+        }
+
+        call_mcp(app,
+                 "{\"jsonrpc\":\"2.0\",\"id\":112,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"studio/play\",\"arguments\":{}}}",
+                 resp,
+                 sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "\\\"ok\\\":true") != nullptr);
+    }
+
+    /* 3: Tier 2 unannotated script — top-level (define ball-x ...) + (km-init) (set! ...) */
+    SCOPED_SCENE(st) {
+        SUMMA_TEST_ASSERT(st != nullptr);
+        studio_scene_add_entity(
+            st, "Ball", "sphere", 120.0f, 140.0f, 0.0f, 32.0f, 32.0f, 1.0f, 255, 200, 40, 255, false, "");
+        studio_scene_record_sync_baseline(st);
+        st->entities[0].x = 350.0f;
+        st->entities[0].y = 260.0f;
+
+        static const char USER_SCRIPT[] = "(define ball-x 120.0)\n"
+                                          "(define ball-y 140.0)\n"
+                                          "(define (km-init)\n"
+                                          "  (set! ball-x 120.0)\n"
+                                          "  (set! ball-y 140.0))\n"
+                                          "(define (km-update dt)\n"
+                                          "  (set! ball-x (+ ball-x (* 50.0 dt))))\n"
+                                          "(define (km-draw)\n"
+                                          "  (km/clear 0 0 0 255)\n"
+                                          "  (km/circle ball-x ball-y 16.0 255 200 40 255))\n";
+
+        SCOPED_CSTR(patched, studio_scene_patch_script(st, USER_SCRIPT, "UserGame", nullptr)) {
+            SUMMA_TEST_ASSERT(patched != nullptr);
+            SUMMA_TEST_ASSERT(strstr(patched, "(define ball-x 350.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(patched, "(define ball-y 260.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(patched, "(set! ball-x 350.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(patched, "(set! ball-y 260.0)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(patched, "(set! ball-x (+ ball-x (* 50.0 dt)))") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(patched, "(km/circle ball-x ball-y 16.0 255 200 40 255)") != nullptr);
+        }
+    }
+
+    /* 4: Tier 3 inline raw literals matched against synced_snapshot baseline */
+    SCOPED_SCENE(st) {
+        SUMMA_TEST_ASSERT(st != nullptr);
+        studio_scene_add_entity(
+            st, "Orb", "sphere", 120.0f, 140.0f, 0.0f, 32.0f, 32.0f, 1.0f, 255, 200, 40, 255, false, "");
+        studio_scene_add_entity(
+            st, "Wall", "box", 500.0f, 300.0f, 0.0f, 40.0f, 80.0f, 1.0f, 200, 200, 200, 255, false, "");
+        studio_scene_record_sync_baseline(st);
+        st->entities[0].x = 310.0f;
+        st->entities[0].y = 220.0f;
+        st->entities[1].x = 580.0f;
+        st->entities[1].y = 340.0f;
+
+        static const char INLINE_SCRIPT[] = "; custom inline art\n"
+                                            "(define (km-draw)\n"
+                                            "  (km/clear 0 0 0 255)\n"
+                                            "  (km/rect 480.0 260.0 40.0 80.0 200 200 200 255)\n"
+                                            "  (km/circle 120.0 140.0 16.0 255 200 40 255))\n";
+
+        SCOPED_CSTR(patched, studio_scene_patch_script(st, INLINE_SCRIPT, "InlineGame", nullptr)) {
+            SUMMA_TEST_ASSERT(patched != nullptr);
+            SUMMA_TEST_ASSERT(strstr(patched, "; custom inline art") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(patched, "(km/circle 310.0 220.0 16.0 255 200 40 255)") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(patched, "(km/rect 560.0 300.0 40.0 80.0 200 200 200 255)") != nullptr);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("studio", argc, argv);
     SUMMA_TEST_RUN(test_studio_quad_parallel_threading);
@@ -447,5 +686,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_studio_asset_bus_hot_reload);
     SUMMA_TEST_RUN(test_studio_embedded_terminal);
     SUMMA_TEST_RUN(test_studio_ai_agent_mcp_build_export_and_boot);
+    SUMMA_TEST_RUN(test_studio_scene_surgical_script_sync);
     return summa_test_end();
 }

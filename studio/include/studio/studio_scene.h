@@ -42,6 +42,10 @@ typedef struct StudioSceneState {
     size_t            edit_snapshot_count;
     bool              has_edit_snapshot;
 
+    StudioSceneEntity synced_snapshot[STUDIO_SCENE_MAX_ENTITIES];
+    size_t            synced_snapshot_count;
+    bool              has_synced_snapshot;
+
     bool     playing;
     bool     has_play_frame;
     bool     play_toggle_requested;
@@ -113,5 +117,38 @@ char* studio_scene_generate_script(const StudioSceneState* st, const char* app_n
 bool  studio_scene_start_play(StudioSceneState* st, const char* scm_src_or_null);
 void  studio_scene_stop_play(StudioSceneState* st);
 void  studio_scene_step_sim(StudioSceneState* st, float dt, bool rasterize);
+
+typedef struct StudioScriptEdit {
+    size_t start_byte;
+    size_t end_byte;
+    size_t start_line;
+    size_t start_col;
+    size_t end_line;
+    size_t end_col;
+    char*  replacement;
+    char   label[96];
+} StudioScriptEdit;
+
+typedef struct StudioScriptPatch {
+    StudioScriptEdit* edits;
+    size_t            edit_count;
+    bool              full_rewrite_fallback;
+    char*             fallback_script;
+    size_t            first_changed_line;
+    char              summary[256];
+} StudioScriptPatch;
+
+void studio_scene_record_sync_baseline(StudioSceneState* st);
+void studio_script_patch_free(StudioScriptPatch* patch);
+
+bool studio_scene_plan_script_patches(const StudioSceneState* st,
+                                      const char*             script_src,
+                                      const char*             app_name,
+                                      StudioScriptPatch*      out_patch);
+
+char* studio_scene_patch_script(const StudioSceneState* st,
+                                const char*             script_src,
+                                const char*             app_name,
+                                StudioScriptPatch*      opt_out_patch);
 
 #endif /* STUDIO_STUDIO_SCENE_H */

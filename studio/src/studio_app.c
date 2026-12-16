@@ -116,6 +116,77 @@ bool studio_app_push_script_to_bred(StudioApp* app, const char* script) {
     return true;
 }
 
+bool studio_app_sync_scene_to_bred(StudioApp* app, char* out_summary, size_t summary_cap) {
+    if (!app)
+        return false;
+    StudioSceneState* sc  = app->workspaces[STUDIO_WS_SCENE].kernel.state;
+    BredKernelState*  bks = app->workspaces[STUDIO_WS_BRED].kernel.state;
+    BredEditor*       ed  = bred_kernel_editor(bks);
+    if (!sc || !ed)
+        return false;
+
+    size_t idx = bred_editor_find_or_create_buffer(ed, "main.scm");
+    if (idx == BRED_INVALID_IDX)
+        return false;
+    BredBuffer* buf = &ed->buffers[idx];
+
+    char*             live = bred_buffer_to_string(buf, nullptr);
+    StudioScriptPatch patch;
+    bool              planned = studio_scene_plan_script_patches(sc, live, app->project.name, &patch);
+    free(live);
+    if (!planned) {
+        studio_script_patch_free(&patch);
+        return false;
+    }
+
+    if (patch.full_rewrite_fallback && patch.fallback_script) {
+        if (!bred_buffer_set_text(buf, patch.fallback_script)) {
+            studio_script_patch_free(&patch);
+            return false;
+        }
+        buf->mode  = BRED_MODE_SCHEME;
+        buf->dirty = true;
+    } else if (patch.edit_count > 0u) {
+        bred_buffer_undo_begin_group(buf);
+        for (size_t i = 0u; i < patch.edit_count; ++i) {
+            const StudioScriptEdit* e   = &patch.edits[i];
+            const char*             rep = e->replacement ? e->replacement : "";
+            bred_buffer_replace_range(
+                buf, e->start_line, e->start_col, e->end_line, e->end_col, rep, strlen(rep), true);
+        }
+        bred_buffer_undo_end_group(buf);
+        buf->mode = BRED_MODE_SCHEME;
+        if (buf->line_count > 0u) {
+            buf->cursor_line =
+                (patch.first_changed_line < buf->line_count) ? patch.first_changed_line : (buf->line_count - 1u);
+            buf->cursor_col = 0u;
+            buf->goal_col   = 0u;
+        }
+    } else {
+        buf->mode = BRED_MODE_SCHEME;
+    }
+
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap || ap->buffer_idx != idx)
+        bred_editor_switch_to_buffer_idx(ed, idx);
+    bred_editor_sync_pane_from_buf(ed);
+    ap = bred_editor_active_pane(ed);
+    if (ap && patch.edit_count > 0u)
+        ap->scroll_line = (ap->cursor_line > 8u) ? (ap->cursor_line - 6u) : 0u;
+
+    studio_scene_record_sync_baseline(sc);
+
+    snprintf(ed->echo, sizeof(ed->echo), "%.240s", patch.summary);
+    snprintf(app->status_msg, sizeof(app->status_msg), "%.240s", patch.summary);
+    app->status_is_error = false;
+    app->status_timer    = 4.0;
+    if (out_summary && summary_cap > 0u)
+        snprintf(out_summary, summary_cap, "%s", patch.summary);
+
+    studio_script_patch_free(&patch);
+    return true;
+}
+
 bool studio_app_set_playing(StudioApp* app, bool play) {
     if (!app)
         return false;
@@ -923,14 +994,7 @@ void studio_app_step(StudioApp* app, float dt, bool rasterize) {
     }
     if (sc && sc->sync_to_bred_requested) {
         sc->sync_to_bred_requested = false;
-        char* gen                  = studio_scene_generate_script(sc, app->project.name);
-        if (gen) {
-            studio_app_push_script_to_bred(app, gen);
-            free(gen);
-            snprintf(app->status_msg, sizeof(app->status_msg), "Synced Scene entities -> Bred main.scm");
-            app->status_is_error = false;
-            app->status_timer    = 4.0;
-        }
+        studio_app_sync_scene_to_bred(app, nullptr, 0u);
     }
 
     KmAppKernel kernels_snap[STUDIO_WS_COUNT];

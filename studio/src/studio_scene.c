@@ -4,37 +4,77 @@
 #include <string.h>
 #include <studio/studio_scene.h>
 #include <summa/dron/dron.h>
+#include "studio_scene_internal.h"
 
 static const char* const STUDIO_STARTER_APP_SCM =
     "; Summa Studio - Live Komodo Application & Game Cartridge (800x600)\n"
-    "; Edit this code on the right, then hit Play in the toolbar or Scene pane!\n"
+    "; Stage transforms sync cleanly into the @scene:entity bindings below.\n"
+    "\n"
+    "; @scene:entity Floor box\n"
+    "(define floor-x 400.0)\n"
+    "(define floor-y 560.0)\n"
+    "(define floor-w 760.0)\n"
+    "(define floor-h 40.0)\n"
+    "\n"
+    "; @scene:entity PlatformA box\n"
+    "(define platform-a-x 240.0)\n"
+    "(define platform-a-y 420.0)\n"
+    "(define platform-a-w 200.0)\n"
+    "(define platform-a-h 24.0)\n"
+    "\n"
+    "; @scene:entity PlatformB box\n"
+    "(define platform-b-x 560.0)\n"
+    "(define platform-b-y 320.0)\n"
+    "(define platform-b-w 200.0)\n"
+    "(define platform-b-h 24.0)\n"
+    "\n"
+    "; @scene:entity Player sprite\n"
+    "(define player-x 140.0)\n"
+    "(define player-y 480.0)\n"
+    "(define player-w 40.0)\n"
+    "(define player-h 44.0)\n"
+    "\n"
+    "; @scene:entity Coin sphere\n"
+    "(define coin-x 560.0)\n"
+    "(define coin-y 268.0)\n"
+    "(define coin-r 14.0)\n"
+    "\n"
     "(define studio-tick 0)\n"
-    "(define px 140.0)\n"
-    "(define py 480.0)\n"
+    "(define px player-x)\n"
+    "(define py player-y)\n"
     "(define vx 0.0)\n"
     "(define vy 0.0)\n"
     "(define grounded #f)\n"
     "(define score 0)\n"
-    "(define coin-x 560.0)\n"
-    "(define coin-y 268.0)\n"
+    "(define active-coin-x coin-x)\n"
+    "(define active-coin-y coin-y)\n"
     "\n"
     "(define (km-init)\n"
     "  (km/seed 1)\n"
-    "  (set! px 140.0)\n"
-    "  (set! py 480.0)\n"
+    "  (set! studio-tick 0)\n"
+    "  (set! px player-x)\n"
+    "  (set! py player-y)\n"
     "  (set! vx 0.0)\n"
     "  (set! vy 0.0)\n"
+    "  (set! grounded #f)\n"
+    "  (set! active-coin-x coin-x)\n"
+    "  (set! active-coin-y coin-y)\n"
     "  (set! score 0))\n"
+    "\n"
+    "(define (draw-box cx cy w h r g b a)\n"
+    "  (km/rect (- cx (* 0.5 w)) (- cy (* 0.5 h)) w h r g b a))\n"
     "\n"
     "(define (land-on cx cy pw ph)\n"
     "  (let ((top (- cy (* 0.5 ph)))\n"
-    "        (half (* 0.5 pw)))\n"
+    "        (half (* 0.5 pw))\n"
+    "        (hw (* 0.5 player-w))\n"
+    "        (hh (* 0.5 player-h)))\n"
     "    (when (and (> vy 0.0)\n"
-    "               (> (+ px 18.0) (- cx half))\n"
-    "               (< (- px 18.0) (+ cx half))\n"
-    "               (>= (+ py 22.0) top)\n"
-    "               (<= (- (+ py 22.0) (* vy 0.03)) (+ top 18.0)))\n"
-    "      (set! py (- top 22.0))\n"
+    "               (> (+ px (- hw 2.0)) (- cx half))\n"
+    "               (< (- px (- hw 2.0)) (+ cx half))\n"
+    "               (>= (+ py hh) top)\n"
+    "               (<= (- (+ py hh) (* vy 0.03)) (+ top 18.0)))\n"
+    "      (set! py (- top hh))\n"
     "      (set! vy 0.0)\n"
     "      (set! grounded #t))))\n"
     "\n"
@@ -46,26 +86,29 @@ static const char* const STUDIO_STARTER_APP_SCM =
     "    (set! vx (cond (left -240.0) (right 240.0) (else (* vx 0.8))))\n"
     "    (when (and jump grounded) (set! vy -520.0) (set! grounded #f))\n"
     "    (set! vy (+ vy (* 1150.0 dt)))\n"
-    "    (set! px (max 24.0 (min 776.0 (+ px (* vx dt)))))\n"
-    "    (set! py (+ py (* vy dt)))\n"
+    "    (let ((pad (+ (* 0.5 player-w) 4.0)))\n"
+    "      (set! px (max pad (min (- 800.0 pad) (+ px (* vx dt))))))\n"
+    "    (set! py (min 590.0 (+ py (* vy dt))))\n"
     "    (set! grounded #f)\n"
-    "    (land-on 400.0 560.0 760.0 40.0)\n"
-    "    (land-on 240.0 420.0 200.0 24.0)\n"
-    "    (land-on 560.0 320.0 200.0 24.0)\n"
-    "    (let ((dx (- px coin-x)) (dy (- py coin-y)))\n"
-    "      (when (< (+ (* dx dx) (* dy dy)) 1296.0)\n"
+    "    (land-on floor-x floor-y floor-w floor-h)\n"
+    "    (land-on platform-a-x platform-a-y platform-a-w platform-a-h)\n"
+    "    (land-on platform-b-x platform-b-y platform-b-w platform-b-h)\n"
+    "    (let ((dx (- px active-coin-x))\n"
+    "          (dy (- py active-coin-y))\n"
+    "          (hit (+ (* 0.5 player-w) coin-r 6.0)))\n"
+    "      (when (< (+ (* dx dx) (* dy dy)) (* hit hit))\n"
     "        (set! score (+ score 1))\n"
-    "        (set! coin-x (if (> coin-x 400.0) 240.0 560.0))\n"
-    "        (set! coin-y (if (= coin-x 240.0) 368.0 268.0))))))\n"
+    "        (set! active-coin-x (if (> active-coin-x 400.0) 240.0 coin-x))\n"
+    "        (set! active-coin-y (if (= active-coin-x 240.0) 368.0 coin-y))))))\n"
     "\n"
     "(define (km-draw)\n"
     "  (km/clear 18 22 32 255)\n"
-    "  (km/rect 20.0 540.0 760.0 40.0 66 76 96 255)\n"
-    "  (km/rect 140.0 408.0 200.0 24.0 82 128 190 255)\n"
-    "  (km/rect 460.0 308.0 200.0 24.0 82 128 190 255)\n"
-    "  (km/circle coin-x (+ coin-y (* 5.0 (sin (* (km/time) 4.0)))) 14.0 255 210 80 255)\n"
-    "  (km/rect (- px 20.0) (- py 22.0) 40.0 44.0 96 225 155 255)\n"
-    "  (km/rect-lines (- px 20.0) (- py 22.0) 40.0 44.0 2.0 230 255 240 255)\n"
+    "  (draw-box floor-x floor-y floor-w floor-h 66 76 96 255)\n"
+    "  (draw-box platform-a-x platform-a-y platform-a-w platform-a-h 82 128 190 255)\n"
+    "  (draw-box platform-b-x platform-b-y platform-b-w platform-b-h 82 128 190 255)\n"
+    "  (km/circle active-coin-x (+ active-coin-y (* 5.0 (sin (* (km/time) 4.0)))) coin-r 255 210 80 255)\n"
+    "  (draw-box px py player-w player-h 96 225 155 255)\n"
+    "  (km/rect-lines (- px (* 0.5 player-w)) (- py (* 0.5 player-h)) player-w player-h 2.0 230 255 240 255)\n"
     "  (km/text \"WASD/Arrows: Move | Space/W: Jump\" 24.0 20.0 1.4 205 220 245 255)\n"
     "  (km/text (string-append \"Score: \" (number->string score)) 640.0 20.0 1.8 255 215 95 255))\n";
 
@@ -87,6 +130,7 @@ static void scene_seed_defaults(StudioSceneState* st) {
         st, "Player", "sprite", 140.0f, 480.0f, 0.0f, 40.0f, 44.0f, 1.0f, 96, 225, 155, 255, true, "sprite");
     studio_scene_add_entity(
         st, "Coin", "sphere", 560.0f, 268.0f, 0.0f, 28.0f, 28.0f, 1.0f, 255, 210, 80, 255, false, "material");
+    studio_scene_record_sync_baseline(st);
 }
 
 static void* scene_create(KmEngine* host, KmJobSystem* jobs) {
@@ -218,67 +262,150 @@ bool studio_scene_eval_scheme(
 }
 
 char* studio_scene_generate_script(const StudioSceneState* st, const char* app_name) {
-    size_t cap = 32768u;
+    size_t cap = 65536u;
     char*  buf = malloc(cap);
     if (!buf)
         return nullptr;
 
-    const StudioSceneEntity* player = nullptr;
-    const StudioSceneEntity* coin   = nullptr;
+    size_t                   player_idx = SIZE_MAX;
+    size_t                   coin_idx   = SIZE_MAX;
+    const StudioSceneEntity* player     = nullptr;
+    const StudioSceneEntity* coin       = nullptr;
     if (st) {
         for (size_t i = 0; i < st->entity_count; ++i) {
             const StudioSceneEntity* e = &st->entities[i];
             if (!e->active)
                 continue;
-            if (!player && (strcmp(e->kind, "sprite") == 0 || strcmp(e->name, "Player") == 0))
-                player = e;
-            else if (!coin && (strcmp(e->kind, "sphere") == 0 || strcmp(e->name, "Coin") == 0))
-                coin = e;
+            if (!player && (strcmp(e->kind, "sprite") == 0 || strcmp(e->name, "Player") == 0)) {
+                player     = e;
+                player_idx = i;
+            } else if (!coin && (strcmp(e->kind, "sphere") == 0 || strcmp(e->name, "Coin") == 0)) {
+                coin     = e;
+                coin_idx = i;
+            }
         }
     }
-    float   px0 = player ? player->x : 140.0f;
-    float   py0 = player ? player->y : 480.0f;
-    float   pw0 = player ? player->sx : 40.0f;
-    float   ph0 = player ? player->sy : 44.0f;
-    uint8_t pr  = player ? player->r : 96u;
-    uint8_t pg  = player ? player->g : 225u;
-    uint8_t pb  = player ? player->b : 155u;
-
-    float   cx0  = coin ? coin->x : 560.0f;
-    float   cy0  = coin ? coin->y : 268.0f;
-    float   crad = coin ? (coin->sx * 0.5f) : 14.0f;
-    uint8_t cr   = coin ? coin->r : 255u;
-    uint8_t cg   = coin ? coin->g : 210u;
-    uint8_t cb   = coin ? coin->b : 80u;
 
     size_t used = 0u;
     used += (size_t)snprintf(buf + used,
                              cap - used,
-                             "; Summa Studio - Live Platformer Cartridge Synced from Stage (%.64s)\n"
+                             "; Summa Studio - Live Platformer Cartridge (%.64s)\n"
+                             "; Stage transforms sync cleanly into the @scene:entity bindings below.\n\n",
+                             (app_name && *app_name) ? app_name : "SummaApp");
+
+    char slugs[STUDIO_SCENE_MAX_ENTITIES][48];
+    memset(slugs, 0, sizeof(slugs));
+    if (st) {
+        for (size_t i = 0; i < st->entity_count && used + 256u < cap; ++i) {
+            const StudioSceneEntity* e = &st->entities[i];
+            if (!e->active)
+                continue;
+            studio_scene_entity_slug(st, i, slugs[i], sizeof(slugs[i]));
+            char sx_s[32], sy_s[32], sw_s[32], sh_s[32], sr_s[32];
+            studio_scene_fmt_num(e->x, sx_s, sizeof(sx_s));
+            studio_scene_fmt_num(e->y, sy_s, sizeof(sy_s));
+            studio_scene_fmt_num(e->sx, sw_s, sizeof(sw_s));
+            studio_scene_fmt_num(e->sy, sh_s, sizeof(sh_s));
+            studio_scene_fmt_num(e->sx * 0.5f, sr_s, sizeof(sr_s));
+
+            if (strcmp(e->kind, "sphere") == 0) {
+                used += (size_t)snprintf(buf + used,
+                                         cap - used,
+                                         "; @scene:entity %s %s\n"
+                                         "(define %s-x %s)\n"
+                                         "(define %s-y %s)\n"
+                                         "(define %s-r %s)\n\n",
+                                         e->name,
+                                         e->kind,
+                                         slugs[i],
+                                         sx_s,
+                                         slugs[i],
+                                         sy_s,
+                                         slugs[i],
+                                         sr_s);
+            } else {
+                used += (size_t)snprintf(buf + used,
+                                         cap - used,
+                                         "; @scene:entity %s %s\n"
+                                         "(define %s-x %s)\n"
+                                         "(define %s-y %s)\n"
+                                         "(define %s-w %s)\n"
+                                         "(define %s-h %s)\n\n",
+                                         e->name,
+                                         e->kind,
+                                         slugs[i],
+                                         sx_s,
+                                         slugs[i],
+                                         sy_s,
+                                         slugs[i],
+                                         sw_s,
+                                         slugs[i],
+                                         sh_s);
+            }
+        }
+    }
+
+    char px_expr[64] = "140.0";
+    char py_expr[64] = "480.0";
+    char pw_expr[64] = "40.0";
+    char ph_expr[64] = "44.0";
+    if (player && player_idx < STUDIO_SCENE_MAX_ENTITIES) {
+        snprintf(px_expr, sizeof(px_expr), "%s-x", slugs[player_idx]);
+        snprintf(py_expr, sizeof(py_expr), "%s-y", slugs[player_idx]);
+        snprintf(pw_expr, sizeof(pw_expr), "%s-w", slugs[player_idx]);
+        snprintf(ph_expr, sizeof(ph_expr), "%s-h", slugs[player_idx]);
+    }
+    uint8_t pr = player ? player->r : 96u;
+    uint8_t pg = player ? player->g : 225u;
+    uint8_t pb = player ? player->b : 155u;
+
+    char cx_expr[64] = "560.0";
+    char cy_expr[64] = "268.0";
+    char cr_expr[64] = "14.0";
+    if (coin && coin_idx < STUDIO_SCENE_MAX_ENTITIES) {
+        snprintf(cx_expr, sizeof(cx_expr), "%s-x", slugs[coin_idx]);
+        snprintf(cy_expr, sizeof(cy_expr), "%s-y", slugs[coin_idx]);
+        snprintf(cr_expr, sizeof(cr_expr), "%s-r", slugs[coin_idx]);
+    }
+    uint8_t cr = coin ? coin->r : 255u;
+    uint8_t cg = coin ? coin->g : 210u;
+    uint8_t cb = coin ? coin->b : 80u;
+
+    char grav_s[32];
+    studio_scene_fmt_num((st && st->gravity_y > 100.0f) ? st->gravity_y : 1150.0f, grav_s, sizeof(grav_s));
+
+    used += (size_t)snprintf(buf + used,
+                             cap - used,
                              "(define studio-tick 0)\n"
-                             "(define px %.2f)\n"
-                             "(define py %.2f)\n"
+                             "(define px %s)\n"
+                             "(define py %s)\n"
                              "(define vx 0.0)\n"
                              "(define vy 0.0)\n"
                              "(define grounded #f)\n"
                              "(define score 0)\n"
-                             "(define coin-x %.2f)\n"
-                             "(define coin-y %.2f)\n"
+                             "(define active-coin-x %s)\n"
+                             "(define active-coin-y %s)\n"
                              "\n"
                              "(define (km-init)\n"
                              "  (km/seed 1)\n"
                              "  (set! studio-tick 0)\n"
-                             "  (set! px %.2f)\n"
-                             "  (set! py %.2f)\n"
+                             "  (set! px %s)\n"
+                             "  (set! py %s)\n"
                              "  (set! vx 0.0)\n"
                              "  (set! vy 0.0)\n"
+                             "  (set! grounded #f)\n"
+                             "  (set! active-coin-x %s)\n"
+                             "  (set! active-coin-y %s)\n"
                              "  (set! score 0))\n"
+                             "\n"
+                             "(define (draw-box cx cy w h r g b a)\n"
+                             "  (km/rect (- cx (* 0.5 w)) (- cy (* 0.5 h)) w h r g b a))\n"
                              "\n"
                              "(define (land-on cx cy pw ph)\n"
                              "  (let ((top (- cy (* 0.5 ph)))\n"
                              "        (half (* 0.5 pw))\n"
-                             "        (hh (* 0.5 %.2f))\n"
-                             "        (hw (* 0.5 %.2f)))\n"
+                             "        (hw (* 0.5 %s))\n"
+                             "        (hh (* 0.5 %s)))\n"
                              "    (when (and (> vy 0.0)\n"
                              "               (> (+ px (- hw 2.0)) (- cx half))\n"
                              "               (< (- px (- hw 2.0)) (+ cx half))\n"
@@ -295,66 +422,70 @@ char* studio_scene_generate_script(const StudioSceneState* st, const char* app_n
                              "        (jump (or (km/key-pressed? 32) (km/key-pressed? 119) (km/key-pressed? 130))))\n"
                              "    (set! vx (cond (left -240.0) (right 240.0) (else (* vx 0.8))))\n"
                              "    (when (and jump grounded) (set! vy -520.0) (set! grounded #f))\n"
-                             "    (set! vy (+ vy (* %.2f dt)))\n"
-                             "    (set! px (max %.2f (min %.2f (+ px (* vx dt)))))\n"
+                             "    (set! vy (+ vy (* %s dt)))\n"
+                             "    (let ((pad (+ (* 0.5 %s) 4.0)))\n"
+                             "      (set! px (max pad (min (- 800.0 pad) (+ px (* vx dt))))))\n"
                              "    (set! py (min 590.0 (+ py (* vy dt))))\n"
                              "    (set! grounded #f)\n",
-                             (app_name && *app_name) ? app_name : "SummaApp",
-                             (double)px0,
-                             (double)py0,
-                             (double)cx0,
-                             (double)cy0,
-                             (double)px0,
-                             (double)py0,
-                             (double)ph0,
-                             (double)pw0,
-                             (double)(st && st->gravity_y > 100.0f ? st->gravity_y : 1150.0f),
-                             (double)(pw0 * 0.5f + 4.0f),
-                             (double)(800.0f - pw0 * 0.5f - 4.0f));
-
-    if (st) {
-        for (size_t i = 0; i < st->entity_count && used + 128u < cap; ++i) {
-            const StudioSceneEntity* e = &st->entities[i];
-            if (!e->active || e == player || e == coin)
-                continue;
-            if (strcmp(e->kind, "sphere") != 0) {
-                used += (size_t)snprintf(buf + used,
-                                         cap - used,
-                                         "    (land-on %.2f %.2f %.2f %.2f)\n",
-                                         (double)e->x,
-                                         (double)e->y,
-                                         (double)e->sx,
-                                         (double)e->sy);
-            }
-        }
-    }
-
-    used += (size_t)snprintf(buf + used,
-                             cap - used,
-                             "    (let ((dx (- px coin-x)) (dy (- py coin-y)))\n"
-                             "      (when (< (+ (* dx dx) (* dy dy)) %.2f)\n"
-                             "        (set! score (+ score 1))\n"
-                             "        (set! coin-x (if (> coin-x 400.0) 240.0 %.2f))\n"
-                             "        (set! coin-y (if (= coin-x 240.0) 368.0 %.2f))))))\n"
-                             "\n"
-                             "(define (km-draw)\n"
-                             "  (km/clear 18 22 32 255)\n",
-                             (double)((pw0 * 0.5f + crad + 6.0f) * (pw0 * 0.5f + crad + 6.0f)),
-                             (double)cx0,
-                             (double)cy0);
+                             px_expr,
+                             py_expr,
+                             cx_expr,
+                             cy_expr,
+                             px_expr,
+                             py_expr,
+                             cx_expr,
+                             cy_expr,
+                             pw_expr,
+                             ph_expr,
+                             grav_s,
+                             pw_expr);
 
     if (st) {
         for (size_t i = 0; i < st->entity_count && used + 192u < cap; ++i) {
             const StudioSceneEntity* e = &st->entities[i];
             if (!e->active || e == player || e == coin)
                 continue;
+            if (strcmp(e->kind, "sphere") != 0) {
+                used += (size_t)snprintf(buf + used,
+                                         cap - used,
+                                         "    (land-on %s-x %s-y %s-w %s-h)\n",
+                                         slugs[i],
+                                         slugs[i],
+                                         slugs[i],
+                                         slugs[i]);
+            }
+        }
+    }
+
+    used += (size_t)snprintf(buf + used,
+                             cap - used,
+                             "    (let ((dx (- px active-coin-x))\n"
+                             "          (dy (- py active-coin-y))\n"
+                             "          (hit (+ (* 0.5 %s) %s 6.0)))\n"
+                             "      (when (< (+ (* dx dx) (* dy dy)) (* hit hit))\n"
+                             "        (set! score (+ score 1))\n"
+                             "        (set! active-coin-x (if (> active-coin-x 400.0) 240.0 %s))\n"
+                             "        (set! active-coin-y (if (= active-coin-x 240.0) 368.0 %s))))))\n"
+                             "\n"
+                             "(define (km-draw)\n"
+                             "  (km/clear 18 22 32 255)\n",
+                             pw_expr,
+                             cr_expr,
+                             cx_expr,
+                             cy_expr);
+
+    if (st) {
+        for (size_t i = 0; i < st->entity_count && used + 256u < cap; ++i) {
+            const StudioSceneEntity* e = &st->entities[i];
+            if (!e->active || e == player || e == coin)
+                continue;
             if (strcmp(e->kind, "sphere") == 0) {
                 used += (size_t)snprintf(buf + used,
                                          cap - used,
-                                         "  (km/circle %.2f %.2f %.2f %u %u %u %u)\n",
-                                         (double)e->x,
-                                         (double)e->y,
-                                         (double)(e->sx * 0.5f),
+                                         "  (km/circle %s-x %s-y %s-r %u %u %u %u)\n",
+                                         slugs[i],
+                                         slugs[i],
+                                         slugs[i],
                                          (unsigned)e->r,
                                          (unsigned)e->g,
                                          (unsigned)e->b,
@@ -362,11 +493,11 @@ char* studio_scene_generate_script(const StudioSceneState* st, const char* app_n
             } else {
                 used += (size_t)snprintf(buf + used,
                                          cap - used,
-                                         "  (km/rect %.2f %.2f %.2f %.2f %u %u %u %u)\n",
-                                         (double)(e->x - e->sx * 0.5f),
-                                         (double)(e->y - e->sy * 0.5f),
-                                         (double)e->sx,
-                                         (double)e->sy,
+                                         "  (draw-box %s-x %s-y %s-w %s-h %u %u %u %u)\n",
+                                         slugs[i],
+                                         slugs[i],
+                                         slugs[i],
+                                         slugs[i],
                                          (unsigned)e->r,
                                          (unsigned)e->g,
                                          (unsigned)e->b,
@@ -378,26 +509,24 @@ char* studio_scene_generate_script(const StudioSceneState* st, const char* app_n
     used += (size_t)snprintf(
         buf + used,
         cap - used,
-        "  (km/circle coin-x (+ coin-y (* 5.0 (sin (* (km/time) 4.0)))) %.2f %u %u %u 255)\n"
-        "  (km/rect (- px %.2f) (- py %.2f) %.2f %.2f %u %u %u 255)\n"
-        "  (km/rect-lines (- px %.2f) (- py %.2f) %.2f %.2f 2.0 230 255 240 255)\n"
+        "  (km/circle active-coin-x (+ active-coin-y (* 5.0 (sin (* (km/time) 4.0)))) %s %u %u %u 255)\n"
+        "  (draw-box px py %s %s %u %u %u 255)\n"
+        "  (km/rect-lines (- px (* 0.5 %s)) (- py (* 0.5 %s)) %s %s 2.0 230 255 240 255)\n"
         "  (km/text \"WASD/Arrows: Move | Space/W: Jump\" 24.0 20.0 1.4 205 220 245 255)\n"
         "  (km/text (string-append \"Score: \" (number->string score)) 640.0 20.0 1.8 255 215 95 255))\n",
-        (double)crad,
+        cr_expr,
         (unsigned)cr,
         (unsigned)cg,
         (unsigned)cb,
-        (double)(pw0 * 0.5f),
-        (double)(ph0 * 0.5f),
-        (double)pw0,
-        (double)ph0,
+        pw_expr,
+        ph_expr,
         (unsigned)pr,
         (unsigned)pg,
         (unsigned)pb,
-        (double)(pw0 * 0.5f),
-        (double)(ph0 * 0.5f),
-        (double)pw0,
-        (double)ph0);
+        pw_expr,
+        ph_expr,
+        pw_expr,
+        ph_expr);
     (void)used;
     return buf;
 }
@@ -608,6 +737,7 @@ static bool scene_deserialize(void* ptr, const char* text, char* err_buf, size_t
     }
     if (st->entity_count == 0u)
         scene_seed_defaults(st);
+    studio_scene_record_sync_baseline(st);
     summa_dron_free(&parsed.value);
     return true;
 }

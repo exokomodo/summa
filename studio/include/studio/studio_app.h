@@ -69,6 +69,7 @@ bool studio_app_open_file(StudioApp* app, const char* kind_or_null, const char* 
 /* Live Scene <-> Bred script & playback bridge */
 char* studio_app_copy_live_script(const StudioApp* app);
 bool  studio_app_push_script_to_bred(StudioApp* app, const char* script);
+bool  studio_app_sync_scene_to_bred(StudioApp* app, char* out_summary, size_t summary_cap);
 bool  studio_app_set_playing(StudioApp* app, bool play);
 
 /* Unified MCP & --gui-mcp thread bridge (implemented in studio_mcp.c) */

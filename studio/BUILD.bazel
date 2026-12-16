@@ -11,6 +11,8 @@ cc_library(
         "src/studio_mcp.c",
         "src/studio_project.c",
         "src/studio_scene.c",
+        "src/studio_scene_internal.h",
+        "src/studio_scene_sync.c",
     ],
     hdrs = [
         "include/studio/studio_app.h",
