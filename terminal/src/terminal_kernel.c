@@ -1,0 +1,658 @@
+#define SUMMA_TERMINAL_IMPLEMENTATION
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <terminal/terminal_kernel.h>
+#include <terminal/terminal_pty.h>
+
+struct TerminalKernelState {
+    KmEngine*     host_engine;
+    SummaTerminal term;
+    SummaTermPty* pty;
+    float         blink_timer;
+    bool          cursor_phase;
+    bool          alive;
+    int           exit_code;
+    char          file_path[512];
+};
+
+static KmFontId term_pick_font(const KmFontStore* fonts) {
+    if (!fonts)
+        return 0u;
+    for (uint32_t i = 1u; i <= KM_MAX_FONTS; ++i) {
+        if (km_font_get(fonts, i) != nullptr)
+            return i;
+    }
+    return 0u;
+}
+
+static KmColor term_unpack_km_color(uint32_t c, bool dim) {
+    uint8_t r = (uint8_t)(c & 0xFFu);
+    uint8_t g = (uint8_t)((c >> 8u) & 0xFFu);
+    uint8_t b = (uint8_t)((c >> 16u) & 0xFFu);
+    uint8_t a = (uint8_t)((c >> 24u) & 0xFFu);
+    if (dim) {
+        r = (uint8_t)((r * 2u) / 3u);
+        g = (uint8_t)((g * 2u) / 3u);
+        b = (uint8_t)((b * 2u) / 3u);
+    }
+    return km_color_rgba(r, g, b, a);
+}
+
+TerminalKernelState*
+terminal_kernel_create_embedded(uint32_t cols, uint32_t rows, const char* shell_or_null, const char* cwd_or_null) {
+    TerminalKernelState* st = calloc(1u, sizeof(*st));
+    if (!st)
+        return nullptr;
+    uint32_t c = cols ? cols : 80u;
+    uint32_t r = rows ? rows : 24u;
+    if (!summa_terminal_init(&st->term, c, r)) {
+        free(st);
+        return nullptr;
+    }
+    st->pty          = summa_term_pty_spawn(c, r, shell_or_null, cwd_or_null);
+    st->alive        = st->pty != nullptr;
+    st->cursor_phase = true;
+    snprintf(st->file_path, sizeof(st->file_path), "untitled.term.dron");
+    if (!st->pty) {
+        const char* msg = "[terminal] PTY unavailable (offline mode)\r\n";
+        summa_terminal_feed(&st->term, msg, strlen(msg));
+    }
+    return st;
+}
+
+void terminal_kernel_destroy_embedded(TerminalKernelState* st) {
+    if (!st)
+        return;
+    summa_term_pty_destroy(st->pty);
+    summa_terminal_free(&st->term);
+    free(st);
+}
+
+static void* term_create(KmEngine* host, KmJobSystem* jobs) {
+    (void)jobs;
+    TerminalKernelState* st = terminal_kernel_create_embedded(80u, 24u, nullptr, nullptr);
+    if (st)
+        st->host_engine = host;
+    return st;
+}
+
+static void term_destroy(void* ptr) {
+    terminal_kernel_destroy_embedded(ptr);
+}
+
+void terminal_kernel_pump(TerminalKernelState* st) {
+    if (!st || !st->pty)
+        return;
+    char buf[4096];
+    for (int iter = 0; iter < 8; ++iter) {
+        ssize_t n = summa_term_pty_read(st->pty, buf, sizeof(buf));
+        if (n > 0)
+            summa_terminal_feed(&st->term, buf, (size_t)n);
+        else
+            break;
+    }
+    char   reply[256];
+    size_t rn = summa_terminal_consume_reply(&st->term, reply, sizeof(reply));
+    if (rn > 0u)
+        summa_term_pty_write(st->pty, reply, rn);
+    st->alive = summa_term_pty_is_alive(st->pty, &st->exit_code);
+}
+
+bool terminal_kernel_send_bytes(TerminalKernelState* st, const char* data, size_t len) {
+    if (!st || !data || len == 0u)
+        return false;
+    if (st->pty)
+        return summa_term_pty_write(st->pty, data, len) >= 0;
+    summa_terminal_feed(&st->term, data, len);
+    return true;
+}
+
+bool terminal_kernel_resize(TerminalKernelState* st, uint32_t cols, uint32_t rows) {
+    if (!st)
+        return false;
+    if (!summa_terminal_resize(&st->term, cols, rows))
+        return false;
+    if (st->pty)
+        summa_term_pty_resize(st->pty, cols, rows);
+    return true;
+}
+
+size_t terminal_kernel_read_screen_text(const TerminalKernelState* st, char* out, size_t cap) {
+    if (!st)
+        return 0u;
+    return summa_terminal_copy_screen_text(&st->term, out, cap);
+}
+
+SummaTerminal* terminal_kernel_state(TerminalKernelState* st) {
+    return st ? &st->term : nullptr;
+}
+
+static void term_handle_input(TerminalKernelState* st, const KmInputState* in) {
+    if (!st || !in)
+        return;
+    if (in->scroll_y != 0.0f)
+        summa_terminal_scroll_view(&st->term, in->scroll_y > 0.0f ? 2 : -2);
+
+    bool ctrl  = (in->mods & KM_MOD_CTRL) != 0u;
+    bool alt   = (in->mods & KM_MOD_ALT) != 0u;
+    bool shift = (in->mods & KM_MOD_SHIFT) != 0u;
+
+    struct {
+        int              km;
+        SummaTermKeyKind tk;
+    } const SPEC[] = {
+        {KM_KEY_UP, SUMMA_TERM_KEY_UP},
+        {KM_KEY_DOWN, SUMMA_TERM_KEY_DOWN},
+        {KM_KEY_LEFT, SUMMA_TERM_KEY_LEFT},
+        {KM_KEY_RIGHT, SUMMA_TERM_KEY_RIGHT},
+        {KM_KEY_HOME, SUMMA_TERM_KEY_HOME},
+        {KM_KEY_END, SUMMA_TERM_KEY_END},
+        {KM_KEY_PGUP, SUMMA_TERM_KEY_PGUP},
+        {KM_KEY_PGDN, SUMMA_TERM_KEY_PGDN},
+        {KM_KEY_TAB, SUMMA_TERM_KEY_TAB},
+        {KM_KEY_ENTER, SUMMA_TERM_KEY_ENTER},
+        {KM_KEY_BACKSPACE, SUMMA_TERM_KEY_BACK},
+        {KM_KEY_DELETE, SUMMA_TERM_KEY_DELETE},
+        {KM_KEY_ESCAPE, SUMMA_TERM_KEY_ESC},
+    };
+    for (size_t i = 0; i < sizeof(SPEC) / sizeof(SPEC[0]); ++i) {
+        if (in->keys_pressed[SPEC[i].km]) {
+            char   seq[16];
+            size_t n = summa_terminal_encode_special_key(SPEC[i].tk, ctrl, alt, shift, seq, sizeof(seq));
+            if (n > 0u) {
+                st->term.view_offset = 0u;
+                terminal_kernel_send_bytes(st, seq, n);
+            }
+        }
+    }
+    if (ctrl) {
+        for (int k = 'a'; k <= 'z'; ++k) {
+            if (in->keys_pressed[k] || in->keys_pressed[k - 'a' + 'A']) {
+                char c               = (char)(k - 'a' + 1);
+                st->term.view_offset = 0u;
+                terminal_kernel_send_bytes(st, &c, 1u);
+            }
+        }
+    } else if (in->text_len > 0u) {
+        st->term.view_offset = 0u;
+        terminal_kernel_send_bytes(st, in->text_input, in->text_len);
+    }
+}
+
+bool terminal_kernel_pump_and_render(TerminalKernelState* st,
+                                     KmDrawList*          dl,
+                                     const KmFontStore*   fonts,
+                                     KmFontId             font_id,
+                                     KmRect               rect,
+                                     const KmInputState*  input,
+                                     bool                 focused,
+                                     float                dt) {
+    if (!st || !dl)
+        return false;
+    st->blink_timer += dt;
+    if (st->blink_timer >= 0.5f) {
+        st->blink_timer  = 0.0f;
+        st->cursor_phase = !st->cursor_phase;
+    }
+
+    float         cell_w = 9.0f;
+    float         cell_h = 16.0f;
+    const KmFont* ttf    = (fonts && font_id != 0) ? km_font_get(fonts, font_id) : nullptr;
+    if (ttf) {
+        KmVec2 m = km_font_measure_text(fonts, font_id, "M");
+        if (m.x > 3.0f)
+            cell_w = m.x;
+        if (ttf->line_height > 6.0f)
+            cell_h = ttf->line_height;
+    }
+
+    float inner_w = rect.w - 8.0f;
+    float inner_h = rect.h - 8.0f;
+    if (inner_w > cell_w && inner_h > cell_h) {
+        uint32_t fit_c = (uint32_t)(inner_w / cell_w);
+        uint32_t fit_r = (uint32_t)(inner_h / cell_h);
+        if (fit_c < 8u)
+            fit_c = 8u;
+        if (fit_r < 2u)
+            fit_r = 2u;
+        if (fit_c > 240u)
+            fit_c = 240u;
+        if (fit_r > 120u)
+            fit_r = 120u;
+        if (fit_c != st->term.cols || fit_r != st->term.rows)
+            terminal_kernel_resize(st, fit_c, fit_r);
+    }
+
+    if (focused && input)
+        term_handle_input(st, input);
+    terminal_kernel_pump(st);
+
+    km_draw_rect(dl, rect, term_unpack_km_color(st->term.default_bg, false));
+    float ox = rect.x + 4.0f;
+    float oy = rect.y + 4.0f;
+
+    char span[1024];
+    for (uint32_t r = 0; r < st->term.rows; ++r) {
+        const SummaTermCell* row = summa_terminal_visible_row(&st->term, r);
+        if (!row)
+            continue;
+        float    ry = oy + (float)r * cell_h;
+        uint32_t c  = 0u;
+        while (c < st->term.cols) {
+            bool     is_cur = st->term.cursor_visible && st->term.view_offset == 0u && r == st->term.cursor_y &&
+                              c == st->term.cursor_x && (st->cursor_phase || !focused);
+            bool     inv    = ((row[c].attrs & SUMMA_TERM_ATTR_INVERSE) != 0u) ^ is_cur;
+            uint32_t fg     = inv ? row[c].bg : row[c].fg;
+            uint32_t bg     = inv ? row[c].fg : row[c].bg;
+            if (bg != st->term.default_bg || is_cur) {
+                km_draw_rect(
+                    dl, (KmRect){ox + (float)c * cell_w, ry, cell_w + 0.5f, cell_h}, term_unpack_km_color(bg, false));
+            }
+            if ((row[c].attrs & SUMMA_TERM_ATTR_UNDERLINE) != 0u) {
+                km_draw_rect(dl,
+                             (KmRect){ox + (float)c * cell_w, ry + cell_h - 2.0f, cell_w, 1.5f},
+                             term_unpack_km_color(fg, false));
+            }
+            uint32_t cp = row[c].cp;
+            if (cp == 0u || cp == ' ') {
+                c++;
+                continue;
+            }
+            /* Batch contiguous printable ASCII runs sharing identical color */
+            size_t   slen    = 0u;
+            uint32_t start_c = c;
+            uint32_t run_fg  = fg;
+            bool     run_dim = (row[c].attrs & SUMMA_TERM_ATTR_DIM) != 0u;
+            while (c < st->term.cols && slen + 4u < sizeof(span)) {
+                bool     c_cur = st->term.cursor_visible && st->term.view_offset == 0u && r == st->term.cursor_y &&
+                                 c == st->term.cursor_x && (st->cursor_phase || !focused);
+                bool     c_inv = ((row[c].attrs & SUMMA_TERM_ATTR_INVERSE) != 0u) ^ c_cur;
+                uint32_t cfg   = c_inv ? row[c].bg : row[c].fg;
+                bool     cdim  = (row[c].attrs & SUMMA_TERM_ATTR_DIM) != 0u;
+                if (cfg != run_fg || cdim != run_dim || row[c].cp == 0u ||
+                    (c > start_c && (c_cur || (row[c].attrs & SUMMA_TERM_ATTR_UNDERLINE))))
+                    break;
+                uint32_t q = row[c].cp;
+                if (q < 0x80u) {
+                    span[slen++] = (char)q;
+                } else if (q < 0x800u) {
+                    span[slen++] = (char)(0xC0u | (q >> 6u));
+                    span[slen++] = (char)(0x80u | (q & 0x3Fu));
+                } else {
+                    span[slen++] = (char)(0xE0u | (q >> 12u));
+                    span[slen++] = (char)(0x80u | ((q >> 6u) & 0x3Fu));
+                    span[slen++] = (char)(0x80u | (q & 0x3Fu));
+                }
+                c++;
+                if (row[c - 1u].cp == ' ' && (c < st->term.cols && (row[c].cp == ' ' || row[c].cp == 0u)))
+                    break;
+            }
+            KmColor fcol = term_unpack_km_color(run_fg, run_dim);
+            float   fx   = ox + (float)start_c * cell_w;
+            if (ttf)
+                km_draw_text_font_n(dl, font_id, span, slen, fx, ry + 1.0f, fcol);
+            else
+                km_draw_text_n(dl, span, slen, fx, ry + 2.0f, 1.5f, fcol);
+        }
+    }
+    return true;
+}
+
+static bool term_serialize(const void* ptr, char** out_text, size_t* out_len) {
+    const TerminalKernelState* st = ptr;
+    return st && summa_terminal_to_dron_text(&st->term, true, out_text, out_len);
+}
+
+static bool term_deserialize(void* ptr, const char* text, char* err_buf, size_t err_cap) {
+    TerminalKernelState* st = ptr;
+    SummaTerminal        nt = {0};
+    if (!st || !summa_terminal_from_dron_text(text, &nt, err_buf, err_cap))
+        return false;
+    summa_terminal_free(&st->term);
+    st->term = nt;
+    if (st->pty)
+        summa_term_pty_resize(st->pty, st->term.cols, st->term.rows);
+    return true;
+}
+
+static bool term_open_file(void* ptr, const char* path, char* err_buf, size_t err_cap) {
+    TerminalKernelState* st = ptr;
+    if (!st || !path)
+        return false;
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        snprintf(err_buf, err_cap, "cannot open %.200s", path);
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 8L * 1024L * 1024L) {
+        fclose(f);
+        return false;
+    }
+    char* buf = malloc((size_t)sz + 1u);
+    if (!buf) {
+        fclose(f);
+        return false;
+    }
+    size_t n = fread(buf, 1u, (size_t)sz, f);
+    fclose(f);
+    buf[n]  = '\0';
+    bool ok = term_deserialize(st, buf, err_buf, err_cap);
+    free(buf);
+    if (ok)
+        snprintf(st->file_path, sizeof(st->file_path), "%.511s", path);
+    return ok;
+}
+
+static bool term_save_file(void* ptr, const char* path, char* err_buf, size_t err_cap) {
+    TerminalKernelState* st     = ptr;
+    const char*          target = (path && *path) ? path : st->file_path;
+    char*                txt    = nullptr;
+    size_t               len    = 0u;
+    if (!term_serialize(st, &txt, &len)) {
+        snprintf(err_buf, err_cap, "serialize failed");
+        return false;
+    }
+    FILE* f = fopen(target, "wb");
+    if (!f) {
+        summa_terminal_free_ptr(txt);
+        snprintf(err_buf, err_cap, "cannot write %.200s", target);
+        return false;
+    }
+    fwrite(txt, 1u, len, f);
+    fclose(f);
+    summa_terminal_free_ptr(txt);
+    snprintf(st->file_path, sizeof(st->file_path), "%.511s", target);
+    return true;
+}
+
+static void term_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmCancelToken* cancel) {
+    (void)cancel;
+    TerminalKernelState* st = ptr;
+    if (!st || !surf)
+        return;
+    KmFontId fid = term_pick_font(surf->fonts);
+    terminal_kernel_pump_and_render(st, &surf->dl, surf->fonts, fid, surf->viewport, &surf->input, true, dt);
+    snprintf(surf->status_line,
+             sizeof(surf->status_line),
+             "terminal %ux%u | %s | %s",
+             st->term.cols,
+             st->term.rows,
+             st->term.title,
+             st->alive ? "PTY alive" : "exited");
+}
+
+/* ── Scheme Library: (summa terminal kernel) ─────────────────────────────── */
+
+static bool term_scm_send(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    TerminalKernelState* st = ud;
+    if (!st || argc < 1u || argv[0].kind != KM_HOST_STRING) {
+        snprintf(err, cap, "terminal-send! expects (string)");
+        return false;
+    }
+    const char* s = argv[0].as.string ? argv[0].as.string : "";
+    *out          = km_host_bool(terminal_kernel_send_bytes(st, s, strlen(s)));
+    return true;
+}
+
+static bool term_scm_pump(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    TerminalKernelState* st = ud;
+    if (st)
+        terminal_kernel_pump(st);
+    *out = km_host_bool(st != nullptr);
+    return true;
+}
+
+static bool term_scm_screen(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    TerminalKernelState* st = ud;
+    if (!st) {
+        *out = km_host_string_dup("");
+        return true;
+    }
+    terminal_kernel_pump(st);
+    char* buf = malloc(16384u);
+    if (!buf) {
+        *out = km_host_string_dup("");
+        return true;
+    }
+    terminal_kernel_read_screen_text(st, buf, 16384u);
+    *out = km_host_string_take(buf);
+    return true;
+}
+
+static bool term_scm_cols(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    const TerminalKernelState* st = ud;
+    *out                          = km_host_int(st ? (int64_t)st->term.cols : 0);
+    return true;
+}
+
+static bool term_scm_rows(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    const TerminalKernelState* st = ud;
+    *out                          = km_host_int(st ? (int64_t)st->term.rows : 0);
+    return true;
+}
+
+static bool term_scm_resize(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    TerminalKernelState* st = ud;
+    if (!st || argc < 2u || argv[0].kind != KM_HOST_INT || argv[1].kind != KM_HOST_INT) {
+        snprintf(err, cap, "terminal-resize! expects (cols rows)");
+        return false;
+    }
+    *out = km_host_bool(terminal_kernel_resize(st, (uint32_t)argv[0].as.integer, (uint32_t)argv[1].as.integer));
+    return true;
+}
+
+static bool term_scm_clear(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    TerminalKernelState* st = ud;
+    if (st)
+        summa_terminal_clear(&st->term, false);
+    *out = km_host_bool(st != nullptr);
+    return true;
+}
+
+static bool term_scm_render(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)err;
+    (void)cap;
+    TerminalKernelState* st = ud;
+    if (!st || !st->host_engine) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    float    x   = (argc > 0u && (argv[0].kind == KM_HOST_FLOAT || argv[0].kind == KM_HOST_INT))
+                       ? (argv[0].kind == KM_HOST_FLOAT ? (float)argv[0].as.floating : (float)argv[0].as.integer)
+                       : 0.0f;
+    float    y   = (argc > 1u && (argv[1].kind == KM_HOST_FLOAT || argv[1].kind == KM_HOST_INT))
+                       ? (argv[1].kind == KM_HOST_FLOAT ? (float)argv[1].as.floating : (float)argv[1].as.integer)
+                       : 0.0f;
+    float    w   = (argc > 2u && (argv[2].kind == KM_HOST_FLOAT || argv[2].kind == KM_HOST_INT))
+                       ? (argv[2].kind == KM_HOST_FLOAT ? (float)argv[2].as.floating : (float)argv[2].as.integer)
+                       : (float)st->host_engine->width;
+    float    h   = (argc > 3u && (argv[3].kind == KM_HOST_FLOAT || argv[3].kind == KM_HOST_INT))
+                       ? (argv[3].kind == KM_HOST_FLOAT ? (float)argv[3].as.floating : (float)argv[3].as.integer)
+                       : (float)st->host_engine->height;
+    KmFontId fid = term_pick_font(&st->host_engine->fonts);
+    bool     ok  = terminal_kernel_pump_and_render(st,
+                                                   &st->host_engine->draw,
+                                                   &st->host_engine->fonts,
+                                                   fid,
+                                                   (KmRect){x, y, w, h},
+                                                   &st->host_engine->input,
+                                                   true,
+                                                   1.0f / 60.0f);
+    *out         = km_host_bool(ok);
+    return true;
+}
+
+bool terminal_kernel_register_scheme(KmCartridge* cart, void* state_or_null, char* err_buf, size_t err_cap) {
+    (void)err_buf;
+    (void)err_cap;
+    static const char* const LIB[3]    = {"summa", "terminal", "kernel"};
+    const KmHostNativeEntry  entries[] = {
+        {"terminal-send!", term_scm_send, state_or_null},
+        {"terminal-pump!", term_scm_pump, state_or_null},
+        {"terminal-screen-text", term_scm_screen, state_or_null},
+        {"terminal-cols", term_scm_cols, state_or_null},
+        {"terminal-rows", term_scm_rows, state_or_null},
+        {"terminal-resize!", term_scm_resize, state_or_null},
+        {"terminal-clear!", term_scm_clear, state_or_null},
+        {"terminal-render!", term_scm_render, state_or_null},
+    };
+    return km_cartridge_register_library(cart, LIB, 3u, entries, sizeof(entries) / sizeof(entries[0]));
+}
+
+/* ── MCP Tools: terminal namespace ────────────────────────────────────────── */
+
+static bool term_mcp_info(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    (void)args;
+    TerminalKernelState* st = ud;
+    terminal_kernel_pump(st);
+    *is_err = false;
+    snprintf(out,
+             cap,
+             "cols=%u rows=%u cursor=(%u,%u) title=%s alive=%s pid=%d",
+             st->term.cols,
+             st->term.rows,
+             st->term.cursor_x,
+             st->term.cursor_y,
+             st->term.title,
+             st->alive ? "true" : "false",
+             summa_term_pty_pid(st->pty));
+    return true;
+}
+
+static bool term_mcp_send_input(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    TerminalKernelState* st   = ud;
+    const char*          text = km_mcp_arg_str(args, "text");
+    if (!text) {
+        *is_err = true;
+        snprintf(out, cap, "requires 'text'");
+        return true;
+    }
+    bool ok = terminal_kernel_send_bytes(st, text, strlen(text));
+    terminal_kernel_pump(st);
+    *is_err = !ok;
+    snprintf(out, cap, ok ? "sent %zu bytes" : "send failed", strlen(text));
+    return true;
+}
+
+static bool term_mcp_read_screen(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    (void)args;
+    TerminalKernelState* st = ud;
+    terminal_kernel_pump(st);
+    terminal_kernel_read_screen_text(st, out, cap);
+    *is_err = false;
+    return true;
+}
+
+static bool term_mcp_resize(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    TerminalKernelState* st   = ud;
+    int64_t              cols = 80, rows = 24;
+    km_mcp_arg_i64(args, "cols", &cols);
+    km_mcp_arg_i64(args, "rows", &rows);
+    bool ok = terminal_kernel_resize(st, (uint32_t)cols, (uint32_t)rows);
+    *is_err = !ok;
+    snprintf(out, cap, ok ? "resized %ux%u" : "resize failed", st->term.cols, st->term.rows);
+    return true;
+}
+
+static bool term_mcp_clear(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    (void)args;
+    TerminalKernelState* st = ud;
+    summa_terminal_clear(&st->term, false);
+    *is_err = false;
+    snprintf(out, cap, "cleared");
+    return true;
+}
+
+static bool term_mcp_save_dron(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    TerminalKernelState* st       = ud;
+    const char*          path     = km_mcp_arg_str(args, "path");
+    char                 err[128] = {0};
+    bool                 ok       = term_save_file(st, path, err, sizeof(err));
+    *is_err                       = !ok;
+    snprintf(out, cap, ok ? "saved %.255s" : "%s", ok ? st->file_path : err);
+    return true;
+}
+
+void terminal_kernel_register_mcp(KmMcpServer* srv, void* state, const char* prefix) {
+    if (!srv || !state)
+        return;
+    const char* pfx = (prefix && *prefix) ? prefix : "terminal";
+    struct {
+        const char* sub;
+        const char* desc;
+        const char* schema;
+        KmMcpToolFn fn;
+    } const TOOLS[] = {
+        {"info",
+         "Inspect terminal dimensions, cursor, title, and PTY status.",
+         "{\"type\":\"object\"}",
+         term_mcp_info},
+        {"send_input",
+         "Write text or escape sequences into terminal PTY.",
+         "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}",
+         term_mcp_send_input},
+        {"read_screen",
+         "Pump PTY output and return visible terminal grid text.",
+         "{\"type\":\"object\"}",
+         term_mcp_read_screen},
+        {"resize",
+         "Resize terminal grid and PTY winsize.",
+         "{\"type\":\"object\",\"properties\":{\"cols\":{\"type\":\"integer\"},\"rows\":{\"type\":\"integer\"}}}",
+         term_mcp_resize},
+        {"clear", "Clear visible terminal screen.", "{\"type\":\"object\"}", term_mcp_clear},
+        {"save_dron",
+         "Save terminal session snapshot as .term.dron.",
+         "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+         term_mcp_save_dron},
+    };
+    for (size_t i = 0; i < sizeof(TOOLS) / sizeof(TOOLS[0]); ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "%.20s/%.40s", pfx, TOOLS[i].sub);
+        km_mcp_register_tool(srv, name, TOOLS[i].desc, TOOLS[i].schema, TOOLS[i].fn, state);
+    }
+}
+
+static const KmAppKernelVTable TERMINAL_VTABLE = {
+    .name             = "terminal",
+    .display_name     = "Terminal",
+    .extension        = ".term.dron",
+    .thread_policy    = KM_KERNEL_THREAD_PARALLEL,
+    .create           = term_create,
+    .destroy          = term_destroy,
+    .open_file        = term_open_file,
+    .save_file        = term_save_file,
+    .serialize_dron   = term_serialize,
+    .deserialize_dron = term_deserialize,
+    .tick_and_draw    = term_tick_and_draw,
+    .on_asset_event   = nullptr,
+    .register_mcp     = terminal_kernel_register_mcp,
+    .register_scheme  = terminal_kernel_register_scheme,
+};
+
+const KmAppKernelVTable* terminal_kernel_vtable(void) {
+    return &TERMINAL_VTABLE;
+}

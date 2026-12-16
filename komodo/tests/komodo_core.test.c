@@ -1,5 +1,7 @@
 #define SUMMA_TEST_IMPLEMENTATION
+#include <komodo/km_bundle.h>
 #include <komodo/km_draw.h>
+#include <unistd.h>
 #include <komodo/km_engine.h>
 #include <komodo/km_raster.h>
 #include <komodo/km_types.h>
@@ -526,6 +528,57 @@ static void test_instanced_draw_parity_and_clip_append(void) {
     km_texture_store_free(&ts);
 }
 
+static void test_zip_bundle_store_roundtrip(void) {
+    char zip_path[128], out_dir[128], extracted_file[256];
+    snprintf(zip_path, sizeof(zip_path), "/tmp/km_zip_test_%d.zip", (int)getpid());
+    snprintf(out_dir, sizeof(out_dir), "/tmp/km_zip_ext_%d", (int)getpid());
+    snprintf(extracted_file, sizeof(extracted_file), "%s/sub/project.dron", out_dir);
+
+    const char*   dron_payload   = "^StudioProject {:name \"ZipDemo\" :version 1}";
+    const uint8_t bin_payload[5] = {0x89u, 'P', 'N', 'G', 0x0Du};
+
+    KmZipWriter w = {0};
+    SUMMA_TEST_ASSERT(km_zip_writer_open(&w, zip_path));
+    SUMMA_TEST_ASSERT(km_zip_writer_add_memory(&w, "sub/project.dron", dron_payload, strlen(dron_payload)));
+    SUMMA_TEST_ASSERT(km_zip_writer_add_memory(&w, "assets/icon.bin", bin_payload, sizeof(bin_payload)));
+    SUMMA_TEST_ASSERT(km_zip_writer_close(&w));
+
+    KmZipEntryInfo* entries = nullptr;
+    size_t          count   = 0u;
+    SUMMA_TEST_ASSERT(km_zip_list_entries(zip_path, &entries, &count));
+    SUMMA_TEST_ASSERT_EQ(2u, count);
+    SUMMA_TEST_ASSERT_EQ_STR("sub/project.dron", entries[0].name);
+    free(entries);
+
+    uint8_t* read_dron = nullptr;
+    size_t   read_sz   = 0u;
+    SUMMA_TEST_ASSERT(km_zip_read_entry(zip_path, "sub/project.dron", &read_dron, &read_sz));
+    SUMMA_TEST_ASSERT_EQ_STR(dron_payload, (const char*)read_dron);
+    free(read_dron);
+
+    SUMMA_TEST_ASSERT(km_zip_extract_to_dir(zip_path, out_dir));
+    FILE* f = fopen(extracted_file, "rb");
+    SUMMA_TEST_ASSERT(f != nullptr);
+    if (f) {
+        char   buf[128] = {0};
+        size_t n        = fread(buf, 1u, sizeof(buf) - 1u, f);
+        buf[n]          = '\0';
+        fclose(f);
+        SUMMA_TEST_ASSERT_EQ_STR(dron_payload, buf);
+    }
+
+    char sub_dir[256], assets_dir[256], icon_file[256];
+    snprintf(sub_dir, sizeof(sub_dir), "%s/sub", out_dir);
+    snprintf(assets_dir, sizeof(assets_dir), "%s/assets", out_dir);
+    snprintf(icon_file, sizeof(icon_file), "%s/assets/icon.bin", out_dir);
+    remove(extracted_file);
+    remove(icon_file);
+    rmdir(sub_dir);
+    rmdir(assets_dir);
+    rmdir(out_dir);
+    remove(zip_path);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_core", argc, argv);
     SUMMA_TEST_RUN(test_rng_determinism);
@@ -538,5 +591,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_font_store_hidpi_pixel_scale_rebake);
     SUMMA_TEST_RUN(test_default_mono_ttf_cell_fit);
     SUMMA_TEST_RUN(test_instanced_draw_parity_and_clip_append);
+    SUMMA_TEST_RUN(test_zip_bundle_store_roundtrip);
     return summa_test_end();
 }

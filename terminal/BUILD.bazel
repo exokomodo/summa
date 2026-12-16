@@ -1,0 +1,49 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+cc_library(
+    name = "kernel",
+    srcs = [
+        "src/terminal_kernel.c",
+        "src/terminal_pty.c",
+    ],
+    hdrs = [
+        "include/terminal/terminal_kernel.h",
+        "include/terminal/terminal_pty.h",
+    ],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:summa",
+        "//komodo:core",
+        "//komodo:scheme",
+    ],
+)
+
+cc_binary(
+    name = "terminal",
+    srcs = ["main.c"],
+    copts = SUMMA_COPTS,
+    data = ["cartridge.scm"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":kernel",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//komodo:sdl3",
+    ],
+)
+
+cc_test(
+    name = "terminal_app_test",
+    srcs = ["tests/terminal_app.test.c"],
+    copts = SUMMA_COPTS,
+    data = ["cartridge.scm"],
+    deps = [
+        ":kernel",
+        "//:summa",
+        "//komodo:core",
+        "//komodo:scheme",
+    ],
+)
