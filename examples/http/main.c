@@ -113,42 +113,55 @@ int main(int argc, char** argv) {
     }
 
     char prog_src[4096];
-    snprintf(prog_src,
-             sizeof(prog_src),
-             "(define (format-headers hdrs)\n"
-             "  (let loop ((hs hdrs) (acc \"\"))\n"
-             "    (if (null? hs)\n"
-             "        acc\n"
-             "        (loop (cdr hs)\n"
-             "              (string-append acc \"  \" (caar hs) \": \" (cdar hs) \"\\n\")))))\n"
-             "\n"
-             "(define (echo-handler req)\n"
-             "  (let* ((base (http-response))\n"
-             "         (with-hdrs (http-response-with-headers base\n"
-             "                      '((\"Content-Type\" . \"text/plain; charset=utf-8\")\n"
-             "                        (\"X-Powered-By\" . \"summa-http\"))))\n"
-             "         (body (string-append\n"
-             "                 \"Method:  \" (http-request-method req) \"\\n\"\n"
-             "                 \"Path:    \" (http-request-path req) \"\\n\"\n"
-             "                 \"Query:   \" (http-request-query req) \"\\n\"\n"
-             "                 \"Version: \" (http-request-version req) \"\\n\"\n"
-             "                 \"Remote:  \" (http-request-remote req) \"\\n\"\n"
-             "                 \"Headers:\\n\" (format-headers (http-request-headers req))\n"
-             "                 \"Body:\\n\" (http-request-body req) \"\\n\")))\n"
-             "    (http-response-with-body with-hdrs body)))\n"
-             "\n"
-             "(define server\n"
-             "  (make-web-server\n"
-             "    `((hostname . \"%s\")\n"
-             "      (port . %lld)\n"
-             "      (thread-count . %lld)\n"
-             "      (queue-cap . 256)\n"
-             "      (handler . ,echo-handler))))\n"
-             "(web-server-start! server)\n"
-             "(web-server-port server)\n",
-             host,
-             (long long)port,
-             (long long)threads);
+    snprintf(
+        prog_src,
+        sizeof(prog_src),
+        "(define accept-query-types '(\"text/plain\" \"application/x-www-form-urlencoded\" \"application/json\"))\n"
+        "(define (format-headers hdrs)\n"
+        "  (let loop ((hs hdrs) (acc \"\"))\n"
+        "    (if (null? hs)\n"
+        "        acc\n"
+        "        (loop (cdr hs)\n"
+        "              (string-append acc \"  \" (caar hs) \": \" (cdar hs) \"\\n\")))))\n"
+        "\n"
+        "(define (echo-handler req)\n"
+        "  (let* ((m (http-request-method req))\n"
+        "         (ct (http-request-content-type req))\n"
+        "         (base (http-response-with-accept-query\n"
+        "                 (http-response-with-headers (http-response)\n"
+        "                   '((\"Content-Type\" . \"text/plain; charset=utf-8\")\n"
+        "                     (\"X-Powered-By\" . \"summa-http\")\n"
+        "                     (\"Allow\" . \"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, QUERY\")))\n"
+        "                 accept-query-types)))\n"
+        "    (if (and (http-request-query-method? req) (or (not ct) (string=? ct \"\")))\n"
+        "        (http-response-with-status\n"
+        "          (http-response-with-body base\n"
+        "            \"400 Bad Request: RFC 10008 requires a Content-Type header on QUERY requests\\n\")\n"
+        "          400)\n"
+        "        (let ((body (string-append\n"
+        "                      \"Method:     \" m \"\\n\"\n"
+        "                      \"Safe:       \" (if (http-method-safe? m) \"yes\" \"no\") \"\\n\"\n"
+        "                      \"Idempotent: \" (if (http-method-idempotent? m) \"yes\" \"no\") \"\\n\"\n"
+        "                      \"Path:       \" (http-request-path req) \"\\n\"\n"
+        "                      \"Query:      \" (http-request-query req) \"\\n\"\n"
+        "                      \"Version:    \" (http-request-version req) \"\\n\"\n"
+        "                      \"Remote:     \" (http-request-remote req) \"\\n\"\n"
+        "                      \"Headers:\\n\" (format-headers (http-request-headers req))\n"
+        "                      \"Body:\\n\" (http-request-body req) \"\\n\")))\n"
+        "          (http-response-with-body base body)))))\n"
+        "\n"
+        "(define server\n"
+        "  (make-web-server\n"
+        "    `((hostname . \"%s\")\n"
+        "      (port . %lld)\n"
+        "      (thread-count . %lld)\n"
+        "      (queue-cap . 256)\n"
+        "      (handler . ,echo-handler))))\n"
+        "(web-server-start! server)\n"
+        "(web-server-port server)\n",
+        host,
+        (long long)port,
+        (long long)threads);
 
     SummaSchemeValue port_val = summa_make_scheme_unspecified();
     SummaSchemeError err      = summa_scheme_eval_cstr(env, prog_src, &port_val);
@@ -171,6 +184,10 @@ int main(int argc, char** argv) {
     printf("Try:\n");
     printf("  curl -i \"http://%s:%lld/hello?name=summa\"\n", host, (long long)bound);
     printf("  curl -i -X POST -H \"X-Custom: test\" -d \"ping from curl\" \"http://%s:%lld/echo\"\n",
+           host,
+           (long long)bound);
+    printf("  curl -i -X QUERY -H \"Content-Type: text/plain\" -d \"select * from items\" "
+           "\"http://%s:%lld/search?limit=10\"\n",
            host,
            (long long)bound);
     fflush(stdout);

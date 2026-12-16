@@ -596,11 +596,13 @@ static void summa_http_apply_scheme_response(const SummaSchemeValue* val, SummaH
                            (v->type == SummaSchemeBooleanType && !v->value.boolean.value)) {
                     summa_http_response_set_body_cstr(resp, "");
                 }
-            } else if (v && summa_http_key_matches(key, "headers")) {
-                SummaSchemeValue hc = *v;
+            } else if (summa_http_key_matches(key, "headers")) {
+                SummaSchemeValue hc = entry->value.pair->cdr;
                 if (hc.type == SummaSchemePairType && hc.value.pair &&
-                    hc.value.pair->car.type == SummaSchemePairType && hc.value.pair->car.value.pair &&
-                    hc.value.pair->car.value.pair->car.type == SummaSchemePairType) {
+                    hc.value.pair->cdr.type == SummaSchemeNullType &&
+                    (hc.value.pair->car.type == SummaSchemeNullType ||
+                     (hc.value.pair->car.type == SummaSchemePairType && hc.value.pair->car.value.pair &&
+                      hc.value.pair->car.value.pair->car.type == SummaSchemePairType))) {
                     hc = hc.value.pair->car;
                 }
                 while (hc.type == SummaSchemePairType && hc.value.pair) {
@@ -921,7 +923,7 @@ static SummaSchemeError summa_http_native_server_destroy([[maybe_unused]] const 
     return summa_success();
 }
 
-static const char* const SUMMA_HTTP_SCHEME_PRELUDE =
+static const char* const SUMMA_HTTP_SCHEME_PRELUDES[] = {
     "(define (summa-http-assoc-ref alist key default)\n"
     "  (let ((p (assq key alist)))\n"
     "    (if p (cdr p) default)))\n"
@@ -979,7 +981,64 @@ static const char* const SUMMA_HTTP_SCHEME_PRELUDE =
     "        (let ((h (car rem)))\n"
     "          (loop (cdr rem)\n"
     "                (http-response-with-header cur (car h)\n"
-    "                  (if (and (pair? (cdr h)) (null? (cddr h))) (cadr h) (cdr h))))))))\n";
+    "                  (if (and (pair? (cdr h)) (null? (cddr h))) (cadr h) (cdr h))))))))\n",
+
+    "(define (http-method-safe? method)\n"
+    "  (and (string? method)\n"
+    "       (or (string=? method \"GET\")\n"
+    "           (string=? method \"HEAD\")\n"
+    "           (string=? method \"OPTIONS\")\n"
+    "           (string=? method \"TRACE\")\n"
+    "           (string=? method \"QUERY\"))))\n"
+    "\n"
+    "(define (http-method-idempotent? method)\n"
+    "  (and (string? method)\n"
+    "       (or (http-method-safe? method)\n"
+    "           (string=? method \"PUT\")\n"
+    "           (string=? method \"DELETE\"))))\n"
+    "\n"
+    "(define (http-method-cacheable? method)\n"
+    "  (and (string? method)\n"
+    "       (or (string=? method \"GET\")\n"
+    "           (string=? method \"HEAD\")\n"
+    "           (string=? method \"POST\")\n"
+    "           (string=? method \"QUERY\"))))\n"
+    "\n"
+    "(define (http-request-query-method? req)\n"
+    "  (string=? (http-request-method req) \"QUERY\"))\n"
+    "\n"
+    "(define (http-request-content-type req)\n"
+    "  (http-request-header req \"content-type\"))\n"
+    "\n"
+    "(define (summa-http-join-comma items)\n"
+    "  (let loop ((rest items) (acc \"\"))\n"
+    "    (if (not (pair? rest))\n"
+    "        acc\n"
+    "        (let ((next (if (string=? acc \"\") (car rest) (string-append acc \", \" (car rest)))))\n"
+    "          (loop (cdr rest) next)))))\n"
+    "\n"
+    "(define (http-response-with-accept-query resp media-types)\n"
+    "  (let ((val (if (string? media-types) media-types (summa-http-join-comma media-types))))\n"
+    "    (http-response-with-header resp \"Accept-Query\" val)))\n"
+    "\n"
+    "(define (http-response-unsupported-query-media-type accept-query)\n"
+    "  (let* ((base (http-response 415\n"
+    "                 '((\"Content-Type\" . \"text/plain; charset=utf-8\"))\n"
+    "                 \"415 Unsupported Media Type\\n\"))\n"
+    "         (hdr (cond\n"
+    "                ((or (not accept-query) (null? accept-query)) #f)\n"
+    "                ((string? accept-query) (if (string=? accept-query \"\") #f accept-query))\n"
+    "                ((pair? accept-query)\n"
+    "                 (let ((joined (summa-http-join-comma accept-query)))\n"
+    "                   (if (string=? joined \"\") #f joined)))\n"
+    "                (else #f))))\n"
+    "    (if hdr\n"
+    "        (http-response-with-header base \"Accept-Query\" hdr)\n"
+    "        base)))\n"
+    "\n"
+    "(define (http-response-query-redirect location)\n"
+    "  (http-response 303 (list (cons \"Location\" location)) \"\"))\n",
+};
 
 bool summa_http_scheme_register(SummaSchemeEnvironment env) {
     if (!env)
@@ -1003,10 +1062,14 @@ bool summa_http_scheme_register(SummaSchemeEnvironment env) {
             return false;
     }
 
-    SummaSchemeValue res = summa_make_scheme_unspecified();
-    SummaSchemeError err = summa_scheme_eval_cstr(env, SUMMA_HTTP_SCHEME_PRELUDE, &res);
-    summa_scheme_value_free(&res);
-    return !err.had;
+    for (size_t i = 0u; i < sizeof(SUMMA_HTTP_SCHEME_PRELUDES) / sizeof(SUMMA_HTTP_SCHEME_PRELUDES[0]); ++i) {
+        SummaSchemeValue res = summa_make_scheme_unspecified();
+        SummaSchemeError err = summa_scheme_eval_cstr(env, SUMMA_HTTP_SCHEME_PRELUDES[i], &res);
+        summa_scheme_value_free(&res);
+        if (err.had)
+            return false;
+    }
+    return true;
 }
 
 void summa_http_scheme_shutdown_all(void) {
