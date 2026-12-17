@@ -825,6 +825,13 @@ typedef enum {
     SUMMA_VM_FSYM_LIST,
     SUMMA_VM_FSYM_VEC_REF,
     SUMMA_VM_FSYM_VEC_SET,
+    SUMMA_VM_FSYM_ABS,
+    SUMMA_VM_FSYM_MIN,
+    SUMMA_VM_FSYM_MAX,
+    SUMMA_VM_FSYM_CHAR_EQ,
+    SUMMA_VM_FSYM_LENGTH,
+    SUMMA_VM_FSYM_LIST_REF,
+    SUMMA_VM_FSYM_VEC_LEN,
     SUMMA_VM_FSYM_COUNT,
 } SummaSchemeVmFastSymIdx;
 
@@ -17443,29 +17450,36 @@ static void summa_scheme_symbols_ensure_locked(void) {
         return;
     }
 
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ADD]     = summa_scheme_symbol_intern_locked("+");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_SUB]     = summa_scheme_symbol_intern_locked("-");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_MUL]     = summa_scheme_symbol_intern_locked("*");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_DIV]     = summa_scheme_symbol_intern_locked("/");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_QUOT]    = summa_scheme_symbol_intern_locked("quotient");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_REM]     = summa_scheme_symbol_intern_locked("remainder");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_MOD]     = summa_scheme_symbol_intern_locked("modulo");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NUM_EQ]  = summa_scheme_symbol_intern_locked("=");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LT]      = summa_scheme_symbol_intern_locked("<");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GT]      = summa_scheme_symbol_intern_locked(">");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LE]      = summa_scheme_symbol_intern_locked("<=");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GE]      = summa_scheme_symbol_intern_locked(">=");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ZERO_P]  = summa_scheme_symbol_intern_locked("zero?");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NOT]     = summa_scheme_symbol_intern_locked("not");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_EQ_P]    = summa_scheme_symbol_intern_locked("eq?");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NULL_P]  = summa_scheme_symbol_intern_locked("null?");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_PAIR_P]  = summa_scheme_symbol_intern_locked("pair?");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CAR]     = summa_scheme_symbol_intern_locked("car");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CDR]     = summa_scheme_symbol_intern_locked("cdr");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CONS]    = summa_scheme_symbol_intern_locked("cons");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LIST]    = summa_scheme_symbol_intern_locked("list");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_REF] = summa_scheme_symbol_intern_locked("vector-ref");
-    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_SET] = summa_scheme_symbol_intern_locked("vector-set!");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ADD]      = summa_scheme_symbol_intern_locked("+");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_SUB]      = summa_scheme_symbol_intern_locked("-");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_MUL]      = summa_scheme_symbol_intern_locked("*");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_DIV]      = summa_scheme_symbol_intern_locked("/");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_QUOT]     = summa_scheme_symbol_intern_locked("quotient");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_REM]      = summa_scheme_symbol_intern_locked("remainder");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_MOD]      = summa_scheme_symbol_intern_locked("modulo");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NUM_EQ]   = summa_scheme_symbol_intern_locked("=");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LT]       = summa_scheme_symbol_intern_locked("<");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GT]       = summa_scheme_symbol_intern_locked(">");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LE]       = summa_scheme_symbol_intern_locked("<=");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_GE]       = summa_scheme_symbol_intern_locked(">=");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ZERO_P]   = summa_scheme_symbol_intern_locked("zero?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NOT]      = summa_scheme_symbol_intern_locked("not");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_EQ_P]     = summa_scheme_symbol_intern_locked("eq?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_NULL_P]   = summa_scheme_symbol_intern_locked("null?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_PAIR_P]   = summa_scheme_symbol_intern_locked("pair?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CAR]      = summa_scheme_symbol_intern_locked("car");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CDR]      = summa_scheme_symbol_intern_locked("cdr");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CONS]     = summa_scheme_symbol_intern_locked("cons");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LIST]     = summa_scheme_symbol_intern_locked("list");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_REF]  = summa_scheme_symbol_intern_locked("vector-ref");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_SET]  = summa_scheme_symbol_intern_locked("vector-set!");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_ABS]      = summa_scheme_symbol_intern_locked("abs");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_MIN]      = summa_scheme_symbol_intern_locked("min");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_MAX]      = summa_scheme_symbol_intern_locked("max");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CHAR_EQ]  = summa_scheme_symbol_intern_locked("char=?");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LENGTH]   = summa_scheme_symbol_intern_locked("length");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_LIST_REF] = summa_scheme_symbol_intern_locked("list-ref");
+    SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_VEC_LEN]  = summa_scheme_symbol_intern_locked("vector-length");
 
     for (size_t i = 0; i < SUMMA_SCHEME_SYNTAX_KEYWORD_COUNT; i++) {
         const SummaSchemeSymbolName sym = summa_scheme_symbol_intern_locked(SUMMA_SCHEME_SYNTAX_KEYWORDS[i].name);
@@ -22608,6 +22622,13 @@ typedef enum {
     VM_OP_PAIR_P,
     VM_OP_VEC_REF,
     VM_OP_VEC_SET,
+    VM_OP_ABS,
+    VM_OP_MIN_RR,
+    VM_OP_MAX_RR,
+    VM_OP_CHAR_EQ,
+    VM_OP_LENGTH,
+    VM_OP_LIST_REF,
+    VM_OP_VEC_LEN,
     VM_OP_JMP,
     VM_OP_JMP_SELF,
     VM_OP_JMP_NOT_EPOCH,
@@ -24802,6 +24823,12 @@ static bool vm_try_compile_fast_call(
         } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_VEC_REF)) {
             bin_op = VM_OP_VEC_REF;
             is_bin = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_CHAR_EQ)) {
+            bin_op = VM_OP_CHAR_EQ;
+            is_bin = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_LIST_REF)) {
+            bin_op = VM_OP_LIST_REF;
+            is_bin = true;
         }
         if (is_bin) {
             const uint8_t t0 = vm_compile_operand(fc, list->items[1]);
@@ -24810,6 +24837,28 @@ static bool vm_try_compile_fast_call(
             fc->reg_top = outer_saved;
             VM_FINISH_FAST(out_reg);
         }
+    }
+
+    if ((vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_MIN) || vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_MAX)) &&
+        argc >= 2u && argc <= 127u) {
+        const uint8_t mm_op = vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_MIN) ? VM_OP_MIN_RR : VM_OP_MAX_RR;
+        if (argc == 2u) {
+            const uint8_t t0 = vm_compile_operand(fc, list->items[1]);
+            const uint8_t t1 = vm_compile_operand(fc, list->items[2]);
+            vm_emit(fc, summa_vm_ins_abc(mm_op, out_reg, t0, t1));
+            fc->reg_top = outer_saved;
+            VM_FINISH_FAST(out_reg);
+        }
+        const uint8_t base = vm_alloc_temp_block(fc, (uint32_t)argc);
+        for (size_t i = 0; i < argc; i++) {
+            vm_compile_expr(fc, list->items[i + 1u], VM_CTX_VALUE, (uint8_t)(base + i));
+        }
+        vm_emit(fc, summa_vm_ins_abc(mm_op, out_reg, base, (uint8_t)(base + 1u)));
+        for (size_t i = 2u; i < argc; i++) {
+            vm_emit(fc, summa_vm_ins_abc(mm_op, out_reg, out_reg, (uint8_t)(base + i)));
+        }
+        fc->reg_top = outer_saved;
+        VM_FINISH_FAST(out_reg);
     }
 
     if (argc == 1u) {
@@ -24848,6 +24897,15 @@ static bool vm_try_compile_fast_call(
             is_un = true;
         } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_PAIR_P)) {
             un_op = VM_OP_PAIR_P;
+            is_un = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_ABS)) {
+            un_op = VM_OP_ABS;
+            is_un = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_LENGTH)) {
+            un_op = VM_OP_LENGTH;
+            is_un = true;
+        } else if (vm_is_static_fastop(fc, sym, SUMMA_VM_FSYM_VEC_LEN)) {
+            un_op = VM_OP_VEC_LEN;
             is_un = true;
         }
         if (is_un) {
@@ -25105,6 +25163,10 @@ static bool vm_is_tiny_leaf_expr(const SummaVmFuncCompiler*   fc,
         fast_ok = true;
     } else if (vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_DIV) && argc >= 2u) {
         fast_ok = true;
+    } else if ((vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_MIN) ||
+                vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_MAX)) &&
+               argc >= 2u && argc <= 127u) {
+        fast_ok = true;
     } else if (argc == 2u && (vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_QUOT) ||
                               vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_REM) ||
                               vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_MOD) ||
@@ -25115,14 +25177,19 @@ static bool vm_is_tiny_leaf_expr(const SummaVmFuncCompiler*   fc,
                               vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_GE) ||
                               vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_EQ_P) ||
                               vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_CONS) ||
-                              vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_VEC_REF))) {
+                              vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_VEC_REF) ||
+                              vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_CHAR_EQ) ||
+                              vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_LIST_REF))) {
         fast_ok = true;
     } else if (argc == 1u && (vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_CAR) ||
                               vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_CDR) ||
                               vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_ZERO_P) ||
                               vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_NOT) ||
                               vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_NULL_P) ||
-                              vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_PAIR_P))) {
+                              vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_PAIR_P) ||
+                              vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_ABS) ||
+                              vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_LENGTH) ||
+                              vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_VEC_LEN))) {
         fast_ok = true;
     } else if (argc == 3u && vm_is_static_fastop_readonly(fc, sym, SUMMA_VM_FSYM_VEC_SET)) {
         fast_ok = true;
@@ -26968,6 +27035,14 @@ static void summa_jit_a64_fneg_d(SummaJitA64Buf* b, uint32_t dd, uint32_t dn) {
     summa_jit_a64_emit(b, 0x1E614000u | ((dn & 31u) << 5) | (dd & 31u));
 }
 
+static void summa_jit_a64_fabs_d(SummaJitA64Buf* b, uint32_t dd, uint32_t dn) {
+    summa_jit_a64_emit(b, 0x1E60C000u | ((dn & 31u) << 5) | (dd & 31u));
+}
+
+static void summa_jit_a64_fcsel_d(SummaJitA64Buf* b, uint32_t dd, uint32_t dn, uint32_t dm, uint32_t cond) {
+    summa_jit_a64_emit(b, 0x1E600C00u | ((dm & 31u) << 16) | ((cond & 15u) << 12) | ((dn & 31u) << 5) | (dd & 31u));
+}
+
 static void summa_jit_a64_fcmp_d(SummaJitA64Buf* b, uint32_t dn, uint32_t dm) {
     summa_jit_a64_emit(b, 0x1E602000u | ((dm & 31u) << 16) | ((dn & 31u) << 5));
 }
@@ -27353,8 +27428,22 @@ static void a64_emit_box_scheme_val_x0(SummaJitA64Ctx* c, bool prefer_pair) {
     summa_jit_a64_ubfx(b, A64_X0, A64_X2, 0u, 48u);
     const uint32_t done1 = summa_jit_a64_b(b, 0);
 
-    /* Check Pair (14) */
+    /* Check Floating */
     summa_jit_a64_patch(b, not_int, b->len, A64_FIXUP_BCOND19);
+    summa_jit_a64_cmp_imm(b, A64_X1, (uint32_t)SummaSchemeFloatingType);
+    const uint32_t not_flt = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+    summa_jit_a64_ldr_x(
+        b, A64_X2, A64_X0, (uint32_t)(offsetof(SummaSchemeValue, value) + offsetof(SummaSchemeFloating, value)));
+    summa_jit_a64_fmov_d_x(b, A64_D0, A64_X2);
+    summa_jit_a64_fcmp_d(b, A64_D0, A64_D0);
+    summa_jit_a64_movz(b, A64_X3, 0x0007u, 3u);
+    summa_jit_a64_add_reg(b, A64_X0, A64_X2, A64_X3, 0u);
+    summa_jit_a64_movz(b, A64_X3, 0x7FFFu, 3u); /* CANON_NAN_RAW + DOUBLE_OFFSET */
+    summa_jit_a64_csel(b, A64_X0, A64_X3, A64_X0, A64_COND_VS);
+    const uint32_t done_flt = summa_jit_a64_b(b, 0);
+
+    /* Check Pair (14) */
+    summa_jit_a64_patch(b, not_flt, b->len, A64_FIXUP_BCOND19);
     summa_jit_a64_cmp_imm(b, A64_X1, (uint32_t)SummaSchemePairType);
     const uint32_t not_pair = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
     summa_jit_a64_ldr_x(b, A64_X2, A64_X0, (uint32_t)offsetof(SummaSchemeValue, value));
@@ -27387,6 +27476,7 @@ static void a64_emit_box_scheme_val_x0(SummaJitA64Ctx* c, bool prefer_pair) {
     a64_emit_call_ctx_fn(c, (uint32_t)offsetof(SummaSchemeJitCtx, fn_box_copy));
 
     summa_jit_a64_patch(b, done1, b->len, A64_FIXUP_B26);
+    summa_jit_a64_patch(b, done_flt, b->len, A64_FIXUP_B26);
     summa_jit_a64_patch(b, done2, b->len, A64_FIXUP_B26);
     summa_jit_a64_patch(b, done3, b->len, A64_FIXUP_B26);
     summa_jit_a64_patch(b, done4, b->len, A64_FIXUP_B26);
@@ -28021,17 +28111,183 @@ static bool summa_scheme_jit_emit_arm64(const SummaSchemeVmProto proto,
             const uint32_t done_vs1 = summa_jit_a64_b(b, 0);
             summa_jit_a64_patch(b, not_fix, b->len, A64_FIXUP_CBZ19);
             summa_jit_a64_cmp_imm(b, A64_X6, 0x0006u); /* TAG_BOOL */
-            const uint32_t slow_val = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+            const uint32_t not_bool = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
             summa_jit_a64_movz(b, A64_X5, (uint16_t)SummaSchemeBooleanType, 0u);
             summa_jit_a64_str_w(b, A64_X5, A64_X4, (uint32_t)offsetof(SummaSchemeValue, type));
             summa_jit_a64_ubfx(b, A64_X5, A64_X2, 0u, 1u);
             summa_jit_a64_str_x(b, A64_X5, A64_X4, (uint32_t)offsetof(SummaSchemeValue, value));
             const uint32_t done_vs2 = summa_jit_a64_b(b, 0);
+            summa_jit_a64_patch(b, not_bool, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_movz(b, A64_X5, 0x0007u, 3u);
+            summa_jit_a64_sub_reg(b, A64_X6, A64_X2, A64_X5);
+            summa_jit_a64_movz(b, A64_X5, 0xFFF1u, 3u); /* HEAP_MIN - DOUBLE_OFFSET */
+            summa_jit_a64_cmp_reg(b, A64_X6, A64_X5);
+            const uint32_t slow_val = summa_jit_a64_b_cond(b, A64_COND_HS, 0);
+            summa_jit_a64_movz(b, A64_X5, (uint16_t)SummaSchemeFloatingType, 0u);
+            summa_jit_a64_str_w(b, A64_X5, A64_X4, (uint32_t)offsetof(SummaSchemeValue, type));
+            summa_jit_a64_str_x(b,
+                                A64_X6,
+                                A64_X4,
+                                (uint32_t)(offsetof(SummaSchemeValue, value) + offsetof(SummaSchemeFloating, value)));
+            const uint32_t done_vs3 = summa_jit_a64_b(b, 0);
             summa_jit_a64_patch(b, slow_old, b->len, A64_FIXUP_BCOND19);
             summa_jit_a64_patch(b, slow_val, b->len, A64_FIXUP_BCOND19);
             a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_vec_set_slow));
             summa_jit_a64_patch(b, done_vs1, b->len, A64_FIXUP_B26);
             summa_jit_a64_patch(b, done_vs2, b->len, A64_FIXUP_B26);
+            summa_jit_a64_patch(b, done_vs3, b->len, A64_FIXUP_B26);
+        } break;
+        case VM_OP_ABS: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X1, 48u);
+            const uint32_t fp_br = summa_jit_a64_cbnz_x(b, A64_X3, 0);
+            summa_jit_a64_sbfx(b, A64_X0, A64_X1, 0u, 48u);
+            summa_jit_a64_cmp_imm(b, A64_X0, 0u);
+            const uint32_t nonneg_br = summa_jit_a64_b_cond(b, A64_COND_GE, 0);
+            summa_jit_a64_sub_reg(b, A64_X0, A64_ZR, A64_X0);
+            summa_jit_a64_sbfx(b, A64_X3, A64_X0, 0u, 48u);
+            summa_jit_a64_cmp_reg(b, A64_X3, A64_X0);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ubfx(b, A64_X0, A64_X0, 0u, 48u);
+            const uint32_t int_done = summa_jit_a64_b(b, 0);
+            summa_jit_a64_patch(b, fp_br, b->len, A64_FIXUP_CBZ19);
+            a64_emit_load_fp_only(&ctx, A64_D0, A64_X1, pc);
+            summa_jit_a64_fabs_d(b, A64_D0, A64_D0);
+            a64_emit_box_d0(&ctx);
+            summa_jit_a64_patch(b, nonneg_br, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_patch(b, int_done, b->len, A64_FIXUP_B26);
+            if (a == rb) {
+                summa_jit_a64_str_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            } else {
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            }
+        } break;
+        case VM_OP_MIN_RR:
+        case VM_OP_MAX_RR: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X2, A64_BASE, (uint32_t)rc * 8u);
+            summa_jit_a64_orr_reg(b, A64_X3, A64_X1, A64_X2);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X3, 48u);
+            const uint32_t fp_br = summa_jit_a64_cbnz_x(b, A64_X3, 0);
+            summa_jit_a64_lsl_imm(b, A64_X4, A64_X1, 16u);
+            summa_jit_a64_lsl_imm(b, A64_X5, A64_X2, 16u);
+            summa_jit_a64_cmp_reg(b, A64_X4, A64_X5);
+            summa_jit_a64_csel(b, A64_X0, A64_X1, A64_X2, (op == VM_OP_MIN_RR) ? A64_COND_LT : A64_COND_GT);
+            const uint32_t int_done = summa_jit_a64_b(b, 0);
+            summa_jit_a64_patch(b, fp_br, b->len, A64_FIXUP_CBZ19);
+            a64_emit_load_fp_reg(&ctx, A64_D0, A64_X1, pc);
+            a64_emit_load_fp_reg(&ctx, A64_D1, A64_X2, pc);
+            summa_jit_a64_fcmp_d(b, A64_D1, A64_D0);
+            summa_jit_a64_fcsel_d(b, A64_D0, A64_D1, A64_D0, (op == VM_OP_MIN_RR) ? A64_COND_MI : A64_COND_GT);
+            const uint32_t nan_br = summa_jit_a64_b_cond(b, A64_COND_VS, 0);
+            summa_jit_a64_fmov_x_d(b, A64_X0, A64_D0);
+            summa_jit_a64_movz(b, A64_X3, 0x0007u, 3u);
+            summa_jit_a64_add_reg(b, A64_X0, A64_X0, A64_X3, 0u);
+            const uint32_t fp_done = summa_jit_a64_b(b, 0);
+            summa_jit_a64_patch(b, nan_br, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_movz(b, A64_X0, 0x7FFFu, 3u); /* CANON_NAN_RAW + DOUBLE_OFFSET */
+            summa_jit_a64_patch(b, int_done, b->len, A64_FIXUP_B26);
+            summa_jit_a64_patch(b, fp_done, b->len, A64_FIXUP_B26);
+            if (a == rb || a == rc) {
+                summa_jit_a64_str_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            } else {
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            }
+        } break;
+        case VM_OP_CHAR_EQ: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X2, A64_BASE, (uint32_t)rc * 8u);
+            summa_jit_a64_movz(b, A64_X3, 0x0001u, 0u);
+            summa_jit_a64_movk(b, A64_X3, 0x0004u, 1u); /* TAG_CHAR >> 32 */
+            summa_jit_a64_lsr_imm(b, A64_X4, A64_X1, 32u);
+            summa_jit_a64_cmp_reg(b, A64_X4, A64_X3);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_lsr_imm(b, A64_X4, A64_X2, 32u);
+            summa_jit_a64_cmp_reg(b, A64_X4, A64_X3);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_X2);
+            summa_jit_a64_cset(b, A64_X0, A64_COND_EQ);
+            summa_jit_a64_orr_reg(b, A64_X0, A64_FALSE, A64_X0);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_LENGTH: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_movz(b, A64_X0, 0u, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_NULL);
+            const uint32_t null_br = summa_jit_a64_b_cond(b, A64_COND_EQ, 0);
+            summa_jit_a64_lsr_imm(b, A64_X2, A64_X1, 48u);
+            summa_jit_a64_movz(b, A64_X3, 0xFFF8u, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 0u, 48u);
+            const uint32_t loop_hdr = b->len;
+            summa_jit_a64_add_imm(b, A64_X0, A64_X0, 1u);
+            summa_jit_a64_cmp_imm(b, A64_X0, 4095u);
+            a64_emit_deopt_bcond(&ctx, A64_COND_HI, pc);
+            summa_jit_a64_ldr_w(
+                b,
+                A64_X2,
+                A64_X1,
+                (uint32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, type)));
+            const uint32_t done_len = summa_jit_a64_cbz_w(b, A64_X2, 0);
+            summa_jit_a64_cmp_imm(b, A64_X2, (uint32_t)SummaSchemePairType);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ldr_x(
+                b,
+                A64_X1,
+                A64_X1,
+                (uint32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, value)));
+            a64_emit_deopt_cbz_x(&ctx, A64_X1, pc);
+            summa_jit_a64_b(b, (int32_t)loop_hdr - (int32_t)b->len);
+            summa_jit_a64_patch(b, null_br, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_patch(b, done_len, b->len, A64_FIXUP_CBZ19);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_LIST_REF: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X2, A64_BASE, (uint32_t)rc * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X1, 48u);
+            summa_jit_a64_movz(b, A64_X4, 0xFFF8u, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X3, A64_X4);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X2, 47u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc); /* non-fixnum or negative */
+            summa_jit_a64_cmp_imm(b, A64_X2, 4095u);
+            a64_emit_deopt_bcond(&ctx, A64_COND_HI, pc);
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 0u, 48u);
+            const uint32_t zero_idx = summa_jit_a64_cbz_x(b, A64_X2, 0);
+            const uint32_t lr_loop  = b->len;
+            summa_jit_a64_ldr_w(
+                b,
+                A64_X3,
+                A64_X1,
+                (uint32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, type)));
+            summa_jit_a64_cmp_imm(b, A64_X3, (uint32_t)SummaSchemePairType);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ldr_x(
+                b,
+                A64_X1,
+                A64_X1,
+                (uint32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, value)));
+            a64_emit_deopt_cbz_x(&ctx, A64_X1, pc);
+            summa_jit_a64_subs_imm(b, A64_X2, A64_X2, 1u);
+            summa_jit_a64_b_cond(b, A64_COND_NE, (int32_t)lr_loop - (int32_t)b->len);
+            summa_jit_a64_patch(b, zero_idx, b->len, A64_FIXUP_CBZ19);
+            summa_jit_a64_add_imm(b, A64_X0, A64_X1, (uint32_t)offsetof(struct SummaSchemePair_t, car));
+            a64_emit_box_scheme_val_x0(&ctx, false);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_VEC_LEN: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X2, A64_X1, 48u);
+            summa_jit_a64_movz(b, A64_X3, 0xFFFBu, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 0u, 48u);
+            summa_jit_a64_ldr_x(b, A64_X0, A64_X1, (uint32_t)offsetof(SummaList_t, length));
+            summa_jit_a64_lsr_imm(b, A64_X2, A64_X0, 47u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X2, pc);
+            a64_emit_set_reg(&ctx, a, A64_X0);
         } break;
 
         /* ── Control Flow & Fused Compare-and-Branches ─────────────────── */
@@ -29646,8 +29902,22 @@ static void x64_emit_box_scheme_val_rdi(SummaJitX64Ctx* c, bool prefer_pair) {
     summa_jit_x64_shr_ri(b, X64_RAX, 16u);
     const uint32_t done1 = summa_jit_x64_jmp_rel32(b);
 
-    /* Pair */
+    /* Floating */
     summa_jit_x64_patch_rel32(b, not_int, b->len);
+    summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SummaSchemeFloatingType);
+    const uint32_t not_flt = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+    summa_jit_x64_mov_rm64(
+        b, X64_RAX, X64_RDI, (int32_t)(offsetof(SummaSchemeValue, value) + offsetof(SummaSchemeFloating, value)));
+    summa_jit_x64_movq_xmm_r64(b, X64_XMM0, X64_RAX);
+    summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_DOUBLE_OFFSET);
+    summa_jit_x64_add_rr(b, X64_RAX, X64_RDX);
+    summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_CANON_NAN_RAW + SUMMA_VM_DOUBLE_OFFSET);
+    summa_jit_x64_ucomisd(b, X64_XMM0, X64_XMM0);
+    summa_jit_x64_cmovcc_rr(b, X64_CC_P, X64_RAX, X64_RDX);
+    const uint32_t done_flt = summa_jit_x64_jmp_rel32(b);
+
+    /* Pair */
+    summa_jit_x64_patch_rel32(b, not_flt, b->len);
     summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SummaSchemePairType);
     const uint32_t not_pair = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
     summa_jit_x64_mov_rm64(b, X64_RAX, X64_RDI, (int32_t)offsetof(SummaSchemeValue, value));
@@ -29681,6 +29951,7 @@ static void x64_emit_box_scheme_val_rdi(SummaJitX64Ctx* c, bool prefer_pair) {
     summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_box_copy));
 
     summa_jit_x64_patch_rel32(b, done1, b->len);
+    summa_jit_x64_patch_rel32(b, done_flt, b->len);
     summa_jit_x64_patch_rel32(b, done2, b->len);
     summa_jit_x64_patch_rel32(b, done3, b->len);
     summa_jit_x64_patch_rel32(b, done4, b->len);
@@ -30355,18 +30626,212 @@ static bool summa_scheme_jit_emit_x64(const SummaSchemeVmProto proto,
             const uint32_t done_vs1 = summa_jit_x64_jmp_rel32(b);
             summa_jit_x64_patch_rel32(b, not_fix, b->len);
             summa_jit_x64_cmp_ri(b, X64_R10, 0x0006);
-            const uint32_t slow_val = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            const uint32_t not_bool = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
             summa_jit_x64_mov_r32_imm32(b, X64_RCX, (uint32_t)SummaSchemeBooleanType);
             summa_jit_x64_mov_mr32(b, X64_R8, (int32_t)offsetof(SummaSchemeValue, type), X64_RCX);
             summa_jit_x64_mov_rr(b, X64_RAX, X64_RDX);
             summa_jit_x64_and_ri(b, X64_RAX, 1);
             summa_jit_x64_mov_mr64(b, X64_R8, (int32_t)offsetof(SummaSchemeValue, value), X64_RAX);
             const uint32_t done_vs2 = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, not_bool, b->len);
+            summa_jit_x64_mov_rr(b, X64_RAX, X64_RDX);
+            summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_DOUBLE_OFFSET);
+            summa_jit_x64_sub_rr(b, X64_RAX, X64_RCX);
+            summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_HEAP_MIN - SUMMA_VM_DOUBLE_OFFSET);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            const uint32_t slow_val = summa_jit_x64_jcc_rel32(b, X64_CC_AE);
+            summa_jit_x64_mov_r32_imm32(b, X64_RCX, (uint32_t)SummaSchemeFloatingType);
+            summa_jit_x64_mov_mr32(b, X64_R8, (int32_t)offsetof(SummaSchemeValue, type), X64_RCX);
+            summa_jit_x64_mov_mr64(b,
+                                   X64_R8,
+                                   (int32_t)(offsetof(SummaSchemeValue, value) + offsetof(SummaSchemeFloating, value)),
+                                   X64_RAX);
+            const uint32_t done_vs3 = summa_jit_x64_jmp_rel32(b);
             summa_jit_x64_patch_rel32(b, slow_old, b->len);
             summa_jit_x64_patch_rel32(b, slow_val, b->len);
             summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_vec_set_slow));
             summa_jit_x64_patch_rel32(b, done_vs1, b->len);
             summa_jit_x64_patch_rel32(b, done_vs2, b->len);
+            summa_jit_x64_patch_rel32(b, done_vs3, b->len);
+        } break;
+        case VM_OP_ABS: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            const uint32_t fp_br = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_sar_ri(b, X64_RAX, 16u);
+            summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+            const uint32_t nonneg_br = summa_jit_x64_jcc_rel32(b, X64_CC_GE);
+            summa_jit_x64_neg(b, X64_RAX);
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_shl_ri(b, X64_RDX, 16u);
+            summa_jit_x64_sar_ri(b, X64_RDX, 16u);
+            summa_jit_x64_cmp_rr(b, X64_RDX, X64_RAX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_shr_ri(b, X64_RAX, 16u);
+            const uint32_t int_done = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, fp_br, b->len);
+            x64_emit_load_fp_only(&ctx, X64_XMM0, X64_RAX, pc);
+            summa_jit_x64_shl_ri(b, X64_RDX, 1u);
+            summa_jit_x64_shr_ri(b, X64_RDX, 1u);
+            summa_jit_x64_movq_xmm_r64(b, X64_XMM0, X64_RDX);
+            x64_emit_box_xmm0(&ctx);
+            summa_jit_x64_patch_rel32(b, nonneg_br, b->len);
+            summa_jit_x64_patch_rel32(b, int_done, b->len);
+            if (a == rb) {
+                summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)a * 8u), X64_RAX);
+            } else {
+                x64_emit_set_reg(&ctx, a, X64_RAX);
+            }
+        } break;
+        case VM_OP_MIN_RR:
+        case VM_OP_MAX_RR: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_or_rr(b, X64_RDX, X64_RCX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            const uint32_t fp_br = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_mov_rr(b, X64_R8, X64_RCX);
+            summa_jit_x64_shl_ri(b, X64_RDX, 16u);
+            summa_jit_x64_shl_ri(b, X64_R8, 16u);
+            summa_jit_x64_cmp_rr(b, X64_RDX, X64_R8);
+            summa_jit_x64_cmovcc_rr(b, (op == VM_OP_MIN_RR) ? X64_CC_G : X64_CC_L, X64_RAX, X64_RCX);
+            const uint32_t int_done = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, fp_br, b->len);
+            x64_emit_load_fp_reg(&ctx, X64_XMM0, X64_RAX, pc);
+            x64_emit_load_fp_reg(&ctx, X64_XMM1, X64_RCX, pc);
+            summa_jit_x64_ucomisd(b, X64_XMM1, X64_XMM0);
+            const uint32_t j_nan   = summa_jit_x64_jcc_rel32(b, X64_CC_P);
+            const uint32_t j_take1 = summa_jit_x64_jcc_rel32(b, (op == VM_OP_MIN_RR) ? X64_CC_B : X64_CC_A);
+            summa_jit_x64_movq_r64_xmm(b, X64_RAX, X64_XMM0);
+            const uint32_t j_box = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, j_take1, b->len);
+            summa_jit_x64_movq_r64_xmm(b, X64_RAX, X64_XMM1);
+            summa_jit_x64_patch_rel32(b, j_box, b->len);
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_DOUBLE_OFFSET);
+            summa_jit_x64_add_rr(b, X64_RAX, X64_RDX);
+            const uint32_t fp_done = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, j_nan, b->len);
+            summa_jit_x64_mov_r64_imm64(b, X64_RAX, SUMMA_VM_CANON_NAN_RAW + SUMMA_VM_DOUBLE_OFFSET);
+            summa_jit_x64_patch_rel32(b, int_done, b->len);
+            summa_jit_x64_patch_rel32(b, fp_done, b->len);
+            if (a == rb || a == rc) {
+                summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)a * 8u), X64_RAX);
+            } else {
+                x64_emit_set_reg(&ctx, a, X64_RAX);
+            }
+        } break;
+        case VM_OP_CHAR_EQ: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_CHAR_MASK);
+            summa_jit_x64_mov_r64_imm64(b, X64_R8, SUMMA_VM_TAG_CHAR);
+            summa_jit_x64_mov_rr(b, X64_R9, X64_RAX);
+            summa_jit_x64_and_rr(b, X64_R9, X64_RDX);
+            summa_jit_x64_cmp_rr(b, X64_R9, X64_R8);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rr(b, X64_R9, X64_RCX);
+            summa_jit_x64_and_rr(b, X64_R9, X64_RDX);
+            summa_jit_x64_cmp_rr(b, X64_R9, X64_R8);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            x64_emit_bool_from_cc(&ctx, X64_CC_E);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_LENGTH: {
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_r32_imm32(b, X64_RAX, 0u);
+            summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_NULL);
+            summa_jit_x64_cmp_rr(b, X64_RDI, X64_RCX);
+            const uint32_t null_br = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RDI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFF8);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RDI, X64_RDX);
+            const uint32_t loop_hdr = b->len;
+            summa_jit_x64_add_ri(b, X64_RAX, 1);
+            summa_jit_x64_cmp_ri(b, X64_RAX, 4095);
+            x64_emit_deopt_jcc(&ctx, X64_CC_A, pc);
+            summa_jit_x64_mov_rm32(
+                b,
+                X64_RCX,
+                X64_RDI,
+                (int32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, type)));
+            summa_jit_x64_test_rr(b, X64_RCX, X64_RCX);
+            const uint32_t done_len = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+            summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SummaSchemePairType);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rm64(
+                b,
+                X64_RDI,
+                X64_RDI,
+                (int32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, value)));
+            summa_jit_x64_test_rr(b, X64_RDI, X64_RDI);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            const uint32_t j_back = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, j_back, loop_hdr);
+            summa_jit_x64_patch_rel32(b, null_br, b->len);
+            summa_jit_x64_patch_rel32(b, done_len, b->len);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_LIST_REF: {
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RSI, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RDI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFF8);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RSI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 47u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc); /* non-fixnum or negative */
+            summa_jit_x64_cmp_ri(b, X64_RSI, 4095);
+            x64_emit_deopt_jcc(&ctx, X64_CC_A, pc);
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RDI, X64_RDX);
+            summa_jit_x64_test_rr(b, X64_RSI, X64_RSI);
+            const uint32_t zero_idx = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+            const uint32_t lr_loop  = b->len;
+            summa_jit_x64_mov_rm32(
+                b,
+                X64_RCX,
+                X64_RDI,
+                (int32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, type)));
+            summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SummaSchemePairType);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rm64(
+                b,
+                X64_RDI,
+                X64_RDI,
+                (int32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, value)));
+            summa_jit_x64_test_rr(b, X64_RDI, X64_RDI);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            summa_jit_x64_sub_ri(b, X64_RSI, 1);
+            const uint32_t lr_next = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_patch_rel32(b, lr_next, lr_loop);
+            summa_jit_x64_patch_rel32(b, zero_idx, b->len);
+            summa_jit_x64_add_ri(b, X64_RDI, (int32_t)offsetof(struct SummaSchemePair_t, car));
+            x64_emit_box_scheme_val_rdi(&ctx, false);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_VEC_LEN: {
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RDI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFFB);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RDI, X64_RDX);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_RDI, (int32_t)offsetof(SummaList_t, length));
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RAX);
+            summa_jit_x64_shr_ri(b, X64_RCX, 47u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
         } break;
 
         /* ── Control Flow & Fused Compare-and-Branches ─────────────────── */
@@ -31536,6 +32001,13 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         [VM_OP_PAIR_P]          = &&L_VM_OP_PAIR_P,
         [VM_OP_VEC_REF]         = &&L_VM_OP_VEC_REF,
         [VM_OP_VEC_SET]         = &&L_VM_OP_VEC_SET,
+        [VM_OP_ABS]             = &&L_VM_OP_ABS,
+        [VM_OP_MIN_RR]          = &&L_VM_OP_MIN_RR,
+        [VM_OP_MAX_RR]          = &&L_VM_OP_MAX_RR,
+        [VM_OP_CHAR_EQ]         = &&L_VM_OP_CHAR_EQ,
+        [VM_OP_LENGTH]          = &&L_VM_OP_LENGTH,
+        [VM_OP_LIST_REF]        = &&L_VM_OP_LIST_REF,
+        [VM_OP_VEC_LEN]         = &&L_VM_OP_VEC_LEN,
         [VM_OP_JMP]             = &&L_VM_OP_JMP,
         [VM_OP_JMP_SELF]        = &&L_VM_OP_JMP_SELF,
         [VM_OP_JMP_NOT_EPOCH]   = &&L_VM_OP_JMP_NOT_EPOCH,
@@ -32188,6 +32660,139 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                 }
             }
             goto vm_slow_vec_set;
+        }
+        VM_TARGET(VM_OP_ABS) {
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const SummaVmVal vb = base[b];
+            if (!fast_ops_bad) {
+                if (summa_vm_is_fixnum(vb)) {
+                    const int64_t x = summa_vm_as_fixnum(vb);
+                    if (x >= 0) {
+                        summa_vm_set_reg(&base[a], vb);
+                        VM_NEXT();
+                    }
+                    const int64_t neg = -x;
+                    if (summa_vm_i64_fits_fixnum(neg)) {
+                        summa_vm_set_reg(&base[a], summa_vm_from_fixnum(neg));
+                        VM_NEXT();
+                    }
+                } else if (summa_vm_is_double(vb)) {
+                    summa_vm_set_reg(&base[a], summa_vm_from_double(fabs(summa_vm_as_double(vb))));
+                    VM_NEXT();
+                }
+            }
+            goto vm_slow_un_abs;
+        }
+        VM_TARGET(VM_OP_MIN_RR)
+        VM_TARGET(VM_OP_MAX_RR) {
+            const uint8_t    op = summa_vm_op(ins);
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            double           dx = 0.0, dy = 0.0;
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
+                const bool take_b = (op == VM_OP_MIN_RR) ? ((int64_t)(vb << 16) <= (int64_t)(vc << 16))
+                                                         : ((int64_t)(vb << 16) >= (int64_t)(vc << 16));
+                summa_vm_set_reg(&base[a], take_b ? vb : vc);
+                VM_NEXT();
+            } else if (!fast_ops_bad && summa_vm_extract_fp_pair(vb, vc, &dx, &dy)) {
+                double out_d;
+                if (isnan(dx) || isnan(dy)) {
+                    out_d = (double)NAN;
+                } else if (op == VM_OP_MIN_RR) {
+                    out_d = (dy < dx) ? dy : dx;
+                } else {
+                    out_d = (dy > dx) ? dy : dx;
+                }
+                summa_vm_set_reg(&base[a], summa_vm_from_double(out_d));
+                VM_NEXT();
+            }
+            if (op == VM_OP_MIN_RR) {
+                goto vm_slow_bin_min;
+            }
+            goto vm_slow_bin_max;
+        }
+        VM_TARGET(VM_OP_CHAR_EQ) {
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (VM_FAST_OPS_OK() && summa_vm_is_char(vb) && summa_vm_is_char(vc)) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool(vb == vc));
+                VM_NEXT();
+            }
+            goto vm_slow_bin_char_eq;
+        }
+        VM_TARGET(VM_OP_LENGTH) {
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const SummaVmVal vb = base[b];
+            if (VM_FAST_OPS_OK()) {
+                if (vb == SUMMA_VM_NULL) {
+                    summa_vm_set_reg(&base[a], SUMMA_VM_FIXNUM_ZERO);
+                    VM_NEXT();
+                }
+                if (summa_vm_is_pair(vb)) {
+                    SummaSchemePair p   = summa_vm_as_pair(vb);
+                    size_t          cnt = 0u;
+                    while (cnt < 4095u) {
+                        cnt++;
+                        const SummaSchemeValue* d = &p->cdr;
+                        if (d->type == SummaSchemeNullType) {
+                            summa_vm_set_reg(&base[a], summa_vm_from_fixnum((int64_t)cnt));
+                            VM_NEXT();
+                        }
+                        if (d->type != SummaSchemePairType || d->value.pair == nullptr) {
+                            break;
+                        }
+                        p = d->value.pair;
+                    }
+                }
+            }
+            goto vm_slow_un_length;
+        }
+        VM_TARGET(VM_OP_LIST_REF) {
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (VM_FAST_OPS_OK() && summa_vm_is_pair(vb) && (vc >> 47) == 0u && vc <= 4095u) {
+                SummaSchemePair p   = summa_vm_as_pair(vb);
+                uint64_t        rem = vc;
+                bool            ok  = true;
+                while (rem > 0u) {
+                    const SummaSchemeValue* d = &p->cdr;
+                    if (d->type != SummaSchemePairType || d->value.pair == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    p = d->value.pair;
+                    rem--;
+                }
+                if (ok) {
+                    summa_vm_set_reg(&base[a], summa_vm_box_copy(&p->car));
+                    VM_NEXT();
+                }
+            }
+            goto vm_slow_bin_list_ref;
+        }
+        VM_TARGET(VM_OP_VEC_LEN) {
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const SummaVmVal vb = base[b];
+            if (VM_FAST_OPS_OK() && summa_vm_is_vector(vb)) {
+                const size_t len = summa_vm_as_vector(vb)->length;
+                if (((uint64_t)len >> 47) == 0u) {
+                    summa_vm_set_reg(&base[a], summa_vm_from_fixnum((int64_t)len));
+                    VM_NEXT();
+                }
+            }
+            goto vm_slow_un_vec_len;
         }
 
         /* ── Control Flow & Fused Compare-and-Jumps ────────────────────── */
@@ -33663,12 +34268,46 @@ vm_dyn_fastop_2args_rem:
 vm_dyn_fastop_2args_mod:
     dyn_fsym   = SUMMA_VM_FSYM_MOD;
     builtin_fn = summa_scheme_builtin_modulo;
+    goto vm_dyn_fastop_2args_div_common;
+vm_slow_bin_min:
+    dyn_fsym   = SUMMA_VM_FSYM_MIN;
+    builtin_fn = summa_scheme_builtin_min;
+    goto vm_dyn_fastop_2args_div_common;
+vm_slow_bin_max:
+    dyn_fsym   = SUMMA_VM_FSYM_MAX;
+    builtin_fn = summa_scheme_builtin_max;
+    goto vm_dyn_fastop_2args_div_common;
+vm_slow_bin_char_eq:
+    dyn_fsym   = SUMMA_VM_FSYM_CHAR_EQ;
+    builtin_fn = summa_scheme_builtin_char_eq;
+    goto vm_dyn_fastop_2args_div_common;
+vm_slow_bin_list_ref:
+    dyn_fsym   = SUMMA_VM_FSYM_LIST_REF;
+    builtin_fn = summa_scheme_builtin_list_ref;
 vm_dyn_fastop_2args_div_common:
     dyn_dst     = (int16_t)summa_vm_a(ins);
     dyn_argv[0] = base[summa_vm_b(ins)];
     dyn_argv[1] = base[summa_vm_c(ins)];
     dyn_ptr     = dyn_argv;
     dyn_argc    = 2u;
+    dyn_effect  = false;
+    goto vm_slow_exec_op;
+vm_slow_un_abs:
+    dyn_fsym   = SUMMA_VM_FSYM_ABS;
+    builtin_fn = summa_scheme_builtin_abs;
+    goto vm_slow_1arg_common;
+vm_slow_un_length:
+    dyn_fsym   = SUMMA_VM_FSYM_LENGTH;
+    builtin_fn = summa_scheme_builtin_length;
+    goto vm_slow_1arg_common;
+vm_slow_un_vec_len:
+    dyn_fsym   = SUMMA_VM_FSYM_VEC_LEN;
+    builtin_fn = summa_scheme_builtin_vector_length;
+vm_slow_1arg_common:
+    dyn_dst     = (int16_t)summa_vm_a(ins);
+    dyn_argv[0] = base[summa_vm_b(ins)];
+    dyn_ptr     = dyn_argv;
+    dyn_argc    = 1u;
     dyn_effect  = false;
     goto vm_slow_exec_op;
 
