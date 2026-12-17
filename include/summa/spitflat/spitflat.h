@@ -139,6 +139,7 @@ typedef struct {
     bool                  can_sleep;
     bool                  start_sleeping;
     void*                 user_data;
+    bool                  is_bullet;
 } SummaSpitflatBodyDef;
 
 /* ── Joints ──────────────────────────────────────────────────────────────── */
@@ -149,6 +150,7 @@ typedef enum {
     SUMMA_SPITFLAT_JOINT_SPRING,
     SUMMA_SPITFLAT_JOINT_WELD,
     SUMMA_SPITFLAT_JOINT_MOUSE,
+    SUMMA_SPITFLAT_JOINT_PRISMATIC,
 } SummaSpitflatJointType;
 
 typedef struct {
@@ -161,12 +163,16 @@ typedef struct {
     bool              enable_motor;
     double            motor_speed;
     double            max_motor_torque;
+    double            motor_damping;
 } SummaSpitflatRevoluteJointDef;
 
 typedef struct {
     SummaSpitflatVec2 local_anchor_a;
     SummaSpitflatVec2 local_anchor_b;
     double            length;
+    bool              enable_limit;
+    double            min_length;
+    double            max_length;
 } SummaSpitflatDistanceJointDef;
 
 typedef struct {
@@ -196,16 +202,32 @@ typedef struct {
 } SummaSpitflatMouseJointDef;
 
 typedef struct {
+    SummaSpitflatVec2 local_anchor_a;
+    SummaSpitflatVec2 local_anchor_b;
+    SummaSpitflatVec2 local_axis_a;
+    double            reference_angle;
+    bool              enable_limit;
+    double            lower_translation;
+    double            upper_translation;
+    bool              enable_motor;
+    double            motor_speed;
+    double            max_motor_force;
+    double            motor_damping;
+} SummaSpitflatPrismaticJointDef;
+
+typedef struct {
     SummaSpitflatJointType type;
     SummaSpitflatBodyId    body_a;
     SummaSpitflatBodyId    body_b;
     bool                   collide_connected;
+    double                 break_impulse; /* > 0 breaks and destroys joint when reaction impulse exceeds threshold */
     union {
-        SummaSpitflatRevoluteJointDef revolute;
-        SummaSpitflatDistanceJointDef distance;
-        SummaSpitflatSpringJointDef   spring;
-        SummaSpitflatWeldJointDef     weld;
-        SummaSpitflatMouseJointDef    mouse;
+        SummaSpitflatRevoluteJointDef  revolute;
+        SummaSpitflatDistanceJointDef  distance;
+        SummaSpitflatSpringJointDef    spring;
+        SummaSpitflatWeldJointDef      weld;
+        SummaSpitflatMouseJointDef     mouse;
+        SummaSpitflatPrismaticJointDef prismatic;
     } as;
 } SummaSpitflatJointDef;
 
@@ -267,6 +289,8 @@ typedef struct {
     double            penetration_slop;
     double            restitution_thresh;
     double            bvh_fat_margin;
+    double            warm_start_scale;
+    bool              enable_ccd;
 } SummaSpitflatWorldConfig;
 
 typedef struct SummaSpitflatWorld_t SummaSpitflatWorld;
@@ -390,6 +414,8 @@ bool summa_spitflat_body_is_fixed_rotation(const SummaSpitflatWorld* world, Summ
 void summa_spitflat_body_set_fixed_rotation(SummaSpitflatWorld* world, SummaSpitflatBodyId id, bool fixed);
 bool summa_spitflat_body_is_sensor(const SummaSpitflatWorld* world, SummaSpitflatBodyId id);
 void summa_spitflat_body_set_sensor(SummaSpitflatWorld* world, SummaSpitflatBodyId id, bool is_sensor);
+bool summa_spitflat_body_is_bullet(const SummaSpitflatWorld* world, SummaSpitflatBodyId id);
+void summa_spitflat_body_set_bullet(SummaSpitflatWorld* world, SummaSpitflatBodyId id, bool is_bullet);
 bool summa_spitflat_body_is_sleeping(const SummaSpitflatWorld* world, SummaSpitflatBodyId id);
 void summa_spitflat_body_set_awake(SummaSpitflatWorld* world, SummaSpitflatBodyId id, bool awake);
 void summa_spitflat_body_set_filter(SummaSpitflatWorld* world,
@@ -444,6 +470,10 @@ SummaSpitflatJointDef summa_spitflat_joint_def_mouse(SummaSpitflatBodyId body,
                                                      double              max_force,
                                                      double              frequency_hz,
                                                      double              damping_ratio);
+SummaSpitflatJointDef summa_spitflat_joint_def_prismatic(SummaSpitflatBodyId body_a,
+                                                         SummaSpitflatBodyId body_b,
+                                                         SummaSpitflatVec2   world_anchor,
+                                                         SummaSpitflatVec2   world_axis);
 
 SummaSpitflatJointId summa_spitflat_joint_create(SummaSpitflatWorld* world, const SummaSpitflatJointDef* def);
 void                 summa_spitflat_joint_destroy(SummaSpitflatWorld* world, SummaSpitflatJointId id);
@@ -456,9 +486,13 @@ void              summa_spitflat_joint_set_motor(SummaSpitflatWorld*  world,
                                                  bool                 enable_motor,
                                                  double               motor_speed,
                                                  double               max_motor_torque);
-void              summa_spitflat_joint_set_limits(
+void summa_spitflat_joint_set_motor_damping(SummaSpitflatWorld* world, SummaSpitflatJointId id, double motor_damping);
+void summa_spitflat_joint_set_limits(
     SummaSpitflatWorld* world, SummaSpitflatJointId id, bool enable_limit, double lower_angle, double upper_angle);
+void summa_spitflat_joint_set_break_impulse(SummaSpitflatWorld* world, SummaSpitflatJointId id, double break_impulse);
+double summa_spitflat_joint_get_reaction_impulse(const SummaSpitflatWorld* world, SummaSpitflatJointId id);
 double summa_spitflat_joint_get_revolute_angle(const SummaSpitflatWorld* world, SummaSpitflatJointId id);
+double summa_spitflat_joint_get_prismatic_translation(const SummaSpitflatWorld* world, SummaSpitflatJointId id);
 
 /* ── Spatial Queries & Contact Events API ────────────────────────────────── */
 
@@ -648,12 +682,16 @@ typedef struct {
     uint8_t           circle_at_origin;
     uint8_t           fixed_rotation;
     uint8_t           can_sleep;
+    uint8_t           is_bullet;
+    uint8_t           ccd_handled;
     SummaSpitflatAabb tight_aabb;
 
     SummaSpitflatTransform xf;
     double                 geom_x;
     double                 geom_y;
     double                 geom_r;
+    double                 inner_radius;
+    double                 bounding_radius;
     SummaSpitflatVec2      local_center;
     SummaSpitflatVec2      world_center;
     SummaSpitflatVec2      linear_velocity;
@@ -687,6 +725,8 @@ typedef struct {
     double            bias_x;
     double            bias_y;
     double            motor_mass;
+    double            motor_eff;
+    double            motor_gamma;
     double            impulse_x;
     double            impulse_y;
     double            motor_impulse;
@@ -707,6 +747,7 @@ typedef struct {
     double            mass;
     double            bias;
     double            impulse;
+    int               limit_state; /* 0 = inactive, 1 = lower, 2 = upper, 3 = locked/exact */
 } SummaSpitflat__DistanceSolver;
 
 typedef struct {
@@ -752,18 +793,46 @@ typedef struct {
 } SummaSpitflat__MouseSolver;
 
 typedef struct {
+    SummaSpitflatVec2 r_a;
+    SummaSpitflatVec2 r_b;
+    SummaSpitflatVec2 axis;
+    SummaSpitflatVec2 perp;
+    double            s1;
+    double            s2;
+    double            a1;
+    double            a2;
+    double            k_inv[2][2];
+    double            bias_perp;
+    double            bias_ang;
+    double            axial_mass;
+    double            motor_eff;
+    double            motor_gamma;
+    double            translation;
+    double            impulse_perp;
+    double            impulse_ang;
+    double            motor_impulse;
+    double            lower_impulse;
+    double            upper_impulse;
+    int               limit_state; /* 0 = inactive, 1 = lower, 2 = upper, 3 = locked */
+    bool              has_k_inv;
+} SummaSpitflat__PrismaticSolver;
+
+typedef struct {
     bool                  alive;
     uint32_t              generation;
     SummaSpitflatJointDef def;
     uint32_t              idx_a;
     uint32_t              idx_b;
     bool                  active_solver;
+    double                reaction_impulse;
+    double                substep_impulse;
     union {
-        SummaSpitflat__RevoluteSolver revolute;
-        SummaSpitflat__DistanceSolver distance;
-        SummaSpitflat__SpringSolver   spring;
-        SummaSpitflat__WeldSolver     weld;
-        SummaSpitflat__MouseSolver    mouse;
+        SummaSpitflat__RevoluteSolver  revolute;
+        SummaSpitflat__DistanceSolver  distance;
+        SummaSpitflat__SpringSolver    spring;
+        SummaSpitflat__WeldSolver      weld;
+        SummaSpitflat__MouseSolver     mouse;
+        SummaSpitflat__PrismaticSolver prismatic;
     } solver;
 } SummaSpitflat__Joint;
 
@@ -819,6 +888,8 @@ typedef struct {
     uint32_t              touched_stamp;
     uint32_t              created_step_stamp;
     uint8_t               touching;
+    SummaSpitflatVec2     local_points_a[SUMMA_SPITFLAT_MAX_MANIFOLD_POINTS];
+    SummaSpitflatVec2     local_points_b[SUMMA_SPITFLAT_MAX_MANIFOLD_POINTS];
     SummaSpitflatManifold manifold;
 } SummaSpitflat__ManifoldEntry;
 
@@ -3145,8 +3216,8 @@ static bool summa_spitflat__collide_capsule_polygon(SummaSpitflatTransform      
             SummaSpitflatVec2 v2       = poly_b->vertices[(best_edge + 1u) % poly_b->count];
             SummaSpitflatVec2 edge_dir = summa_spitflat_vec2_normalize((SummaSpitflatVec2){v2.x - v1.x, v2.y - v1.y});
             SummaSpitflatVec2 seg_u    = {.x = seg_dir.x / seg_len, .y = seg_dir.y / seg_len};
-            if (fabs(summa_spitflat__dot(seg_u, edge_dir)) > 0.99 &&
-                -(n_local.x * poly_b->normals[best_edge].x + n_local.y * poly_b->normals[best_edge].y) > 0.99) {
+            if (fabs(summa_spitflat__dot(seg_u, edge_dir)) > 0.96 &&
+                -(n_local.x * poly_b->normals[best_edge].x + n_local.y * poly_b->normals[best_edge].y) > 0.96) {
                 SummaSpitflatVec2         ref_n  = summa_spitflat__rot_vec(xf_b.q, poly_b->normals[best_edge]);
                 SummaSpitflatVec2         ref_v1 = summa_spitflat__xf_point(xf_b, v1);
                 SummaSpitflatVec2         ref_v2 = summa_spitflat__xf_point(xf_b, v2);
@@ -3547,19 +3618,55 @@ static void summa_spitflat__body_sync_shape_cache(SummaSpitflat__Body* b, const 
     b->shape_type       = (uint8_t)shape->type;
     b->is_axis_box      = summa_spitflat__check_axis_box(shape);
     b->circle_at_origin = 0u;
+    b->inner_radius     = 0.0;
+    b->bounding_radius  = 0.0;
     if (b->is_axis_box != 0u) {
-        b->geom_x = shape->data.polygon.hx;
-        b->geom_y = shape->data.polygon.hy;
-        b->geom_r = 0.0;
+        b->geom_x          = shape->data.polygon.hx;
+        b->geom_y          = shape->data.polygon.hy;
+        b->geom_r          = 0.0;
+        b->inner_radius    = b->geom_x < b->geom_y ? b->geom_x : b->geom_y;
+        b->bounding_radius = sqrt(b->geom_x * b->geom_x + b->geom_y * b->geom_y);
     } else if (shape->type == SUMMA_SPITFLAT_SHAPE_CIRCLE) {
         b->geom_x           = shape->data.circle.center.x;
         b->geom_y           = shape->data.circle.center.y;
         b->geom_r           = shape->data.circle.radius;
         b->circle_at_origin = (b->geom_x == 0.0 && b->geom_y == 0.0) ? 1u : 0u;
+        b->inner_radius     = shape->data.circle.radius;
+        b->bounding_radius  = sqrt(b->geom_x * b->geom_x + b->geom_y * b->geom_y) + shape->data.circle.radius;
     } else {
         b->geom_x = 0.0;
         b->geom_y = 0.0;
         b->geom_r = 0.0;
+        if (shape->type == SUMMA_SPITFLAT_SHAPE_CAPSULE) {
+            SummaSpitflatVec2 c = {.x = 0.5 * (shape->data.capsule.p1.x + shape->data.capsule.p2.x),
+                                   .y = 0.5 * (shape->data.capsule.p1.y + shape->data.capsule.p2.y)};
+            double            h = summa_spitflat_vec2_dist(shape->data.capsule.p1, c);
+            b->inner_radius     = shape->data.capsule.radius;
+            b->bounding_radius  = h + shape->data.capsule.radius;
+        } else if (shape->type == SUMMA_SPITFLAT_SHAPE_SEGMENT) {
+            SummaSpitflatVec2 c = {.x = 0.5 * (shape->data.segment.p1.x + shape->data.segment.p2.x),
+                                   .y = 0.5 * (shape->data.segment.p1.y + shape->data.segment.p2.y)};
+            b->inner_radius     = 0.0;
+            b->bounding_radius  = summa_spitflat_vec2_dist(shape->data.segment.p1, c);
+        } else if (shape->type == SUMMA_SPITFLAT_SHAPE_BOX || shape->type == SUMMA_SPITFLAT_SHAPE_POLYGON) {
+            const SummaSpitflatPolygon* poly  = &shape->data.polygon;
+            double                      min_d = DBL_MAX;
+            double                      max_r = 0.0;
+            for (uint32_t i = 0u; i < poly->count; i++) {
+                double dx = poly->vertices[i].x - poly->centroid.x;
+                double dy = poly->vertices[i].y - poly->centroid.y;
+                double r  = sqrt(dx * dx + dy * dy);
+                if (r > max_r) {
+                    max_r = r;
+                }
+                double d = dx * poly->normals[i].x + dy * poly->normals[i].y;
+                if (d > 0.0 && d < min_d) {
+                    min_d = d;
+                }
+            }
+            b->bounding_radius = max_r;
+            b->inner_radius    = (min_d < DBL_MAX) ? min_d : (0.5 * max_r);
+        }
     }
 }
 
@@ -3722,6 +3829,8 @@ SummaSpitflatWorldConfig summa_spitflat_world_config_default(void) {
         .penetration_slop   = 0.005,
         .restitution_thresh = 1.0,
         .bvh_fat_margin     = 0.1,
+        .warm_start_scale   = 1.0,
+        .enable_ccd         = true,
     };
 }
 
@@ -3849,6 +3958,7 @@ SummaSpitflatBodyDef summa_spitflat_body_def_default(void) {
         .can_sleep        = true,
         .start_sleeping   = false,
         .user_data        = nullptr,
+        .is_bullet        = false,
     };
 }
 
@@ -3924,6 +4034,7 @@ SummaSpitflatBodyId summa_spitflat_body_create(SummaSpitflatWorld* world, const 
     b->fixed_rotation      = cfg.fixed_rotation ? 1u : 0u;
     b->is_sensor           = cfg.is_sensor ? 1u : 0u;
     b->can_sleep           = cfg.can_sleep ? 1u : 0u;
+    b->is_bullet           = cfg.is_bullet ? 1u : 0u;
     b->is_sleeping = (cfg.type == SUMMA_SPITFLAT_BODY_DYNAMIC && cfg.can_sleep && cfg.start_sleeping) ? 1u : 0u;
     b->user_data   = cfg.user_data;
     summa_spitflat__body_sync_shape_cache(b, &world->body_shapes[idx]);
@@ -4253,6 +4364,18 @@ void summa_spitflat_body_set_sensor(SummaSpitflatWorld* world, SummaSpitflatBody
     }
 }
 
+bool summa_spitflat_body_is_bullet(const SummaSpitflatWorld* world, SummaSpitflatBodyId id) {
+    const SummaSpitflat__Body* b = summa_spitflat__get_body_const(world, id, nullptr);
+    return b ? (b->is_bullet != 0u) : false;
+}
+
+void summa_spitflat_body_set_bullet(SummaSpitflatWorld* world, SummaSpitflatBodyId id, bool is_bullet) {
+    SummaSpitflat__Body* b = summa_spitflat__get_body(world, id, nullptr);
+    if (b) {
+        b->is_bullet = is_bullet ? 1u : 0u;
+    }
+}
+
 bool summa_spitflat_body_is_sleeping(const SummaSpitflatWorld* world, SummaSpitflatBodyId id) {
     const SummaSpitflat__Body* b = summa_spitflat__get_body_const(world, id, nullptr);
     return b ? (b->is_sleeping != 0u) : false;
@@ -4569,6 +4692,22 @@ SummaSpitflatJointDef summa_spitflat_joint_def_mouse(SummaSpitflatBodyId body,
     return def;
 }
 
+SummaSpitflatJointDef summa_spitflat_joint_def_prismatic(SummaSpitflatBodyId body_a,
+                                                         SummaSpitflatBodyId body_b,
+                                                         SummaSpitflatVec2   world_anchor,
+                                                         SummaSpitflatVec2   world_axis) {
+    SummaSpitflatJointDef def        = {};
+    def.type                         = SUMMA_SPITFLAT_JOINT_PRISMATIC;
+    def.body_a                       = body_a;
+    def.body_b                       = body_b;
+    def.collide_connected            = false;
+    def.as.prismatic.local_anchor_a  = world_anchor;
+    def.as.prismatic.local_anchor_b  = world_anchor;
+    def.as.prismatic.local_axis_a    = world_axis;
+    def.as.prismatic.reference_angle = NAN;
+    return def;
+}
+
 SummaSpitflatJointId summa_spitflat_joint_create(SummaSpitflatWorld* world, const SummaSpitflatJointDef* def) {
     if (!world || !def) {
         return summa_spitflat_joint_id_null();
@@ -4627,6 +4766,14 @@ SummaSpitflatJointId summa_spitflat_joint_create(SummaSpitflatWorld* world, cons
         if (isnan(def->as.revolute.reference_angle)) {
             j->def.as.revolute.reference_angle = bb->angle - ba->angle;
         }
+        if (j->def.as.revolute.lower_angle > j->def.as.revolute.upper_angle) {
+            double tmp                     = j->def.as.revolute.lower_angle;
+            j->def.as.revolute.lower_angle = j->def.as.revolute.upper_angle;
+            j->def.as.revolute.upper_angle = tmp;
+        }
+        if (j->def.as.revolute.motor_damping < 0.0) {
+            j->def.as.revolute.motor_damping = 0.0;
+        }
         break;
     case SUMMA_SPITFLAT_JOINT_DISTANCE:
         j->def.as.distance.local_anchor_a = summa_spitflat__xf_inv_point(ba->xf, def->as.distance.local_anchor_a);
@@ -4634,6 +4781,11 @@ SummaSpitflatJointId summa_spitflat_joint_create(SummaSpitflatWorld* world, cons
         if (def->as.distance.length < 0.0) {
             j->def.as.distance.length =
                 summa_spitflat_vec2_dist(def->as.distance.local_anchor_a, def->as.distance.local_anchor_b);
+        }
+        if (j->def.as.distance.min_length > j->def.as.distance.max_length) {
+            double tmp                    = j->def.as.distance.min_length;
+            j->def.as.distance.min_length = j->def.as.distance.max_length;
+            j->def.as.distance.max_length = tmp;
         }
         break;
     case SUMMA_SPITFLAT_JOINT_SPRING:
@@ -4658,6 +4810,30 @@ SummaSpitflatJointId summa_spitflat_joint_create(SummaSpitflatWorld* world, cons
         bb->mouse_joint_count++;
         world->mouse_joint_count++;
         break;
+    case SUMMA_SPITFLAT_JOINT_PRISMATIC: {
+        j->def.as.prismatic.local_anchor_a = summa_spitflat__xf_inv_point(ba->xf, def->as.prismatic.local_anchor_a);
+        j->def.as.prismatic.local_anchor_b = summa_spitflat__xf_inv_point(bb->xf, def->as.prismatic.local_anchor_b);
+        SummaSpitflatVec2 ax               = summa_spitflat_vec2_normalize(def->as.prismatic.local_axis_a);
+        if (summa_spitflat_vec2_len_sq(ax) <= 1e-12) {
+            ax = summa_spitflat_vec2(1.0, 0.0);
+        }
+        j->def.as.prismatic.local_axis_a = summa_spitflat__rot_inv_vec(ba->xf.q, ax);
+        if (isnan(def->as.prismatic.reference_angle)) {
+            j->def.as.prismatic.reference_angle = bb->angle - ba->angle;
+        }
+        if (j->def.as.prismatic.lower_translation > j->def.as.prismatic.upper_translation) {
+            double tmp                            = j->def.as.prismatic.lower_translation;
+            j->def.as.prismatic.lower_translation = j->def.as.prismatic.upper_translation;
+            j->def.as.prismatic.upper_translation = tmp;
+        }
+        if (j->def.as.prismatic.motor_damping < 0.0) {
+            j->def.as.prismatic.motor_damping = 0.0;
+        }
+        break;
+    }
+    }
+    if (j->def.break_impulse < 0.0) {
+        j->def.break_impulse = 0.0;
     }
 
     if (!def->collide_connected && idx_a != idx_b) {
@@ -4777,12 +4953,41 @@ void summa_spitflat_joint_set_motor(SummaSpitflatWorld*  world,
                                     double               motor_speed,
                                     double               max_motor_torque) {
     SummaSpitflat__Joint* j = summa_spitflat__get_joint(world, id, nullptr);
-    if (!j || j->def.type != SUMMA_SPITFLAT_JOINT_REVOLUTE) {
+    if (!j) {
         return;
     }
-    j->def.as.revolute.enable_motor     = enable_motor;
-    j->def.as.revolute.motor_speed      = motor_speed;
-    j->def.as.revolute.max_motor_torque = max_motor_torque;
+    if (j->def.type == SUMMA_SPITFLAT_JOINT_REVOLUTE) {
+        j->def.as.revolute.enable_motor     = enable_motor;
+        j->def.as.revolute.motor_speed      = motor_speed;
+        j->def.as.revolute.max_motor_torque = max_motor_torque >= 0.0 ? max_motor_torque : 0.0;
+    } else if (j->def.type == SUMMA_SPITFLAT_JOINT_PRISMATIC) {
+        j->def.as.prismatic.enable_motor    = enable_motor;
+        j->def.as.prismatic.motor_speed     = motor_speed;
+        j->def.as.prismatic.max_motor_force = max_motor_torque >= 0.0 ? max_motor_torque : 0.0;
+    } else {
+        return;
+    }
+    if (j->idx_a < world->body_used) {
+        summa_spitflat__body_wake_idx(world, j->idx_a);
+    }
+    if (j->idx_b < world->body_used) {
+        summa_spitflat__body_wake_idx(world, j->idx_b);
+    }
+}
+
+void summa_spitflat_joint_set_motor_damping(SummaSpitflatWorld* world, SummaSpitflatJointId id, double motor_damping) {
+    SummaSpitflat__Joint* j = summa_spitflat__get_joint(world, id, nullptr);
+    if (!j) {
+        return;
+    }
+    double d = motor_damping >= 0.0 ? motor_damping : 0.0;
+    if (j->def.type == SUMMA_SPITFLAT_JOINT_REVOLUTE) {
+        j->def.as.revolute.motor_damping = d;
+    } else if (j->def.type == SUMMA_SPITFLAT_JOINT_PRISMATIC) {
+        j->def.as.prismatic.motor_damping = d;
+    } else {
+        return;
+    }
     if (j->idx_a < world->body_used) {
         summa_spitflat__body_wake_idx(world, j->idx_a);
     }
@@ -4794,12 +4999,26 @@ void summa_spitflat_joint_set_motor(SummaSpitflatWorld*  world,
 void summa_spitflat_joint_set_limits(
     SummaSpitflatWorld* world, SummaSpitflatJointId id, bool enable_limit, double lower_angle, double upper_angle) {
     SummaSpitflat__Joint* j = summa_spitflat__get_joint(world, id, nullptr);
-    if (!j || j->def.type != SUMMA_SPITFLAT_JOINT_REVOLUTE) {
+    if (!j) {
         return;
     }
-    j->def.as.revolute.enable_limit = enable_limit;
-    j->def.as.revolute.lower_angle  = lower_angle <= upper_angle ? lower_angle : upper_angle;
-    j->def.as.revolute.upper_angle  = lower_angle <= upper_angle ? upper_angle : lower_angle;
+    double lo = lower_angle <= upper_angle ? lower_angle : upper_angle;
+    double hi = lower_angle <= upper_angle ? upper_angle : lower_angle;
+    if (j->def.type == SUMMA_SPITFLAT_JOINT_REVOLUTE) {
+        j->def.as.revolute.enable_limit = enable_limit;
+        j->def.as.revolute.lower_angle  = lo;
+        j->def.as.revolute.upper_angle  = hi;
+    } else if (j->def.type == SUMMA_SPITFLAT_JOINT_PRISMATIC) {
+        j->def.as.prismatic.enable_limit      = enable_limit;
+        j->def.as.prismatic.lower_translation = lo;
+        j->def.as.prismatic.upper_translation = hi;
+    } else if (j->def.type == SUMMA_SPITFLAT_JOINT_DISTANCE) {
+        j->def.as.distance.enable_limit = enable_limit;
+        j->def.as.distance.min_length   = lo >= 0.0 ? lo : 0.0;
+        j->def.as.distance.max_length   = hi >= 0.0 ? hi : 0.0;
+    } else {
+        return;
+    }
     if (j->idx_a < world->body_used) {
         summa_spitflat__body_wake_idx(world, j->idx_a);
     }
@@ -4808,12 +5027,38 @@ void summa_spitflat_joint_set_limits(
     }
 }
 
+void summa_spitflat_joint_set_break_impulse(SummaSpitflatWorld* world, SummaSpitflatJointId id, double break_impulse) {
+    SummaSpitflat__Joint* j = summa_spitflat__get_joint(world, id, nullptr);
+    if (!j) {
+        return;
+    }
+    j->def.break_impulse = break_impulse >= 0.0 ? break_impulse : 0.0;
+}
+
+double summa_spitflat_joint_get_reaction_impulse(const SummaSpitflatWorld* world, SummaSpitflatJointId id) {
+    const SummaSpitflat__Joint* j = summa_spitflat__get_joint_const(world, id, nullptr);
+    return j ? j->reaction_impulse : 0.0;
+}
+
 double summa_spitflat_joint_get_revolute_angle(const SummaSpitflatWorld* world, SummaSpitflatJointId id) {
     const SummaSpitflat__Joint* j = summa_spitflat__get_joint_const(world, id, nullptr);
     if (!j || j->def.type != SUMMA_SPITFLAT_JOINT_REVOLUTE) {
         return 0.0;
     }
     return world->bodies[j->idx_b].angle - world->bodies[j->idx_a].angle - j->def.as.revolute.reference_angle;
+}
+
+double summa_spitflat_joint_get_prismatic_translation(const SummaSpitflatWorld* world, SummaSpitflatJointId id) {
+    const SummaSpitflat__Joint* j = summa_spitflat__get_joint_const(world, id, nullptr);
+    if (!j || j->def.type != SUMMA_SPITFLAT_JOINT_PRISMATIC) {
+        return 0.0;
+    }
+    const SummaSpitflat__Body* a  = &world->bodies[j->idx_a];
+    const SummaSpitflat__Body* b  = &world->bodies[j->idx_b];
+    SummaSpitflatVec2          pa = summa_spitflat__xf_point(a->xf, j->def.as.prismatic.local_anchor_a);
+    SummaSpitflatVec2          pb = summa_spitflat__xf_point(b->xf, j->def.as.prismatic.local_anchor_b);
+    SummaSpitflatVec2          ax = summa_spitflat__rot_vec(a->xf.q, j->def.as.prismatic.local_axis_a);
+    return (pb.x - pa.x) * ax.x + (pb.y - pa.y) * ax.y;
 }
 
 static void summa_spitflat__joint_prestep_revolute(SummaSpitflatWorld*        world,
@@ -4852,7 +5097,14 @@ static void summa_spitflat__joint_prestep_revolute(SummaSpitflatWorld*        wo
 
     double axial_inv = iA + iB;
     s->motor_mass    = axial_inv > 1e-18 ? 1.0 / axial_inv : 0.0;
-    s->angle         = b->angle - a->angle - j->def.as.revolute.reference_angle;
+    if (j->def.as.revolute.motor_damping > 1e-12 && dt > 0.0 && axial_inv > 1e-18) {
+        s->motor_gamma = 1.0 / (dt * j->def.as.revolute.motor_damping);
+        s->motor_eff   = 1.0 / (axial_inv + s->motor_gamma);
+    } else {
+        s->motor_gamma = 0.0;
+        s->motor_eff   = s->motor_mass;
+    }
+    s->angle = b->angle - a->angle - j->def.as.revolute.reference_angle;
 
     int prev_state = s->limit_state;
     s->limit_state = 0;
@@ -4860,18 +5112,21 @@ static void summa_spitflat__joint_prestep_revolute(SummaSpitflatWorld*        wo
         if (fabs(j->def.as.revolute.upper_angle - j->def.as.revolute.lower_angle) < 1e-4) {
             if (prev_state != 3) {
                 s->lower_impulse = 0.0;
+                s->upper_impulse = 0.0;
             }
             s->limit_state = 3;
         } else if (s->angle <= j->def.as.revolute.lower_angle) {
             if (prev_state != 1) {
                 s->lower_impulse = 0.0;
             }
-            s->limit_state = 1;
+            s->upper_impulse = 0.0;
+            s->limit_state   = 1;
         } else if (s->angle >= j->def.as.revolute.upper_angle) {
             if (prev_state != 2) {
                 s->upper_impulse = 0.0;
             }
-            s->limit_state = 2;
+            s->lower_impulse = 0.0;
+            s->limit_state   = 2;
         } else {
             s->lower_impulse = 0.0;
             s->upper_impulse = 0.0;
@@ -4880,9 +5135,16 @@ static void summa_spitflat__joint_prestep_revolute(SummaSpitflatWorld*        wo
         s->lower_impulse = 0.0;
         s->upper_impulse = 0.0;
     }
-    if (!j->def.as.revolute.enable_motor) {
+    if (!j->def.as.revolute.enable_motor && j->def.as.revolute.motor_damping <= 1e-12) {
         s->motor_impulse = 0.0;
     }
+
+    double warm = world->config.warm_start_scale >= 0.0 ? world->config.warm_start_scale : 1.0;
+    s->impulse_x *= warm;
+    s->impulse_y *= warm;
+    s->motor_impulse *= warm;
+    s->lower_impulse *= warm;
+    s->upper_impulse *= warm;
 
     double px    = s->impulse_x;
     double py    = s->impulse_y;
@@ -4922,15 +5184,48 @@ static void summa_spitflat__joint_prestep_distance(SummaSpitflatWorld*        wo
     double cr_b    = summa_spitflat__cross(s->r_b, s->u);
     double inv_eff = mA + mB + iA * cr_a * cr_a + iB * cr_b * cr_b;
     s->mass        = inv_eff > 1e-18 ? 1.0 / inv_eff : 0.0;
-    s->bias        = (world->config.baumgarte_beta / dt) * (len - j->def.as.distance.length);
-    double px      = s->u.x * s->impulse;
-    double py      = s->u.y * s->impulse;
-    va->vx -= mA * px;
-    va->vy -= mA * py;
-    va->w -= iA * (s->r_a.x * py - s->r_a.y * px);
-    vb->vx += mB * px;
-    vb->vy += mB * py;
-    vb->w += iB * (s->r_b.x * py - s->r_b.y * px);
+
+    int prev_state = s->limit_state;
+    if (j->def.as.distance.enable_limit) {
+        double lo   = j->def.as.distance.min_length;
+        double hi   = j->def.as.distance.max_length;
+        double slop = 0.002;
+        if (fabs(hi - lo) < 1e-4) {
+            s->limit_state = 3;
+            s->bias        = (world->config.baumgarte_beta / dt) * (len - lo);
+        } else if (len < lo) {
+            s->limit_state = 1;
+            double err     = (len - lo) + slop;
+            s->bias        = (world->config.baumgarte_beta / dt) * (err < 0.0 ? err : 0.0);
+        } else if (len > hi) {
+            s->limit_state = 2;
+            double err     = (len - hi) - slop;
+            s->bias        = (world->config.baumgarte_beta / dt) * (err > 0.0 ? err : 0.0);
+        } else {
+            s->limit_state = 0;
+            s->bias        = 0.0;
+            s->impulse     = 0.0;
+        }
+        if (s->limit_state != prev_state) {
+            s->impulse = 0.0;
+        }
+    } else {
+        s->limit_state = 3;
+        s->bias        = (world->config.baumgarte_beta / dt) * (len - j->def.as.distance.length);
+    }
+
+    double warm = world->config.warm_start_scale >= 0.0 ? world->config.warm_start_scale : 1.0;
+    s->impulse *= warm;
+    if (s->limit_state != 0) {
+        double px = s->u.x * s->impulse;
+        double py = s->u.y * s->impulse;
+        va->vx -= mA * px;
+        va->vy -= mA * py;
+        va->w -= iA * (s->r_a.x * py - s->r_a.y * px);
+        vb->vx += mB * px;
+        vb->vy += mB * py;
+        vb->w += iB * (s->r_b.x * py - s->r_b.y * px);
+    }
 }
 
 static void summa_spitflat__joint_prestep_spring(SummaSpitflat__Joint*      j,
@@ -5092,6 +5387,119 @@ static bool summa_spitflat__joint_prestep_mouse(SummaSpitflat__Joint*      j,
     return true;
 }
 
+static void summa_spitflat__joint_prestep_prismatic(SummaSpitflatWorld*        world,
+                                                    SummaSpitflat__Joint*      j,
+                                                    const SummaSpitflat__Body* a,
+                                                    const SummaSpitflat__Body* b,
+                                                    SummaSpitflat__SolverVel*  va,
+                                                    SummaSpitflat__SolverVel*  vb,
+                                                    double                     dt) {
+    SummaSpitflat__PrismaticSolver* s  = &j->solver.prismatic;
+    double                          mA = a->inv_mass;
+    double                          iA = a->inv_inertia;
+    double                          mB = b->inv_mass;
+    double                          iB = b->inv_inertia;
+
+    s->r_a = summa_spitflat__rot_vec(a->xf.q,
+                                     (SummaSpitflatVec2){j->def.as.prismatic.local_anchor_a.x - a->local_center.x,
+                                                         j->def.as.prismatic.local_anchor_a.y - a->local_center.y});
+    s->r_b = summa_spitflat__rot_vec(b->xf.q,
+                                     (SummaSpitflatVec2){j->def.as.prismatic.local_anchor_b.x - b->local_center.x,
+                                                         j->def.as.prismatic.local_anchor_b.y - b->local_center.y});
+    SummaSpitflatVec2 d = {
+        .x = (b->world_center.x + s->r_b.x) - (a->world_center.x + s->r_a.x),
+        .y = (b->world_center.y + s->r_b.y) - (a->world_center.y + s->r_a.y),
+    };
+
+    s->axis = summa_spitflat__rot_vec(a->xf.q, j->def.as.prismatic.local_axis_a);
+    s->perp = (SummaSpitflatVec2){.x = -s->axis.y, .y = s->axis.x};
+
+    SummaSpitflatVec2 d_plus_ra = {.x = d.x + s->r_a.x, .y = d.y + s->r_a.y};
+    s->s1                       = summa_spitflat__cross(d_plus_ra, s->perp);
+    s->s2                       = summa_spitflat__cross(s->r_b, s->perp);
+    s->a1                       = summa_spitflat__cross(d_plus_ra, s->axis);
+    s->a2                       = summa_spitflat__cross(s->r_b, s->axis);
+
+    double k[2][2];
+    k[0][0] = mA + mB + iA * s->s1 * s->s1 + iB * s->s2 * s->s2;
+    k[0][1] = iA * s->s1 + iB * s->s2;
+    k[1][0] = k[0][1];
+    k[1][1] = iA + iB;
+    if (k[1][1] <= 1e-18) {
+        k[1][1] = 1.0;
+    }
+    s->has_k_inv = summa_spitflat__invert_2x2(k, s->k_inv);
+
+    double b_dt  = world->config.baumgarte_beta / dt;
+    s->bias_perp = b_dt * (d.x * s->perp.x + d.y * s->perp.y);
+    s->bias_ang  = b_dt * (b->angle - a->angle - j->def.as.prismatic.reference_angle);
+
+    double axial_inv = mA + mB + iA * s->a1 * s->a1 + iB * s->a2 * s->a2;
+    s->axial_mass    = axial_inv > 1e-18 ? 1.0 / axial_inv : 0.0;
+    if (j->def.as.prismatic.motor_damping > 1e-12 && dt > 0.0 && axial_inv > 1e-18) {
+        s->motor_gamma = 1.0 / (dt * j->def.as.prismatic.motor_damping);
+        s->motor_eff   = 1.0 / (axial_inv + s->motor_gamma);
+    } else {
+        s->motor_gamma = 0.0;
+        s->motor_eff   = s->axial_mass;
+    }
+
+    s->translation = d.x * s->axis.x + d.y * s->axis.y;
+    int prev_state = s->limit_state;
+    s->limit_state = 0;
+    if (j->def.as.prismatic.enable_limit && axial_inv > 1e-18) {
+        double lo = j->def.as.prismatic.lower_translation;
+        double hi = j->def.as.prismatic.upper_translation;
+        if (fabs(hi - lo) < 1e-4) {
+            if (prev_state != 3) {
+                s->lower_impulse = 0.0;
+                s->upper_impulse = 0.0;
+            }
+            s->limit_state = 3;
+        } else if (s->translation <= lo) {
+            if (prev_state != 1) {
+                s->lower_impulse = 0.0;
+            }
+            s->upper_impulse = 0.0;
+            s->limit_state   = 1;
+        } else if (s->translation >= hi) {
+            if (prev_state != 2) {
+                s->upper_impulse = 0.0;
+            }
+            s->lower_impulse = 0.0;
+            s->limit_state   = 2;
+        } else {
+            s->lower_impulse = 0.0;
+            s->upper_impulse = 0.0;
+        }
+    } else {
+        s->lower_impulse = 0.0;
+        s->upper_impulse = 0.0;
+    }
+    if (!j->def.as.prismatic.enable_motor && j->def.as.prismatic.motor_damping <= 1e-12) {
+        s->motor_impulse = 0.0;
+    }
+
+    double warm = world->config.warm_start_scale >= 0.0 ? world->config.warm_start_scale : 1.0;
+    s->impulse_perp *= warm;
+    s->impulse_ang *= warm;
+    s->motor_impulse *= warm;
+    s->lower_impulse *= warm;
+    s->upper_impulse *= warm;
+
+    double axial = s->motor_impulse + s->lower_impulse - s->upper_impulse;
+    double px    = s->perp.x * s->impulse_perp + s->axis.x * axial;
+    double py    = s->perp.y * s->impulse_perp + s->axis.y * axial;
+    double la    = s->s1 * s->impulse_perp + s->impulse_ang + s->a1 * axial;
+    double lb    = s->s2 * s->impulse_perp + s->impulse_ang + s->a2 * axial;
+    va->vx -= mA * px;
+    va->vy -= mA * py;
+    va->w -= iA * la;
+    vb->vx += mB * px;
+    vb->vy += mB * py;
+    vb->w += iB * lb;
+}
+
 static void summa_spitflat__joints_prestep(SummaSpitflatWorld* world, double dt) {
     world->active_joint_count = 0u;
     if (world->joint_count == 0u) {
@@ -5141,6 +5549,9 @@ static void summa_spitflat__joints_prestep(SummaSpitflatWorld* world, double dt)
                 continue;
             }
             break;
+        case SUMMA_SPITFLAT_JOINT_PRISMATIC:
+            summa_spitflat__joint_prestep_prismatic(world, j, a, b, va, vb, dt);
+            break;
         }
         world->active_joints[world->active_joint_count++] = jidx;
     }
@@ -5159,18 +5570,26 @@ static void summa_spitflat__joint_solve_revolute(SummaSpitflatWorld*        worl
     double                         mB = b->inv_mass;
     double                         iB = b->inv_inertia;
 
-    if (j->def.as.revolute.enable_motor && s->limit_state != 3 && s->motor_mass > 0.0) {
-        double cdot      = vb->w - va->w - j->def.as.revolute.motor_speed;
-        double imp       = -s->motor_mass * cdot;
-        double old_imp   = s->motor_impulse;
-        double max_imp   = j->def.as.revolute.max_motor_torque * dt;
-        s->motor_impulse = summa_spitflat__clamp(s->motor_impulse + imp, -max_imp, max_imp);
-        double d_imp     = s->motor_impulse - old_imp;
+    if ((j->def.as.revolute.enable_motor || j->def.as.revolute.motor_damping > 1e-12) && s->limit_state != 3 &&
+        s->motor_eff > 0.0) {
+        double target_spd = j->def.as.revolute.enable_motor ? j->def.as.revolute.motor_speed : 0.0;
+        double old_imp    = s->motor_impulse;
+        double cdot       = (vb->w - va->w - target_spd) + s->motor_gamma * old_imp;
+        double imp        = -s->motor_eff * cdot;
+        double new_imp    = old_imp + imp;
+        if (j->def.as.revolute.enable_motor || j->def.as.revolute.max_motor_torque > 0.0) {
+            double max_imp =
+                (j->def.as.revolute.max_motor_torque > 0.0 ? j->def.as.revolute.max_motor_torque : 0.0) * dt;
+            new_imp = summa_spitflat__clamp(new_imp, -max_imp, max_imp);
+        }
+        s->motor_impulse = new_imp;
+        double d_imp     = new_imp - old_imp;
         va->w -= iA * d_imp;
         vb->w += iB * d_imp;
     }
     if (j->def.as.revolute.enable_limit && s->limit_state != 0 && s->motor_mass > 0.0) {
         double beta_lim = world->config.baumgarte_beta / dt;
+        double slop     = 0.002;
         if (s->limit_state == 3) {
             double err  = s->angle - j->def.as.revolute.lower_angle;
             double cdot = vb->w - va->w + beta_lim * err;
@@ -5179,8 +5598,8 @@ static void summa_spitflat__joint_solve_revolute(SummaSpitflatWorld*        worl
             va->w -= iA * imp;
             vb->w += iB * imp;
         } else if (s->limit_state == 1) {
-            double err       = s->angle - j->def.as.revolute.lower_angle;
-            double cdot      = vb->w - va->w + beta_lim * err;
+            double err       = (s->angle - j->def.as.revolute.lower_angle) + slop;
+            double cdot      = vb->w - va->w + beta_lim * (err < 0.0 ? err : 0.0);
             double imp       = -s->motor_mass * cdot;
             double old_imp   = s->lower_impulse;
             s->lower_impulse = summa_spitflat__max(s->lower_impulse + imp, 0.0);
@@ -5188,8 +5607,8 @@ static void summa_spitflat__joint_solve_revolute(SummaSpitflatWorld*        worl
             va->w -= iA * d_imp;
             vb->w += iB * d_imp;
         } else if (s->limit_state == 2) {
-            double err       = j->def.as.revolute.upper_angle - s->angle;
-            double cdot      = (va->w - vb->w) + beta_lim * err;
+            double err       = (j->def.as.revolute.upper_angle - s->angle) + slop;
+            double cdot      = (va->w - vb->w) + beta_lim * (err < 0.0 ? err : 0.0);
             double imp       = -s->motor_mass * cdot;
             double old_imp   = s->upper_impulse;
             s->upper_impulse = summa_spitflat__max(s->upper_impulse + imp, 0.0);
@@ -5224,16 +5643,30 @@ inline static void summa_spitflat__joint_solve_distance(SummaSpitflat__Joint*   
                                                         const SummaSpitflat__Body* b,
                                                         SummaSpitflat__SolverVel*  va,
                                                         SummaSpitflat__SolverVel*  vb) {
-    SummaSpitflat__DistanceSolver* s    = &j->solver.distance;
-    double                         vax  = va->vx - va->w * s->r_a.y;
-    double                         vay  = va->vy + va->w * s->r_a.x;
-    double                         vbx  = vb->vx - vb->w * s->r_b.y;
-    double                         vby  = vb->vy + vb->w * s->r_b.x;
-    double                         cdot = (vbx - vax) * s->u.x + (vby - vay) * s->u.y + s->bias;
-    double                         imp  = -s->mass * cdot;
-    s->impulse += imp;
-    double px = s->u.x * imp;
-    double py = s->u.y * imp;
+    SummaSpitflat__DistanceSolver* s = &j->solver.distance;
+    if (s->limit_state == 0) {
+        return;
+    }
+    double vax  = va->vx - va->w * s->r_a.y;
+    double vay  = va->vy + va->w * s->r_a.x;
+    double vbx  = vb->vx - vb->w * s->r_b.y;
+    double vby  = vb->vy + vb->w * s->r_b.x;
+    double cdot = (vbx - vax) * s->u.x + (vby - vay) * s->u.y + s->bias;
+    double imp  = -s->mass * cdot;
+    double old  = s->impulse;
+    if (s->limit_state == 3) {
+        s->impulse = old + imp;
+    } else if (s->limit_state == 1) {
+        s->impulse = summa_spitflat__max(old + imp, 0.0);
+    } else {
+        s->impulse = summa_spitflat__min(old + imp, 0.0);
+    }
+    double d_imp = s->impulse - old;
+    if (d_imp == 0.0) {
+        return;
+    }
+    double px = s->u.x * d_imp;
+    double py = s->u.y * d_imp;
     va->vx -= a->inv_mass * px;
     va->vy -= a->inv_mass * py;
     va->w -= a->inv_inertia * (s->r_a.x * py - s->r_a.y * px);
@@ -5344,6 +5777,118 @@ inline static void summa_spitflat__joint_solve_mouse(SummaSpitflat__Joint*      
     vb->w += iB * (s->r_b.x * diy - s->r_b.y * dix);
 }
 
+static void summa_spitflat__joint_solve_prismatic(SummaSpitflatWorld*        world,
+                                                  SummaSpitflat__Joint*      j,
+                                                  const SummaSpitflat__Body* a,
+                                                  const SummaSpitflat__Body* b,
+                                                  SummaSpitflat__SolverVel*  va,
+                                                  SummaSpitflat__SolverVel*  vb,
+                                                  double                     dt) {
+    SummaSpitflat__PrismaticSolver* s  = &j->solver.prismatic;
+    double                          mA = a->inv_mass;
+    double                          iA = a->inv_inertia;
+    double                          mB = b->inv_mass;
+    double                          iB = b->inv_inertia;
+
+    /* Motor / viscous damper along slide axis. */
+    if ((j->def.as.prismatic.enable_motor || j->def.as.prismatic.motor_damping > 1e-12) && s->limit_state != 3 &&
+        s->motor_eff > 0.0) {
+        double target_spd = j->def.as.prismatic.enable_motor ? j->def.as.prismatic.motor_speed : 0.0;
+        double vax     = (vb->vx - va->vx) * s->axis.x + (vb->vy - va->vy) * s->axis.y + s->a2 * vb->w - s->a1 * va->w;
+        double old_imp = s->motor_impulse;
+        double cdot    = (vax - target_spd) + s->motor_gamma * old_imp;
+        double imp     = -s->motor_eff * cdot;
+        double new_imp = old_imp + imp;
+        if (j->def.as.prismatic.enable_motor || j->def.as.prismatic.max_motor_force > 0.0) {
+            double max_imp =
+                (j->def.as.prismatic.max_motor_force > 0.0 ? j->def.as.prismatic.max_motor_force : 0.0) * dt;
+            new_imp = summa_spitflat__clamp(new_imp, -max_imp, max_imp);
+        }
+        s->motor_impulse = new_imp;
+        double d_imp     = new_imp - old_imp;
+        double px        = s->axis.x * d_imp;
+        double py        = s->axis.y * d_imp;
+        va->vx -= mA * px;
+        va->vy -= mA * py;
+        va->w -= iA * s->a1 * d_imp;
+        vb->vx += mB * px;
+        vb->vy += mB * py;
+        vb->w += iB * s->a2 * d_imp;
+    }
+
+    /* Linear limits along slide axis. */
+    if (j->def.as.prismatic.enable_limit && s->limit_state != 0 && s->axial_mass > 0.0) {
+        double beta_lim = world->config.baumgarte_beta / dt;
+        double slop     = 0.002;
+        double vax = (vb->vx - va->vx) * s->axis.x + (vb->vy - va->vy) * s->axis.y + s->a2 * vb->w - s->a1 * va->w;
+        if (s->limit_state == 3) {
+            double err  = s->translation - j->def.as.prismatic.lower_translation;
+            double cdot = vax + beta_lim * err;
+            double imp  = -s->axial_mass * cdot;
+            s->lower_impulse += imp;
+            double px = s->axis.x * imp;
+            double py = s->axis.y * imp;
+            va->vx -= mA * px;
+            va->vy -= mA * py;
+            va->w -= iA * s->a1 * imp;
+            vb->vx += mB * px;
+            vb->vy += mB * py;
+            vb->w += iB * s->a2 * imp;
+        } else if (s->limit_state == 1) {
+            double err       = (s->translation - j->def.as.prismatic.lower_translation) + slop;
+            double cdot      = vax + beta_lim * (err < 0.0 ? err : 0.0);
+            double imp       = -s->axial_mass * cdot;
+            double old_imp   = s->lower_impulse;
+            s->lower_impulse = summa_spitflat__max(old_imp + imp, 0.0);
+            double d_imp     = s->lower_impulse - old_imp;
+            double px        = s->axis.x * d_imp;
+            double py        = s->axis.y * d_imp;
+            va->vx -= mA * px;
+            va->vy -= mA * py;
+            va->w -= iA * s->a1 * d_imp;
+            vb->vx += mB * px;
+            vb->vy += mB * py;
+            vb->w += iB * s->a2 * d_imp;
+        } else if (s->limit_state == 2) {
+            double err       = (j->def.as.prismatic.upper_translation - s->translation) + slop;
+            double cdot      = -vax + beta_lim * (err < 0.0 ? err : 0.0);
+            double imp       = -s->axial_mass * cdot;
+            double old_imp   = s->upper_impulse;
+            s->upper_impulse = summa_spitflat__max(old_imp + imp, 0.0);
+            double d_imp     = s->upper_impulse - old_imp;
+            double px        = s->axis.x * d_imp;
+            double py        = s->axis.y * d_imp;
+            va->vx += mA * px;
+            va->vy += mA * py;
+            va->w += iA * s->a1 * d_imp;
+            vb->vx -= mB * px;
+            vb->vy -= mB * py;
+            vb->w -= iB * s->a2 * d_imp;
+        }
+    }
+
+    /* 2-DOF perpendicular + angular lock. */
+    if (s->has_k_inv) {
+        double c_perp = (vb->vx - va->vx) * s->perp.x + (vb->vy - va->vy) * s->perp.y + s->s2 * vb->w - s->s1 * va->w +
+                        s->bias_perp;
+        double c_ang  = (vb->w - va->w) + s->bias_ang;
+        double rhs0   = -c_perp;
+        double rhs1   = ((iA + iB) > 1e-18) ? -c_ang : 0.0;
+        double dp     = s->k_inv[0][0] * rhs0 + s->k_inv[0][1] * rhs1;
+        double da     = ((iA + iB) > 1e-18) ? (s->k_inv[1][0] * rhs0 + s->k_inv[1][1] * rhs1) : 0.0;
+        s->impulse_perp += dp;
+        s->impulse_ang += da;
+        double px = s->perp.x * dp;
+        double py = s->perp.y * dp;
+        va->vx -= mA * px;
+        va->vy -= mA * py;
+        va->w -= iA * (s->s1 * dp + da);
+        vb->vx += mB * px;
+        vb->vy += mB * py;
+        vb->w += iB * (s->s2 * dp + da);
+    }
+}
+
 static void summa_spitflat__joints_solve_velocity(SummaSpitflatWorld* world, double dt) {
     for (uint32_t k = 0u; k < world->active_joint_count; k++) {
         SummaSpitflat__Joint*      j  = &world->joints[world->active_joints[k]];
@@ -5368,6 +5913,56 @@ static void summa_spitflat__joints_solve_velocity(SummaSpitflatWorld* world, dou
         case SUMMA_SPITFLAT_JOINT_MOUSE:
             summa_spitflat__joint_solve_mouse(j, b, vb);
             break;
+        case SUMMA_SPITFLAT_JOINT_PRISMATIC:
+            summa_spitflat__joint_solve_prismatic(world, j, a, b, va, vb, dt);
+            break;
+        }
+    }
+}
+
+static void summa_spitflat__joints_check_breakable(SummaSpitflatWorld* world) {
+    for (uint32_t k = 0u; k < world->active_joint_count; k++) {
+        uint32_t              jidx = world->active_joints[k];
+        SummaSpitflat__Joint* j    = &world->joints[jidx];
+        if (!j->alive) {
+            continue;
+        }
+        double mag = 0.0;
+        switch (j->def.type) {
+        case SUMMA_SPITFLAT_JOINT_REVOLUTE: {
+            const SummaSpitflat__RevoluteSolver* s   = &j->solver.revolute;
+            double                               lim = s->lower_impulse - s->upper_impulse;
+            mag = sqrt(s->impulse_x * s->impulse_x + s->impulse_y * s->impulse_y + lim * lim);
+            break;
+        }
+        case SUMMA_SPITFLAT_JOINT_DISTANCE:
+            mag = fabs(j->solver.distance.impulse);
+            break;
+        case SUMMA_SPITFLAT_JOINT_SPRING:
+            mag = fabs(j->solver.spring.impulse);
+            break;
+        case SUMMA_SPITFLAT_JOINT_WELD: {
+            const SummaSpitflat__WeldSolver* s = &j->solver.weld;
+            mag = sqrt(s->impulse_x * s->impulse_x + s->impulse_y * s->impulse_y + s->impulse_w * s->impulse_w);
+            break;
+        }
+        case SUMMA_SPITFLAT_JOINT_MOUSE: {
+            const SummaSpitflat__MouseSolver* s = &j->solver.mouse;
+            mag                                 = sqrt(s->impulse.x * s->impulse.x + s->impulse.y * s->impulse.y);
+            break;
+        }
+        case SUMMA_SPITFLAT_JOINT_PRISMATIC: {
+            const SummaSpitflat__PrismaticSolver* s   = &j->solver.prismatic;
+            double                                lim = s->lower_impulse - s->upper_impulse;
+            mag = sqrt(s->impulse_perp * s->impulse_perp + s->impulse_ang * s->impulse_ang + lim * lim);
+            break;
+        }
+        }
+        j->substep_impulse = mag;
+        j->reaction_impulse += mag;
+        if (j->def.break_impulse > 0.0 && (mag > j->def.break_impulse || j->reaction_impulse > j->def.break_impulse)) {
+            SummaSpitflatJointId jid = {.index = jidx, .generation = j->generation};
+            summa_spitflat_joint_destroy(world, jid);
         }
     }
 }
@@ -5956,6 +6551,8 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
     double beta_dt    = world->config.baumgarte_beta / dt;
     double slop       = world->config.penetration_slop;
     double rest_thres = world->config.restitution_thresh;
+    double warm       = world->config.warm_start_scale >= 0.0 ? world->config.warm_start_scale : 1.0;
+    double max_pb     = 8.0;
 
     for (uint32_t i = 0u; i < world->active_manifold_count; i++) {
         const SummaSpitflat__ManifoldEntry* m = &world->manifolds[i];
@@ -6001,12 +6598,12 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
             double vn_init = ((double)svb->vx - (double)sva->vx) * nx + ((double)svb->vy - (double)sva->vy) * ny +
                              (double)svb->w * rnb - (double)sva->w * rna;
             double pen     = cp->depth - slop;
-            double pb      = pen > 0.0 ? beta_dt * pen : 0.0;
+            double pb      = pen > 0.0 ? summa_spitflat__min(beta_dt * pen, max_pb) : 0.0;
             double rb      = vn_init < -rest_thres ? (-rest * vn_init) : 0.0;
             double vbias   = pb > rb ? pb : rb;
 
-            double n_imp = cp->normal_impulse;
-            double t_imp = cp->tangent_impulse;
+            double n_imp = cp->normal_impulse * warm;
+            double t_imp = cp->tangent_impulse * warm;
 
             uint32_t used =
                 ((a_awake_dyn ? color_mask[m->idx_a] : 0u) | (b_awake_dyn ? color_mask[m->idx_b] : 0u)) >> 16u;
@@ -6105,7 +6702,7 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
             double vn0  = ((double)svb->vx - (double)sva->vx) * nx + ((double)svb->vy - (double)sva->vy) * ny +
                           (double)svb->w * rnb0 - (double)sva->w * rna0;
             double pen0 = cp0->depth - slop;
-            double pb0  = pen0 > 0.0 ? beta_dt * pen0 : 0.0;
+            double pb0  = pen0 > 0.0 ? summa_spitflat__min(beta_dt * pen0, max_pb) : 0.0;
             double rb0  = vn0 < -rest_thres ? (-rest * vn0) : 0.0;
 
             double rax1 = cp1->point.x - a->world_center.x;
@@ -6123,8 +6720,13 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
             double vn1  = ((double)svb->vx - (double)sva->vx) * nx + ((double)svb->vy - (double)sva->vy) * ny +
                           (double)svb->w * rnb1 - (double)sva->w * rna1;
             double pen1 = cp1->depth - slop;
-            double pb1  = pen1 > 0.0 ? beta_dt * pen1 : 0.0;
+            double pb1  = pen1 > 0.0 ? summa_spitflat__min(beta_dt * pen1, max_pb) : 0.0;
             double rb1  = vn1 < -rest_thres ? (-rest * vn1) : 0.0;
+
+            double n0 = cp0->normal_impulse * warm;
+            double t0 = cp0->tangent_impulse * warm;
+            double n1 = cp1->normal_impulse * warm;
+            double t1 = cp1->tangent_impulse * warm;
 
             double k11       = kn0;
             double k22       = kn1;
@@ -6173,8 +6775,8 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
                 blk->normal_mass0[lane]  = (float)nm0;
                 blk->tangent_mass0[lane] = (float)tm0;
                 blk->vel_bias0[lane]     = (float)(pb0 > rb0 ? pb0 : rb0);
-                blk->normal_imp0[lane]   = (float)cp0->normal_impulse;
-                blk->tangent_imp0[lane]  = (float)cp0->tangent_impulse;
+                blk->normal_imp0[lane]   = (float)n0;
+                blk->tangent_imp0[lane]  = (float)t0;
 
                 blk->rn_a1[lane]         = (float)rna1;
                 blk->rn_b1[lane]         = (float)rnb1;
@@ -6187,8 +6789,8 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
                 blk->normal_mass1[lane]  = (float)nm1;
                 blk->tangent_mass1[lane] = (float)tm1;
                 blk->vel_bias1[lane]     = (float)(pb1 > rb1 ? pb1 : rb1);
-                blk->normal_imp1[lane]   = (float)cp1->normal_impulse;
-                blk->tangent_imp1[lane]  = (float)cp1->tangent_impulse;
+                blk->normal_imp1[lane]   = (float)n1;
+                blk->tangent_imp1[lane]  = (float)t1;
 
                 blk->k00[lane]    = (float)k11;
                 blk->k01[lane]    = (float)k12;
@@ -6221,8 +6823,8 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
                 c->normal_mass0  = nm0;
                 c->tangent_mass0 = tm0;
                 c->vel_bias0     = pb0 > rb0 ? pb0 : rb0;
-                c->normal_imp0   = cp0->normal_impulse;
-                c->tangent_imp0  = cp0->tangent_impulse;
+                c->normal_imp0   = n0;
+                c->tangent_imp0  = t0;
 
                 c->rn_a1         = rna1;
                 c->rn_b1         = rnb1;
@@ -6231,8 +6833,8 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
                 c->normal_mass1  = nm1;
                 c->tangent_mass1 = tm1;
                 c->vel_bias1     = pb1 > rb1 ? pb1 : rb1;
-                c->normal_imp1   = cp1->normal_impulse;
-                c->tangent_imp1  = cp1->tangent_impulse;
+                c->normal_imp1   = n1;
+                c->tangent_imp1  = t1;
 
                 c->use_block = 0u;
                 if (use_block) {
@@ -6246,10 +6848,6 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
                 }
             }
 
-            double n0  = cp0->normal_impulse;
-            double t0  = cp0->tangent_impulse;
-            double n1  = cp1->normal_impulse;
-            double t1  = cp1->tangent_impulse;
             double px0 = nx * n0 + tx * t0;
             double py0 = ny * n0 + ty * t0;
             double px1 = nx * n1 + tx * t1;
@@ -6277,8 +6875,10 @@ static void summa_spitflat__contacts_prestep(SummaSpitflatWorld* world, double d
 
 static void summa_spitflat__solve_c2x4_kernel(SummaSpitflat__SolverVel* restrict vels,
                                               SummaSpitflat__SolverC2x4* restrict blk,
-                                              uint32_t nb) {
-    for (uint32_t b = 0u; b < nb; b++) {
+                                              uint32_t nb,
+                                              bool     reverse) {
+    for (uint32_t step = 0u; step < nb; step++) {
+        uint32_t b                            = reverse ? (nb - 1u - step) : step;
         SummaSpitflat__SolverC2x4* restrict c = &blk[b];
         float vax[4], vay[4], wa[4], vbx[4], vby[4], wb[4];
         for (int k = 0; k < 4; k++) {
@@ -6375,8 +6975,10 @@ static void summa_spitflat__solve_c2x4_kernel(SummaSpitflat__SolverVel* restrict
 
 static void summa_spitflat__solve_c1x4_kernel(SummaSpitflat__SolverVel* restrict vels,
                                               SummaSpitflat__SolverC1x4* restrict blk,
-                                              uint32_t nb) {
-    for (uint32_t b = 0u; b < nb; b++) {
+                                              uint32_t nb,
+                                              bool     reverse) {
+    for (uint32_t step = 0u; step < nb; step++) {
+        uint32_t b                            = reverse ? (nb - 1u - step) : step;
         SummaSpitflat__SolverC1x4* restrict c = &blk[b];
         float vax[4], vay[4], wa[4], vbx[4], vby[4], wb[4];
         for (int k = 0; k < 4; k++) {
@@ -6436,18 +7038,28 @@ static void summa_spitflat__solve_c1x4_kernel(SummaSpitflat__SolverVel* restrict
     }
 }
 
-static void summa_spitflat__contacts_solve_velocity(SummaSpitflatWorld* world) {
+static void summa_spitflat__contacts_solve_velocity(SummaSpitflatWorld* world, bool reverse) {
     SummaSpitflat__SolverVel* vels = world->solver_vels;
-    if (world->solver_c2x4_count > 0u) {
-        summa_spitflat__solve_c2x4_kernel(vels, world->solver_c2x4, world->solver_c2x4_count);
-    }
-    if (world->solver_c1x4_count > 0u) {
-        summa_spitflat__solve_c1x4_kernel(vels, world->solver_c1x4, world->solver_c1x4_count);
+    if (!reverse) {
+        if (world->solver_c2x4_count > 0u) {
+            summa_spitflat__solve_c2x4_kernel(vels, world->solver_c2x4, world->solver_c2x4_count, false);
+        }
+        if (world->solver_c1x4_count > 0u) {
+            summa_spitflat__solve_c1x4_kernel(vels, world->solver_c1x4, world->solver_c1x4_count, false);
+        }
+    } else {
+        if (world->solver_c1x4_count > 0u) {
+            summa_spitflat__solve_c1x4_kernel(vels, world->solver_c1x4, world->solver_c1x4_count, true);
+        }
+        if (world->solver_c2x4_count > 0u) {
+            summa_spitflat__solve_c2x4_kernel(vels, world->solver_c2x4, world->solver_c2x4_count, true);
+        }
     }
 
     SummaSpitflat__SolverContact2* c2 = world->solver_contacts2;
     uint32_t                       n2 = world->solver_contact2_count;
-    for (uint32_t i = 0u; i < n2; i++) {
+    for (uint32_t step = 0u; step < n2; step++) {
+        uint32_t                       i   = reverse ? (n2 - 1u - step) : step;
         SummaSpitflat__SolverContact2* c   = &c2[i];
         SummaSpitflat__SolverVel       va  = vels[c->idx_a];
         SummaSpitflat__SolverVel       vb  = vels[c->idx_b];
@@ -6629,7 +7241,8 @@ static void summa_spitflat__contacts_solve_velocity(SummaSpitflatWorld* world) {
 
     SummaSpitflat__SolverContact1* c1 = world->solver_contacts1;
     uint32_t                       n1 = world->solver_contact1_count;
-    for (uint32_t i = 0u; i < n1; i++) {
+    for (uint32_t step = 0u; step < n1; step++) {
+        uint32_t                       i   = reverse ? (n1 - 1u - step) : step;
         SummaSpitflat__SolverContact1* c   = &c1[i];
         SummaSpitflat__SolverVel       va  = vels[c->idx_a];
         SummaSpitflat__SolverVel       vb  = vels[c->idx_b];
@@ -6962,25 +7575,55 @@ inline static void summa_spitflat__process_broadphase_pair(SummaSpitflatWorld* w
     uint32_t cur_sub = world->substep_stamp;
     uint64_t key     = summa_spitflat__pair_key(ia, ib);
     uint32_t midx    = summa_spitflat__pair_map_find(world, key);
+
+    SummaSpitflatVec2 new_la[SUMMA_SPITFLAT_MAX_MANIFOLD_POINTS] = {};
+    SummaSpitflatVec2 new_lb[SUMMA_SPITFLAT_MAX_MANIFOLD_POINTS] = {};
+    for (uint32_t c = 0u; c < mf.point_count; c++) {
+        new_la[c] = summa_spitflat__xf_inv_point(a->xf, mf.points[c].point);
+        new_lb[c] = summa_spitflat__xf_inv_point(b->xf, mf.points[c].point);
+    }
+
     if (midx != SUMMA_SPITFLAT__NULL_IDX) {
         SummaSpitflat__ManifoldEntry* m = &world->manifolds[midx];
         if (m->touching != 0u) {
-            uint32_t pc = mf.point_count;
-            uint32_t pp = m->manifold.point_count;
-            if (pc == 1u && pp == 1u) {
-                if (mf.points[0].feature_id == m->manifold.points[0].feature_id) {
-                    mf.points[0].normal_impulse  = m->manifold.points[0].normal_impulse;
-                    mf.points[0].tangent_impulse = m->manifold.points[0].tangent_impulse;
-                }
-            } else {
+            double ndot = mf.normal.x * m->manifold.normal.x + mf.normal.y * m->manifold.normal.y;
+            if (ndot > 0.85) {
+                uint32_t pc                                       = mf.point_count;
+                uint32_t pp                                       = m->manifold.point_count;
+                bool     used[SUMMA_SPITFLAT_MAX_MANIFOLD_POINTS] = {};
                 for (uint32_t c = 0u; c < pc; c++) {
-                    uint32_t fid = mf.points[c].feature_id;
+                    uint32_t fid   = mf.points[c].feature_id;
+                    int32_t  match = -1;
+                    double   best  = 0.08;
                     for (uint32_t p = 0u; p < pp; p++) {
-                        if (fid == m->manifold.points[p].feature_id) {
-                            mf.points[c].normal_impulse  = m->manifold.points[p].normal_impulse;
-                            mf.points[c].tangent_impulse = m->manifold.points[p].tangent_impulse;
-                            break;
+                        if (used[p] || fid != m->manifold.points[p].feature_id) {
+                            continue;
                         }
+                        double da2 = summa_spitflat_vec2_dist_sq(new_la[c], m->local_points_a[p]);
+                        double db2 = summa_spitflat_vec2_dist_sq(new_lb[c], m->local_points_b[p]);
+                        if (da2 + db2 < best) {
+                            best  = da2 + db2;
+                            match = (int32_t)p;
+                        }
+                    }
+                    if (match < 0) {
+                        double best_sp = 0.01;
+                        for (uint32_t p = 0u; p < pp; p++) {
+                            if (used[p]) {
+                                continue;
+                            }
+                            double da2 = summa_spitflat_vec2_dist_sq(new_la[c], m->local_points_a[p]);
+                            double db2 = summa_spitflat_vec2_dist_sq(new_lb[c], m->local_points_b[p]);
+                            if (da2 + db2 < best_sp) {
+                                best_sp = da2 + db2;
+                                match   = (int32_t)p;
+                            }
+                        }
+                    }
+                    if (match >= 0) {
+                        used[match]                  = true;
+                        mf.points[c].normal_impulse  = m->manifold.points[match].normal_impulse;
+                        mf.points[c].tangent_impulse = m->manifold.points[match].tangent_impulse;
                     }
                 }
             }
@@ -6988,6 +7631,10 @@ inline static void summa_spitflat__process_broadphase_pair(SummaSpitflatWorld* w
         m->manifold      = mf;
         m->touched_stamp = cur_sub;
         m->touching      = 1u;
+        for (uint32_t c = 0u; c < mf.point_count; c++) {
+            m->local_points_a[c] = new_la[c];
+            m->local_points_b[c] = new_lb[c];
+        }
         if (midx >= world->active_manifold_count) {
             (void)summa_spitflat__manifold_promote_to_active(world, midx);
         }
@@ -6999,6 +7646,8 @@ inline static void summa_spitflat__process_broadphase_pair(SummaSpitflatWorld* w
             .touched_stamp      = cur_sub,
             .created_step_stamp = world->step_stamp,
             .touching           = 1u,
+            .local_points_a     = {new_la[0], new_la[1]},
+            .local_points_b     = {new_lb[0], new_lb[1]},
             .manifold           = mf,
         };
         (void)summa_spitflat__manifold_insert_active(world, &entry);
@@ -7314,6 +7963,638 @@ static bool summa_spitflat__broadphase_dense_grid(SummaSpitflatWorld* world) {
     return true;
 }
 
+/* ── 2D Swept Continuous Collision Detection (TOI / CCD) ─────────────────── */
+
+typedef struct {
+    SummaSpitflatVec2 v;
+    SummaSpitflatVec2 a;
+    SummaSpitflatVec2 b;
+} SummaSpitflat__MinkPt;
+
+static SummaSpitflatVec2 summa_spitflat__shape_support(const SummaSpitflatShape* shape,
+                                                       SummaSpitflatTransform    xf,
+                                                       SummaSpitflatVec2         world_dir) {
+    switch (shape->type) {
+    case SUMMA_SPITFLAT_SHAPE_CIRCLE: {
+        SummaSpitflatVec2 c = summa_spitflat__xf_point(xf, shape->data.circle.center);
+        double            l = sqrt(world_dir.x * world_dir.x + world_dir.y * world_dir.y);
+        if (l > 1e-12) {
+            double s = shape->data.circle.radius / l;
+            return (SummaSpitflatVec2){.x = c.x + world_dir.x * s, .y = c.y + world_dir.y * s};
+        }
+        return (SummaSpitflatVec2){.x = c.x + shape->data.circle.radius, .y = c.y};
+    }
+    case SUMMA_SPITFLAT_SHAPE_CAPSULE: {
+        SummaSpitflatVec2 p1 = summa_spitflat__xf_point(xf, shape->data.capsule.p1);
+        SummaSpitflatVec2 p2 = summa_spitflat__xf_point(xf, shape->data.capsule.p2);
+        double            d1 = p1.x * world_dir.x + p1.y * world_dir.y;
+        double            d2 = p2.x * world_dir.x + p2.y * world_dir.y;
+        SummaSpitflatVec2 ep = d1 >= d2 ? p1 : p2;
+        double            l  = sqrt(world_dir.x * world_dir.x + world_dir.y * world_dir.y);
+        if (l > 1e-12) {
+            double s = shape->data.capsule.radius / l;
+            return (SummaSpitflatVec2){.x = ep.x + world_dir.x * s, .y = ep.y + world_dir.y * s};
+        }
+        return (SummaSpitflatVec2){.x = ep.x + shape->data.capsule.radius, .y = ep.y};
+    }
+    case SUMMA_SPITFLAT_SHAPE_SEGMENT: {
+        SummaSpitflatVec2 p1 = summa_spitflat__xf_point(xf, shape->data.segment.p1);
+        SummaSpitflatVec2 p2 = summa_spitflat__xf_point(xf, shape->data.segment.p2);
+        double            d1 = p1.x * world_dir.x + p1.y * world_dir.y;
+        double            d2 = p2.x * world_dir.x + p2.y * world_dir.y;
+        return d1 >= d2 ? p1 : p2;
+    }
+    case SUMMA_SPITFLAT_SHAPE_BOX:
+    case SUMMA_SPITFLAT_SHAPE_POLYGON: {
+        const SummaSpitflatPolygon* poly = &shape->data.polygon;
+        if (poly->count == 0u) {
+            return xf.p;
+        }
+        SummaSpitflatVec2 ld     = summa_spitflat__rot_inv_vec(xf.q, world_dir);
+        uint32_t          best_i = 0u;
+        double            best_d = poly->vertices[0].x * ld.x + poly->vertices[0].y * ld.y;
+        for (uint32_t i = 1u; i < poly->count; i++) {
+            double d = poly->vertices[i].x * ld.x + poly->vertices[i].y * ld.y;
+            if (d > best_d) {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        return summa_spitflat__xf_point(xf, poly->vertices[best_i]);
+    }
+    }
+    return xf.p;
+}
+
+static SummaSpitflat__MinkPt summa_spitflat__mink_support(const SummaSpitflatShape* sa,
+                                                          SummaSpitflatTransform    xfa,
+                                                          const SummaSpitflatShape* sb,
+                                                          SummaSpitflatTransform    xfb,
+                                                          SummaSpitflatVec2         dir) {
+    SummaSpitflatVec2 a = summa_spitflat__shape_support(sa, xfa, dir);
+    SummaSpitflatVec2 b = summa_spitflat__shape_support(sb, xfb, (SummaSpitflatVec2){.x = -dir.x, .y = -dir.y});
+    return (SummaSpitflat__MinkPt){
+        .v = {.x = a.x - b.x, .y = a.y - b.y},
+        .a = a,
+        .b = b,
+    };
+}
+
+/* Returns true if shapes are separated (dist > 0), with unit normal pointing A -> B. */
+static bool summa_spitflat__gjk_distance(const SummaSpitflatShape* sa,
+                                         SummaSpitflatTransform    xfa,
+                                         const SummaSpitflatShape* sb,
+                                         SummaSpitflatTransform    xfb,
+                                         double*                   out_dist,
+                                         SummaSpitflatVec2*        out_normal,
+                                         SummaSpitflatVec2*        out_pa,
+                                         SummaSpitflatVec2*        out_pb) {
+    if (sa->type == SUMMA_SPITFLAT_SHAPE_CIRCLE && sb->type == SUMMA_SPITFLAT_SHAPE_CIRCLE) {
+        SummaSpitflatVec2 ca   = summa_spitflat__xf_point(xfa, sa->data.circle.center);
+        SummaSpitflatVec2 cb   = summa_spitflat__xf_point(xfb, sb->data.circle.center);
+        double            dx   = cb.x - ca.x;
+        double            dy   = cb.y - ca.y;
+        double            rsum = sa->data.circle.radius + sb->data.circle.radius;
+        double            d2   = dx * dx + dy * dy;
+        if (d2 <= rsum * rsum) {
+            *out_dist = 0.0;
+            return false;
+        }
+        double len  = sqrt(d2);
+        double nx   = dx / len;
+        double ny   = dy / len;
+        *out_dist   = len - rsum;
+        *out_normal = (SummaSpitflatVec2){.x = nx, .y = ny};
+        *out_pa =
+            (SummaSpitflatVec2){.x = ca.x + sa->data.circle.radius * nx, .y = ca.y + sa->data.circle.radius * ny};
+        *out_pb =
+            (SummaSpitflatVec2){.x = cb.x - sb->data.circle.radius * nx, .y = cb.y - sb->data.circle.radius * ny};
+        return true;
+    }
+
+    SummaSpitflatVec2 dir = {.x = xfa.p.x - xfb.p.x, .y = xfa.p.y - xfb.p.y};
+    if (dir.x * dir.x + dir.y * dir.y <= 1e-18) {
+        dir = (SummaSpitflatVec2){.x = 1.0, .y = 0.0};
+    }
+
+    SummaSpitflat__MinkPt pts[3];
+    double                w[3]  = {1.0, 0.0, 0.0};
+    uint32_t              count = 1u;
+    pts[0] = summa_spitflat__mink_support(sa, xfa, sb, xfb, (SummaSpitflatVec2){.x = -dir.x, .y = -dir.y});
+
+    for (uint32_t iter = 0u; iter < 24u; iter++) {
+        SummaSpitflatVec2 v  = {0.0, 0.0};
+        SummaSpitflatVec2 pa = {0.0, 0.0};
+        SummaSpitflatVec2 pb = {0.0, 0.0};
+        for (uint32_t k = 0u; k < count; k++) {
+            v.x += pts[k].v.x * w[k];
+            v.y += pts[k].v.y * w[k];
+            pa.x += pts[k].a.x * w[k];
+            pa.y += pts[k].a.y * w[k];
+            pb.x += pts[k].b.x * w[k];
+            pb.y += pts[k].b.y * w[k];
+        }
+        double v2 = v.x * v.x + v.y * v.y;
+        if (v2 <= 1e-14) {
+            *out_dist = 0.0;
+            return false;
+        }
+
+        SummaSpitflat__MinkPt sup =
+            summa_spitflat__mink_support(sa, xfa, sb, xfb, (SummaSpitflatVec2){.x = -v.x, .y = -v.y});
+        bool dup = false;
+        for (uint32_t k = 0u; k < count; k++) {
+            double dx = sup.v.x - pts[k].v.x;
+            double dy = sup.v.y - pts[k].v.y;
+            if (dx * dx + dy * dy <= 1e-14) {
+                dup = true;
+                break;
+            }
+        }
+        double sv = v.x * sup.v.x + v.y * sup.v.y;
+        if (dup || (v2 - sv) <= 1e-9 * (v2 > 1.0 ? v2 : 1.0)) {
+            double dist = sqrt(v2);
+            *out_dist   = dist;
+            *out_normal = (SummaSpitflatVec2){.x = -v.x / dist, .y = -v.y / dist};
+            *out_pa     = pa;
+            *out_pb     = pb;
+            return true;
+        }
+
+        pts[count++] = sup;
+
+        if (count == 2u) {
+            double abx = pts[1].v.x - pts[0].v.x;
+            double aby = pts[1].v.y - pts[0].v.y;
+            double d2  = abx * abx + aby * aby;
+            if (d2 <= 1e-18) {
+                count = 1u;
+                w[0]  = 1.0;
+            } else {
+                double t = -(pts[0].v.x * abx + pts[0].v.y * aby) / d2;
+                if (t <= 0.0) {
+                    count = 1u;
+                    w[0]  = 1.0;
+                } else if (t >= 1.0) {
+                    pts[0] = pts[1];
+                    count  = 1u;
+                    w[0]   = 1.0;
+                } else {
+                    w[0] = 1.0 - t;
+                    w[1] = t;
+                }
+            }
+        } else if (count == 3u) {
+            SummaSpitflat__MinkPt a   = pts[0];
+            SummaSpitflat__MinkPt b   = pts[1];
+            SummaSpitflat__MinkPt c   = pts[2];
+            double                abx = b.v.x - a.v.x, aby = b.v.y - a.v.y;
+            double                acx = c.v.x - a.v.x, acy = c.v.y - a.v.y;
+            double                apx = -a.v.x, apy = -a.v.y;
+            double                d1 = abx * apx + aby * apy;
+            double                d2 = acx * apx + acy * apy;
+            if (d1 <= 0.0 && d2 <= 0.0) {
+                pts[0] = a;
+                w[0]   = 1.0;
+                count  = 1u;
+                continue;
+            }
+            double bpx = -b.v.x, bpy = -b.v.y;
+            double d3 = abx * bpx + aby * bpy;
+            double d4 = acx * bpx + acy * bpy;
+            if (d3 >= 0.0 && d4 <= d3) {
+                pts[0] = b;
+                w[0]   = 1.0;
+                count  = 1u;
+                continue;
+            }
+            double vc = d1 * d4 - d3 * d2;
+            if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+                double denom = d1 - d3;
+                double t     = fabs(denom) > 1e-18 ? d1 / denom : 0.0;
+                pts[0]       = a;
+                pts[1]       = b;
+                w[0]         = 1.0 - t;
+                w[1]         = t;
+                count        = 2u;
+                continue;
+            }
+            double cpx = -c.v.x, cpy = -c.v.y;
+            double d5 = abx * cpx + aby * cpy;
+            double d6 = acx * cpx + acy * cpy;
+            if (d6 >= 0.0 && d5 <= d6) {
+                pts[0] = c;
+                w[0]   = 1.0;
+                count  = 1u;
+                continue;
+            }
+            double vb = d5 * d2 - d1 * d6;
+            if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+                double denom = d2 - d6;
+                double t     = fabs(denom) > 1e-18 ? d2 / denom : 0.0;
+                pts[0]       = a;
+                pts[1]       = c;
+                w[0]         = 1.0 - t;
+                w[1]         = t;
+                count        = 2u;
+                continue;
+            }
+            double va = d3 * d6 - d5 * d4;
+            if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+                double denom = (d4 - d3) + (d5 - d6);
+                double t     = fabs(denom) > 1e-18 ? (d4 - d3) / denom : 0.0;
+                pts[0]       = b;
+                pts[1]       = c;
+                w[0]         = 1.0 - t;
+                w[1]         = t;
+                count        = 2u;
+                continue;
+            }
+            /* Guard collinear/degenerate 2D triangle against rounding into false overlap. */
+            if (fabs(abx * acy - aby * acx) <= 1e-12) {
+                SummaSpitflat__MinkPt edges[3][2] = {{a, b}, {a, c}, {b, c}};
+                double                best_d2     = DBL_MAX;
+                uint32_t              best_cnt    = 1u;
+                SummaSpitflat__MinkPt best_p[2]   = {a, a};
+                double                best_w[2]   = {1.0, 0.0};
+                for (uint32_t e = 0u; e < 3u; e++) {
+                    double dx = edges[e][1].v.x - edges[e][0].v.x;
+                    double dy = edges[e][1].v.y - edges[e][0].v.y;
+                    double l2 = dx * dx + dy * dy;
+                    double t  = 0.0;
+                    if (l2 > 1e-18) {
+                        t = -(edges[e][0].v.x * dx + edges[e][0].v.y * dy) / l2;
+                        if (t < 0.0) {
+                            t = 0.0;
+                        } else if (t > 1.0) {
+                            t = 1.0;
+                        }
+                    }
+                    double qx = edges[e][0].v.x + dx * t;
+                    double qy = edges[e][0].v.y + dy * t;
+                    double d2 = qx * qx + qy * qy;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        if (t <= 0.0) {
+                            best_p[0] = edges[e][0];
+                            best_w[0] = 1.0;
+                            best_cnt  = 1u;
+                        } else if (t >= 1.0) {
+                            best_p[0] = edges[e][1];
+                            best_w[0] = 1.0;
+                            best_cnt  = 1u;
+                        } else {
+                            best_p[0] = edges[e][0];
+                            best_p[1] = edges[e][1];
+                            best_w[0] = 1.0 - t;
+                            best_w[1] = t;
+                            best_cnt  = 2u;
+                        }
+                    }
+                }
+                if (best_d2 <= 1e-14) {
+                    *out_dist = 0.0;
+                    return false;
+                }
+                pts[0] = best_p[0];
+                pts[1] = best_p[1];
+                w[0]   = best_w[0];
+                w[1]   = best_w[1];
+                count  = best_cnt;
+                continue;
+            }
+            /* Origin lies inside 2D triangle -> shapes overlap! */
+            *out_dist = 0.0;
+            return false;
+        }
+    }
+
+    SummaSpitflatVec2 v  = {0.0, 0.0};
+    SummaSpitflatVec2 pa = {0.0, 0.0};
+    SummaSpitflatVec2 pb = {0.0, 0.0};
+    for (uint32_t k = 0u; k < count; k++) {
+        v.x += pts[k].v.x * w[k];
+        v.y += pts[k].v.y * w[k];
+        pa.x += pts[k].a.x * w[k];
+        pa.y += pts[k].a.y * w[k];
+        pb.x += pts[k].b.x * w[k];
+        pb.y += pts[k].b.y * w[k];
+    }
+    double v2 = v.x * v.x + v.y * v.y;
+    if (v2 <= 1e-14) {
+        *out_dist = 0.0;
+        return false;
+    }
+    double dist = sqrt(v2);
+    *out_dist   = dist;
+    *out_normal = (SummaSpitflatVec2){.x = -v.x / dist, .y = -v.y / dist};
+    *out_pa     = pa;
+    *out_pb     = pb;
+    return true;
+}
+
+static SummaSpitflatTransform summa_spitflat__sweep_eval_xf(
+    const SummaSpitflat__Body* b, SummaSpitflatVec2 wc0, double ang0, SummaSpitflatVec2 disp, double dang, double t) {
+    double           ang = ang0 + dang * t;
+    SummaSpitflatRot q   = summa_spitflat_rot_from_angle(ang);
+    double           wcx = wc0.x + disp.x * t;
+    double           wcy = wc0.y + disp.y * t;
+    return (SummaSpitflatTransform){
+        .p =
+            {
+                .x = wcx - (q.c * b->local_center.x - q.s * b->local_center.y),
+                .y = wcy - (q.s * b->local_center.x + q.c * b->local_center.y),
+            },
+        .q = q,
+    };
+}
+
+static bool summa_spitflat__sweep_toi_pair(const SummaSpitflat__Body* a,
+                                           const SummaSpitflatShape*  sa,
+                                           SummaSpitflatVec2          wca0,
+                                           double                     anga0,
+                                           SummaSpitflatVec2          disp_a,
+                                           double                     dang_a,
+                                           const SummaSpitflat__Body* b,
+                                           const SummaSpitflatShape*  sb,
+                                           SummaSpitflatVec2          wcb0,
+                                           double                     angb0,
+                                           SummaSpitflatVec2          disp_b,
+                                           double                     dang_b,
+                                           double*                    out_toi,
+                                           SummaSpitflatVec2*         out_normal,
+                                           SummaSpitflatVec2*         out_pa,
+                                           SummaSpitflatVec2*         out_pb) {
+    SummaSpitflatVec2 rel_d   = {.x = disp_a.x - disp_b.x, .y = disp_a.y - disp_b.y};
+    double            ang_bnd = fabs(dang_a) * a->bounding_radius + fabs(dang_b) * b->bounding_radius;
+    double min_ir = (b->inner_radius > 1e-6) ? (a->inner_radius < b->inner_radius ? a->inner_radius : b->inner_radius)
+                                             : a->inner_radius;
+    double target = 0.1 * min_ir;
+    if (target > 0.002) {
+        target = 0.002;
+    }
+    if (target < 1e-4) {
+        target = 1e-4;
+    }
+
+    double            t       = 0.0;
+    double            t_prev  = 0.0;
+    SummaSpitflatVec2 last_n  = {0.0, 1.0};
+    SummaSpitflatVec2 last_pa = wca0;
+    SummaSpitflatVec2 last_pb = wcb0;
+
+    for (uint32_t iter = 0u; iter < 24u; iter++) {
+        SummaSpitflatTransform xfa  = summa_spitflat__sweep_eval_xf(a, wca0, anga0, disp_a, dang_a, t);
+        SummaSpitflatTransform xfb  = summa_spitflat__sweep_eval_xf(b, wcb0, angb0, disp_b, dang_b, t);
+        double                 dist = 0.0;
+        SummaSpitflatVec2      n = {}, pa = {}, pb = {};
+        bool                   sep = summa_spitflat__gjk_distance(sa, xfa, sb, xfb, &dist, &n, &pa, &pb);
+        if (!sep) {
+            if (iter == 0u) {
+                return false;
+            }
+            double lo = t_prev;
+            double hi = t;
+            for (uint32_t bi = 0u; bi < 8u; bi++) {
+                double                 mid = 0.5 * (lo + hi);
+                SummaSpitflatTransform ma  = summa_spitflat__sweep_eval_xf(a, wca0, anga0, disp_a, dang_a, mid);
+                SummaSpitflatTransform mb  = summa_spitflat__sweep_eval_xf(b, wcb0, angb0, disp_b, dang_b, mid);
+                double                 md  = 0.0;
+                SummaSpitflatVec2      mn = {}, mpa = {}, mpb = {};
+                if (summa_spitflat__gjk_distance(sa, ma, sb, mb, &md, &mn, &mpa, &mpb)) {
+                    lo      = mid;
+                    last_n  = mn;
+                    last_pa = mpa;
+                    last_pb = mpb;
+                } else {
+                    hi = mid;
+                }
+            }
+            *out_toi    = lo;
+            *out_normal = last_n;
+            *out_pa     = last_pa;
+            *out_pb     = last_pb;
+            return true;
+        }
+        last_n  = n;
+        last_pa = pa;
+        last_pb = pb;
+        if (dist <= target) {
+            double v_app = rel_d.x * n.x + rel_d.y * n.y + ang_bnd;
+            if (iter == 0u && v_app <= 1e-6) {
+                return false;
+            }
+            *out_toi    = t;
+            *out_normal = n;
+            *out_pa     = pa;
+            *out_pb     = pb;
+            return true;
+        }
+        double v_close = rel_d.x * n.x + rel_d.y * n.y + ang_bnd;
+        if (v_close <= 1e-6) {
+            return false;
+        }
+        t_prev      = t;
+        double step = (dist - 0.5 * target) / v_close;
+        if (step < 1e-4) {
+            step = 1e-4;
+        }
+        t += step;
+        if (t > 1.0) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static void summa_spitflat__ccd_advance_body(SummaSpitflatWorld* world, uint32_t idx_a, double sub_dt) {
+    SummaSpitflat__Body*      a      = &world->bodies[idx_a];
+    const SummaSpitflatShape* sa     = &world->body_shapes[idx_a];
+    double                    rem_dt = sub_dt;
+
+    for (uint32_t bounce = 0u; bounce < 3u && rem_dt > 1e-6; bounce++) {
+        SummaSpitflatVec2 disp_a = {.x = a->linear_velocity.x * rem_dt, .y = a->linear_velocity.y * rem_dt};
+        double            dang_a = a->angular_velocity * rem_dt;
+        double            d2     = disp_a.x * disp_a.x + disp_a.y * disp_a.y;
+        if (d2 <= 1e-16) {
+            if (fabs(dang_a) > 1e-12) {
+                a->angle += dang_a;
+                a->xf.q   = summa_spitflat_rot_from_angle(a->angle);
+                a->xf.p.x = a->world_center.x - (a->xf.q.c * a->local_center.x - a->xf.q.s * a->local_center.y);
+                a->xf.p.y = a->world_center.y - (a->xf.q.s * a->local_center.x + a->xf.q.c * a->local_center.y);
+            }
+            break;
+        }
+
+        SummaSpitflatVec2      wca0  = a->world_center;
+        double                 anga0 = a->angle;
+        SummaSpitflatTransform xf_a1 = summa_spitflat__sweep_eval_xf(a, wca0, anga0, disp_a, dang_a, 1.0);
+        SummaSpitflatAabb      ab0   = summa_spitflat_shape_compute_aabb(sa, a->xf);
+        SummaSpitflatAabb      ab1   = summa_spitflat_shape_compute_aabb(sa, xf_a1);
+        double                 pad   = fabs(dang_a) > 1e-6 ? (a->bounding_radius + 0.02) : 0.02;
+        SummaSpitflatAabb      swept = summa_spitflat_aabb_expand(summa_spitflat_aabb_union(ab0, ab1), pad);
+
+        double            best_toi = 2.0;
+        uint32_t          best_idx = SUMMA_SPITFLAT__NULL_IDX;
+        SummaSpitflatVec2 best_n = {}, best_pa = {}, best_pb = {};
+
+        for (uint32_t bi = 0u; bi < world->body_used; bi++) {
+            if (bi == idx_a) {
+                continue;
+            }
+            const SummaSpitflat__Body* ob = &world->bodies[bi];
+            if (ob->alive == 0u || ob->is_sensor != 0u) {
+                continue;
+            }
+            if (!summa_spitflat__pair_should_collide(world, a, ob, idx_a, bi)) {
+                continue;
+            }
+            SummaSpitflatVec2 disp_b = {0.0, 0.0};
+            double            dang_b = 0.0;
+            if (ob->type == SUMMA_SPITFLAT_BODY_DYNAMIC && ob->is_sleeping == 0u && ob->ccd_handled == 0u) {
+                disp_b.x = ob->linear_velocity.x * rem_dt;
+                disp_b.y = ob->linear_velocity.y * rem_dt;
+                dang_b   = ob->angular_velocity * rem_dt;
+            } else if (ob->type == SUMMA_SPITFLAT_BODY_KINEMATIC) {
+                disp_b.x = ob->linear_velocity.x * rem_dt;
+                disp_b.y = ob->linear_velocity.y * rem_dt;
+                dang_b   = ob->angular_velocity * rem_dt;
+            }
+            SummaSpitflatAabb ob_ab = ob->tight_aabb;
+            if (disp_b.x * disp_b.x + disp_b.y * disp_b.y > 1e-14) {
+                SummaSpitflatAabb ob_end = {
+                    .min = {.x = ob_ab.min.x + disp_b.x, .y = ob_ab.min.y + disp_b.y},
+                    .max = {.x = ob_ab.max.x + disp_b.x, .y = ob_ab.max.y + disp_b.y},
+                };
+                ob_ab = summa_spitflat_aabb_union(ob_ab, ob_end);
+            }
+            if (!summa_spitflat__aabb_overlaps(swept, ob_ab)) {
+                continue;
+            }
+            double            toi = 0.0;
+            SummaSpitflatVec2 n = {}, pa = {}, pb = {};
+            if (summa_spitflat__sweep_toi_pair(a,
+                                               sa,
+                                               wca0,
+                                               anga0,
+                                               disp_a,
+                                               dang_a,
+                                               ob,
+                                               &world->body_shapes[bi],
+                                               ob->world_center,
+                                               ob->angle,
+                                               disp_b,
+                                               dang_b,
+                                               &toi,
+                                               &n,
+                                               &pa,
+                                               &pb) &&
+                toi < best_toi) {
+                best_toi = toi;
+                best_idx = bi;
+                best_n   = n;
+                best_pa  = pa;
+                best_pb  = pb;
+            }
+        }
+
+        if (best_idx == SUMMA_SPITFLAT__NULL_IDX || best_toi > 1.0) {
+            a->world_center.x += disp_a.x;
+            a->world_center.y += disp_a.y;
+            if (dang_a != 0.0) {
+                a->angle += dang_a;
+                a->xf.q = summa_spitflat_rot_from_angle(a->angle);
+            }
+            a->xf.p.x = a->world_center.x - (a->xf.q.c * a->local_center.x - a->xf.q.s * a->local_center.y);
+            a->xf.p.y = a->world_center.y - (a->xf.q.s * a->local_center.x + a->xf.q.c * a->local_center.y);
+            break;
+        }
+
+        double dt_hit = best_toi * rem_dt;
+        a->world_center.x += a->linear_velocity.x * dt_hit;
+        a->world_center.y += a->linear_velocity.y * dt_hit;
+        if (a->angular_velocity != 0.0 && dt_hit > 0.0) {
+            a->angle += a->angular_velocity * dt_hit;
+            a->xf.q = summa_spitflat_rot_from_angle(a->angle);
+        }
+        a->xf.p.x = a->world_center.x - (a->xf.q.c * a->local_center.x - a->xf.q.s * a->local_center.y);
+        a->xf.p.y = a->world_center.y - (a->xf.q.s * a->local_center.x + a->xf.q.c * a->local_center.y);
+
+        /* Resolve 2D impact impulse (restitution + Coulomb friction). */
+        SummaSpitflat__Body* ob    = &world->bodies[best_idx];
+        bool                 b_dyn = (ob->type == SUMMA_SPITFLAT_BODY_DYNAMIC);
+        if (b_dyn && ob->is_sleeping != 0u) {
+            summa_spitflat__body_wake_idx(world, best_idx);
+        }
+        double mid_x = 0.5 * (best_pa.x + best_pb.x);
+        double mid_y = 0.5 * (best_pa.y + best_pb.y);
+        double rax   = mid_x - a->world_center.x;
+        double ray   = mid_y - a->world_center.y;
+        double rbx   = mid_x - ob->world_center.x;
+        double rby   = mid_y - ob->world_center.y;
+        double nx    = best_n.x;
+        double ny    = best_n.y;
+        double tx    = ny;
+        double ty    = -nx;
+        double rna   = rax * ny - ray * nx;
+        double rnb   = rbx * ny - rby * nx;
+        double rta   = rax * ty - ray * tx;
+        double rtb   = rbx * ty - rby * tx;
+
+        double mA = a->inv_mass;
+        double iA = a->inv_inertia;
+        double mB = b_dyn ? ob->inv_mass : 0.0;
+        double iB = b_dyn ? ob->inv_inertia : 0.0;
+
+        double vn = (ob->linear_velocity.x - a->linear_velocity.x) * nx +
+                    (ob->linear_velocity.y - a->linear_velocity.y) * ny + ob->angular_velocity * rnb -
+                    a->angular_velocity * rna;
+        if (vn < 0.0) {
+            double kn   = mA + mB + iA * rna * rna + iB * rnb * rnb;
+            double rest = a->restitution > ob->restitution ? a->restitution : ob->restitution;
+            double e    = vn < -world->config.restitution_thresh ? rest : 0.0;
+            double jn   = kn > 1e-18 ? (-(1.0 + e) * vn / kn) : 0.0;
+            if (jn > 0.0) {
+                a->linear_velocity.x -= mA * nx * jn;
+                a->linear_velocity.y -= mA * ny * jn;
+                a->angular_velocity -= iA * rna * jn;
+                if (b_dyn) {
+                    ob->linear_velocity.x += mB * nx * jn;
+                    ob->linear_velocity.y += mB * ny * jn;
+                    ob->angular_velocity += iB * rnb * jn;
+                }
+
+                double vt   = (ob->linear_velocity.x - a->linear_velocity.x) * tx +
+                              (ob->linear_velocity.y - a->linear_velocity.y) * ty + ob->angular_velocity * rtb -
+                              a->angular_velocity * rta;
+                double kt   = mA + mB + iA * rta * rta + iB * rtb * rtb;
+                double fric = sqrt(a->friction * ob->friction);
+                double jt   = kt > 1e-18 ? summa_spitflat__clamp(-vt / kt, -fric * jn, fric * jn) : 0.0;
+                a->linear_velocity.x -= mA * tx * jt;
+                a->linear_velocity.y -= mA * ty * jt;
+                a->angular_velocity -= iA * rta * jt;
+                if (b_dyn) {
+                    ob->linear_velocity.x += mB * tx * jt;
+                    ob->linear_velocity.y += mB * ty * jt;
+                    ob->angular_velocity += iB * rtb * jt;
+                }
+            }
+        }
+        world->solver_vels[idx_a] = (SummaSpitflat__SolverVel){
+            .vx = (float)a->linear_velocity.x, .vy = (float)a->linear_velocity.y, .w = (float)a->angular_velocity};
+        if (b_dyn) {
+            world->solver_vels[best_idx] = (SummaSpitflat__SolverVel){.vx = (float)ob->linear_velocity.x,
+                                                                      .vy = (float)ob->linear_velocity.y,
+                                                                      .w  = (float)ob->angular_velocity};
+        }
+
+        rem_dt *= (1.0 - best_toi);
+        if (best_toi < 1e-4) {
+            break;
+        }
+    }
+}
+
 static void summa_spitflat__step_substep(SummaSpitflatWorld* world, double sub_dt, bool is_last_substep) {
     if (world->active_bodies_dirty) {
         summa_spitflat__refresh_active_bodies(world);
@@ -7500,31 +8781,70 @@ static void summa_spitflat__step_substep(SummaSpitflatWorld* world, double sub_d
                           world->solver_contact2_count > 0u || world->solver_contact1_count > 0u;
     if (ran_solver) {
         for (uint32_t iter = 0u; iter < iters; iter++) {
+            bool reverse = (iter & 1u) != 0u;
             if (has_joints) {
                 summa_spitflat__joints_solve_velocity(world, sub_dt);
             }
-            summa_spitflat__contacts_solve_velocity(world);
+            summa_spitflat__contacts_solve_velocity(world, reverse);
+        }
+        if (has_joints) {
+            summa_spitflat__joints_check_breakable(world);
         }
         summa_spitflat__contacts_store_impulses(world);
     }
 
-    /* 9. Integrate positions & update BVH proxies (or mark BVH dirty in SAP mode). */
+    /* 9. Integrate positions (with swept TOI/CCD for fast or bullet bodies) & update BVH proxies. */
     double fat_margin = world->config.bvh_fat_margin;
+    bool   enable_ccd = world->config.enable_ccd;
+    bool   any_ccd    = false;
+
+    /* Pass 1: Sync solver velocities and advance CCD candidates before moving other bodies. */
     for (uint32_t k = 0u; k < world->active_body_count; k++) {
         uint32_t             bi = world->active_bodies[k];
         SummaSpitflat__Body* b  = &world->bodies[bi];
-        double               vx = b->linear_velocity.x;
-        double               vy = b->linear_velocity.y;
-        double               w  = b->angular_velocity;
+        b->ccd_handled          = 0u;
         if (ran_solver && b->type == SUMMA_SPITFLAT_BODY_DYNAMIC) {
             SummaSpitflat__SolverVel sv = world->solver_vels[bi];
-            vx                          = (double)sv.vx;
-            vy                          = (double)sv.vy;
-            w                           = (double)sv.w;
-            b->linear_velocity.x        = vx;
-            b->linear_velocity.y        = vy;
-            b->angular_velocity         = w;
+            b->linear_velocity.x        = (double)sv.vx;
+            b->linear_velocity.y        = (double)sv.vy;
+            b->angular_velocity         = (double)sv.w;
         }
+        if (b->type == SUMMA_SPITFLAT_BODY_DYNAMIC && b->is_sensor == 0u && b->inner_radius > 1e-6 &&
+            (b->is_bullet != 0u || enable_ccd)) {
+            double dx     = b->linear_velocity.x * sub_dt;
+            double dy     = b->linear_velocity.y * sub_dt;
+            double thresh = (b->is_bullet != 0u) ? (0.1 * b->inner_radius) : (0.5 * b->inner_radius);
+            if (dx * dx + dy * dy > thresh * thresh) {
+                SummaSpitflatVec2 old_p = b->xf.p;
+                summa_spitflat__ccd_advance_body(world, bi, sub_dt);
+                SummaSpitflatAabb tight = summa_spitflat__shape_compute_aabb_body(b, world->body_shapes, bi);
+                b->tight_aabb           = tight;
+                if (use_sap) {
+                    world->bvh->dirty = true;
+                } else if (!world->bvh->dirty && bi < world->bvh->body_proxy_cap) {
+                    uint32_t pid = world->bvh->body_proxy[bi];
+                    if (pid != SUMMA_SPITFLAT__NULL_IDX &&
+                        !summa_spitflat__aabb_contains(world->bvh->nodes[pid].aabb, tight)) {
+                        SummaSpitflatVec2 disp = {.x = b->xf.p.x - old_p.x, .y = b->xf.p.y - old_p.y};
+                        summa_spitflat__bvh_move_proxy(world->bvh, pid, tight, disp, fat_margin);
+                    }
+                }
+                b->ccd_handled = 1u;
+                any_ccd        = true;
+            }
+        }
+    }
+
+    /* Pass 2: Standard discrete integration for remaining active bodies. */
+    for (uint32_t k = 0u; k < world->active_body_count; k++) {
+        uint32_t             bi = world->active_bodies[k];
+        SummaSpitflat__Body* b  = &world->bodies[bi];
+        if (b->ccd_handled != 0u) {
+            continue;
+        }
+        double vx = b->linear_velocity.x;
+        double vy = b->linear_velocity.y;
+        double w  = b->angular_velocity;
         if (vx == 0.0 && vy == 0.0 && w == 0.0) {
             continue;
         }
@@ -7566,6 +8886,12 @@ static void summa_spitflat__step_substep(SummaSpitflatWorld* world, double sub_d
             }
         }
     }
+
+    if (any_ccd) {
+        for (uint32_t k = 0u; k < world->active_body_count; k++) {
+            world->bodies[world->active_bodies[k]].ccd_handled = 0u;
+        }
+    }
 }
 
 void summa_spitflat_world_step(SummaSpitflatWorld* world, double dt) {
@@ -7581,6 +8907,12 @@ void summa_spitflat_world_step(SummaSpitflatWorld* world, double dt) {
         world->step_stamp = 1u;
         for (uint32_t i = 0u; i < world->manifold_count; i++) {
             world->manifolds[i].created_step_stamp = 0u;
+        }
+    }
+    for (uint32_t j = 0u; j < world->joint_used; j++) {
+        if (world->joints[j].alive) {
+            world->joints[j].reaction_impulse = 0.0;
+            world->joints[j].substep_impulse  = 0.0;
         }
     }
     world->ended_event_count = 0u;

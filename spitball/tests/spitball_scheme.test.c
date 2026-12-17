@@ -442,6 +442,124 @@ static void test_spitflat_2d_joints_and_spatial_queries(void) {
     }
 }
 
+static void test_spitball_3d_ccd_and_joint_polish_scheme(void) {
+    SCOPED_SANDBOX(env, 160u, 120u, "3d", "") {
+        SUMMA_TEST_ASSERT(env != nullptr && env->ok);
+        static const char* SRC =
+            "(import (scheme base) (summa spitball))\n"
+            "(define w (spitball-world-create '(0.0 0.0 0.0) 1 10 #f))\n"
+            "(define wall (spitball-create-box w '(0.0 0.0 0.0) '(0.05 4.0 4.0) 'static 0.0 0.2 0.2))\n"
+            "(define bullet (spitball-create-sphere w '(-2.0 0.0 0.0) 0.2 'dynamic 1.0 0.2 0.2))\n"
+            "(spitball-body-set-bullet! w bullet #t)\n"
+            "(spitball-body-set-velocity! w bullet '(240.0 0.0 0.0))\n";
+        assert_load_cstr(env->cart, SRC);
+
+        assert_eval_true(env->cart, "(spitball-body-bullet? w bullet)");
+        assert_eval_true(env->cart,
+                         "(begin "
+                         "  (let loop ((i 0)) "
+                         "    (when (< i 5) (spitball-world-step w 0.016667) (loop (+ i 1)))) "
+                         "  (< (car (spitball-body-position w bullet)) 0.0))");
+
+        assert_eval_true(env->cart,
+                         "(begin "
+                         "  (define anc (spitball-create-sphere w '(0.0 8.0 0.0) 0.2 'static)) "
+                         "  (define arm (spitball-create-box w '(0.0 7.0 0.0) '(0.2 0.5 0.2) 'dynamic 1.0)) "
+                         "  (define jh (spitball-create-hinge-joint w anc arm '(0.0 0.0 0.0) '(0.0 1.0 0.0) '(0.0 0.0 "
+                         "1.0))) "
+                         "  (spitball-joint-set-limits! w jh #t -0.4 0.4) "
+                         "  (spitball-joint-set-motor! w jh #t 6.0 40.0) "
+                         "  (spitball-joint-set-motor-damping! w jh 2.0) "
+                         "  (define sbox (spitball-create-box w '(5.0 8.0 0.0) '(0.3 0.3 0.3) 'dynamic 1.0)) "
+                         "  (define js (spitball-create-slider-joint w anc sbox '(5.0 0.0 0.0) '(0.0 0.0 0.0) '(1.0 "
+                         "0.0 0.0))) "
+                         "  (spitball-joint-set-limits! w js #t -0.5 0.5) "
+                         "  (spitball-joint-set-motor! w js #t 5.0 50.0) "
+                         "  (spitball-joint-set-motor-damping! w js 1.5) "
+                         "  (let loop ((i 0)) "
+                         "    (when (< i 40) (spitball-world-step w 0.016667) (loop (+ i 1)))) "
+                         "  (define ang (spitball-joint-hinge-angle w jh)) "
+                         "  (define spos (spitball-joint-slider-position w js)) "
+                         "  (define rj (spitball-joint-reaction-impulse w jh)) "
+                         "  (and (spitball-joint-valid? w jh) "
+                         "       (spitball-joint-valid? w js) "
+                         "       (> ang 0.1) (<= ang 0.65) "
+                         "       (> spos 0.2) (<= spos 0.65) "
+                         "       (> rj 0.0)))");
+
+        assert_eval_true(env->cart,
+                         "(begin "
+                         "  (define ba (spitball-create-sphere w '(10.0 8.0 0.0) 0.2 'static)) "
+                         "  (define bb (spitball-create-sphere w '(10.0 6.5 0.0) 0.3 'dynamic 2.0)) "
+                         "  (define jb (spitball-create-distance-joint w ba bb '(0.0 0.0 0.0) '(0.0 0.0 0.0) 1.5)) "
+                         "  (spitball-joint-set-break-impulse! w jb 1.0) "
+                         "  (spitball-apply-impulse! w bb '(0.0 -50.0 0.0)) "
+                         "  (spitball-world-step w 0.016667) "
+                         "  (not (spitball-joint-valid? w jb)))");
+
+        assert_eval_true(env->cart, "(spitball-world-destroy w)");
+        SUMMA_TEST_ASSERT_EQ((size_t)0u, spitball_scheme_active_3d_worlds(env->phys));
+    }
+}
+
+static void test_spitflat_2d_ccd_and_joint_polish_scheme(void) {
+    SCOPED_SANDBOX(env, 160u, 120u, "2d", "") {
+        SUMMA_TEST_ASSERT(env != nullptr && env->ok);
+        static const char* SRC = "(import (scheme base) (summa spitflat))\n"
+                                 "(define w (spitflat-world-create '(0.0 0.0) 1 8 #f))\n"
+                                 "(define wall (spitflat-create-segment w '(0.0 -4.0) '(0.0 4.0) 0.2 0.2))\n"
+                                 "(define bullet (spitflat-create-circle w '(-2.0 0.0) 0.2 'dynamic 1.0 0.2 0.2))\n"
+                                 "(spitflat-body-set-bullet! w bullet #t)\n"
+                                 "(spitflat-body-set-velocity! w bullet '(240.0 0.0))\n";
+        assert_load_cstr(env->cart, SRC);
+
+        assert_eval_true(env->cart, "(spitflat-body-bullet? w bullet)");
+        assert_eval_true(env->cart,
+                         "(begin "
+                         "  (let loop ((i 0)) "
+                         "    (when (< i 5) (spitflat-world-step w 0.016667) (loop (+ i 1)))) "
+                         "  (< (car (spitflat-body-position w bullet)) 0.0))");
+
+        assert_eval_true(env->cart,
+                         "(begin "
+                         "  (define anc (spitflat-create-circle w '(0.0 8.0) 0.2 'static)) "
+                         "  (define arm (spitflat-create-box w '(0.0 7.0) 0.2 0.5 'dynamic 0.0 1.0)) "
+                         "  (define jr (spitflat-create-revolute-joint w anc arm '(0.0 8.0))) "
+                         "  (spitflat-joint-set-limits! w jr #t -0.4 0.4) "
+                         "  (spitflat-joint-set-motor! w jr #t 6.0 40.0) "
+                         "  (spitflat-joint-set-motor-damping! w jr 2.0) "
+                         "  (define pbox (spitflat-create-box w '(5.0 8.0) 0.3 0.3 'dynamic 0.0 1.0)) "
+                         "  (define jp (spitflat-create-prismatic-joint w anc pbox '(5.0 8.0) '(1.0 0.0))) "
+                         "  (spitflat-joint-set-limits! w jp #t -0.5 0.5) "
+                         "  (spitflat-joint-set-motor! w jp #t 5.0 50.0) "
+                         "  (spitflat-joint-set-motor-damping! w jp 1.5) "
+                         "  (let loop ((i 0)) "
+                         "    (when (< i 40) (spitflat-world-step w 0.016667) (loop (+ i 1)))) "
+                         "  (define ang (spitflat-joint-revolute-angle w jr)) "
+                         "  (define tr (spitflat-joint-prismatic-translation w jp)) "
+                         "  (define rj (spitflat-joint-reaction-impulse w jr)) "
+                         "  (and (spitflat-joint-valid? w jr) "
+                         "       (spitflat-joint-valid? w jp) "
+                         "       (eq? (car (spitflat-joint-anchors w jp)) 'prismatic) "
+                         "       (> ang 0.1) (<= ang 0.65) "
+                         "       (> tr 0.2) (<= tr 0.65) "
+                         "       (> rj 0.0)))");
+
+        assert_eval_true(env->cart,
+                         "(begin "
+                         "  (define ba (spitflat-create-circle w '(10.0 8.0) 0.2 'static)) "
+                         "  (define bb (spitflat-create-circle w '(10.0 6.5) 0.3 'dynamic 2.0)) "
+                         "  (define jb (spitflat-create-distance-joint w ba bb '(10.0 8.0) '(10.0 6.5))) "
+                         "  (spitflat-joint-set-break-impulse! w jb 1.0) "
+                         "  (spitflat-apply-impulse! w bb '(0.0 -50.0)) "
+                         "  (spitflat-world-step w 0.016667) "
+                         "  (not (spitflat-joint-valid? w jb)))");
+
+        assert_eval_true(env->cart, "(spitflat-world-destroy w)");
+        SUMMA_TEST_ASSERT_EQ((size_t)0u, spitball_scheme_active_2d_worlds(env->phys));
+    }
+}
+
 static void test_context_cleanup_unfreed_worlds(void) {
     SCOPED_SANDBOX(env, 128u, 96u, "3d", "") {
         SUMMA_TEST_ASSERT(env != nullptr && env->ok);
@@ -555,6 +673,10 @@ static void test_sandbox_headless_3d_presets_input_and_png(void) {
         SUMMA_TEST_ASSERT(km_cartridge_step(env->cart, 1.0f / 60.0f, false, err, sizeof(err)));
         assert_eval_true(env->cart, "(begin (load-preset3! \"zero-g\") #t)");
         SUMMA_TEST_ASSERT(km_cartridge_step(env->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+        assert_eval_true(env->cart, "(begin (load-preset3! \"ccd-wall\") #t)");
+        for (int i = 0; i < 4; ++i) {
+            SUMMA_TEST_ASSERT(km_cartridge_step(env->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+        }
         assert_eval_true(env->cart,
                          "(begin (load-preset3! \"box-pyramid\") (set! dbg-aabbs #t) (set! dbg-contacts #t) "
                          "(set! tool 'raycast) #t)");
@@ -638,6 +760,10 @@ static void test_sandbox_headless_2d_presets_input_and_png(void) {
         SUMMA_TEST_ASSERT(km_cartridge_step(env->cart, 1.0f / 60.0f, false, err, sizeof(err)));
         assert_eval_true(env->cart, "(begin (load-preset2! \"bridge\") #t)");
         SUMMA_TEST_ASSERT(km_cartridge_step(env->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+        assert_eval_true(env->cart, "(begin (load-preset2! \"ccd-wall\") #t)");
+        for (int i = 0; i < 4; ++i) {
+            SUMMA_TEST_ASSERT(km_cartridge_step(env->cart, 1.0f / 60.0f, false, err, sizeof(err)));
+        }
         assert_eval_true(env->cart,
                          "(begin (load-preset2! \"box-tower\") (set! dbg-aabbs #t) (set! dbg-contacts #t) "
                          "(set! tool 'raycast) #t)");
@@ -660,6 +786,8 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_spitball_3d_joints_and_spatial_queries);
     SUMMA_TEST_RUN(test_spitflat_2d_world_bodies_shapes_and_lifecycle);
     SUMMA_TEST_RUN(test_spitflat_2d_joints_and_spatial_queries);
+    SUMMA_TEST_RUN(test_spitball_3d_ccd_and_joint_polish_scheme);
+    SUMMA_TEST_RUN(test_spitflat_2d_ccd_and_joint_polish_scheme);
     SUMMA_TEST_RUN(test_context_cleanup_unfreed_worlds);
     SUMMA_TEST_RUN(test_sandbox_headless_3d_presets_input_and_png);
     SUMMA_TEST_RUN(test_sandbox_headless_2d_presets_input_and_png);
