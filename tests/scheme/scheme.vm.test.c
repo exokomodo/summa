@@ -10,6 +10,9 @@
 #define SUMMA_STRING_IMPLEMENTATION
 #include <summa/string/string.h>
 
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +24,12 @@
 typedef char* VmCharBuf;
 
 #define SCOPED_CHAR_BUF(var, size) SUMMA_TEST_SCOPED_VALUE(VmCharBuf, var, (char*)malloc((size)), free)
+
+static void free_vm_val_slot(SummaVmVal v) {
+    summa_vm_val_release(v);
+}
+
+#define SCOPED_VM_VAL(var, init) SUMMA_TEST_SCOPED_VALUE(SummaVmVal, var, init, free_vm_val_slot)
 
 static void assert_eval_prints(const SummaSchemeEnvironment env, const char* program, const char* expected) {
     SummaSchemeValue       result = {};
@@ -600,6 +609,172 @@ void test_vm_tier4a_non_escaping_closures_and_borrowed_frames(void) {
     }
 }
 
+static SummaSchemeError
+test_native_vm_roundtrip(SummaSchemeEnvironment env, const SummaList args, void* userdata, SummaSchemeValue* out) {
+    (void)env;
+    (void)userdata;
+    if (args->length != 1u) {
+        return summa_make_error("vm-roundtrip expects 1 arg");
+    }
+    return summa_scheme_value_copy(out, &args->value[0]);
+}
+
+void test_vm_tier4b_nan_boxing_and_slab_nursery(void) {
+    static_assert(sizeof(SummaVmVal) == 8, "SummaVmVal must be 8 bytes");
+    static_assert(SUMMA_VM_FIXNUM_MIN == -(INT64_C(1) << 47), "48-bit signed fixnum min");
+    static_assert(SUMMA_VM_FIXNUM_MAX == ((INT64_C(1) << 47) - 1), "48-bit signed fixnum max");
+
+    /* Direct C SummaSchemeValue <-> 8-byte SummaVmVal boundary roundtrips across all immediate/boxed tags. */
+    const int64_t int_cases[] = {
+        SUMMA_VM_FIXNUM_MIN,
+        -1,
+        0,
+        1,
+        SUMMA_VM_FIXNUM_MAX,
+        SUMMA_VM_FIXNUM_MIN - 1,
+        SUMMA_VM_FIXNUM_MAX + 1,
+        INT64_MAX,
+        INT64_MIN,
+    };
+    for (size_t i = 0; i < sizeof(int_cases) / sizeof(int_cases[0]); i++) {
+        const SummaSchemeValue src = summa_make_scheme_integer(int_cases[i]);
+        SCOPED_VM_VAL(vv, summa_vm_box_copy(&src)) {
+            const bool expect_fix = (int_cases[i] >= SUMMA_VM_FIXNUM_MIN && int_cases[i] <= SUMMA_VM_FIXNUM_MAX);
+            SUMMA_TEST_ASSERT_EQ(expect_fix, summa_vm_is_fixnum(vv));
+            const SummaSchemeValue out = summa_vm_unbox_borrow(vv);
+            SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, out.type);
+            if (out.type == SummaSchemeIntegerType) {
+                SUMMA_TEST_ASSERT_EQ(int_cases[i], out.value.integer.value);
+            }
+        }
+    }
+
+    const SummaSchemeValue neg_zero_src = summa_make_scheme_floating(-0.0);
+    SCOPED_VM_VAL(neg_zero_vm, summa_vm_box_copy(&neg_zero_src)) {
+        SUMMA_TEST_ASSERT(summa_vm_is_double(neg_zero_vm));
+        const SummaSchemeValue out = summa_vm_unbox_borrow(neg_zero_vm);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeFloatingType, out.type);
+        SUMMA_TEST_ASSERT(out.value.floating.value == 0.0 && signbit(out.value.floating.value) != 0);
+    }
+
+    const SummaSchemeValue pinf_src = summa_make_scheme_floating(INFINITY);
+    SCOPED_VM_VAL(pinf_vm, summa_vm_box_copy(&pinf_src)) {
+        SUMMA_TEST_ASSERT(summa_vm_is_double(pinf_vm));
+        const SummaSchemeValue out = summa_vm_unbox_borrow(pinf_vm);
+        SUMMA_TEST_ASSERT(isinf(out.value.floating.value) && out.value.floating.value > 0.0);
+    }
+
+    const SummaSchemeValue ninf_src = summa_make_scheme_floating(-INFINITY);
+    SCOPED_VM_VAL(ninf_vm, summa_vm_box_copy(&ninf_src)) {
+        SUMMA_TEST_ASSERT(summa_vm_is_double(ninf_vm));
+        const SummaSchemeValue out = summa_vm_unbox_borrow(ninf_vm);
+        SUMMA_TEST_ASSERT(isinf(out.value.floating.value) && out.value.floating.value < 0.0);
+    }
+
+    const SummaSchemeValue nan_src = summa_make_scheme_floating(NAN);
+    SCOPED_VM_VAL(nan_vm, summa_vm_box_copy(&nan_src)) {
+        SUMMA_TEST_ASSERT(summa_vm_is_double(nan_vm));
+        const SummaSchemeValue out = summa_vm_unbox_borrow(nan_vm);
+        SUMMA_TEST_ASSERT(isnan(out.value.floating.value));
+    }
+
+    const SummaSchemeValue bool_t_src = summa_make_scheme_boolean(true);
+    const SummaSchemeValue bool_f_src = summa_make_scheme_boolean(false);
+    const SummaSchemeValue null_src   = summa_make_scheme_null();
+    const SummaSchemeValue char_src   = summa_make_scheme_character(UINT32_C(0x03BB));
+    const SummaSchemeValue sym_src    = summa_make_scheme_symbol("tier4b-sym");
+    SCOPED_VM_VAL(bt_vm, summa_vm_box_copy(&bool_t_src))
+    SCOPED_VM_VAL(bf_vm, summa_vm_box_copy(&bool_f_src))
+    SCOPED_VM_VAL(nu_vm, summa_vm_box_copy(&null_src))
+    SCOPED_VM_VAL(ch_vm, summa_vm_box_copy(&char_src))
+    SCOPED_VM_VAL(sy_vm, summa_vm_box_copy(&sym_src)) {
+        SUMMA_TEST_ASSERT(summa_vm_is_truthy(bt_vm));
+        SUMMA_TEST_ASSERT(!summa_vm_is_truthy(bf_vm));
+        SUMMA_TEST_ASSERT(summa_vm_is_null(nu_vm));
+        SUMMA_TEST_ASSERT(summa_vm_is_char(ch_vm));
+        SUMMA_TEST_ASSERT_EQ(UINT32_C(0x03BB), summa_vm_as_char(ch_vm));
+        const SummaSchemeValue sy_out = summa_vm_unbox_borrow(sy_vm);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeSymbolType, sy_out.type);
+        SUMMA_TEST_ASSERT(sy_out.value.symbol.value != nullptr);
+        if (sy_out.type == SummaSchemeSymbolType && sy_out.value.symbol.value) {
+            SUMMA_TEST_ASSERT_EQ_STR("tier4b-sym", sy_out.value.symbol.value->value);
+        }
+    }
+
+    /* Fixnum boundary overflow/underflow, doubles, and C native / upvalue roundtrips inside the VM. */
+    SCOPED_GLOBAL_ENV(env) {
+        summa_scheme_environment_set(
+            env,
+            summa_scheme_binding_make(summa_scheme_symbol_intern("vm-roundtrip"),
+                                      summa_make_scheme_native(summa_scheme_symbol_intern("vm-roundtrip"),
+                                                               test_native_vm_roundtrip,
+                                                               nullptr)));
+        assert_eval_prints(env,
+                           "(let ((fmin -140737488355328)"
+                           "      (fmax 140737488355327)"
+                           "      (i64max 9223372036854775807)"
+                           "      (nz -0.0)"
+                           "      (pinf +inf.0)"
+                           "      (ninf -inf.0)"
+                           "      (nanv +nan.0)"
+                           "      (fn (lambda (x) (+ x 1))))"
+                           "  (let ((closure (lambda (tag)"
+                           "                   (list (vm-roundtrip fmin)"
+                           "                         (vm-roundtrip fmax)"
+                           "                         (vm-roundtrip (- fmin 1))"
+                           "                         (vm-roundtrip (+ fmax 1))"
+                           "                         (vm-roundtrip i64max)"
+                           "                         (vm-roundtrip (- 0 i64max 1))"
+                           "                         (vm-roundtrip nz)"
+                           "                         (vm-roundtrip pinf)"
+                           "                         (vm-roundtrip ninf)"
+                           "                         (vm-roundtrip nanv)"
+                           "                         (vm-roundtrip #t)"
+                           "                         (vm-roundtrip #f)"
+                           "                         (vm-roundtrip '())"
+                           "                         (vm-roundtrip #\\a)"
+                           "                         ((vm-roundtrip fn) 41)"
+                           "                         (vm-roundtrip tag)))))"
+                           "    (closure 'ok)))",
+                           "(-140737488355328 140737488355327 -140737488355329 140737488355328 "
+                           "9223372036854775807 -9223372036854775808 -0.0 +inf.0 -inf.0 +nan.0 #t #f () #\\a 42 ok)");
+    }
+
+    /* Multi-slab transient pair/closure/box allocation + cyclic set-car!/set-cdr! GC promotion & cleanup. */
+    SCOPED_GLOBAL_ENV(env) {
+        const char* slab_prog = "(define (burn-transient-slabs n)"
+                                "  (let loop ((i 0) (acc 0))"
+                                "    (if (= i n)"
+                                "        acc"
+                                "        (let* ((cell (list i (+ i 1) (+ i 2)))"
+                                "               (box i)"
+                                "               (fn (lambda (d) (set! box (+ box d)) (+ (car cell) box))))"
+                                "          (loop (+ i 1) (+ acc (fn 1)))))))"
+                                "(define (spawn-cyclic-pairs n)"
+                                "  (let loop ((i 0))"
+                                "    (when (< i n)"
+                                "      (let ((p (cons i '()))"
+                                "            (q (cons (+ i 1) '())))"
+                                "        (set-cdr! p q)"
+                                "        (set-car! q p))"
+                                "      (loop (+ i 1)))))";
+        assert_eval_prints(env, slab_prog, "spawn-cyclic-pairs");
+        assert_eval_prints(env, "(burn-transient-slabs 10)", "100");
+        assert_eval_prints(env, "(spawn-cyclic-pairs 1)", "#<unspecified>");
+        summa_scheme_collect_cycles();
+        const size_t baseline_gc = summa_scheme_gc_live_count();
+
+        /* >2000 transient pairs across multiple 512-slot pair slabs without polluting cyclic GC registry. */
+        assert_eval_prints(env, "(burn-transient-slabs 800)", "640000");
+        SUMMA_TEST_ASSERT_EQ(baseline_gc, summa_scheme_gc_live_count());
+
+        /* Cyclic set-car!/set-cdr! pairs promote into GC registry and are collected completely. */
+        assert_eval_prints(env, "(spawn-cyclic-pairs 300)", "#<unspecified>");
+        summa_scheme_collect_cycles();
+        SUMMA_TEST_ASSERT_EQ(baseline_gc, summa_scheme_gc_live_count());
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("scheme.vm", argc, argv);
     SUMMA_TEST_RUN(test_vm_deep_closures_and_upvalues);
@@ -616,5 +791,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_vm_tier4a_self_tail_lowering_and_boxed_params);
     SUMMA_TEST_RUN(test_vm_tier4a_inline_cache_and_leaf_inlining);
     SUMMA_TEST_RUN(test_vm_tier4a_non_escaping_closures_and_borrowed_frames);
+    SUMMA_TEST_RUN(test_vm_tier4b_nan_boxing_and_slab_nursery);
     return summa_test_end();
 }
