@@ -36,6 +36,8 @@
     spitflat-body-set-fixed-rotation!
     spitflat-body-set-filter!
     spitflat-body-set-sensor!
+    spitflat-body-bullet?
+    spitflat-body-set-bullet!
     spitflat-body-sleeping?
     spitflat-body-wake!
     spitflat-apply-force!
@@ -50,8 +52,17 @@
     spitflat-create-spring-joint
     spitflat-create-weld-joint
     spitflat-create-mouse-joint
+    spitflat-create-prismatic-joint
     spitflat-joint-set-target!
     spitflat-destroy-joint
+    spitflat-joint-valid?
+    spitflat-joint-set-limits!
+    spitflat-joint-set-motor!
+    spitflat-joint-set-motor-damping!
+    spitflat-joint-set-break-impulse!
+    spitflat-joint-reaction-impulse
+    spitflat-joint-revolute-angle
+    spitflat-joint-prismatic-translation
     spitflat-joint-anchors
 
     ;; Spatial queries & events
@@ -181,6 +192,12 @@
     (define (spitflat-body-set-sensor! world body sensor?)
       (raw-body-set-sensor! world body sensor?))
 
+    (define (spitflat-body-bullet? world body)
+      (raw-body-bullet? world body))
+
+    (define (spitflat-body-set-bullet! world body bullet?)
+      (raw-body-set-bullet! world body bullet?))
+
     (define (spitflat-body-sleeping? world body)
       (raw-body-sleeping? world body))
 
@@ -219,11 +236,38 @@
     (define (spitflat-create-mouse-joint world body world-target . opts)
       (apply raw-create-mouse-joint world body world-target opts))
 
+    (define (spitflat-create-prismatic-joint world body-a body-b world-anchor world-axis . opts)
+      (apply raw-create-prismatic-joint world body-a body-b world-anchor world-axis opts))
+
     (define (spitflat-joint-set-target! world joint . args)
       (parse-vec2-call args (lambda (t _rest) (raw-joint-set-target! world joint t))))
 
     (define (spitflat-destroy-joint world joint)
       (raw-destroy-joint world joint))
+
+    (define (spitflat-joint-valid? world joint)
+      (raw-joint-valid? world joint))
+
+    (define (spitflat-joint-set-limits! world joint enable? lower upper)
+      (raw-joint-set-limits! world joint enable? lower upper))
+
+    (define (spitflat-joint-set-motor! world joint enable? speed max-force)
+      (raw-joint-set-motor! world joint enable? speed max-force))
+
+    (define (spitflat-joint-set-motor-damping! world joint damping)
+      (raw-joint-set-motor-damping! world joint damping))
+
+    (define (spitflat-joint-set-break-impulse! world joint break-impulse)
+      (raw-joint-set-break-impulse! world joint break-impulse))
+
+    (define (spitflat-joint-reaction-impulse world joint)
+      (raw-joint-reaction-impulse world joint))
+
+    (define (spitflat-joint-revolute-angle world joint)
+      (raw-joint-revolute-angle world joint))
+
+    (define (spitflat-joint-prismatic-translation world joint)
+      (raw-joint-prismatic-translation world joint))
 
     (define (spitflat-joint-anchors world joint)
       (let ((ja (raw-joint-anchors world joint)))

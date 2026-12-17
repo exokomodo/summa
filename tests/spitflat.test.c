@@ -728,6 +728,326 @@ void test_world_vertices_aabb_and_generational_handles(void) {
     }
 }
 
+void test_ccd_anti_tunneling_thin_geometry(void) {
+    /* 1. Swept CCD prevents fast circle, box, capsule, and polygon from tunneling a 0-thickness segment wall. */
+    SummaSpitflatWorldConfig cfg = summa_spitflat_world_config_default();
+    cfg.gravity                  = summa_spitflat_vec2_zero();
+    cfg.allow_sleeping           = false;
+    cfg.enable_ccd               = true;
+    SCOPED_WORLD(world, &cfg) {
+        SummaSpitflatBodyDef wall = summa_spitflat_body_def_default();
+        wall.type                 = SUMMA_SPITFLAT_BODY_STATIC;
+        wall.shape = summa_spitflat_shape_segment(summa_spitflat_vec2(0.0, -10.0), summa_spitflat_vec2(0.0, 10.0));
+        wall.restitution = 0.8;
+        wall.friction    = 0.2;
+        summa_spitflat_body_create(world, &wall);
+
+        SummaSpitflatVec2 hex[6] = {};
+        for (uint32_t i = 0u; i < 6u; i++) {
+            double ang = (double)i * SUMMA_SPITFLAT_TWO_PI / 6.0;
+            hex[i]     = summa_spitflat_vec2(0.22 * cos(ang), 0.22 * sin(ang));
+        }
+
+        SummaSpitflatShape shapes[4] = {
+            summa_spitflat_shape_circle(0.2, summa_spitflat_vec2_zero()),
+            summa_spitflat_shape_box(0.18, 0.18),
+            summa_spitflat_shape_capsule(summa_spitflat_vec2(0.0, -0.2), summa_spitflat_vec2(0.0, 0.2), 0.15),
+            summa_spitflat_shape_polygon(hex, 6u),
+        };
+        SummaSpitflatBodyId bullets[4] = {};
+        for (uint32_t i = 0u; i < 4u; i++) {
+            SummaSpitflatBodyDef d = summa_spitflat_body_def_default();
+            d.shape                = shapes[i];
+            d.position             = summa_spitflat_vec2(-1.5, -6.0 + (double)i * 4.0);
+            d.linear_velocity      = summa_spitflat_vec2(180.0, 0.0);
+            d.restitution          = 0.8;
+            d.is_bullet            = (i % 2u == 0u);
+            bullets[i]             = summa_spitflat_body_create(world, &d);
+            SUMMA_TEST_ASSERT_EQ(d.is_bullet, summa_spitflat_body_is_bullet(world, bullets[i]));
+        }
+
+        for (int step = 0; step < 8; step++) {
+            summa_spitflat_world_step(world, 1.0 / 60.0);
+            for (uint32_t i = 0u; i < 4u; i++) {
+                SummaSpitflatVec2 p = summa_spitflat_body_get_position(world, bullets[i]);
+                SUMMA_TEST_ASSERT(isfinite(p.x) && isfinite(p.y));
+                SUMMA_TEST_ASSERT(p.x < 0.0);
+            }
+        }
+        for (uint32_t i = 0u; i < 4u; i++) {
+            SUMMA_TEST_ASSERT(summa_spitflat_body_get_linear_velocity(world, bullets[i]).x < -10.0);
+        }
+    }
+
+    /* 2. Control check: disabling CCD allows tunneling, and per-body is_bullet re-enables CCD. */
+    SummaSpitflatWorldConfig noccd = summa_spitflat_world_config_default();
+    noccd.gravity                  = summa_spitflat_vec2_zero();
+    noccd.enable_ccd               = false;
+    SCOPED_WORLD(world, &noccd) {
+        SummaSpitflatBodyDef wall = summa_spitflat_body_def_default();
+        wall.type                 = SUMMA_SPITFLAT_BODY_STATIC;
+        wall.shape = summa_spitflat_shape_segment(summa_spitflat_vec2(0.0, -5.0), summa_spitflat_vec2(0.0, 5.0));
+        summa_spitflat_body_create(world, &wall);
+
+        SummaSpitflatBodyDef b = summa_spitflat_body_def_default();
+        b.shape                = summa_spitflat_shape_circle(0.2, summa_spitflat_vec2_zero());
+        b.position             = summa_spitflat_vec2(-1.5, 0.0);
+        b.linear_velocity      = summa_spitflat_vec2(240.0, 0.0);
+        b.is_bullet            = false;
+        SummaSpitflatBodyId id = summa_spitflat_body_create(world, &b);
+
+        summa_spitflat_world_step(world, 1.0 / 60.0);
+        SUMMA_TEST_ASSERT(summa_spitflat_body_get_position(world, id).x > 1.0);
+
+        summa_spitflat_body_set_bullet(world, id, true);
+        SUMMA_TEST_ASSERT(summa_spitflat_body_is_bullet(world, id));
+        summa_spitflat_body_set_transform(world, id, summa_spitflat_vec2(-1.5, 0.0), 0.0);
+        summa_spitflat_body_set_linear_velocity(world, id, summa_spitflat_vec2(240.0, 0.0));
+        summa_spitflat_world_step(world, 1.0 / 60.0);
+        SUMMA_TEST_ASSERT(summa_spitflat_body_get_position(world, id).x < 0.0);
+    }
+
+    /* 3. Dynamic-dynamic swept CCD wakes sleeping target and transfers momentum. */
+    SummaSpitflatWorldConfig ddcfg = summa_spitflat_world_config_default();
+    ddcfg.gravity                  = summa_spitflat_vec2_zero();
+    ddcfg.enable_ccd               = true;
+    SCOPED_WORLD(world, &ddcfg) {
+        SummaSpitflatBodyDef tgt = summa_spitflat_body_def_default();
+        tgt.shape                = summa_spitflat_shape_circle(0.35, summa_spitflat_vec2_zero());
+        tgt.position             = summa_spitflat_vec2(0.0, 0.0);
+        tgt.restitution          = 0.9;
+        tgt.start_sleeping       = true;
+        SummaSpitflatBodyId tid  = summa_spitflat_body_create(world, &tgt);
+        SUMMA_TEST_ASSERT(summa_spitflat_body_is_sleeping(world, tid));
+
+        SummaSpitflatBodyDef bul = summa_spitflat_body_def_default();
+        bul.shape                = summa_spitflat_shape_circle(0.25, summa_spitflat_vec2_zero());
+        bul.position             = summa_spitflat_vec2(-2.0, 0.0);
+        bul.linear_velocity      = summa_spitflat_vec2(240.0, 0.0);
+        bul.restitution          = 0.9;
+        bul.is_bullet            = true;
+        summa_spitflat_body_create(world, &bul);
+
+        summa_spitflat_world_step(world, 1.0 / 60.0);
+        SUMMA_TEST_ASSERT(!summa_spitflat_body_is_sleeping(world, tid));
+        SUMMA_TEST_ASSERT(summa_spitflat_body_get_linear_velocity(world, tid).x > 20.0);
+    }
+}
+
+void test_joints_prismatic_limits_breakable_and_motor_damping(void) {
+    /* 1. Prismatic joint linear limits, motor damping, and locked limit mode. */
+    SummaSpitflatWorldConfig cfg = summa_spitflat_world_config_default();
+    cfg.gravity                  = summa_spitflat_vec2_zero();
+    cfg.allow_sleeping           = false;
+    SCOPED_WORLD(world, &cfg) {
+        SummaSpitflatBodyDef da = summa_spitflat_body_def_default();
+        da.type                 = SUMMA_SPITFLAT_BODY_STATIC;
+        SummaSpitflatBodyId a   = summa_spitflat_body_create(world, &da);
+
+        SummaSpitflatBodyDef db = summa_spitflat_body_def_default();
+        db.shape                = summa_spitflat_shape_box(0.4, 0.4);
+        db.mass                 = 1.0;
+        SummaSpitflatBodyId b   = summa_spitflat_body_create(world, &db);
+
+        SummaSpitflatJointDef pj =
+            summa_spitflat_joint_def_prismatic(a, b, summa_spitflat_vec2(0.0, 0.0), summa_spitflat_vec2(1.0, 0.0));
+        pj.as.prismatic.enable_limit      = true;
+        pj.as.prismatic.lower_translation = -1.0;
+        pj.as.prismatic.upper_translation = 2.0;
+        pj.as.prismatic.enable_motor      = true;
+        pj.as.prismatic.motor_speed       = 4.0;
+        pj.as.prismatic.max_motor_force   = 40.0;
+        pj.as.prismatic.motor_damping     = 8.0;
+        SummaSpitflatJointId pid          = summa_spitflat_joint_create(world, &pj);
+        SUMMA_TEST_ASSERT(summa_spitflat_joint_is_valid(world, pid));
+
+        for (int s = 0; s < 120; s++) {
+            summa_spitflat_world_step(world, 1.0 / 60.0);
+        }
+        double tr_hi = summa_spitflat_joint_get_prismatic_translation(world, pid);
+        ASSERT_NEAR(2.0, tr_hi, 0.08);
+        ASSERT_NEAR(0.0, summa_spitflat_body_get_position(world, b).y, 0.05);
+        ASSERT_NEAR(0.0, summa_spitflat_body_get_angle(world, b), 0.05);
+
+        /* Reverse motor to lower limit -1.0. */
+        summa_spitflat_joint_set_motor(world, pid, true, -5.0, 40.0);
+        for (int s = 0; s < 120; s++) {
+            summa_spitflat_world_step(world, 1.0 / 60.0);
+        }
+        double tr_lo = summa_spitflat_joint_get_prismatic_translation(world, pid);
+        ASSERT_NEAR(-1.0, tr_lo, 0.08);
+    }
+
+    /* 2. Revolute passive & active motor damping + Distance joint linear limits. */
+    SummaSpitflatWorldConfig rcfg = summa_spitflat_world_config_default();
+    rcfg.gravity                  = summa_spitflat_vec2_zero();
+    rcfg.allow_sleeping           = false;
+    SCOPED_WORLD(world, &rcfg) {
+        SummaSpitflatBodyDef da = summa_spitflat_body_def_default();
+        da.type                 = SUMMA_SPITFLAT_BODY_STATIC;
+        SummaSpitflatBodyId a   = summa_spitflat_body_create(world, &da);
+
+        SummaSpitflatBodyDef db = summa_spitflat_body_def_default();
+        db.shape                = summa_spitflat_shape_box(0.2, 0.8);
+        db.angular_velocity     = 10.0;
+        SummaSpitflatBodyId b   = summa_spitflat_body_create(world, &db);
+
+        SummaSpitflatJointDef rj        = summa_spitflat_joint_def_revolute(a, b, summa_spitflat_vec2(0.0, 0.0));
+        rj.as.revolute.enable_motor     = false;
+        rj.as.revolute.motor_damping    = 6.0;
+        rj.as.revolute.max_motor_torque = 0.0;
+        SummaSpitflatJointId rid        = summa_spitflat_joint_create(world, &rj);
+
+        for (int s = 0; s < 90; s++) {
+            summa_spitflat_world_step(world, 1.0 / 60.0);
+        }
+        SUMMA_TEST_ASSERT(fabs(summa_spitflat_body_get_angular_velocity(world, b)) < 0.2);
+
+        summa_spitflat_joint_set_motor(world, rid, true, 3.5, 40.0);
+        summa_spitflat_joint_set_motor_damping(world, rid, 8.0);
+        for (int s = 0; s < 90; s++) {
+            summa_spitflat_world_step(world, 1.0 / 60.0);
+        }
+        ASSERT_NEAR(3.5, summa_spitflat_body_get_angular_velocity(world, b), 0.15);
+
+        /* Distance joint with linear limits [1.0, 2.5]. */
+        SummaSpitflatBodyDef danc = summa_spitflat_body_def_default();
+        danc.type                 = SUMMA_SPITFLAT_BODY_STATIC;
+        danc.position             = summa_spitflat_vec2(5.0, 0.0);
+        SummaSpitflatBodyId da2   = summa_spitflat_body_create(world, &danc);
+
+        SummaSpitflatBodyDef dbob = summa_spitflat_body_def_default();
+        dbob.position             = summa_spitflat_vec2(6.5, 0.0);
+        dbob.linear_velocity      = summa_spitflat_vec2(6.0, 0.0);
+        SummaSpitflatBodyId db2   = summa_spitflat_body_create(world, &dbob);
+
+        SummaSpitflatJointDef dj =
+            summa_spitflat_joint_def_distance(da2, db2, summa_spitflat_vec2(5.0, 0.0), summa_spitflat_vec2(6.5, 0.0));
+        SummaSpitflatJointId did = summa_spitflat_joint_create(world, &dj);
+        summa_spitflat_joint_set_limits(world, did, true, 1.0, 2.5);
+        for (int s = 0; s < 90; s++) {
+            summa_spitflat_world_step(world, 1.0 / 60.0);
+        }
+        double dist = summa_spitflat_vec2_dist(summa_spitflat_body_get_position(world, da2),
+                                               summa_spitflat_body_get_position(world, db2));
+        SUMMA_TEST_ASSERT(dist <= 2.6 && dist >= 0.95);
+    }
+
+    /* 3. Breakable impulse threshold: holds gentle load, snaps on heavy impulse. */
+    SummaSpitflatWorldConfig bcfg = summa_spitflat_world_config_default();
+    bcfg.gravity                  = summa_spitflat_vec2(0.0, -9.81);
+    bcfg.allow_sleeping           = false;
+    SCOPED_WORLD(world, &bcfg) {
+        SummaSpitflatBodyDef da = summa_spitflat_body_def_default();
+        da.type                 = SUMMA_SPITFLAT_BODY_STATIC;
+        da.position             = summa_spitflat_vec2(0.0, 5.0);
+        SummaSpitflatBodyId a   = summa_spitflat_body_create(world, &da);
+
+        SummaSpitflatBodyDef db = summa_spitflat_body_def_default();
+        db.mass                 = 1.0;
+        db.position             = summa_spitflat_vec2(0.0, 3.0);
+        SummaSpitflatBodyId b   = summa_spitflat_body_create(world, &db);
+
+        SummaSpitflatJointDef dj =
+            summa_spitflat_joint_def_distance(a, b, summa_spitflat_vec2(0.0, 5.0), summa_spitflat_vec2(0.0, 3.0));
+        dj.break_impulse         = 2.0;
+        SummaSpitflatJointId jid = summa_spitflat_joint_create(world, &dj);
+
+        for (int s = 0; s < 30; s++) {
+            summa_spitflat_world_step(world, 1.0 / 60.0);
+        }
+        SUMMA_TEST_ASSERT(summa_spitflat_joint_is_valid(world, jid));
+        double ri = summa_spitflat_joint_get_reaction_impulse(world, jid);
+        SUMMA_TEST_ASSERT(ri > 0.05 && ri < 2.0);
+
+        summa_spitflat_body_apply_linear_impulse(world, b, summa_spitflat_vec2(0.0, -15.0));
+        summa_spitflat_world_step(world, 1.0 / 60.0);
+        SUMMA_TEST_ASSERT(!summa_spitflat_joint_is_valid(world, jid));
+        SUMMA_TEST_ASSERT_EQ(0u, summa_spitflat_world_get_joint_count(world));
+    }
+}
+
+void test_tall_stack_and_rolling_capsule_polygon_stability(void) {
+    /* 1. Tall 12-box vertical stack with warm-started symmetric Gauss-Seidel solver. */
+    SummaSpitflatWorldConfig cfg = summa_spitflat_world_config_default();
+    cfg.allow_sleeping           = false;
+    cfg.solver_iterations        = 16u;
+    SCOPED_WORLD(world, &cfg) {
+        SummaSpitflatBodyDef floor_def = summa_spitflat_body_def_default();
+        floor_def.type                 = SUMMA_SPITFLAT_BODY_STATIC;
+        floor_def.shape                = summa_spitflat_shape_box(20.0, 0.5);
+        floor_def.position             = summa_spitflat_vec2(0.0, -0.5);
+        floor_def.friction             = 0.8;
+        summa_spitflat_body_create(world, &floor_def);
+
+        SummaSpitflatBodyId stack[12] = {};
+        for (uint32_t i = 0u; i < 12u; i++) {
+            SummaSpitflatBodyDef d = summa_spitflat_body_def_default();
+            d.shape                = summa_spitflat_shape_box(0.5, 0.5);
+            d.position             = summa_spitflat_vec2(0.0, 0.5 + (double)i * 1.0);
+            d.friction             = 0.8;
+            d.restitution          = 0.0;
+            stack[i]               = summa_spitflat_body_create(world, &d);
+        }
+
+        for (int step = 0; step < 360; step++) {
+            summa_spitflat_world_step(world, 1.0 / 60.0);
+        }
+
+        for (uint32_t i = 0u; i < 12u; i++) {
+            SummaSpitflatVec2 p = summa_spitflat_body_get_position(world, stack[i]);
+            SummaSpitflatVec2 v = summa_spitflat_body_get_linear_velocity(world, stack[i]);
+            ASSERT_NEAR(0.5 + (double)i * 1.0, p.y, 0.15);
+            SUMMA_TEST_ASSERT(fabs(p.x) < 0.12);
+            SUMMA_TEST_ASSERT(summa_spitflat_vec2_len(v) < 0.15);
+        }
+    }
+
+    /* 2. Rolling capsule & rolling convex polygon stability across flat floor. */
+    SummaSpitflatWorldConfig rcfg = summa_spitflat_world_config_default();
+    rcfg.allow_sleeping           = false;
+    SCOPED_WORLD(world, &rcfg) {
+        SummaSpitflatBodyDef floor_def = summa_spitflat_body_def_default();
+        floor_def.type                 = SUMMA_SPITFLAT_BODY_STATIC;
+        floor_def.shape                = summa_spitflat_shape_box(30.0, 0.5);
+        floor_def.position             = summa_spitflat_vec2(0.0, -0.5);
+        floor_def.friction             = 0.7;
+        summa_spitflat_body_create(world, &floor_def);
+
+        /* Horizontal resting capsule on floor: should remain flat and settled with 2-point contact. */
+        SummaSpitflatBodyDef hcap = summa_spitflat_body_def_default();
+        hcap.shape = summa_spitflat_shape_capsule(summa_spitflat_vec2(-0.6, 0.0), summa_spitflat_vec2(0.6, 0.0), 0.3);
+        hcap.position           = summa_spitflat_vec2(-8.0, 0.31);
+        hcap.friction           = 0.7;
+        SummaSpitflatBodyId hid = summa_spitflat_body_create(world, &hcap);
+
+        /* Rolling octagon polygon pushed along +X. */
+        SummaSpitflatVec2 oct[8] = {};
+        for (uint32_t i = 0u; i < 8u; i++) {
+            double ang = (double)i * SUMMA_SPITFLAT_TWO_PI / 8.0;
+            oct[i]     = summa_spitflat_vec2(0.45 * cos(ang), 0.45 * sin(ang));
+        }
+        SummaSpitflatBodyDef rpoly = summa_spitflat_body_def_default();
+        rpoly.shape                = summa_spitflat_shape_polygon(oct, 8u);
+        rpoly.position             = summa_spitflat_vec2(0.0, 0.46);
+        rpoly.linear_velocity      = summa_spitflat_vec2(4.0, 0.0);
+        rpoly.friction             = 0.6;
+        SummaSpitflatBodyId pid    = summa_spitflat_body_create(world, &rpoly);
+
+        for (int step = 0; step < 180; step++) {
+            summa_spitflat_world_step(world, 1.0 / 60.0);
+        }
+
+        SummaSpitflatVec2 hp = summa_spitflat_body_get_position(world, hid);
+        ASSERT_NEAR(0.3, hp.y, 0.05);
+        SUMMA_TEST_ASSERT(fabs(summa_spitflat_body_get_angle(world, hid)) < 0.05);
+
+        SummaSpitflatVec2 pp = summa_spitflat_body_get_position(world, pid);
+        SUMMA_TEST_ASSERT(isfinite(pp.x) && isfinite(pp.y));
+        SUMMA_TEST_ASSERT(pp.x > 2.0 && pp.y > 0.35 && pp.y < 0.6);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("spitflat", argc, argv);
     SUMMA_TEST_RUN(test_math_and_shapes);
@@ -742,5 +1062,8 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_sensors_and_contact_events);
     SUMMA_TEST_RUN(test_spatial_queries);
     SUMMA_TEST_RUN(test_world_vertices_aabb_and_generational_handles);
+    SUMMA_TEST_RUN(test_ccd_anti_tunneling_thin_geometry);
+    SUMMA_TEST_RUN(test_joints_prismatic_limits_breakable_and_motor_damping);
+    SUMMA_TEST_RUN(test_tall_stack_and_rolling_capsule_polygon_stability);
     return summa_test_end();
 }

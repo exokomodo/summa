@@ -1285,6 +1285,380 @@ void test_hull_pool_lifecycle(void) {
     }
 }
 
+void test_ccd_anti_tunneling_thin_geometry(void) {
+    /* 1. Verify CCD prevents fast sphere, box, capsule, and convex hull from tunneling a thin wall. */
+    SummaSpitballWorldConfig cfg = summa_spitball_world_config_default();
+    cfg.gravity                  = summa_spitball_vec3_zero();
+    cfg.allow_sleeping           = false;
+    cfg.enable_ccd               = true;
+    SCOPED_WORLD(world, summa_spitball_world_create(&cfg)) {
+        SummaSpitballBodyDesc wall = summa_spitball_body_desc_default();
+        wall.type                  = SUMMA_SPITBALL_BODY_STATIC;
+        wall.shape                 = summa_spitball_shape_box(summa_spitball_vec3(0.02f, 6.0f, 12.0f));
+        wall.position              = summa_spitball_vec3(0.0f, 0.0f, 0.0f);
+        wall.restitution           = 0.8f;
+        wall.friction              = 0.2f;
+        summa_spitball_world_create_body(world, &wall);
+
+        const SummaSpitballVec3 oct_verts[6] = {
+            summa_spitball_vec3(0.25f, 0.0f, 0.0f),
+            summa_spitball_vec3(-0.25f, 0.0f, 0.0f),
+            summa_spitball_vec3(0.0f, 0.25f, 0.0f),
+            summa_spitball_vec3(0.0f, -0.25f, 0.0f),
+            summa_spitball_vec3(0.0f, 0.0f, 0.25f),
+            summa_spitball_vec3(0.0f, 0.0f, -0.25f),
+        };
+
+        SummaSpitballShape shapes[4] = {
+            summa_spitball_shape_sphere(0.2f),
+            summa_spitball_shape_box(summa_spitball_vec3(0.18f, 0.18f, 0.18f)),
+            summa_spitball_shape_capsule(0.16f, 0.25f),
+            summa_spitball_shape_convex_hull(oct_verts, 6u),
+        };
+        SummaSpitballBodyId bullets[4] = {};
+        for (uint32_t i = 0u; i < 4u; i++) {
+            SummaSpitballBodyDesc d = summa_spitball_body_desc_default();
+            d.shape                 = shapes[i];
+            d.position              = summa_spitball_vec3(-1.5f, 0.0f, -6.0f + (float)i * 4.0f);
+            d.linear_velocity       = summa_spitball_vec3(180.0f, 0.0f, 0.0f);
+            d.restitution           = 0.8f;
+            d.linear_damping        = 0.0f;
+            d.angular_damping       = 0.0f;
+            d.is_bullet             = (i % 2u == 0u);
+            bullets[i]              = summa_spitball_world_create_body(world, &d);
+            SUMMA_TEST_ASSERT_EQ(d.is_bullet, summa_spitball_body_is_bullet(world, bullets[i]));
+        }
+
+        for (int step = 0; step < 8; step++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+            for (uint32_t i = 0u; i < 4u; i++) {
+                const SummaSpitballVec3 p = summa_spitball_body_get_position(world, bullets[i]);
+                SUMMA_TEST_ASSERT(isfinite(p.x) && isfinite(p.y) && isfinite(p.z));
+                SUMMA_TEST_ASSERT(p.x < 0.0f);
+            }
+        }
+        for (uint32_t i = 0u; i < 4u; i++) {
+            const SummaSpitballVec3 v = summa_spitball_body_get_linear_velocity(world, bullets[i]);
+            SUMMA_TEST_ASSERT(v.x < -10.0f);
+        }
+    }
+
+    /* 2. Control check: disabling CCD allows the same ultra-fast body to tunnel. */
+    SummaSpitballWorldConfig noccd = summa_spitball_world_config_default();
+    noccd.gravity                  = summa_spitball_vec3_zero();
+    noccd.enable_ccd               = false;
+    SCOPED_WORLD(world, summa_spitball_world_create(&noccd)) {
+        SummaSpitballBodyDesc wall = summa_spitball_body_desc_default();
+        wall.type                  = SUMMA_SPITBALL_BODY_STATIC;
+        wall.shape                 = summa_spitball_shape_box(summa_spitball_vec3(0.02f, 4.0f, 4.0f));
+        wall.position              = summa_spitball_vec3(0.0f, 0.0f, 0.0f);
+        summa_spitball_world_create_body(world, &wall);
+
+        SummaSpitballBodyDesc b = summa_spitball_body_desc_default();
+        b.shape                 = summa_spitball_shape_sphere(0.2f);
+        b.position              = summa_spitball_vec3(-1.5f, 0.0f, 0.0f);
+        b.linear_velocity       = summa_spitball_vec3(240.0f, 0.0f, 0.0f);
+        b.is_bullet             = false;
+        SummaSpitballBodyId id  = summa_spitball_world_create_body(world, &b);
+
+        summa_spitball_world_step(world, 1.0f / 60.0f);
+        SUMMA_TEST_ASSERT(summa_spitball_body_get_position(world, id).x > 1.0f);
+
+        /* Enabling is_bullet on a body overrides enable_ccd=false. */
+        summa_spitball_body_set_bullet(world, id, true);
+        SUMMA_TEST_ASSERT(summa_spitball_body_is_bullet(world, id));
+        summa_spitball_body_set_position(world, id, summa_spitball_vec3(-1.5f, 0.0f, 0.0f));
+        summa_spitball_body_set_linear_velocity(world, id, summa_spitball_vec3(240.0f, 0.0f, 0.0f));
+        summa_spitball_world_step(world, 1.0f / 60.0f);
+        SUMMA_TEST_ASSERT(summa_spitball_body_get_position(world, id).x < 0.0f);
+    }
+
+    /* 3. Dynamic-dynamic swept CCD wakes a sleeping target and transfers momentum. */
+    SummaSpitballWorldConfig ddcfg = summa_spitball_world_config_default();
+    ddcfg.gravity                  = summa_spitball_vec3_zero();
+    ddcfg.enable_ccd               = true;
+    SCOPED_WORLD(world, summa_spitball_world_create(&ddcfg)) {
+        SummaSpitballBodyDesc tgt = summa_spitball_body_desc_default();
+        tgt.shape                 = summa_spitball_shape_sphere(0.35f);
+        tgt.position              = summa_spitball_vec3(0.0f, 0.0f, 0.0f);
+        tgt.restitution           = 0.9f;
+        SummaSpitballBodyId tid   = summa_spitball_world_create_body(world, &tgt);
+        summa_spitball_body_set_sleeping(world, tid, true);
+        SUMMA_TEST_ASSERT(summa_spitball_body_is_sleeping(world, tid));
+
+        SummaSpitballBodyDesc bul = summa_spitball_body_desc_default();
+        bul.shape                 = summa_spitball_shape_sphere(0.25f);
+        bul.position              = summa_spitball_vec3(-2.0f, 0.0f, 0.0f);
+        bul.linear_velocity       = summa_spitball_vec3(240.0f, 0.0f, 0.0f);
+        bul.restitution           = 0.9f;
+        bul.is_bullet             = true;
+        summa_spitball_world_create_body(world, &bul);
+
+        summa_spitball_world_step(world, 1.0f / 60.0f);
+        SUMMA_TEST_ASSERT(!summa_spitball_body_is_sleeping(world, tid));
+        SUMMA_TEST_ASSERT(summa_spitball_body_get_linear_velocity(world, tid).x > 20.0f);
+    }
+}
+
+void test_joints_limits_breakable_and_motor_damping(void) {
+    /* 1. Distance joint linear limits [min, max]. */
+    SummaSpitballWorldConfig cfg = summa_spitball_world_config_default();
+    cfg.gravity                  = summa_spitball_vec3(0.0f, -9.81f, 0.0f);
+    cfg.allow_sleeping           = false;
+    SCOPED_WORLD(world, summa_spitball_world_create(&cfg)) {
+        SummaSpitballBodyDesc da = summa_spitball_body_desc_default();
+        da.type                  = SUMMA_SPITBALL_BODY_STATIC;
+        da.position              = summa_spitball_vec3(0.0f, 5.0f, 0.0f);
+        SummaSpitballBodyId a    = summa_spitball_world_create_body(world, &da);
+
+        SummaSpitballBodyDesc db = summa_spitball_body_desc_default();
+        db.position              = summa_spitball_vec3(0.0f, 3.0f, 0.0f);
+        SummaSpitballBodyId b    = summa_spitball_world_create_body(world, &db);
+
+        SummaSpitballJointDesc jd = summa_spitball_joint_desc_default(SUMMA_SPITBALL_JOINT_DISTANCE);
+        jd.body_a                 = a;
+        jd.body_b                 = b;
+        jd.enable_limits          = true;
+        jd.lower_limit            = 1.0f;
+        jd.upper_limit            = 3.0f;
+        SummaSpitballJointId jid  = summa_spitball_world_create_joint(world, &jd);
+        SUMMA_TEST_ASSERT(summa_spitball_joint_is_valid(world, jid));
+
+        for (int s = 0; s < 120; s++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+        const float d_hi = summa_spitball_vec3_distance(summa_spitball_body_get_position(world, a),
+                                                        summa_spitball_body_get_position(world, b));
+        SUMMA_TEST_ASSERT(d_hi <= 3.15f && d_hi >= 2.85f);
+
+        /* Push upward past lower limit: should clamp around 1.0. */
+        summa_spitball_world_set_gravity(world, summa_spitball_vec3(0.0f, 15.0f, 0.0f));
+        for (int s = 0; s < 120; s++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+        const float d_lo = summa_spitball_vec3_distance(summa_spitball_body_get_position(world, a),
+                                                        summa_spitball_body_get_position(world, b));
+        SUMMA_TEST_ASSERT(d_lo >= 0.85f && d_lo <= 1.15f);
+    }
+
+    /* 2. Hinge motor damping (passive braking + smooth damped motor tracking) & locked limits. */
+    SummaSpitballWorldConfig hcfg = summa_spitball_world_config_default();
+    hcfg.gravity                  = summa_spitball_vec3_zero();
+    hcfg.allow_sleeping           = false;
+    SCOPED_WORLD(world, summa_spitball_world_create(&hcfg)) {
+        SummaSpitballBodyDesc da = summa_spitball_body_desc_default();
+        da.type                  = SUMMA_SPITBALL_BODY_STATIC;
+        SummaSpitballBodyId a    = summa_spitball_world_create_body(world, &da);
+
+        SummaSpitballBodyDesc db = summa_spitball_body_desc_default();
+        db.shape                 = summa_spitball_shape_box(summa_spitball_vec3(0.2f, 1.0f, 0.2f));
+        db.angular_damping       = 0.0f;
+        db.angular_velocity      = summa_spitball_vec3(0.0f, 0.0f, 10.0f);
+        SummaSpitballBodyId b    = summa_spitball_world_create_body(world, &db);
+
+        SummaSpitballJointDesc jd = summa_spitball_joint_desc_default(SUMMA_SPITBALL_JOINT_HINGE);
+        jd.body_a                 = a;
+        jd.body_b                 = b;
+        jd.local_axis_a           = summa_spitball_vec3(0.0f, 0.0f, 1.0f);
+        jd.local_axis_b           = summa_spitball_vec3(0.0f, 0.0f, 1.0f);
+        jd.enable_motor           = false;
+        jd.motor_damping          = 6.0f;
+        jd.max_motor_force        = 0.0f; /* Unclamped passive viscous brake */
+        SummaSpitballJointId jid  = summa_spitball_world_create_joint(world, &jd);
+
+        for (int s = 0; s < 90; s++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+        SUMMA_TEST_ASSERT(fabsf(summa_spitball_body_get_angular_velocity(world, b).z) < 0.2f);
+
+        /* Now engage damped motor at 4.0 rad/s with runtime setters. */
+        summa_spitball_joint_set_motor(world, jid, true, 4.0f, 50.0f);
+        summa_spitball_joint_set_motor_damping(world, jid, 8.0f);
+        for (int s = 0; s < 90; s++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+        SUMMA_TEST_ASSERT(approx_f(summa_spitball_body_get_angular_velocity(world, b).z, 4.0f, 0.15f));
+
+        /* Lock limits at current angle. */
+        const float cur_ang = summa_spitball_joint_get_hinge_angle(world, jid);
+        summa_spitball_joint_set_limits(world, jid, true, cur_ang, cur_ang);
+        for (int s = 0; s < 30; s++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+        SUMMA_TEST_ASSERT(approx_f(summa_spitball_joint_get_hinge_angle(world, jid), cur_ang, 0.05f));
+    }
+
+    /* 3. Breakable impulse threshold: holds light load, snaps cleanly on heavy shock. */
+    SummaSpitballWorldConfig bcfg = summa_spitball_world_config_default();
+    bcfg.gravity                  = summa_spitball_vec3(0.0f, -9.81f, 0.0f);
+    bcfg.allow_sleeping           = false;
+    SCOPED_WORLD(world, summa_spitball_world_create(&bcfg)) {
+        SummaSpitballBodyDesc da = summa_spitball_body_desc_default();
+        da.type                  = SUMMA_SPITBALL_BODY_STATIC;
+        da.position              = summa_spitball_vec3(0.0f, 5.0f, 0.0f);
+        SummaSpitballBodyId a    = summa_spitball_world_create_body(world, &da);
+
+        SummaSpitballBodyDesc db = summa_spitball_body_desc_default();
+        db.mass                  = 1.0f;
+        db.position              = summa_spitball_vec3(0.0f, 3.0f, 0.0f);
+        SummaSpitballBodyId b    = summa_spitball_world_create_body(world, &db);
+
+        SummaSpitballJointDesc jd = summa_spitball_joint_desc_default(SUMMA_SPITBALL_JOINT_DISTANCE);
+        jd.body_a                 = a;
+        jd.body_b                 = b;
+        jd.break_impulse          = 2.0f;
+        SummaSpitballJointId jid  = summa_spitball_world_create_joint(world, &jd);
+
+        /* Under 1 kg * 9.81 m/s^2 * (1/60 s) ~= 0.1635 N*s per step, joint stays intact. */
+        for (int s = 0; s < 30; s++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+        SUMMA_TEST_ASSERT(summa_spitball_joint_is_valid(world, jid));
+        SUMMA_TEST_ASSERT(summa_spitball_joint_get_reaction_impulse(world, jid) > 0.05f);
+        SUMMA_TEST_ASSERT(summa_spitball_joint_get_reaction_impulse(world, jid) < 2.0f);
+
+        /* Apply a sharp downward shock impulse of 15 N*s -> exceeds break_impulse=2.0 -> joint breaks! */
+        summa_spitball_body_apply_impulse(world, b, summa_spitball_vec3(0.0f, -15.0f, 0.0f));
+        summa_spitball_world_step(world, 1.0f / 60.0f);
+        SUMMA_TEST_ASSERT(!summa_spitball_joint_is_valid(world, jid));
+        SUMMA_TEST_ASSERT_EQ((size_t)0u, summa_spitball_world_joint_count(world));
+
+        /* Body now falls freely (~2.76 m drop in 0.75 s from y=3.0). */
+        for (int s = 0; s < 45; s++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+        SUMMA_TEST_ASSERT(summa_spitball_body_get_position(world, b).y < 1.5f);
+    }
+}
+
+void test_tall_stack_and_rolling_capsule_hull_stability(void) {
+    /* 1. Tall 10-box vertical stack stability with warm-starting (sleeping disabled). */
+    SummaSpitballWorldConfig cfg = summa_spitball_world_config_default();
+    cfg.allow_sleeping           = false;
+    SCOPED_WORLD(world, summa_spitball_world_create(&cfg)) {
+        add_ground_plane(world, 0.8f);
+        const SummaSpitballShape box       = summa_spitball_shape_box(summa_spitball_vec3(0.5f, 0.5f, 0.5f));
+        SummaSpitballBodyId      stack[10] = {};
+        for (uint32_t i = 0u; i < 10u; i++) {
+            SummaSpitballBodyDesc d = summa_spitball_body_desc_default();
+            d.shape                 = box;
+            d.position              = summa_spitball_vec3(0.0f, 0.5f + (float)i * 1.0f, 0.0f);
+            d.friction              = 0.8f;
+            d.restitution           = 0.0f;
+            stack[i]                = summa_spitball_world_create_body(world, &d);
+        }
+
+        for (int step = 0; step < 300; step++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+
+        for (uint32_t i = 0u; i < 10u; i++) {
+            const SummaSpitballVec3 p = summa_spitball_body_get_position(world, stack[i]);
+            const SummaSpitballVec3 v = summa_spitball_body_get_linear_velocity(world, stack[i]);
+            SUMMA_TEST_ASSERT(approx_f(p.y, 0.5f + (float)i * 1.0f, 0.12f));
+            SUMMA_TEST_ASSERT(fabsf(p.x) < 0.1f && fabsf(p.z) < 0.1f);
+            SUMMA_TEST_ASSERT(fabsf(v.y) < 0.02f && summa_spitball_vec3_length(v) < 0.25f);
+        }
+    }
+
+    /* 2. Rolling capsule on plane + resting horizontal capsule on convex hull (2-point manifold stability). */
+    SummaSpitballWorldConfig rcfg = summa_spitball_world_config_default();
+    rcfg.allow_sleeping           = false;
+    SCOPED_WORLD(world, summa_spitball_world_create(&rcfg)) {
+        add_ground_plane(world, 0.6f);
+
+        /* Rolling capsule aligned along Z, pushed along +X. */
+        SummaSpitballBodyDesc cap = summa_spitball_body_desc_default();
+        cap.shape                 = summa_spitball_shape_capsule(0.35f, 0.6f);
+        cap.position              = summa_spitball_vec3(-4.0f, 0.36f, 0.0f);
+        cap.rotation =
+            summa_spitball_quat_from_axis_angle(summa_spitball_vec3(1.0f, 0.0f, 0.0f), SUMMA_SPITBALL_PI * 0.5f);
+        cap.linear_velocity     = summa_spitball_vec3(4.0f, 0.0f, 0.0f);
+        cap.friction            = 0.7f;
+        cap.restitution         = 0.0f;
+        SummaSpitballBodyId cid = summa_spitball_world_create_body(world, &cap);
+
+        /* Static flat-topped convex hull pedestal at x=0, z=5. */
+        const SummaSpitballVec3 ped_verts[8] = {
+            summa_spitball_vec3(-2.0f, -0.5f, -2.0f),
+            summa_spitball_vec3(2.0f, -0.5f, -2.0f),
+            summa_spitball_vec3(2.0f, -0.5f, 2.0f),
+            summa_spitball_vec3(-2.0f, -0.5f, 2.0f),
+            summa_spitball_vec3(-2.0f, 0.5f, -2.0f),
+            summa_spitball_vec3(2.0f, 0.5f, -2.0f),
+            summa_spitball_vec3(2.0f, 0.5f, 2.0f),
+            summa_spitball_vec3(-2.0f, 0.5f, 2.0f),
+        };
+        SummaSpitballBodyDesc ped = summa_spitball_body_desc_default();
+        ped.type                  = SUMMA_SPITBALL_BODY_STATIC;
+        ped.shape                 = summa_spitball_shape_convex_hull(ped_verts, 8u);
+        ped.position              = summa_spitball_vec3(0.0f, 0.5f, 5.0f);
+        ped.friction              = 0.7f;
+        SummaSpitballBodyId pid   = summa_spitball_world_create_body(world, &ped);
+
+        /* Horizontal capsule resting on top of the convex hull pedestal (top at y=1.0). */
+        SummaSpitballBodyDesc hcap = summa_spitball_body_desc_default();
+        hcap.shape                 = summa_spitball_shape_capsule(0.3f, 0.6f);
+        hcap.position              = summa_spitball_vec3(0.0f, 1.32f, 5.0f);
+        hcap.rotation =
+            summa_spitball_quat_from_axis_angle(summa_spitball_vec3(0.0f, 0.0f, 1.0f), SUMMA_SPITBALL_PI * 0.5f);
+        hcap.friction           = 0.7f;
+        hcap.restitution        = 0.0f;
+        SummaSpitballBodyId hid = summa_spitball_world_create_body(world, &hcap);
+
+        /* Rolling octagonal convex hull drum on plane at z=-5. */
+        SummaSpitballVec3 drum_verts[16] = {};
+        for (uint32_t k = 0u; k < 8u; k++) {
+            const float ang    = (float)k * (2.0f * SUMMA_SPITBALL_PI / 8.0f);
+            const float vx     = 0.45f * cosf(ang);
+            const float vy     = 0.45f * sinf(ang);
+            drum_verts[k]      = summa_spitball_vec3(vx, vy, -0.4f);
+            drum_verts[k + 8u] = summa_spitball_vec3(vx, vy, 0.4f);
+        }
+        SummaSpitballBodyDesc rhd = summa_spitball_body_desc_default();
+        rhd.shape                 = summa_spitball_shape_convex_hull(drum_verts, 16u);
+        rhd.position              = summa_spitball_vec3(-3.0f, 0.46f, -5.0f);
+        rhd.linear_velocity       = summa_spitball_vec3(3.5f, 0.0f, 0.0f);
+        rhd.angular_velocity      = summa_spitball_vec3(0.0f, 0.0f, -7.5f);
+        rhd.friction              = 0.6f;
+        SummaSpitballBodyId rhid  = summa_spitball_world_create_body(world, &rhd);
+
+        for (int step = 0; step < 180; step++) {
+            summa_spitball_world_step(world, 1.0f / 60.0f);
+        }
+
+        /* Rolling capsule advanced smoothly along +X while staying grounded near y=0.35. */
+        const SummaSpitballVec3 cp = summa_spitball_body_get_position(world, cid);
+        SUMMA_TEST_ASSERT(cp.x > 0.0f);
+        SUMMA_TEST_ASSERT(approx_f(cp.y, 0.35f, 0.05f));
+
+        /* Resting horizontal capsule on convex hull stays flat and settled with a 2-point manifold. */
+        const SummaSpitballVec3 hp = summa_spitball_body_get_position(world, hid);
+        const SummaSpitballVec3 hv = summa_spitball_body_get_linear_velocity(world, hid);
+        SUMMA_TEST_ASSERT(approx_f(hp.y, 1.3f, 0.05f));
+        SUMMA_TEST_ASSERT(summa_spitball_vec3_length(hv) < 0.1f);
+
+        size_t                              mc     = 0u;
+        const SummaSpitballContactManifold* ms     = summa_spitball_world_get_manifolds(world, &mc);
+        bool                                saw_2p = false;
+        for (size_t i = 0u; i < mc; i++) {
+            const bool pair =
+                (summa_spitball_body_id_eq(ms[i].body_a, hid) && summa_spitball_body_id_eq(ms[i].body_b, pid)) ||
+                (summa_spitball_body_id_eq(ms[i].body_a, pid) && summa_spitball_body_id_eq(ms[i].body_b, hid));
+            if (pair && ms[i].point_count >= 2u) {
+                saw_2p = true;
+                break;
+            }
+        }
+        SUMMA_TEST_ASSERT(saw_2p);
+
+        /* Rolling convex hull stayed finite, grounded, and settled cleanly. */
+        const SummaSpitballVec3 rhp = summa_spitball_body_get_position(world, rhid);
+        SUMMA_TEST_ASSERT(isfinite(rhp.x) && isfinite(rhp.y) && isfinite(rhp.z));
+        SUMMA_TEST_ASSERT(rhp.x > -2.0f && rhp.y > 0.3f && rhp.y < 0.7f);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("spitball", argc, argv);
     SUMMA_TEST_RUN(test_math_primitives);
@@ -1309,5 +1683,8 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_sleeping_pile_localized_wake);
     SUMMA_TEST_RUN(test_capsule_box_and_lazy_manifolds);
     SUMMA_TEST_RUN(test_hull_pool_lifecycle);
+    SUMMA_TEST_RUN(test_ccd_anti_tunneling_thin_geometry);
+    SUMMA_TEST_RUN(test_joints_limits_breakable_and_motor_damping);
+    SUMMA_TEST_RUN(test_tall_stack_and_rolling_capsule_hull_stability);
     return summa_test_end();
 }

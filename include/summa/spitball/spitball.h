@@ -168,6 +168,7 @@ typedef struct {
     bool                  is_sensor;
     bool                  can_sleep;
     void*                 user_data;
+    bool                  is_bullet;
 } SummaSpitballBodyDesc;
 
 typedef struct {
@@ -183,6 +184,7 @@ typedef struct {
     float             penetration_slop;
     float             restitution_threshold;
     float             warm_start_scale;
+    bool              enable_ccd;
 } SummaSpitballWorldConfig;
 
 /* ── Contacts & Events ───────────────────────────────────────────────────── */
@@ -256,6 +258,8 @@ typedef struct {
     bool                   enable_motor;
     float                  motor_speed;
     float                  max_motor_force; /* Force for slider, torque for hinge */
+    float                  motor_damping;   /* Viscous damping / compliance for motor (> 0 enables CFM damping) */
+    float                  break_impulse;   /* > 0 breaks and removes joint when reaction impulse exceeds threshold */
 } SummaSpitballJointDesc;
 
 /* ── Spatial Queries ─────────────────────────────────────────────────────── */
@@ -398,6 +402,8 @@ void summa_spitball_body_set_collision_filter(SummaSpitballWorld* world,
                                               uint32_t            category,
                                               uint32_t            mask);
 void summa_spitball_body_set_sensor(SummaSpitballWorld* world, SummaSpitballBodyId id, bool is_sensor);
+bool summa_spitball_body_is_bullet(const SummaSpitballWorld* world, SummaSpitballBodyId id);
+void summa_spitball_body_set_bullet(SummaSpitballWorld* world, SummaSpitballBodyId id, bool is_bullet);
 void summa_spitball_body_set_friction(SummaSpitballWorld* world, SummaSpitballBodyId id, float friction);
 void summa_spitball_body_set_restitution(SummaSpitballWorld* world, SummaSpitballBodyId id, float restitution);
 void summa_spitball_body_set_damping(SummaSpitballWorld* world,
@@ -425,6 +431,13 @@ bool                 summa_spitball_world_destroy_joint(SummaSpitballWorld* worl
 bool                 summa_spitball_joint_is_valid(const SummaSpitballWorld* world, SummaSpitballJointId id);
 float                summa_spitball_joint_get_hinge_angle(const SummaSpitballWorld* world, SummaSpitballJointId id);
 float summa_spitball_joint_get_slider_position(const SummaSpitballWorld* world, SummaSpitballJointId id);
+void  summa_spitball_joint_set_limits(
+    SummaSpitballWorld* world, SummaSpitballJointId id, bool enable_limits, float lower_limit, float upper_limit);
+void summa_spitball_joint_set_motor(
+    SummaSpitballWorld* world, SummaSpitballJointId id, bool enable_motor, float motor_speed, float max_motor_force);
+void  summa_spitball_joint_set_motor_damping(SummaSpitballWorld* world, SummaSpitballJointId id, float motor_damping);
+void  summa_spitball_joint_set_break_impulse(SummaSpitballWorld* world, SummaSpitballJointId id, float break_impulse);
+float summa_spitball_joint_get_reaction_impulse(const SummaSpitballWorld* world, SummaSpitballJointId id);
 
 /* ── Spatial Queries & Events API ────────────────────────────────────────── */
 
@@ -2029,6 +2042,8 @@ typedef struct {
     uint8_t                is_sensor;
     uint8_t                can_sleep;
     uint8_t                is_sleeping;
+    uint8_t                is_bullet;
+    uint8_t                ccd_handled;
     uint8_t                is_diag_inertia;
     uint8_t                is_isotropic_inertia;
     uint8_t                bvh_dirty;
@@ -2055,6 +2070,7 @@ typedef struct {
     float    gravity_scale;
     float    sleep_timer;
     float    bounding_radius;
+    float    inner_radius;
     uint32_t collision_category;
     uint32_t collision_mask;
     uint32_t non_colliding_joint_count;
@@ -2097,6 +2113,12 @@ typedef struct {
     bool                   enable_motor;
     float                  motor_speed;
     float                  max_motor_force;
+    float                  motor_damping;
+    float                  break_impulse;
+    float                  reaction_impulse;
+    float                  substep_impulse;
+    float                  prev_hinge_angle;
+    bool                   has_prev_hinge_angle;
 
     /* Solver state */
     SummaSpitballVec3 r_a;
@@ -2112,6 +2134,8 @@ typedef struct {
     float             eff_scalar;
     float             bias_scalar;
     float             soft_gamma;
+    float             motor_eff;
+    float             motor_gamma;
     float             hinge_eff_u;
     float             hinge_eff_v;
     float             hinge_eff_ax;
@@ -2122,7 +2146,8 @@ typedef struct {
     float             slider_bias_u;
     float             slider_bias_v;
     float             limit_bias;
-    int8_t            limit_dir; /* -1 = upper, +1 = lower, 0 = inactive */
+    int8_t            limit_dir;      /* -1 = upper, +1 = lower, 2 = locked, 0 = inactive */
+    int8_t            prev_limit_dir; /* Previous step limit state for safe warm-starting */
 
     SummaSpitballVec3 impulse3;
     SummaSpitballVec3 ang_impulse3;
@@ -2512,6 +2537,7 @@ static void summa_spitball__compute_body_bsphere(SummaSpitballSimBody* const    
     switch (b->shape.type) {
     case SUMMA_SPITBALL_SHAPE_SPHERE:
         b->bounding_radius = b->shape.as.sphere.radius;
+        b->inner_radius    = b->shape.as.sphere.radius;
         b->is_bsph_regular = 1u;
         break;
     case SUMMA_SPITBALL_SHAPE_BOX: {
@@ -2521,6 +2547,7 @@ static void summa_spitball__compute_body_bsphere(SummaSpitballSimBody* const    
         b->bounding_radius = sqrtf(hx * hx + hy * hy + hz * hz);
         const float min_e  = fminf(hx, fminf(hy, hz));
         const float max_e  = fmaxf(hx, fmaxf(hy, hz));
+        b->inner_radius    = min_e;
         b->is_bsph_regular = (min_e > 1e-6f && max_e <= 2.5f * min_e) ? 1u : 0u;
         break;
     }
@@ -2528,6 +2555,7 @@ static void summa_spitball__compute_body_bsphere(SummaSpitballSimBody* const    
         const float r      = b->shape.as.capsule.radius;
         const float hh     = b->shape.as.capsule.half_height;
         b->bounding_radius = r + hh;
+        b->inner_radius    = r;
         b->is_bsph_regular = (r > 1e-6f && hh <= 2.0f * r) ? 1u : 0u;
         break;
     }
@@ -2539,9 +2567,26 @@ static void summa_spitball__compute_body_bsphere(SummaSpitballSimBody* const    
             const SummaSpitballVec3 e     = hull->as.hull.local_extents;
             const float             min_e = fminf(e.x, fminf(e.y, e.z));
             const float             max_e = fmaxf(e.x, fmaxf(e.y, e.z));
+            float                   in_r  = min_e;
+            if (hull->as.hull.face_count > 0u) {
+                float min_face_d = FLT_MAX;
+                for (uint32_t f = 0u; f < hull->as.hull.face_count; f++) {
+                    const SummaSpitballHullFace* const hf = &hull->as.hull.faces[f];
+                    const float                        fd = summa_spitball__v3_dot(
+                        summa_spitball__v3_sub(hull->as.hull.vertices[hf->v0], hull->as.hull.centroid), hf->normal);
+                    if (fd > 0.0f && fd < min_face_d) {
+                        min_face_d = fd;
+                    }
+                }
+                if (min_face_d < FLT_MAX) {
+                    in_r = min_face_d;
+                }
+            }
+            b->inner_radius    = fmaxf(in_r, 0.05f * b->bounding_radius);
             b->is_bsph_regular = (b->bounding_radius > 0.0f && min_e > 1e-6f && max_e <= 2.5f * min_e) ? 1u : 0u;
         } else {
             b->bounding_radius = 0.0f;
+            b->inner_radius    = 0.0f;
             b->is_bsph_regular = 0u;
         }
         break;
@@ -2549,6 +2594,7 @@ static void summa_spitball__compute_body_bsphere(SummaSpitballSimBody* const    
     case SUMMA_SPITBALL_SHAPE_PLANE:
     default:
         b->bounding_radius = 0.0f;
+        b->inner_radius    = 0.0f;
         b->is_bsph_regular = 0u;
         break;
     }
@@ -5557,9 +5603,10 @@ static bool summa_spitball__collide_capsule_box(const SummaSpitballShapeView* co
         face_ax = 2u;
     }
     const float d_len2 = summa_spitball__v3_len_sq(d);
-    if (d_len2 > 1e-8f && fabsf(nl_arr[face_ax]) > 0.98f &&
-        fabsf(summa_spitball__v3_dot(d, n_loc)) < 0.05f * sqrtf(d_len2)) {
+    if (d_len2 > 1e-8f && fabsf(nl_arr[face_ax]) > 0.96f &&
+        fabsf(summa_spitball__v3_dot(d, n_loc)) < 0.25f * sqrtf(d_len2)) {
         const uint32_t tan_axes[2] = {(face_ax + 1u) % 3u, (face_ax + 2u) % 3u};
+        const uint32_t face_tag    = (face_ax << 2u) | ((nl_arr[face_ax] >= 0.0f) ? 2u : 0u);
         float          ct0         = 0.0f;
         float          ct1         = 1.0f;
         bool           clip_ok     = true;
@@ -5600,7 +5647,7 @@ static bool summa_spitball__collide_capsule_box(const SummaSpitballShapeView* co
                                                                     summa_spitball__clampf(qi.y, -he[1], he[1]),
                                                                     summa_spitball__clampf(qi.z, -he[2], he[2]));
                 const float             dd     = sqrtf(summa_spitball__v3_len_sq(summa_spitball__v3_sub(ci_loc, qi)));
-                if (dd <= r + 1e-5f) {
+                if (dd <= r + 1e-4f) {
                     const SummaSpitballVec3 qw =
                         summa_spitball__v3_add(xf_box.position, summa_spitball__mat3_mul_v3(rot_box, qi));
                     const SummaSpitballVec3 cw =
@@ -5609,7 +5656,7 @@ static bool summa_spitball__collide_capsule_box(const SummaSpitballShapeView* co
                         .point_a    = summa_spitball__v3_add(qw, summa_spitball__v3_scale(world_n, r)),
                         .point_b    = cw,
                         .depth      = fmaxf(r - dd, 0.0f),
-                        .feature_id = 0x3000u | ci,
+                        .feature_id = 0x3000u | (face_tag << 4u) | ci,
                     };
                 }
             }
@@ -5704,29 +5751,40 @@ static bool summa_spitball__collide_capsule_hull(const SummaSpitballShapeView* c
     }
 
     if (best_dmin > 0.0f) {
-        const SummaSpitballVec3 best_fn = faces[best_f].normal;
-        const SummaSpitballVec3 q       = (best_da <= best_db) ? a : b;
-        const SummaSpitballVec3 q_proj  = summa_spitball__v3_sub(q, summa_spitball__v3_scale(best_fn, best_dmin));
-        for (uint32_t f = 0u; f < fc; f++) {
-            const SummaSpitballHullFace* const hf = &faces[f];
-            if (summa_spitball__v3_dot(hf->normal, best_fn) > 0.9999f &&
-                summa_spitball__point_in_hull_face(verts, hf, q_proj)) {
-                const SummaSpitballVec3 world_n = summa_spitball__v3_normalize(
-                    summa_spitball__mat3_mul_v3(rot_hull, summa_spitball__v3_neg(best_fn)));
-                const SummaSpitballVec3 qw =
-                    summa_spitball__v3_add(xf_hull.position, summa_spitball__mat3_mul_v3(rot_hull, q));
-                const SummaSpitballVec3 bw =
-                    summa_spitball__v3_add(xf_hull.position, summa_spitball__mat3_mul_v3(rot_hull, q_proj));
-                out_res->normal    = world_n;
-                out_res->count     = 1u;
-                out_res->points[0] = (SummaSpitballRawContact){
-                    .point_a    = summa_spitball__v3_add(qw, summa_spitball__v3_scale(world_n, r)),
-                    .point_b    = bw,
-                    .depth      = fmaxf(r - best_dmin, 0.0f),
-                    .feature_id = 0x5000u | best_f,
-                };
-                return true;
+        const SummaSpitballVec3 best_fn  = faces[best_f].normal;
+        const SummaSpitballVec3 ends[2]  = {a, b};
+        const float             dists[2] = {best_da, best_db};
+        const SummaSpitballVec3 world_n =
+            summa_spitball__v3_normalize(summa_spitball__mat3_mul_v3(rot_hull, summa_spitball__v3_neg(best_fn)));
+        uint32_t emitted = 0u;
+        for (uint32_t ei = 0u; ei < 2u; ei++) {
+            if (dists[ei] > r + 1e-4f) {
+                continue;
             }
+            const SummaSpitballVec3 q_proj =
+                summa_spitball__v3_sub(ends[ei], summa_spitball__v3_scale(best_fn, dists[ei]));
+            for (uint32_t f = 0u; f < fc; f++) {
+                const SummaSpitballHullFace* const hf = &faces[f];
+                if (summa_spitball__v3_dot(hf->normal, best_fn) > 0.9999f &&
+                    summa_spitball__point_in_hull_face(verts, hf, q_proj)) {
+                    const SummaSpitballVec3 qw =
+                        summa_spitball__v3_add(xf_hull.position, summa_spitball__mat3_mul_v3(rot_hull, ends[ei]));
+                    const SummaSpitballVec3 bw =
+                        summa_spitball__v3_add(xf_hull.position, summa_spitball__mat3_mul_v3(rot_hull, q_proj));
+                    out_res->points[emitted++] = (SummaSpitballRawContact){
+                        .point_a    = summa_spitball__v3_add(qw, summa_spitball__v3_scale(world_n, r)),
+                        .point_b    = bw,
+                        .depth      = fmaxf(r - dists[ei], 0.0f),
+                        .feature_id = 0x5000u | (best_f << 2u) | ei,
+                    };
+                    break;
+                }
+            }
+        }
+        if (emitted > 0u) {
+            out_res->normal = world_n;
+            out_res->count  = emitted;
+            return true;
         }
     }
 
@@ -6814,11 +6872,15 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__update_manifolds(SummaSpitb
         SummaSpitballVec3 t0 = {}, t1 = {};
         summa_spitball__orthonormal_basis(res.normal, &t0, &t1);
         SummaSpitballVec3 old_la[SUMMA_SPITBALL_MAX_MANIFOLD_POINTS];
+        SummaSpitballVec3 old_lb[SUMMA_SPITBALL_MAX_MANIFOLD_POINTS];
         float             old_jn[SUMMA_SPITBALL_MAX_MANIFOLD_POINTS], old_jt0[SUMMA_SPITBALL_MAX_MANIFOLD_POINTS],
             old_jt1[SUMMA_SPITBALL_MAX_MANIFOLD_POINTS];
-        uint32_t old_fid[SUMMA_SPITBALL_MAX_MANIFOLD_POINTS];
-        uint32_t old_pt_count = 0u;
-        if (is_existing && entry->manifold.point_count > 0u) {
+        uint32_t   old_fid[SUMMA_SPITBALL_MAX_MANIFOLD_POINTS];
+        bool       old_used[SUMMA_SPITBALL_MAX_MANIFOLD_POINTS] = {};
+        uint32_t   old_pt_count                                 = 0u;
+        const bool normal_aligned =
+            is_existing && (summa_spitball__v3_dot(res.normal, entry->manifold.normal) > 0.85f);
+        if (normal_aligned && entry->manifold.point_count > 0u) {
             old_pt_count                = entry->manifold.point_count;
             const SummaSpitballVec3 ot0 = entry->manifold.t0, ot1 = entry->manifold.t1;
             const float             c00 = summa_spitball__v3_dot(ot0, t0), c01 = summa_spitball__v3_dot(ot0, t1);
@@ -6826,11 +6888,17 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__update_manifolds(SummaSpitb
             for (uint32_t oi = 0u; oi < old_pt_count; oi++) {
                 const SummaSpitballContactPoint* const op = &entry->manifold.points[oi];
                 old_la[oi]                                = op->local_anchor_a;
+                old_lb[oi]                                = op->local_anchor_b;
                 old_jn[oi]                                = op->normal_impulse;
                 old_jt0[oi]                               = op->tangent_impulse0 * c00 + op->tangent_impulse1 * c10;
                 old_jt1[oi]                               = op->tangent_impulse0 * c01 + op->tangent_impulse1 * c11;
                 old_fid[oi]                               = op->feature_id;
             }
+        } else {
+            entry->twist_impulse = 0.0f;
+        }
+        if (res.count < 2u) {
+            entry->twist_impulse = 0.0f;
         }
         entry->manifold.normal      = res.normal;
         entry->manifold.t0          = t0;
@@ -6843,44 +6911,61 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__update_manifolds(SummaSpitb
         entry->touched_this_step    = true;
         entry->sphere_jt            = summa_spitball_vec3_zero();
         entry->has_sphere_jt        = false;
-        const bool skip_tmul =
-            (a->shape.type == SUMMA_SPITBALL_SHAPE_BOX && b->shape.type == SUMMA_SPITBALL_SHAPE_BOX) ||
-            ((a->type == SUMMA_SPITBALL_BODY_STATIC) &&
-             (a->rot.cols[0].x == 1.0f && a->rot.cols[1].y == 1.0f && a->rot.cols[2].z == 1.0f));
+        const bool skip_tmul_a = (a->type == SUMMA_SPITBALL_BODY_STATIC) &&
+                                 (a->rot.cols[0].x == 1.0f && a->rot.cols[1].y == 1.0f && a->rot.cols[2].z == 1.0f);
+        const bool skip_tmul_b = (b->type == SUMMA_SPITBALL_BODY_STATIC) &&
+                                 (b->rot.cols[0].x == 1.0f && b->rot.cols[1].y == 1.0f && b->rot.cols[2].z == 1.0f);
         const SummaSpitballVec3 pos_a = a->transform.position;
+        const SummaSpitballVec3 pos_b = b->transform.position;
         for (uint32_t i = 0u; i < res.count; i++) {
             const SummaSpitballRawContact rc    = res.points[i];
             const SummaSpitballVec3       rel_a = summa_spitball__v3_sub(rc.point_a, pos_a);
-            const SummaSpitballVec3       loc_a = skip_tmul ? rel_a : summa_spitball__mat3_tmul_v3(a->rot, rel_a);
+            const SummaSpitballVec3       rel_b = summa_spitball__v3_sub(rc.point_b, pos_b);
+            const SummaSpitballVec3       loc_a = skip_tmul_a ? rel_a : summa_spitball__mat3_tmul_v3(a->rot, rel_a);
+            const SummaSpitballVec3       loc_b = skip_tmul_b ? rel_b : summa_spitball__mat3_tmul_v3(b->rot, rel_b);
             float                         jn = 0.0f, jt0 = 0.0f, jt1 = 0.0f;
             if (old_pt_count > 0u) {
                 int32_t match = -1;
-                for (uint32_t oi = 0u; oi < old_pt_count; oi++)
-                    if (old_fid[oi] == rc.feature_id &&
-                        summa_spitball__v3_len_sq(summa_spitball__v3_sub(loc_a, old_la[oi])) < 0.04f) {
-                        match = (int32_t)oi;
-                        break;
-                    }
-                if (match < 0) {
-                    float best_d2 = 0.0025f;
+                if (rc.feature_id != 0u || (res.count == 1u && old_pt_count == 1u)) {
+                    float best_fid_d2 = 0.08f;
                     for (uint32_t oi = 0u; oi < old_pt_count; oi++) {
+                        if (old_used[oi] || old_fid[oi] != rc.feature_id) {
+                            continue;
+                        }
                         const float da2 = summa_spitball__v3_len_sq(summa_spitball__v3_sub(loc_a, old_la[oi]));
-                        if (da2 < best_d2) {
-                            best_d2 = da2;
+                        const float db2 = summa_spitball__v3_len_sq(summa_spitball__v3_sub(loc_b, old_lb[oi]));
+                        if (da2 + db2 < best_fid_d2) {
+                            best_fid_d2 = da2 + db2;
+                            match       = (int32_t)oi;
+                        }
+                    }
+                }
+                if (match < 0) {
+                    float best_d2 = 0.01f;
+                    for (uint32_t oi = 0u; oi < old_pt_count; oi++) {
+                        if (old_used[oi]) {
+                            continue;
+                        }
+                        const float da2 = summa_spitball__v3_len_sq(summa_spitball__v3_sub(loc_a, old_la[oi]));
+                        const float db2 = summa_spitball__v3_len_sq(summa_spitball__v3_sub(loc_b, old_lb[oi]));
+                        if (da2 + db2 < best_d2) {
+                            best_d2 = da2 + db2;
                             match   = (int32_t)oi;
                         }
                     }
                 }
                 if (match >= 0) {
-                    jn  = old_jn[match];
-                    jt0 = old_jt0[match];
-                    jt1 = old_jt1[match];
+                    old_used[match] = true;
+                    jn              = old_jn[match];
+                    jt0             = old_jt0[match];
+                    jt1             = old_jt1[match];
                 }
             }
             SummaSpitballContactPoint* const cp = &entry->manifold.points[i];
             cp->world_point_a                   = rc.point_a;
             cp->world_point_b                   = rc.point_b;
             cp->local_anchor_a                  = loc_a;
+            cp->local_anchor_b                  = loc_b;
             cp->depth                           = rc.depth;
             cp->normal_impulse                  = jn;
             cp->tangent_impulse0                = jt0;
@@ -7102,10 +7187,14 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__pack_scalar_contact(SummaSp
 
     SummaSpitballSolverVel* const sv_a = &world->solver_vels[me->idx_a];
     SummaSpitballSolverVel* const sv_b = &world->solver_vels[me->idx_b];
-    SummaSpitballVec3             va   = sv_a->v;
-    SummaSpitballVec3             wa   = sv_a->w;
-    SummaSpitballVec3             vb   = sv_b->v;
-    SummaSpitballVec3             wb   = sv_b->w;
+    const SummaSpitballVec3       va0  = sv_a->v;
+    const SummaSpitballVec3       wa0  = sv_a->w;
+    const SummaSpitballVec3       vb0  = sv_b->v;
+    const SummaSpitballVec3       wb0  = sv_b->w;
+    SummaSpitballVec3             va   = va0;
+    SummaSpitballVec3             wa   = wa0;
+    SummaSpitballVec3             vb   = vb0;
+    SummaSpitballVec3             wb   = wb0;
 
     for (uint32_t i = 0u; i < pt_count; i++) {
         SummaSpitballContactPoint* const cp = &me->manifold.points[i];
@@ -7134,8 +7223,8 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__pack_scalar_contact(SummaSp
         const float kt1 =
             k_lin_t1 + summa_spitball__v3_dot(ra_x_t1, i_ra_x_t1) + summa_spitball__v3_dot(rb_x_t1, i_rb_x_t1);
 
-        const SummaSpitballVec3 pva = summa_spitball__v3_add(va, summa_spitball__v3_cross(wa, ra));
-        const SummaSpitballVec3 pvb = summa_spitball__v3_add(vb, summa_spitball__v3_cross(wb, rb));
+        const SummaSpitballVec3 pva = summa_spitball__v3_add(va0, summa_spitball__v3_cross(wa0, ra));
+        const SummaSpitballVec3 pvb = summa_spitball__v3_add(vb0, summa_spitball__v3_cross(wb0, rb));
         const float             vn  = summa_spitball__v3_dot(summa_spitball__v3_sub(pvb, pva), n);
         const float rest_bias = (vn < -world->config.restitution_threshold) ? (me->manifold.restitution * vn) : 0.0f;
 
@@ -7827,24 +7916,25 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__pack_simd4_gen_static(Summa
                     t0 = summa_spitball__v3_neg(t0);
                     t1 = summa_spitball__v3_neg(t1);
                 }
-                const uint32_t lpc               = me->manifold.point_count;
-                const float    inv_pc            = 1.0f / (float)lpc;
-                blk->ia[l]                       = dyn_idx;
-                blk->ima[l]                      = ima;
-                blk->mu[l]                       = me->manifold.friction;
-                blk->nx[l]                       = n.x;
-                blk->ny[l]                       = n.y;
-                blk->nz[l]                       = n.z;
-                blk->t0x[l]                      = t0.x;
-                blk->t0y[l]                      = t0.y;
-                blk->t0z[l]                      = t0.z;
-                blk->t1x[l]                      = t1.x;
-                blk->t1y[l]                      = t1.y;
-                blk->t1z[l]                      = t1.z;
-                meta->man_idx[l]                 = mi;
-                meta->pt_cnt[l]                  = (uint8_t)((lpc & 0x0Fu) | (flipped ? 0x80u : 0u));
-                SummaSpitballSolverVel* const sv = &vels[dyn_idx];
-                SummaSpitballVec3             va = sv->v, wa = sv->w, ra_sum = {};
+                const uint32_t lpc                = me->manifold.point_count;
+                const float    inv_pc             = 1.0f / (float)lpc;
+                blk->ia[l]                        = dyn_idx;
+                blk->ima[l]                       = ima;
+                blk->mu[l]                        = me->manifold.friction;
+                blk->nx[l]                        = n.x;
+                blk->ny[l]                        = n.y;
+                blk->nz[l]                        = n.z;
+                blk->t0x[l]                       = t0.x;
+                blk->t0y[l]                       = t0.y;
+                blk->t0z[l]                       = t0.z;
+                blk->t1x[l]                       = t1.x;
+                blk->t1y[l]                       = t1.y;
+                blk->t1z[l]                       = t1.z;
+                meta->man_idx[l]                  = mi;
+                meta->pt_cnt[l]                   = (uint8_t)((lpc & 0x0Fu) | (flipped ? 0x80u : 0u));
+                SummaSpitballSolverVel* const sv  = &vels[dyn_idx];
+                const SummaSpitballVec3       va0 = sv->v, wa0 = sv->w;
+                SummaSpitballVec3             va = va0, wa = wa0, ra_sum = {};
                 float                         ra_sq = 0.0f, jn_sum = 0.0f, warm_jt0 = 0.0f, warm_jt1 = 0.0f;
                 const float                   rest   = me->manifold.restitution;
                 const SummaSpitballVec3       pos_db = db->transform.position;
@@ -7858,7 +7948,7 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__pack_simd4_gen_static(Summa
                     const SummaSpitballVec3 j_a = summa_spitball__v3_cross(ra, n),
                                             i_a = summa_spitball__apply_world_inv_inertia(db, j_a);
                     const float kn = ima + summa_spitball__v3_dot(j_a, i_a), nm = (kn > 1e-12f) ? (1.0f / kn) : 0.0f;
-                    const float vn       = -(summa_spitball__v3_dot(va, n) + summa_spitball__v3_dot(wa, j_a));
+                    const float vn       = -(summa_spitball__v3_dot(va0, n) + summa_spitball__v3_dot(wa0, j_a));
                     const float rb_nm    = (vn < -rest_th) ? (rest * vn * nm) : 0.0f;
                     const float pen      = cp->depth - slop,
                                 pos_bias = (inv_dt > 0.0f && pen > 0.0f) ? fminf(inv_dt * pen, 10.0f) : 0.0f;
@@ -8068,10 +8158,11 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__pack_simd4_general(SummaSpi
                     meta->man_idx[l]                            = mi;
                     meta->pt_cnt[l]                             = (uint8_t)pc;
                     SummaSpitballSolverVel* restrict const sv_a = &vels[ia], * restrict const sv_b = &vels[ib];
-                    const float       v_rel_n = summa_spitball__v3_dot(summa_spitball__v3_sub(sv_b->v, sv_a->v), n);
-                    SummaSpitballVec3 wa = sv_a->w, wb = sv_b->w, ra_sum = {};
-                    float             ra_sq = 0.0f, jn_sum = 0.0f, warm_jt0 = 0.0f, warm_jt1 = 0.0f;
-                    const float       rest = me->manifold.restitution;
+                    const float v_rel_n         = summa_spitball__v3_dot(summa_spitball__v3_sub(sv_b->v, sv_a->v), n);
+                    const SummaSpitballVec3 wa0 = sv_a->w, wb0 = sv_b->w;
+                    SummaSpitballVec3       wa = wa0, wb = wb0, ra_sum = {};
+                    float                   ra_sq = 0.0f, jn_sum = 0.0f, warm_jt0 = 0.0f, warm_jt1 = 0.0f;
+                    const float             rest = me->manifold.restitution;
                     for (uint32_t p = 0u; p < pc; p++) {
                         const SummaSpitballContactPoint* const cp  = &me->manifold.points[p];
                         const SummaSpitballVec3                mid = summa_spitball__v3_scale(
@@ -8086,8 +8177,7 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__pack_simd4_general(SummaSpi
                         const SummaSpitballVec3 i_b = summa_spitball__mat3_mul_v3(b->world_inv_inertia, j_b);
                         const float kn = k_lin + summa_spitball__v3_dot(j_a, i_a) + summa_spitball__v3_dot(j_b, i_b);
                         const float nm = (kn > 1e-12f) ? (1.0f / kn) : 0.0f;
-                        const float vn = (v_rel_n + jn_sum * k_lin) + summa_spitball__v3_dot(wb, j_b) -
-                                         summa_spitball__v3_dot(wa, j_a);
+                        const float vn = v_rel_n + summa_spitball__v3_dot(wb0, j_b) - summa_spitball__v3_dot(wa0, j_a);
                         const float rb_nm    = (vn < -rest_th) ? (rest * vn * nm) : 0.0f;
                         const float pen      = cp->depth - slop;
                         const float pos_bias = (inv_dt > 0.0f && pen > 0.0f) ? fminf(inv_dt * pen, 10.0f) : 0.0f;
@@ -9898,7 +9988,20 @@ static float summa_spitball__compute_hinge_angle_bodies(const SummaSpitballJoint
     const SummaSpitballVec3 va = summa_spitball__v3_cross(ax, ua);
     const SummaSpitballVec3 ub =
         summa_spitball_vec3_normalize(summa_spitball_transform_dir(b->transform, j->local_u_b));
-    return atan2f(summa_spitball__v3_dot(ub, va), summa_spitball__v3_dot(ub, ua));
+    const float raw = atan2f(summa_spitball__v3_dot(ub, va), summa_spitball__v3_dot(ub, ua));
+    if (!j->has_prev_hinge_angle) {
+        return raw;
+    }
+    /* Unwrap continuous angle relative to previous tracked angle to avoid +/-pi wrap snaps. */
+    float       delta = raw - j->prev_hinge_angle;
+    const float two_p = 2.0f * SUMMA_SPITBALL_PI;
+    while (delta > SUMMA_SPITBALL_PI) {
+        delta -= two_p;
+    }
+    while (delta < -SUMMA_SPITBALL_PI) {
+        delta += two_p;
+    }
+    return j->prev_hinge_angle + delta;
 }
 
 static SUMMA_SPITBALL__NOINLINE void summa_spitball__prepare_joints(SummaSpitballWorld* const world,
@@ -9908,9 +10011,10 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__prepare_joints(SummaSpitbal
         return;
     }
 
-    const float warm   = world->config.warm_start_scale;
-    const float beta   = world->config.baumgarte_beta;
-    const float inv_dt = (sub_dt > 0.0f) ? (1.0f / sub_dt) : 0.0f;
+    const float warm       = world->config.warm_start_scale;
+    const float beta       = world->config.baumgarte_beta;
+    const float inv_dt     = (sub_dt > 0.0f) ? (1.0f / sub_dt) : 0.0f;
+    const float limit_slop = 0.002f;
 
     for (size_t ji = 0u; ji < world->joint_cap; ji++) {
         SummaSpitballJoint* const j = &world->joints[ji];
@@ -9971,9 +10075,34 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__prepare_joints(SummaSpitbal
             const float             dist = summa_spitball_vec3_length(d);
             j->world_axis =
                 (dist > 1e-6f) ? summa_spitball__v3_scale(d, 1.0f / dist) : summa_spitball__v3(0.0f, 1.0f, 0.0f);
-            j->eff_scalar  = summa_spitball__effective_mass_dir(a, b, j->r_a, j->r_b, j->world_axis);
-            j->bias_scalar = beta * inv_dt * (dist - j->rest_length);
-            if (warm > 0.0f) {
+            j->eff_scalar         = summa_spitball__effective_mass_dir(a, b, j->r_a, j->r_b, j->world_axis);
+            const int8_t prev_dir = j->limit_dir;
+            j->limit_dir          = 0;
+            if (j->enable_limits) {
+                const float lo = fminf(j->lower_limit, j->upper_limit);
+                const float hi = fmaxf(j->lower_limit, j->upper_limit);
+                if (hi - lo < 1e-4f) {
+                    j->limit_dir   = 2;
+                    j->bias_scalar = beta * inv_dt * (dist - lo);
+                } else if (dist < lo) {
+                    j->limit_dir   = 1;
+                    j->bias_scalar = beta * inv_dt * fminf((dist - lo) + limit_slop, 0.0f);
+                } else if (dist > hi) {
+                    j->limit_dir   = -1;
+                    j->bias_scalar = beta * inv_dt * fmaxf((dist - hi) - limit_slop, 0.0f);
+                } else {
+                    j->bias_scalar  = 0.0f;
+                    j->impulse_s[0] = 0.0f;
+                }
+                if (j->limit_dir != prev_dir) {
+                    j->impulse_s[0] = 0.0f;
+                }
+                j->prev_limit_dir = j->limit_dir;
+            } else {
+                j->limit_dir   = 2;
+                j->bias_scalar = beta * inv_dt * (dist - j->rest_length);
+            }
+            if (warm > 0.0f && j->limit_dir != 0) {
                 j->impulse_s[0] *= warm;
                 summa_spitball__apply_impulse_pair_sv(
                     a, b, sv_a, sv_b, j->r_a, j->r_b, summa_spitball__v3_scale(j->world_axis, j->impulse_s[0]));
@@ -10039,23 +10168,47 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__prepare_joints(SummaSpitbal
             j->hinge_bias_u               = beta * inv_dt * summa_spitball__v3_dot(e_ang, u);
             j->hinge_bias_v               = beta * inv_dt * summa_spitball__v3_dot(e_ang, v);
 
-            j->limit_dir  = 0;
-            j->limit_bias = 0.0f;
+            /* Implicit CFM motor damping along hinge axis. */
+            const float inv_ax = (j->hinge_eff_ax > 1e-12f) ? (1.0f / j->hinge_eff_ax) : 0.0f;
+            if (j->motor_damping > 1e-9f && sub_dt > 0.0f && inv_ax > 0.0f) {
+                j->motor_gamma = 1.0f / (sub_dt * j->motor_damping);
+                j->motor_eff   = 1.0f / (inv_ax + j->motor_gamma);
+            } else {
+                j->motor_gamma = 0.0f;
+                j->motor_eff   = j->hinge_eff_ax;
+            }
+
+            const float angle       = summa_spitball__compute_hinge_angle_bodies(j, a, b);
+            j->prev_hinge_angle     = angle;
+            j->has_prev_hinge_angle = true;
+
+            const int8_t prev_dir = j->limit_dir;
+            j->limit_dir          = 0;
+            j->limit_bias         = 0.0f;
             if (j->enable_limits) {
-                const float angle = summa_spitball__compute_hinge_angle_bodies(j, a, b);
-                if (angle < j->lower_limit) {
+                const float lo = fminf(j->lower_limit, j->upper_limit);
+                const float hi = fmaxf(j->lower_limit, j->upper_limit);
+                if (hi - lo < 1e-4f) {
+                    j->limit_dir  = 2;
+                    j->limit_bias = beta * inv_dt * (angle - lo);
+                } else if (angle < lo) {
                     j->limit_dir  = 1;
-                    j->limit_bias = beta * inv_dt * (angle - j->lower_limit);
-                } else if (angle > j->upper_limit) {
+                    j->limit_bias = beta * inv_dt * fminf((angle - lo) + limit_slop, 0.0f);
+                } else if (angle > hi) {
                     j->limit_dir  = -1;
-                    j->limit_bias = beta * inv_dt * (angle - j->upper_limit);
+                    j->limit_bias = beta * inv_dt * fmaxf((angle - hi) - limit_slop, 0.0f);
                 } else {
+                    j->impulse_s[3] = 0.0f;
+                }
+                if (j->limit_dir != prev_dir) {
                     j->impulse_s[3] = 0.0f;
                 }
             } else {
                 j->impulse_s[3] = 0.0f;
             }
-            if (!j->enable_motor) {
+            j->prev_limit_dir = j->limit_dir;
+
+            if (!j->enable_motor && j->motor_damping <= 1e-9f) {
                 j->impulse_s[2] = 0.0f;
             }
 
@@ -10098,6 +10251,16 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__prepare_joints(SummaSpitbal
             j->slider_bias_u             = beta * inv_dt * summa_spitball__v3_dot(diff, u);
             j->slider_bias_v             = beta * inv_dt * summa_spitball__v3_dot(diff, v);
 
+            /* Implicit CFM motor damping along slide axis. */
+            const float inv_ax = (j->eff_scalar > 1e-12f) ? (1.0f / j->eff_scalar) : 0.0f;
+            if (j->motor_damping > 1e-9f && sub_dt > 0.0f && inv_ax > 0.0f) {
+                j->motor_gamma = 1.0f / (sub_dt * j->motor_damping);
+                j->motor_eff   = 1.0f / (inv_ax + j->motor_gamma);
+            } else {
+                j->motor_gamma = 0.0f;
+                j->motor_eff   = j->eff_scalar;
+            }
+
             /* 3-DOF rotation lock. */
             SummaSpitballMat3 k_rot = {};
             for (uint32_t c = 0u; c < 3u; c++) {
@@ -10115,23 +10278,34 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__prepare_joints(SummaSpitbal
             const SummaSpitballVec3 e_rot = summa_spitball__v3(2.0f * q_err.x, 2.0f * q_err.y, 2.0f * q_err.z);
             j->ang_bias_vec               = summa_spitball__v3_scale(e_rot, beta * inv_dt);
 
-            j->limit_dir  = 0;
-            j->limit_bias = 0.0f;
+            const int8_t prev_dir = j->limit_dir;
+            j->limit_dir          = 0;
+            j->limit_bias         = 0.0f;
             if (j->enable_limits) {
+                const float lo        = fminf(j->lower_limit, j->upper_limit);
+                const float hi        = fmaxf(j->lower_limit, j->upper_limit);
                 const float slide_pos = summa_spitball__v3_dot(diff, ax);
-                if (slide_pos < j->lower_limit) {
+                if (hi - lo < 1e-4f) {
+                    j->limit_dir  = 2;
+                    j->limit_bias = beta * inv_dt * (slide_pos - lo);
+                } else if (slide_pos < lo) {
                     j->limit_dir  = 1;
-                    j->limit_bias = beta * inv_dt * (slide_pos - j->lower_limit);
-                } else if (slide_pos > j->upper_limit) {
+                    j->limit_bias = beta * inv_dt * fminf((slide_pos - lo) + limit_slop, 0.0f);
+                } else if (slide_pos > hi) {
                     j->limit_dir  = -1;
-                    j->limit_bias = beta * inv_dt * (slide_pos - j->upper_limit);
+                    j->limit_bias = beta * inv_dt * fmaxf((slide_pos - hi) - limit_slop, 0.0f);
                 } else {
+                    j->impulse_s[3] = 0.0f;
+                }
+                if (j->limit_dir != prev_dir) {
                     j->impulse_s[3] = 0.0f;
                 }
             } else {
                 j->impulse_s[3] = 0.0f;
             }
-            if (!j->enable_motor) {
+            j->prev_limit_dir = j->limit_dir;
+
+            if (!j->enable_motor && j->motor_damping <= 1e-9f) {
                 j->impulse_s[2] = 0.0f;
             }
 
@@ -10185,12 +10359,25 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__solve_joints_velocity(Summa
             break;
         }
         case SUMMA_SPITBALL_JOINT_DISTANCE: {
+            if (j->limit_dir == 0) {
+                break;
+            }
             const float vn =
                 summa_spitball__v3_dot(summa_spitball__rel_vel_at_sv(sv_a, sv_b, j->r_a, j->r_b), j->world_axis);
-            const float dp = -(vn + j->bias_scalar) * j->eff_scalar;
-            j->impulse_s[0] += dp;
-            summa_spitball__apply_impulse_pair_sv(
-                a, b, sv_a, sv_b, j->r_a, j->r_b, summa_spitball__v3_scale(j->world_axis, dp));
+            const float dp    = -(vn + j->bias_scalar) * j->eff_scalar;
+            const float old_i = j->impulse_s[0];
+            if (j->limit_dir == 2) {
+                j->impulse_s[0] = old_i + dp;
+            } else if (j->limit_dir > 0) {
+                j->impulse_s[0] = fmaxf(old_i + dp, 0.0f);
+            } else {
+                j->impulse_s[0] = fminf(old_i + dp, 0.0f);
+            }
+            const float app = j->impulse_s[0] - old_i;
+            if (app != 0.0f) {
+                summa_spitball__apply_impulse_pair_sv(
+                    a, b, sv_a, sv_b, j->r_a, j->r_b, summa_spitball__v3_scale(j->world_axis, app));
+            }
             break;
         }
         case SUMMA_SPITBALL_JOINT_SPRING: {
@@ -10221,15 +10408,20 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__solve_joints_velocity(Summa
             j->impulse_s[1] += dv;
             summa_spitball__apply_ang_impulse_pair_sv(a, b, sv_a, sv_b, summa_spitball__v3_scale(j->perp_v, dv));
 
-            /* Motor along hinge axis. */
-            if (j->enable_motor) {
-                w_rel             = summa_spitball__v3_sub(sv_b->w, sv_a->w);
-                const float wax   = summa_spitball__v3_dot(w_rel, j->world_axis);
-                const float dm    = -(wax - j->motor_speed) * j->hinge_eff_ax;
-                const float max_i = fmaxf(j->max_motor_force, 0.0f) * sub_dt;
-                const float old_m = j->impulse_s[2];
-                j->impulse_s[2]   = summa_spitball__clampf(old_m + dm, -max_i, max_i);
-                const float app_m = j->impulse_s[2] - old_m;
+            /* Motor / viscous damper along hinge axis (skipped when locked). */
+            if ((j->enable_motor || j->motor_damping > 1e-9f) && j->limit_dir != 2) {
+                w_rel                  = summa_spitball__v3_sub(sv_b->w, sv_a->w);
+                const float wax        = summa_spitball__v3_dot(w_rel, j->world_axis);
+                const float target_spd = j->enable_motor ? j->motor_speed : 0.0f;
+                const float old_m      = j->impulse_s[2];
+                const float dm         = -((wax - target_spd) + j->motor_gamma * old_m) * j->motor_eff;
+                float       new_m      = old_m + dm;
+                if (j->enable_motor || j->max_motor_force > 0.0f) {
+                    const float max_i = fmaxf(j->max_motor_force, 0.0f) * sub_dt;
+                    new_m             = summa_spitball__clampf(new_m, -max_i, max_i);
+                }
+                j->impulse_s[2]   = new_m;
+                const float app_m = new_m - old_m;
                 if (app_m != 0.0f) {
                     summa_spitball__apply_ang_impulse_pair_sv(
                         a, b, sv_a, sv_b, summa_spitball__v3_scale(j->world_axis, app_m));
@@ -10242,7 +10434,9 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__solve_joints_velocity(Summa
                 const float wax   = summa_spitball__v3_dot(w_rel, j->world_axis);
                 const float dl    = -(wax + j->limit_bias) * j->hinge_eff_ax;
                 const float old_l = j->impulse_s[3];
-                if (j->limit_dir > 0) {
+                if (j->limit_dir == 2) {
+                    j->impulse_s[3] = old_l + dl;
+                } else if (j->limit_dir > 0) {
                     j->impulse_s[3] = fmaxf(old_l + dl, 0.0f);
                 } else {
                     j->impulse_s[3] = fminf(old_l + dl, 0.0f);
@@ -10276,15 +10470,20 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__solve_joints_velocity(Summa
             j->ang_impulse3               = summa_spitball__v3_add(j->ang_impulse3, dang);
             summa_spitball__apply_ang_impulse_pair_sv(a, b, sv_a, sv_b, dang);
 
-            /* Motor along slide axis. */
-            if (j->enable_motor) {
-                v_rel             = summa_spitball__rel_vel_at_sv(sv_a, sv_b, j->r_a_eff, j->r_b);
-                const float vax   = summa_spitball__v3_dot(v_rel, j->world_axis);
-                const float dm    = -(vax - j->motor_speed) * j->eff_scalar;
-                const float max_i = fmaxf(j->max_motor_force, 0.0f) * sub_dt;
-                const float old_m = j->impulse_s[2];
-                j->impulse_s[2]   = summa_spitball__clampf(old_m + dm, -max_i, max_i);
-                const float app_m = j->impulse_s[2] - old_m;
+            /* Motor / viscous damper along slide axis (skipped when locked). */
+            if ((j->enable_motor || j->motor_damping > 1e-9f) && j->limit_dir != 2) {
+                v_rel                  = summa_spitball__rel_vel_at_sv(sv_a, sv_b, j->r_a_eff, j->r_b);
+                const float vax        = summa_spitball__v3_dot(v_rel, j->world_axis);
+                const float target_spd = j->enable_motor ? j->motor_speed : 0.0f;
+                const float old_m      = j->impulse_s[2];
+                const float dm         = -((vax - target_spd) + j->motor_gamma * old_m) * j->motor_eff;
+                float       new_m      = old_m + dm;
+                if (j->enable_motor || j->max_motor_force > 0.0f) {
+                    const float max_i = fmaxf(j->max_motor_force, 0.0f) * sub_dt;
+                    new_m             = summa_spitball__clampf(new_m, -max_i, max_i);
+                }
+                j->impulse_s[2]   = new_m;
+                const float app_m = new_m - old_m;
                 if (app_m != 0.0f) {
                     summa_spitball__apply_impulse_pair_sv(
                         a, b, sv_a, sv_b, j->r_a_eff, j->r_b, summa_spitball__v3_scale(j->world_axis, app_m));
@@ -10297,7 +10496,9 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__solve_joints_velocity(Summa
                 const float vax   = summa_spitball__v3_dot(v_rel, j->world_axis);
                 const float dl    = -(vax + j->limit_bias) * j->eff_scalar;
                 const float old_l = j->impulse_s[3];
-                if (j->limit_dir > 0) {
+                if (j->limit_dir == 2) {
+                    j->impulse_s[3] = old_l + dl;
+                } else if (j->limit_dir > 0) {
                     j->impulse_s[3] = fmaxf(old_l + dl, 0.0f);
                 } else {
                     j->impulse_s[3] = fminf(old_l + dl, 0.0f);
@@ -10312,6 +10513,45 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__solve_joints_velocity(Summa
         }
         default:
             break;
+        }
+    }
+}
+
+static SUMMA_SPITBALL__NOINLINE void summa_spitball__check_breakable_joints(SummaSpitballWorld* const world) {
+    if (world->active_joint_count == 0u) {
+        return;
+    }
+    for (size_t aj = 0u; aj < world->active_joint_count; aj++) {
+        const uint32_t            ji = world->active_joints[aj];
+        SummaSpitballJoint* const j  = &world->joints[ji];
+        if (!j->alive) {
+            continue;
+        }
+        float mag = 0.0f;
+        switch (j->type) {
+        case SUMMA_SPITBALL_JOINT_POINT:
+            mag = summa_spitball_vec3_length(j->impulse3);
+            break;
+        case SUMMA_SPITBALL_JOINT_DISTANCE:
+        case SUMMA_SPITBALL_JOINT_SPRING:
+            mag = fabsf(j->impulse_s[0]);
+            break;
+        case SUMMA_SPITBALL_JOINT_HINGE:
+            mag = sqrtf(summa_spitball__v3_len_sq(j->impulse3) + j->impulse_s[0] * j->impulse_s[0] +
+                        j->impulse_s[1] * j->impulse_s[1] + j->impulse_s[3] * j->impulse_s[3]);
+            break;
+        case SUMMA_SPITBALL_JOINT_SLIDER:
+            mag = sqrtf(j->impulse_s[0] * j->impulse_s[0] + j->impulse_s[1] * j->impulse_s[1] +
+                        j->impulse_s[3] * j->impulse_s[3] + summa_spitball__v3_len_sq(j->ang_impulse3));
+            break;
+        default:
+            break;
+        }
+        j->substep_impulse = mag;
+        j->reaction_impulse += mag;
+        if (j->break_impulse > 0.0f && (mag > j->break_impulse || j->reaction_impulse > j->break_impulse)) {
+            const SummaSpitballJointId jid = {.index = ji, .generation = j->generation};
+            summa_spitball_world_destroy_joint(world, jid);
         }
     }
 }
@@ -10609,6 +10849,7 @@ SummaSpitballWorldConfig summa_spitball_world_config_default(void) {
         .penetration_slop        = 0.005f,
         .restitution_threshold   = 1.0f,
         .warm_start_scale        = 1.0f,
+        .enable_ccd              = true,
     };
 }
 
@@ -10865,15 +11106,788 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__integrate_forces(SummaSpitb
     }
 }
 
+/* ── Swept Continuous Collision Detection (TOI / CCD) ────────────────────── */
+
+typedef struct {
+    SummaSpitballMinkPt pts[4];
+    float               w[4];
+    uint32_t            count;
+} SummaSpitballDistSimplex;
+
+static void summa_spitball__dist_simplex_tri(const SummaSpitballMinkPt a,
+                                             const SummaSpitballMinkPt b,
+                                             const SummaSpitballMinkPt c,
+                                             SummaSpitballDistSimplex* out) {
+    const SummaSpitballVec3 ab = summa_spitball__v3_sub(b.v, a.v);
+    const SummaSpitballVec3 ac = summa_spitball__v3_sub(c.v, a.v);
+    const SummaSpitballVec3 ap = summa_spitball__v3_neg(a.v);
+    const float             d1 = summa_spitball__v3_dot(ab, ap);
+    const float             d2 = summa_spitball__v3_dot(ac, ap);
+    if (d1 <= 0.0f && d2 <= 0.0f) {
+        out->pts[0] = a;
+        out->w[0]   = 1.0f;
+        out->count  = 1u;
+        return;
+    }
+
+    const SummaSpitballVec3 bp = summa_spitball__v3_neg(b.v);
+    const float             d3 = summa_spitball__v3_dot(ab, bp);
+    const float             d4 = summa_spitball__v3_dot(ac, bp);
+    if (d3 >= 0.0f && d4 <= d3) {
+        out->pts[0] = b;
+        out->w[0]   = 1.0f;
+        out->count  = 1u;
+        return;
+    }
+
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+        const float denom = d1 - d3;
+        const float t     = (fabsf(denom) > 1e-12f) ? (d1 / denom) : 0.0f;
+        out->pts[0]       = a;
+        out->pts[1]       = b;
+        out->w[0]         = 1.0f - t;
+        out->w[1]         = t;
+        out->count        = 2u;
+        return;
+    }
+
+    const SummaSpitballVec3 cp = summa_spitball__v3_neg(c.v);
+    const float             d5 = summa_spitball__v3_dot(ab, cp);
+    const float             d6 = summa_spitball__v3_dot(ac, cp);
+    if (d6 >= 0.0f && d5 <= d6) {
+        out->pts[0] = c;
+        out->w[0]   = 1.0f;
+        out->count  = 1u;
+        return;
+    }
+
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+        const float denom = d2 - d6;
+        const float t     = (fabsf(denom) > 1e-12f) ? (d2 / denom) : 0.0f;
+        out->pts[0]       = a;
+        out->pts[1]       = c;
+        out->w[0]         = 1.0f - t;
+        out->w[1]         = t;
+        out->count        = 2u;
+        return;
+    }
+
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+        const float denom = (d4 - d3) + (d5 - d6);
+        const float t     = (fabsf(denom) > 1e-12f) ? ((d4 - d3) / denom) : 0.0f;
+        out->pts[0]       = b;
+        out->pts[1]       = c;
+        out->w[0]         = 1.0f - t;
+        out->w[1]         = t;
+        out->count        = 2u;
+        return;
+    }
+
+    const float sum = va + vb + vc;
+    if (fabsf(sum) <= 1e-12f) {
+        const SummaSpitballMinkPt edges[3][2] = {{a, b}, {a, c}, {b, c}};
+        float                     best_d2     = FLT_MAX;
+        for (uint32_t e = 0u; e < 3u; e++) {
+            const SummaSpitballVec3 p0 = edges[e][0].v;
+            const SummaSpitballVec3 d  = summa_spitball__v3_sub(edges[e][1].v, p0);
+            const float             l2 = summa_spitball__v3_len_sq(d);
+            float                   t  = 0.0f;
+            if (l2 > 1e-12f) {
+                t = -summa_spitball__v3_dot(p0, d) / l2;
+                t = fmaxf(0.0f, fminf(1.0f, t));
+            }
+            const SummaSpitballVec3 q  = summa_spitball__v3_add(p0, summa_spitball__v3_scale(d, t));
+            const float             d2 = summa_spitball__v3_len_sq(q);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                if (t <= 0.0f) {
+                    out->pts[0] = edges[e][0];
+                    out->w[0]   = 1.0f;
+                    out->count  = 1u;
+                } else if (t >= 1.0f) {
+                    out->pts[0] = edges[e][1];
+                    out->w[0]   = 1.0f;
+                    out->count  = 1u;
+                } else {
+                    out->pts[0] = edges[e][0];
+                    out->pts[1] = edges[e][1];
+                    out->w[0]   = 1.0f - t;
+                    out->w[1]   = t;
+                    out->count  = 2u;
+                }
+            }
+        }
+        return;
+    }
+    const float inv = 1.0f / sum;
+    const float wb  = vb * inv;
+    const float wc  = vc * inv;
+    out->pts[0]     = a;
+    out->pts[1]     = b;
+    out->pts[2]     = c;
+    out->w[0]       = 1.0f - wb - wc;
+    out->w[1]       = wb;
+    out->w[2]       = wc;
+    out->count      = 3u;
+}
+
+static SummaSpitballVec3 summa_spitball__dist_simplex_eval(const SummaSpitballDistSimplex* const s,
+                                                           SummaSpitballVec3* const              out_pa,
+                                                           SummaSpitballVec3* const              out_pb) {
+    SummaSpitballVec3 v  = summa_spitball_vec3_zero();
+    SummaSpitballVec3 pa = summa_spitball_vec3_zero();
+    SummaSpitballVec3 pb = summa_spitball_vec3_zero();
+    for (uint32_t i = 0u; i < s->count; i++) {
+        v  = summa_spitball__v3_add(v, summa_spitball__v3_scale(s->pts[i].v, s->w[i]));
+        pa = summa_spitball__v3_add(pa, summa_spitball__v3_scale(s->pts[i].a, s->w[i]));
+        pb = summa_spitball__v3_add(pb, summa_spitball__v3_scale(s->pts[i].b, s->w[i]));
+    }
+    if (out_pa != nullptr) {
+        *out_pa = pa;
+    }
+    if (out_pb != nullptr) {
+        *out_pb = pb;
+    }
+    return v;
+}
+
+/* Returns true if shapes are separated (dist > 0), with normal pointing A -> B. */
+static bool summa_spitball__gjk_distance(const SummaSpitballShapeView* const a,
+                                         const SummaSpitballTransform        xf_a,
+                                         const SummaSpitballMat3             rot_a,
+                                         const SummaSpitballShapeView* const b,
+                                         const SummaSpitballTransform        xf_b,
+                                         const SummaSpitballMat3             rot_b,
+                                         float* const                        out_dist,
+                                         SummaSpitballVec3* const            out_normal,
+                                         SummaSpitballVec3* const            out_pa,
+                                         SummaSpitballVec3* const            out_pb) {
+    /* Fast analytical sphere-sphere distance. */
+    if (a->type == SUMMA_SPITBALL_SHAPE_SPHERE && b->type == SUMMA_SPITBALL_SHAPE_SPHERE) {
+        const SummaSpitballVec3 d     = summa_spitball__v3_sub(xf_b.position, xf_a.position);
+        const float             r_sum = a->as.sphere.radius + b->as.sphere.radius;
+        const float             d2    = summa_spitball__v3_len_sq(d);
+        if (d2 <= r_sum * r_sum) {
+            *out_dist = 0.0f;
+            return false;
+        }
+        const float             len = sqrtf(d2);
+        const SummaSpitballVec3 n   = summa_spitball__v3_scale(d, 1.0f / len);
+        *out_dist                   = len - r_sum;
+        *out_normal                 = n;
+        *out_pa = summa_spitball__v3_add(xf_a.position, summa_spitball__v3_scale(n, a->as.sphere.radius));
+        *out_pb = summa_spitball__v3_sub(xf_b.position, summa_spitball__v3_scale(n, b->as.sphere.radius));
+        return true;
+    }
+
+    SummaSpitballVec3 dir = summa_spitball__v3_sub(xf_a.position, xf_b.position);
+    if (summa_spitball__v3_len_sq(dir) <= 1e-12f) {
+        dir = summa_spitball__v3(1.0f, 0.0f, 0.0f);
+    }
+
+    SummaSpitballDistSimplex s = {};
+    s.pts[0] = summa_spitball__support_mink(a, xf_a, rot_a, b, xf_b, rot_b, summa_spitball__v3_neg(dir));
+    s.w[0]   = 1.0f;
+    s.count  = 1u;
+
+    for (uint32_t iter = 0u; iter < 24u; iter++) {
+        SummaSpitballVec3 pa = {};
+        SummaSpitballVec3 pb = {};
+        SummaSpitballVec3 v  = summa_spitball__dist_simplex_eval(&s, &pa, &pb);
+        const float       v2 = summa_spitball__v3_len_sq(v);
+        if (v2 <= 1e-10f) {
+            *out_dist = 0.0f;
+            return false;
+        }
+
+        const SummaSpitballMinkPt sup =
+            summa_spitball__support_mink(a, xf_a, rot_a, b, xf_b, rot_b, summa_spitball__v3_neg(v));
+
+        bool dup = false;
+        for (uint32_t k = 0u; k < s.count; k++) {
+            if (summa_spitball__v3_len_sq(summa_spitball__v3_sub(sup.v, s.pts[k].v)) <= 1e-10f) {
+                dup = true;
+                break;
+            }
+        }
+        const float sv = summa_spitball__v3_dot(v, sup.v);
+        if (dup || (v2 - sv) <= 1e-6f * fmaxf(1.0f, v2)) {
+            const float dist = sqrtf(v2);
+            *out_dist        = dist;
+            *out_normal      = summa_spitball__v3_scale(v, -1.0f / dist);
+            *out_pa          = pa;
+            *out_pb          = pb;
+            return true;
+        }
+
+        s.pts[s.count++] = sup;
+
+        if (s.count == 2u) {
+            const SummaSpitballVec3 ab = summa_spitball__v3_sub(s.pts[1].v, s.pts[0].v);
+            const float             d2 = summa_spitball__v3_len_sq(ab);
+            if (d2 <= 1e-12f) {
+                s.count = 1u;
+                s.w[0]  = 1.0f;
+            } else {
+                const float t = -summa_spitball__v3_dot(s.pts[0].v, ab) / d2;
+                if (t <= 0.0f) {
+                    s.count = 1u;
+                    s.w[0]  = 1.0f;
+                } else if (t >= 1.0f) {
+                    s.pts[0] = s.pts[1];
+                    s.count  = 1u;
+                    s.w[0]   = 1.0f;
+                } else {
+                    s.w[0] = 1.0f - t;
+                    s.w[1] = t;
+                }
+            }
+        } else if (s.count == 3u) {
+            SummaSpitballDistSimplex next = {};
+            summa_spitball__dist_simplex_tri(s.pts[0], s.pts[1], s.pts[2], &next);
+            s = next;
+        } else if (s.count == 4u) {
+            const SummaSpitballVec3 ab0         = summa_spitball__v3_sub(s.pts[1].v, s.pts[0].v);
+            const SummaSpitballVec3 ac0         = summa_spitball__v3_sub(s.pts[2].v, s.pts[0].v);
+            const SummaSpitballVec3 ad0         = summa_spitball__v3_sub(s.pts[3].v, s.pts[0].v);
+            const float             vol6        = summa_spitball__v3_dot(summa_spitball__v3_cross(ab0, ac0), ad0);
+            const bool              degenerate  = (fabsf(vol6) <= 1e-10f);
+            static const uint32_t   faces[4][4] = {
+                {0u, 1u, 2u, 3u},
+                {0u, 2u, 3u, 1u},
+                {0u, 3u, 1u, 2u},
+                {1u, 3u, 2u, 0u},
+            };
+            bool                     any_outside = false;
+            float                    best_d2     = FLT_MAX;
+            SummaSpitballDistSimplex best_s      = {};
+            for (uint32_t fi = 0u; fi < 4u; fi++) {
+                const SummaSpitballMinkPt p0        = s.pts[faces[fi][0]];
+                const SummaSpitballMinkPt p1        = s.pts[faces[fi][1]];
+                const SummaSpitballMinkPt p2        = s.pts[faces[fi][2]];
+                const SummaSpitballMinkPt op        = s.pts[faces[fi][3]];
+                bool                      test_face = degenerate;
+                if (!test_face) {
+                    const SummaSpitballVec3 fn    = summa_spitball__v3_cross(summa_spitball__v3_sub(p1.v, p0.v),
+                                                                             summa_spitball__v3_sub(p2.v, p0.v));
+                    const float             s_op  = summa_spitball__v3_dot(fn, summa_spitball__v3_sub(op.v, p0.v));
+                    const float             s_org = summa_spitball__v3_dot(fn, summa_spitball__v3_neg(p0.v));
+                    test_face                     = (s_op * s_org < 0.0f);
+                }
+                if (test_face) {
+                    any_outside                  = true;
+                    SummaSpitballDistSimplex tri = {};
+                    summa_spitball__dist_simplex_tri(p0, p1, p2, &tri);
+                    const SummaSpitballVec3 tv = summa_spitball__dist_simplex_eval(&tri, nullptr, nullptr);
+                    const float             td = summa_spitball__v3_len_sq(tv);
+                    if (td < best_d2) {
+                        best_d2 = td;
+                        best_s  = tri;
+                    }
+                }
+            }
+            if (!any_outside || (degenerate && best_d2 <= 1e-10f)) {
+                *out_dist = 0.0f;
+                return false;
+            }
+            s = best_s;
+        }
+    }
+
+    SummaSpitballVec3 pa = {};
+    SummaSpitballVec3 pb = {};
+    SummaSpitballVec3 v  = summa_spitball__dist_simplex_eval(&s, &pa, &pb);
+    const float       v2 = summa_spitball__v3_len_sq(v);
+    if (v2 <= 1e-10f) {
+        *out_dist = 0.0f;
+        return false;
+    }
+    const float dist = sqrtf(v2);
+    *out_dist        = dist;
+    *out_normal      = summa_spitball__v3_scale(v, -1.0f / dist);
+    *out_pa          = pa;
+    *out_pb          = pb;
+    return true;
+}
+
+/* Conservative Advancement TOI sweep between moving body A and obstacle B over t in [0, 1]. */
+static bool summa_spitball__sweep_toi_pair(const SummaSpitballWorld* const   world,
+                                           const SummaSpitballSimBody* const a,
+                                           const SummaSpitballTransform      xf_a0,
+                                           const SummaSpitballVec3           disp_a,
+                                           const SummaSpitballVec3           ang_a,
+                                           const SummaSpitballSimBody* const b,
+                                           const SummaSpitballTransform      xf_b0,
+                                           const SummaSpitballVec3           disp_b,
+                                           const SummaSpitballVec3           ang_b,
+                                           float* const                      out_toi,
+                                           SummaSpitballVec3* const          out_normal,
+                                           SummaSpitballVec3* const          out_pa,
+                                           SummaSpitballVec3* const          out_pb) {
+    const SummaSpitballShapeView view_a = summa_spitball__body_shape_view(world, &a->shape);
+    const float                  ang_ma = sqrtf(summa_spitball__v3_len_sq(ang_a));
+
+    if (b->shape.type == SUMMA_SPITBALL_SHAPE_PLANE) {
+        const SummaSpitballVec3 pn      = b->shape.as.plane.normal;
+        const float             pd      = b->shape.as.plane.distance;
+        const SummaSpitballVec3 neg_pn  = summa_spitball__v3_neg(pn);
+        const float             v_lin   = -summa_spitball__v3_dot(disp_a, pn);
+        const float             v_close = v_lin + ang_ma * a->bounding_radius;
+        if (v_close <= 1e-6f) {
+            return false;
+        }
+        const SummaSpitballMat3 r0 = summa_spitball__quat_to_mat3(xf_a0.rotation);
+        const SummaSpitballVec3 s0 = summa_spitball__support_mat(&view_a, xf_a0, r0, neg_pn);
+        const float             d0 = summa_spitball__v3_dot(s0, pn) - pd;
+        if (d0 <= 0.0f) {
+            return false;
+        }
+        const float target = fmaxf(1e-4f, fminf(0.002f, 0.1f * a->inner_radius));
+        float       t      = 0.0f;
+        for (uint32_t iter = 0u; iter < 24u; iter++) {
+            const SummaSpitballTransform xft = {
+                .position = summa_spitball__v3_add(xf_a0.position, summa_spitball__v3_scale(disp_a, t)),
+                .rotation =
+                    (ang_ma > 1e-6f) ? summa_spitball__quat_integrate_fast(xf_a0.rotation, ang_a, t) : xf_a0.rotation,
+            };
+            const SummaSpitballMat3 rt = summa_spitball__quat_to_mat3(xft.rotation);
+            const SummaSpitballVec3 sp = summa_spitball__support_mat(&view_a, xft, rt, neg_pn);
+            const float             sd = summa_spitball__v3_dot(sp, pn) - pd;
+            if (sd <= target) {
+                *out_toi    = t;
+                *out_normal = neg_pn; /* A -> B */
+                *out_pa     = sp;
+                *out_pb     = summa_spitball__v3_sub(sp, summa_spitball__v3_scale(pn, sd));
+                return true;
+            }
+            const float step = fmaxf((sd - 0.5f * target) / v_close, 1e-4f);
+            t += step;
+            if (t > 1.0f) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    const SummaSpitballShapeView view_b  = summa_spitball__body_shape_view(world, &b->shape);
+    const SummaSpitballVec3      rel_d   = summa_spitball__v3_sub(disp_a, disp_b);
+    const float                  ang_mb  = sqrtf(summa_spitball__v3_len_sq(ang_b));
+    const float                  ang_bnd = ang_ma * a->bounding_radius + ang_mb * b->bounding_radius;
+    const float min_ir = (b->inner_radius > 1e-6f) ? fminf(a->inner_radius, b->inner_radius) : a->inner_radius;
+    const float target = fmaxf(1e-4f, fminf(0.002f, 0.1f * min_ir));
+
+    float             t       = 0.0f;
+    float             t_prev  = 0.0f;
+    SummaSpitballVec3 last_n  = summa_spitball__v3(0.0f, 1.0f, 0.0f);
+    SummaSpitballVec3 last_pa = xf_a0.position;
+    SummaSpitballVec3 last_pb = xf_b0.position;
+
+    for (uint32_t iter = 0u; iter < 24u; iter++) {
+        const SummaSpitballTransform xfa = {
+            .position = summa_spitball__v3_add(xf_a0.position, summa_spitball__v3_scale(disp_a, t)),
+            .rotation =
+                (ang_ma > 1e-6f) ? summa_spitball__quat_integrate_fast(xf_a0.rotation, ang_a, t) : xf_a0.rotation,
+        };
+        const SummaSpitballTransform xfb = {
+            .position = summa_spitball__v3_add(xf_b0.position, summa_spitball__v3_scale(disp_b, t)),
+            .rotation =
+                (ang_mb > 1e-6f) ? summa_spitball__quat_integrate_fast(xf_b0.rotation, ang_b, t) : xf_b0.rotation,
+        };
+        const SummaSpitballMat3 ra = summa_spitball__quat_to_mat3(xfa.rotation);
+        const SummaSpitballMat3 rb = summa_spitball__quat_to_mat3(xfb.rotation);
+
+        float             dist = 0.0f;
+        SummaSpitballVec3 n    = {};
+        SummaSpitballVec3 pa   = {};
+        SummaSpitballVec3 pb   = {};
+        const bool        sep  = summa_spitball__gjk_distance(&view_a, xfa, ra, &view_b, xfb, rb, &dist, &n, &pa, &pb);
+
+        if (!sep) {
+            if (iter == 0u) {
+                /* Already penetrating at t = 0: handled by discrete solver. */
+                return false;
+            }
+            /* Bisect [t_prev, t] to recover non-penetrating impact surface. */
+            float lo = t_prev;
+            float hi = t;
+            for (uint32_t bi = 0u; bi < 8u; bi++) {
+                const float                  mid = 0.5f * (lo + hi);
+                const SummaSpitballTransform ma  = {
+                    .position = summa_spitball__v3_add(xf_a0.position, summa_spitball__v3_scale(disp_a, mid)),
+                    .rotation = (ang_ma > 1e-6f) ? summa_spitball__quat_integrate_fast(xf_a0.rotation, ang_a, mid)
+                                                 : xf_a0.rotation,
+                };
+                const SummaSpitballTransform mb = {
+                    .position = summa_spitball__v3_add(xf_b0.position, summa_spitball__v3_scale(disp_b, mid)),
+                    .rotation = (ang_mb > 1e-6f) ? summa_spitball__quat_integrate_fast(xf_b0.rotation, ang_b, mid)
+                                                 : xf_b0.rotation,
+                };
+                float             md  = 0.0f;
+                SummaSpitballVec3 mn  = {};
+                SummaSpitballVec3 mpa = {};
+                SummaSpitballVec3 mpb = {};
+                if (summa_spitball__gjk_distance(&view_a,
+                                                 ma,
+                                                 summa_spitball__quat_to_mat3(ma.rotation),
+                                                 &view_b,
+                                                 mb,
+                                                 summa_spitball__quat_to_mat3(mb.rotation),
+                                                 &md,
+                                                 &mn,
+                                                 &mpa,
+                                                 &mpb)) {
+                    lo      = mid;
+                    last_n  = mn;
+                    last_pa = mpa;
+                    last_pb = mpb;
+                } else {
+                    hi = mid;
+                }
+            }
+            *out_toi    = lo;
+            *out_normal = last_n;
+            *out_pa     = last_pa;
+            *out_pb     = last_pb;
+            return true;
+        }
+
+        last_n  = n;
+        last_pa = pa;
+        last_pb = pb;
+
+        if (dist <= target) {
+            if (iter == 0u && summa_spitball__v3_dot(rel_d, n) + ang_bnd <= 1e-6f) {
+                return false;
+            }
+            *out_toi    = t;
+            *out_normal = n;
+            *out_pa     = pa;
+            *out_pb     = pb;
+            return true;
+        }
+
+        const float v_close = summa_spitball__v3_dot(rel_d, n) + ang_bnd;
+        if (v_close <= 1e-6f) {
+            return false;
+        }
+        t_prev           = t;
+        const float step = fmaxf((dist - 0.5f * target) / v_close, 1e-4f);
+        t += step;
+        if (t > 1.0f) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static SUMMA_SPITBALL__NOINLINE void summa_spitball__ccd_advance_body(SummaSpitballWorld* const   world,
+                                                                      const uint32_t              idx_a,
+                                                                      SummaSpitballSimBody* const a,
+                                                                      const float                 sub_dt,
+                                                                      const SummaSpitballVec3     init_pv,
+                                                                      const SummaSpitballVec3     init_pw) {
+    float             rem_dt = sub_dt;
+    SummaSpitballVec3 pv     = init_pv;
+    SummaSpitballVec3 pw     = init_pw;
+
+    for (uint32_t bounce = 0u; bounce < 3u && rem_dt > 1e-6f; bounce++) {
+        const SummaSpitballVec3 total_v = summa_spitball__v3_add(a->linear_velocity, pv);
+        const SummaSpitballVec3 total_w = summa_spitball__v3_add(a->angular_velocity, pw);
+        const SummaSpitballVec3 disp_a  = summa_spitball__v3_scale(total_v, rem_dt);
+        const SummaSpitballVec3 ang_a   = summa_spitball__v3_scale(total_w, rem_dt);
+        const float             disp_l2 = summa_spitball__v3_len_sq(disp_a);
+        if (disp_l2 <= 1e-12f) {
+            if (summa_spitball__v3_len_sq(ang_a) > 1e-16f) {
+                a->transform.rotation = summa_spitball__quat_integrate_fast(a->transform.rotation, total_w, rem_dt);
+                a->rot                = summa_spitball__quat_to_mat3(a->transform.rotation);
+                if (!a->is_isotropic_inertia) {
+                    summa_spitball__recompute_body_inertia_and_locks(a);
+                }
+            }
+            break;
+        }
+
+        const SummaSpitballTransform xf_a0 = a->transform;
+        const SummaSpitballTransform xf_a1 = {
+            .position = summa_spitball__v3_add(xf_a0.position, disp_a),
+            .rotation = xf_a0.rotation,
+        };
+        const SummaSpitballShapeView view_a = summa_spitball__body_shape_view(world, &a->shape);
+        const float pad = (summa_spitball__v3_len_sq(ang_a) > 1e-10f) ? (a->bounding_radius + 0.02f) : 0.02f;
+        const SummaSpitballAabb swept_aabb = summa_spitball_aabb_expand(
+            summa_spitball_aabb_union(summa_spitball__shape_view_compute_aabb(&view_a, xf_a0),
+                                      summa_spitball__shape_view_compute_aabb(&view_a, xf_a1)),
+            pad);
+
+        float             best_toi = 2.0f;
+        uint32_t          best_idx = UINT32_MAX;
+        SummaSpitballVec3 best_n   = {};
+        SummaSpitballVec3 best_pa  = {};
+        SummaSpitballVec3 best_pb  = {};
+
+        /* 1. Test infinite planes. */
+        for (size_t pi = 0u; pi < world->plane_body_count; pi++) {
+            const uint32_t                    p_idx = world->plane_body_indices[pi];
+            const SummaSpitballSimBody* const pb    = &world->sim_bodies[p_idx];
+            if (!pb->alive || pb->is_sensor != 0u || !summa_spitball__can_bodies_collide(world, idx_a, p_idx)) {
+                continue;
+            }
+            float             toi = 0.0f;
+            SummaSpitballVec3 n = {}, pa = {}, pbh = {};
+            if (summa_spitball__sweep_toi_pair(world,
+                                               a,
+                                               xf_a0,
+                                               disp_a,
+                                               ang_a,
+                                               pb,
+                                               pb->transform,
+                                               summa_spitball_vec3_zero(),
+                                               summa_spitball_vec3_zero(),
+                                               &toi,
+                                               &n,
+                                               &pa,
+                                               &pbh) &&
+                toi < best_toi) {
+                best_toi = toi;
+                best_idx = p_idx;
+                best_n   = n;
+                best_pa  = pa;
+                best_pb  = pbh;
+            }
+        }
+
+        /* 2. Test bounded bodies overlapping the swept AABB. */
+        for (size_t bi = 0u; bi < world->body_cap; bi++) {
+            const uint32_t other_idx = (uint32_t)bi;
+            if (other_idx == idx_a) {
+                continue;
+            }
+            const SummaSpitballSimBody* const ob = &world->sim_bodies[other_idx];
+            if (!ob->alive || ob->is_sensor != 0u || ob->shape.type == SUMMA_SPITBALL_SHAPE_PLANE) {
+                continue;
+            }
+            if (!summa_spitball__can_bodies_collide(world, idx_a, other_idx)) {
+                continue;
+            }
+            SummaSpitballVec3 disp_b = summa_spitball_vec3_zero();
+            SummaSpitballVec3 ang_b  = summa_spitball_vec3_zero();
+            if (ob->type == SUMMA_SPITBALL_BODY_DYNAMIC && !ob->is_sleeping && !ob->ccd_handled) {
+                disp_b = summa_spitball__v3_scale(world->solver_vels[other_idx].v, rem_dt);
+                ang_b  = summa_spitball__v3_scale(world->solver_vels[other_idx].w, rem_dt);
+            } else if (ob->type == SUMMA_SPITBALL_BODY_KINEMATIC) {
+                disp_b = summa_spitball__v3_scale(ob->linear_velocity, rem_dt);
+                ang_b  = summa_spitball__v3_scale(ob->angular_velocity, rem_dt);
+            }
+            SummaSpitballAabb ob_aabb = ob->world_aabb;
+            if (summa_spitball__v3_len_sq(disp_b) > 1e-12f) {
+                const SummaSpitballAabb ob_end = {
+                    .min = summa_spitball__v3_add(ob_aabb.min, disp_b),
+                    .max = summa_spitball__v3_add(ob_aabb.max, disp_b),
+                };
+                ob_aabb = summa_spitball_aabb_union(ob_aabb, ob_end);
+            }
+            if (!summa_spitball__aabb_overlap(swept_aabb, ob_aabb)) {
+                continue;
+            }
+            float             toi = 0.0f;
+            SummaSpitballVec3 n = {}, pa = {}, pbh = {};
+            if (summa_spitball__sweep_toi_pair(
+                    world, a, xf_a0, disp_a, ang_a, ob, ob->transform, disp_b, ang_b, &toi, &n, &pa, &pbh) &&
+                toi < best_toi) {
+                best_toi = toi;
+                best_idx = other_idx;
+                best_n   = n;
+                best_pa  = pa;
+                best_pb  = pbh;
+            }
+        }
+
+        if (best_idx == UINT32_MAX || best_toi > 1.0f) {
+            a->transform.position = summa_spitball__v3_add(a->transform.position, disp_a);
+            if (summa_spitball__v3_len_sq(ang_a) > 1e-16f) {
+                a->transform.rotation = summa_spitball__quat_integrate_fast(a->transform.rotation, total_w, rem_dt);
+                a->rot                = summa_spitball__quat_to_mat3(a->transform.rotation);
+                if (!a->is_isotropic_inertia) {
+                    summa_spitball__recompute_body_inertia_and_locks(a);
+                }
+            }
+            break;
+        }
+
+        /* Advance A to exact TOI impact pose. */
+        const float dt_hit = best_toi * rem_dt;
+        a->transform.position =
+            summa_spitball__v3_add(a->transform.position, summa_spitball__v3_scale(total_v, dt_hit));
+        if (summa_spitball__v3_len_sq(total_w) > 1e-16f && dt_hit > 0.0f) {
+            a->transform.rotation = summa_spitball__quat_integrate_fast(a->transform.rotation, total_w, dt_hit);
+            a->rot                = summa_spitball__quat_to_mat3(a->transform.rotation);
+            if (!a->is_isotropic_inertia) {
+                summa_spitball__recompute_body_inertia_and_locks(a);
+            }
+        }
+
+        /* Resolve swept impact impulse (restitution + Coulomb friction) at witness point. */
+        SummaSpitballSimBody* const ob    = &world->sim_bodies[best_idx];
+        const bool                  b_dyn = (ob->type == SUMMA_SPITBALL_BODY_DYNAMIC);
+        if (b_dyn && ob->is_sleeping) {
+            ob->is_sleeping = 0u;
+            ob->sleep_timer = 0.0f;
+            world->solver_vels[best_idx] =
+                (SummaSpitballSolverVel){.v = ob->linear_velocity, .w = ob->angular_velocity};
+        }
+
+        const SummaSpitballVec3 mid = summa_spitball__v3_scale(summa_spitball__v3_add(best_pa, best_pb), 0.5f);
+        const SummaSpitballVec3 ra  = summa_spitball__v3_sub(mid, a->transform.position);
+        const SummaSpitballVec3 rb  = summa_spitball__v3_sub(mid, ob->transform.position);
+        const SummaSpitballVec3 vb  = b_dyn ? world->solver_vels[best_idx].v : ob->linear_velocity;
+        const SummaSpitballVec3 wb  = b_dyn ? world->solver_vels[best_idx].w : ob->angular_velocity;
+        const SummaSpitballVec3 vpa =
+            summa_spitball__v3_add(a->linear_velocity, summa_spitball__v3_cross(a->angular_velocity, ra));
+        const SummaSpitballVec3 vpb = summa_spitball__v3_add(vb, summa_spitball__v3_cross(wb, rb));
+        const SummaSpitballVec3 dv  = summa_spitball__v3_sub(vpb, vpa);
+        const float             vn  = summa_spitball__v3_dot(dv, best_n);
+
+        if (vn < 0.0f) {
+            const float eff_n = summa_spitball__effective_mass_dir(a, ob, ra, rb, best_n);
+            const float rest  = fmaxf(a->restitution, ob->restitution);
+            const float e     = (vn < -world->config.restitution_threshold) ? rest : 0.0f;
+            const float jn    = -(1.0f + e) * vn * eff_n;
+            if (jn > 0.0f) {
+                const SummaSpitballVec3 p_n = summa_spitball__v3_scale(best_n, jn);
+                a->linear_velocity =
+                    summa_spitball__v3_sub(a->linear_velocity, summa_spitball__v3_mul(a->inv_mass_vec, p_n));
+                a->angular_velocity = summa_spitball__v3_sub(
+                    a->angular_velocity,
+                    summa_spitball__apply_world_inv_inertia(a, summa_spitball__v3_cross(ra, p_n)));
+                if (b_dyn) {
+                    world->solver_vels[best_idx].v = summa_spitball__v3_add(
+                        world->solver_vels[best_idx].v, summa_spitball__v3_mul(ob->inv_mass_vec, p_n));
+                    world->solver_vels[best_idx].w = summa_spitball__v3_add(
+                        world->solver_vels[best_idx].w,
+                        summa_spitball__apply_world_inv_inertia(ob, summa_spitball__v3_cross(rb, p_n)));
+                    ob->linear_velocity  = world->solver_vels[best_idx].v;
+                    ob->angular_velocity = world->solver_vels[best_idx].w;
+                }
+
+                /* Coulomb tangent friction on swept impact. */
+                const SummaSpitballVec3 vpa2 =
+                    summa_spitball__v3_add(a->linear_velocity, summa_spitball__v3_cross(a->angular_velocity, ra));
+                const SummaSpitballVec3 vpb2 = summa_spitball__v3_add(
+                    b_dyn ? world->solver_vels[best_idx].v : ob->linear_velocity,
+                    summa_spitball__v3_cross(b_dyn ? world->solver_vels[best_idx].w : ob->angular_velocity, rb));
+                const SummaSpitballVec3 dv2 = summa_spitball__v3_sub(vpb2, vpa2);
+                const SummaSpitballVec3 vt =
+                    summa_spitball__v3_sub(dv2, summa_spitball__v3_scale(best_n, summa_spitball__v3_dot(dv2, best_n)));
+                const float vt_l = sqrtf(summa_spitball__v3_len_sq(vt));
+                if (vt_l > 1e-6f) {
+                    const SummaSpitballVec3 t_dir = summa_spitball__v3_scale(vt, 1.0f / vt_l);
+                    const float             eff_t = summa_spitball__effective_mass_dir(a, ob, ra, rb, t_dir);
+                    const float mu = summa_spitball__safe_sqrtf(fmaxf(a->friction, 0.0f) * fmaxf(ob->friction, 0.0f));
+                    const float jt = summa_spitball__clampf(-vt_l * eff_t, -mu * jn, mu * jn);
+                    const SummaSpitballVec3 p_t = summa_spitball__v3_scale(t_dir, jt);
+                    a->linear_velocity =
+                        summa_spitball__v3_sub(a->linear_velocity, summa_spitball__v3_mul(a->inv_mass_vec, p_t));
+                    a->angular_velocity = summa_spitball__v3_sub(
+                        a->angular_velocity,
+                        summa_spitball__apply_world_inv_inertia(a, summa_spitball__v3_cross(ra, p_t)));
+                    if (b_dyn) {
+                        world->solver_vels[best_idx].v = summa_spitball__v3_add(
+                            world->solver_vels[best_idx].v, summa_spitball__v3_mul(ob->inv_mass_vec, p_t));
+                        world->solver_vels[best_idx].w = summa_spitball__v3_add(
+                            world->solver_vels[best_idx].w,
+                            summa_spitball__apply_world_inv_inertia(ob, summa_spitball__v3_cross(rb, p_t)));
+                        ob->linear_velocity  = world->solver_vels[best_idx].v;
+                        ob->angular_velocity = world->solver_vels[best_idx].w;
+                    }
+                }
+            }
+        }
+
+        summa_spitball__enforce_velocity_locks(a);
+        world->solver_vels[idx_a].v = a->linear_velocity;
+        world->solver_vels[idx_a].w = a->angular_velocity;
+        pv                          = summa_spitball_vec3_zero();
+        pw                          = summa_spitball_vec3_zero();
+        rem_dt *= (1.0f - best_toi);
+        if (best_toi < 1e-4f) {
+            break;
+        }
+    }
+}
+
 static SUMMA_SPITBALL__NOINLINE void summa_spitball__integrate_positions(SummaSpitballWorld* const world,
                                                                          const float               sub_dt) {
-    const bool has_pos = world->solver_has_pos_error;
+    const bool has_pos    = world->solver_has_pos_error;
+    const bool enable_ccd = world->config.enable_ccd;
+    bool       any_ccd    = false;
+
+    /* Pass 1: Sync dynamic solver velocities and run swept TOI/CCD for fast or bullet bodies before moving others. */
+    for (size_t i = 0u; i < world->body_cap; i++) {
+        SummaSpitballSimBody* const b = &world->sim_bodies[i];
+        b->ccd_handled                = 0u;
+        if (!b->alive || b->type != SUMMA_SPITBALL_BODY_DYNAMIC || b->is_sleeping) {
+            continue;
+        }
+        SummaSpitballVec3 lv = world->solver_vels[i].v;
+        SummaSpitballVec3 wv = world->solver_vels[i].w;
+        SummaSpitballVec3 pv = has_pos ? world->solver_pseudo_vels[i].v : summa_spitball_vec3_zero();
+        SummaSpitballVec3 pw = has_pos ? world->solver_pseudo_vels[i].w : summa_spitball_vec3_zero();
+        if (b->linear_lock_mask != 0u) {
+            if (b->linear_lock_mask & SUMMA_SPITBALL_LOCK_X) {
+                lv.x = 0.0f;
+                pv.x = 0.0f;
+            }
+            if (b->linear_lock_mask & SUMMA_SPITBALL_LOCK_Y) {
+                lv.y = 0.0f;
+                pv.y = 0.0f;
+            }
+            if (b->linear_lock_mask & SUMMA_SPITBALL_LOCK_Z) {
+                lv.z = 0.0f;
+                pv.z = 0.0f;
+            }
+        }
+        if (b->angular_lock_mask != 0u) {
+            if (b->angular_lock_mask & SUMMA_SPITBALL_LOCK_X) {
+                wv.x = 0.0f;
+                pw.x = 0.0f;
+            }
+            if (b->angular_lock_mask & SUMMA_SPITBALL_LOCK_Y) {
+                wv.y = 0.0f;
+                pw.y = 0.0f;
+            }
+            if (b->angular_lock_mask & SUMMA_SPITBALL_LOCK_Z) {
+                wv.z = 0.0f;
+                pw.z = 0.0f;
+            }
+        }
+        b->linear_velocity  = lv;
+        b->angular_velocity = wv;
+
+        if (b->is_sensor == 0u && b->inner_radius > 1e-6f && (b->is_bullet != 0u || enable_ccd)) {
+            const SummaSpitballVec3 total_v = summa_spitball__v3_add(lv, pv);
+            const SummaSpitballVec3 disp    = summa_spitball__v3_scale(total_v, sub_dt);
+            const float thresh = (b->is_bullet != 0u) ? (0.1f * b->inner_radius) : (0.5f * b->inner_radius);
+            if (summa_spitball__v3_len_sq(disp) > thresh * thresh) {
+                summa_spitball__ccd_advance_body(world, (uint32_t)i, b, sub_dt, pv, pw);
+                summa_spitball__sync_body_proxy(world, b);
+                b->force       = summa_spitball_vec3_zero();
+                b->torque      = summa_spitball_vec3_zero();
+                b->ccd_handled = 1u;
+                any_ccd        = true;
+            }
+        }
+    }
+
+    /* Pass 2: Standard discrete position integration for remaining active bodies. */
     for (size_t i = 0u; i < world->body_cap; i++) {
         SummaSpitballSimBody* const b = &world->sim_bodies[i];
         if (!b->alive || b->type == SUMMA_SPITBALL_BODY_STATIC) {
             continue;
         }
-        if (b->type == SUMMA_SPITBALL_BODY_DYNAMIC && b->is_sleeping) {
+        if (b->type == SUMMA_SPITBALL_BODY_DYNAMIC && (b->is_sleeping || b->ccd_handled)) {
             continue;
         }
 
@@ -10882,42 +11896,34 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__integrate_positions(SummaSp
         SummaSpitballVec3 pv = {};
         SummaSpitballVec3 pw = {};
         if (b->type == SUMMA_SPITBALL_BODY_DYNAMIC) {
-            lv = world->solver_vels[i].v;
-            wv = world->solver_vels[i].w;
+            lv = b->linear_velocity;
+            wv = b->angular_velocity;
             if (has_pos) {
                 pv = world->solver_pseudo_vels[i].v;
                 pw = world->solver_pseudo_vels[i].w;
-            }
-            if (b->linear_lock_mask != 0u) {
-                if (b->linear_lock_mask & SUMMA_SPITBALL_LOCK_X) {
-                    lv.x = 0.0f;
-                    pv.x = 0.0f;
+                if (b->linear_lock_mask != 0u) {
+                    if (b->linear_lock_mask & SUMMA_SPITBALL_LOCK_X) {
+                        pv.x = 0.0f;
+                    }
+                    if (b->linear_lock_mask & SUMMA_SPITBALL_LOCK_Y) {
+                        pv.y = 0.0f;
+                    }
+                    if (b->linear_lock_mask & SUMMA_SPITBALL_LOCK_Z) {
+                        pv.z = 0.0f;
+                    }
                 }
-                if (b->linear_lock_mask & SUMMA_SPITBALL_LOCK_Y) {
-                    lv.y = 0.0f;
-                    pv.y = 0.0f;
-                }
-                if (b->linear_lock_mask & SUMMA_SPITBALL_LOCK_Z) {
-                    lv.z = 0.0f;
-                    pv.z = 0.0f;
-                }
-            }
-            if (b->angular_lock_mask != 0u) {
-                if (b->angular_lock_mask & SUMMA_SPITBALL_LOCK_X) {
-                    wv.x = 0.0f;
-                    pw.x = 0.0f;
-                }
-                if (b->angular_lock_mask & SUMMA_SPITBALL_LOCK_Y) {
-                    wv.y = 0.0f;
-                    pw.y = 0.0f;
-                }
-                if (b->angular_lock_mask & SUMMA_SPITBALL_LOCK_Z) {
-                    wv.z = 0.0f;
-                    pw.z = 0.0f;
+                if (b->angular_lock_mask != 0u) {
+                    if (b->angular_lock_mask & SUMMA_SPITBALL_LOCK_X) {
+                        pw.x = 0.0f;
+                    }
+                    if (b->angular_lock_mask & SUMMA_SPITBALL_LOCK_Y) {
+                        pw.y = 0.0f;
+                    }
+                    if (b->angular_lock_mask & SUMMA_SPITBALL_LOCK_Z) {
+                        pw.z = 0.0f;
+                    }
                 }
             }
-            b->linear_velocity  = lv;
-            b->angular_velocity = wv;
         } else {
             summa_spitball__enforce_velocity_locks(b);
             lv = b->linear_velocity;
@@ -10946,6 +11952,12 @@ static SUMMA_SPITBALL__NOINLINE void summa_spitball__integrate_positions(SummaSp
 
         b->force  = summa_spitball_vec3_zero();
         b->torque = summa_spitball_vec3_zero();
+    }
+
+    if (any_ccd) {
+        for (size_t i = 0u; i < world->body_cap; i++) {
+            world->sim_bodies[i].ccd_handled = 0u;
+        }
     }
 }
 
@@ -11043,6 +12055,12 @@ void summa_spitball_world_step(SummaSpitballWorld* const world, const float dt) 
     for (size_t m = 0u; m < world->manifold_count; m++) {
         world->manifolds[m].step_start_touching = world->manifolds[m].prev_touching;
     }
+    for (size_t ji = 0u; ji < world->joint_cap; ji++) {
+        if (world->joints[ji].alive) {
+            world->joints[ji].reaction_impulse = 0.0f;
+            world->joints[ji].substep_impulse  = 0.0f;
+        }
+    }
 
     for (uint32_t sub = 0u; sub < substeps; sub++) {
         summa_spitball__update_manifolds(world);
@@ -11055,6 +12073,7 @@ void summa_spitball_world_step(SummaSpitballWorld* const world, const float dt) 
             summa_spitball__solve_joints_velocity(world, sub_dt);
             summa_spitball__solve_contacts_velocity(world, reverse);
         }
+        summa_spitball__check_breakable_joints(world);
         summa_spitball__writeback_contacts_impulses(world);
 
         summa_spitball__solve_contacts_position(world, sub_dt);
@@ -11087,6 +12106,7 @@ SummaSpitballBodyDesc summa_spitball_body_desc_default(void) {
         .is_sensor          = false,
         .can_sleep          = true,
         .user_data          = nullptr,
+        .is_bullet          = false,
     };
 }
 
@@ -11203,6 +12223,7 @@ SummaSpitballBodyId summa_spitball_world_create_body(SummaSpitballWorld* const  
     }
     b->is_sensor = desc->is_sensor ? 1u : 0u;
     b->can_sleep = desc->can_sleep ? 1u : 0u;
+    b->is_bullet = desc->is_bullet ? 1u : 0u;
     b->user_data = desc->user_data;
     b->bvh_proxy = SUMMA_SPITBALL_BVH_NULL_NODE;
 
@@ -11627,6 +12648,20 @@ void summa_spitball_body_set_sensor(SummaSpitballWorld* const world,
     }
 }
 
+bool summa_spitball_body_is_bullet(const SummaSpitballWorld* const world, const SummaSpitballBodyId id) {
+    const SummaSpitballSimBody* const b = summa_spitball__get_sim_body(world, id);
+    return (b != nullptr) ? (b->is_bullet != 0u) : false;
+}
+
+void summa_spitball_body_set_bullet(SummaSpitballWorld* const world,
+                                    const SummaSpitballBodyId id,
+                                    const bool                is_bullet) {
+    SummaSpitballSimBody* const b = summa_spitball__get_sim_body_mut(world, id);
+    if (b != nullptr) {
+        b->is_bullet = is_bullet ? 1u : 0u;
+    }
+}
+
 void summa_spitball_body_set_friction(SummaSpitballWorld* const world,
                                       const SummaSpitballBodyId id,
                                       const float               friction) {
@@ -11764,6 +12799,8 @@ SummaSpitballJointDesc summa_spitball_joint_desc_default(const SummaSpitballJoin
         .enable_motor      = false,
         .motor_speed       = 0.0f,
         .max_motor_force   = 10.0f,
+        .motor_damping     = 0.0f,
+        .break_impulse     = 0.0f,
     };
 }
 
@@ -11848,11 +12885,13 @@ SummaSpitballJointId summa_spitball_world_create_joint(SummaSpitballWorld* const
     j->stiffness       = desc->stiffness;
     j->damping         = desc->damping;
     j->enable_limits   = desc->enable_limits;
-    j->lower_limit     = desc->lower_limit;
-    j->upper_limit     = desc->upper_limit;
+    j->lower_limit     = fminf(desc->lower_limit, desc->upper_limit);
+    j->upper_limit     = fmaxf(desc->lower_limit, desc->upper_limit);
     j->enable_motor    = desc->enable_motor;
     j->motor_speed     = desc->motor_speed;
     j->max_motor_force = desc->max_motor_force;
+    j->motor_damping   = fmaxf(desc->motor_damping, 0.0f);
+    j->break_impulse   = fmaxf(desc->break_impulse, 0.0f);
 
     if (!j->collide_connected) {
         a->non_colliding_joint_count++;
@@ -11942,6 +12981,67 @@ float summa_spitball_joint_get_slider_position(const SummaSpitballWorld* const w
     const SummaSpitballVec3 ax =
         summa_spitball_vec3_normalize(summa_spitball_transform_dir(a->transform, j->local_axis_a));
     return summa_spitball_vec3_dot(summa_spitball_vec3_sub(pb, pa), ax);
+}
+
+void summa_spitball_joint_set_limits(SummaSpitballWorld* const  world,
+                                     const SummaSpitballJointId id,
+                                     const bool                 enable_limits,
+                                     const float                lower_limit,
+                                     const float                upper_limit) {
+    SummaSpitballJoint* const j = summa_spitball__get_joint_mut(world, id);
+    if (j == nullptr) {
+        return;
+    }
+    j->enable_limits = enable_limits;
+    j->lower_limit   = fminf(lower_limit, upper_limit);
+    j->upper_limit   = fmaxf(lower_limit, upper_limit);
+    summa_spitball_body_wake(world, j->body_a);
+    summa_spitball_body_wake(world, j->body_b);
+}
+
+void summa_spitball_joint_set_motor(SummaSpitballWorld* const  world,
+                                    const SummaSpitballJointId id,
+                                    const bool                 enable_motor,
+                                    const float                motor_speed,
+                                    const float                max_motor_force) {
+    SummaSpitballJoint* const j = summa_spitball__get_joint_mut(world, id);
+    if (j == nullptr) {
+        return;
+    }
+    j->enable_motor    = enable_motor;
+    j->motor_speed     = motor_speed;
+    j->max_motor_force = fmaxf(max_motor_force, 0.0f);
+    summa_spitball_body_wake(world, j->body_a);
+    summa_spitball_body_wake(world, j->body_b);
+}
+
+void summa_spitball_joint_set_motor_damping(SummaSpitballWorld* const  world,
+                                            const SummaSpitballJointId id,
+                                            const float                motor_damping) {
+    SummaSpitballJoint* const j = summa_spitball__get_joint_mut(world, id);
+    if (j == nullptr) {
+        return;
+    }
+    j->motor_damping = fmaxf(motor_damping, 0.0f);
+    summa_spitball_body_wake(world, j->body_a);
+    summa_spitball_body_wake(world, j->body_b);
+}
+
+void summa_spitball_joint_set_break_impulse(SummaSpitballWorld* const  world,
+                                            const SummaSpitballJointId id,
+                                            const float                break_impulse) {
+    SummaSpitballJoint* const j = summa_spitball__get_joint_mut(world, id);
+    if (j == nullptr) {
+        return;
+    }
+    j->break_impulse = fmaxf(break_impulse, 0.0f);
+    summa_spitball_body_wake(world, j->body_a);
+    summa_spitball_body_wake(world, j->body_b);
+}
+
+float summa_spitball_joint_get_reaction_impulse(const SummaSpitballWorld* const world, const SummaSpitballJointId id) {
+    const SummaSpitballJoint* const j = summa_spitball__get_joint(world, id);
+    return (j != nullptr) ? j->reaction_impulse : 0.0f;
 }
 
 /* ── Spatial Queries & Events Implementation ─────────────────────────────── */

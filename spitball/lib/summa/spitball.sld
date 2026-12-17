@@ -38,6 +38,8 @@
     spitball-body-set-axis-locks!
     spitball-body-set-filter!
     spitball-body-set-sensor!
+    spitball-body-bullet?
+    spitball-body-set-bullet!
     spitball-body-sleeping?
     spitball-body-wake!
     spitball-apply-force!
@@ -53,6 +55,14 @@
     spitball-create-hinge-joint
     spitball-create-slider-joint
     spitball-destroy-joint
+    spitball-joint-valid?
+    spitball-joint-set-limits!
+    spitball-joint-set-motor!
+    spitball-joint-set-motor-damping!
+    spitball-joint-set-break-impulse!
+    spitball-joint-reaction-impulse
+    spitball-joint-hinge-angle
+    spitball-joint-slider-position
     spitball-joint-anchors
 
     ;; Spatial queries & events
@@ -197,6 +207,12 @@
     (define (spitball-body-set-sensor! world body sensor?)
       (raw-body-set-sensor! world body sensor?))
 
+    (define (spitball-body-bullet? world body)
+      (raw-body-bullet? world body))
+
+    (define (spitball-body-set-bullet! world body bullet?)
+      (raw-body-set-bullet! world body bullet?))
+
     (define (spitball-body-sleeping? world body)
       (raw-body-sleeping? world body))
 
@@ -237,6 +253,30 @@
 
     (define (spitball-destroy-joint world joint)
       (raw-destroy-joint world joint))
+
+    (define (spitball-joint-valid? world joint)
+      (raw-joint-valid? world joint))
+
+    (define (spitball-joint-set-limits! world joint enable? lower upper)
+      (raw-joint-set-limits! world joint enable? lower upper))
+
+    (define (spitball-joint-set-motor! world joint enable? speed max-force)
+      (raw-joint-set-motor! world joint enable? speed max-force))
+
+    (define (spitball-joint-set-motor-damping! world joint damping)
+      (raw-joint-set-motor-damping! world joint damping))
+
+    (define (spitball-joint-set-break-impulse! world joint break-impulse)
+      (raw-joint-set-break-impulse! world joint break-impulse))
+
+    (define (spitball-joint-reaction-impulse world joint)
+      (raw-joint-reaction-impulse world joint))
+
+    (define (spitball-joint-hinge-angle world joint)
+      (raw-joint-hinge-angle world joint))
+
+    (define (spitball-joint-slider-position world joint)
+      (raw-joint-slider-position world joint))
 
     (define (spitball-joint-anchors world joint)
       (let ((ja (raw-joint-anchors world joint)))

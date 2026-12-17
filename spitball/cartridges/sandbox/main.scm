@@ -556,6 +556,21 @@
        (spitball-body-set-angular-velocity! world3 c '(-0.4 0.5 0.6))
        (spitball-body-set-velocity! world3 d '(0.2 0.15 -0.2))))
 
+    ((equal? name "ccd-wall")
+     (set! cam3-target '(0.0 2.2 0.0))
+     (set! cam3-dist 16.0)
+     ;; Thin static target wall + fast CCD bullet + motor-damped limited hinge & breakable latch
+     (spitball-create-box world3 '(0.0 2.5 0.0) '(0.04 2.5 3.0) 'static 1.0 default-fric 0.6)
+     (let ((bullet (spitball-create-sphere world3 '(-7.5 2.5 0.0) 0.28 'dynamic 2.0 default-fric 0.7)))
+       (spitball-body-set-bullet! world3 bullet #t)
+       (spitball-body-set-velocity! world3 bullet '(65.0 0.0 0.0)))
+     (let* ((post (spitball-create-box world3 '(3.5 2.0 0.0) '(0.2 2.0 0.2) 'static 1.0 default-fric default-rest))
+            (arm (spitball-create-box world3 '(5.0 3.2 0.0) '(1.2 0.2 0.35) 'dynamic 1.0 default-fric default-rest))
+            (hinge (spitball-create-hinge-joint world3 post arm '(0.2 1.2 0.0) '(-1.2 0.0 0.0)
+                                                '(0.0 0.0 1.0) '(0.0 0.0 1.0)
+                                                #t -0.8 0.8 #t 2.0 40.0 #f 4.0 0.0)))
+       (spitball-joint-set-motor-damping! world3 hinge 4.0)))
+
     (else
      ;; Default: box-pyramid
      (set! cam3-target '(0.0 2.0 0.0))
@@ -638,6 +653,18 @@
              (spitflat-create-spring-joint world2 prev right-post '(4.9 3.2) '(4.9 3.2) 6.0 0.6 -1.0 #f)))
        (spitflat-create-circle world2 '(0.0 6.5) 0.72 'dynamic 2.0 default-fric 0.35)
        (spitflat-create-polygon world2 '(-1.6 7.8) *pentagon-verts* 'dynamic 1.2 default-fric default-rest)))
+
+    ((equal? name "ccd-wall")
+     ;; Thin 2D segment wall + fast CCD bullet + motor-damped prismatic slider with limits
+     (spitflat-create-segment world2 '(0.0 0.0) '(0.0 6.0) default-fric 0.7)
+     (let ((bullet (spitflat-create-circle world2 '(-7.0 3.0) 0.24 'dynamic 2.0 default-fric 0.7)))
+       (spitflat-body-set-bullet! world2 bullet #t)
+       (spitflat-body-set-velocity! world2 bullet '(80.0 0.0)))
+     (let* ((rail (spitflat-create-box world2 '(4.0 3.0) 0.25 0.25 'static 0.0 1.0 default-fric default-rest))
+            (car (spitflat-create-box world2 '(4.0 3.0) 0.5 0.35 'dynamic 0.0 1.0 default-fric default-rest))
+            (pj (spitflat-create-prismatic-joint world2 rail car '(4.0 3.0) '(1.0 0.0)
+                                                 #f #t -1.5 1.5 #t 3.0 30.0 4.0 0.0)))
+       (spitflat-joint-set-motor-damping! world2 pj 4.0)))
 
     (else
      ;; Default: box-tower
@@ -842,6 +869,7 @@
                      (speed (if (> dlen 8.0) (clamp (+ 16.0 (* 0.08 dlen)) 16.0 42.0) 24.0))
                      (spawn-pos (v3-add org (v3-scale aim 1.8)))
                      (ball (spitball-create-sphere world3 spawn-pos 0.45 'dynamic 1.8 default-fric default-rest)))
+                (spitball-body-set-bullet! world3 ball #t)
                 (spitball-body-set-velocity! world3 ball (v3-scale aim speed)))
               (set! drag-active #f))))
 
@@ -900,6 +928,7 @@
                               (list (clamp (* vx 4.5) -35.0 35.0) (clamp (* vy 4.5) -35.0 35.0))
                               '(14.0 4.5)))
                      (ball (spitflat-create-circle world2 w0 0.42 'dynamic 1.8 default-fric default-rest)))
+                (spitflat-body-set-bullet! world2 ball #t)
                 (spitflat-body-set-velocity! world2 ball vel))
               (set! drag-active #f))))
 
@@ -1742,14 +1771,18 @@
             (when (km/ui-button "p3-pen" "Pendulum") (load-preset3! "pendulum"))
             (km/ui-row 20.0 2)
             (when (km/ui-button "p3-dom" "Domino") (load-preset3! "domino"))
-            (when (km/ui-button "p3-zrg" "Zero-G") (load-preset3! "zero-g")))
+            (when (km/ui-button "p3-zrg" "Zero-G") (load-preset3! "zero-g"))
+            (km/ui-row 20.0 1)
+            (when (km/ui-button "p3-ccd" "CCD Wall") (load-preset3! "ccd-wall")))
           (begin
             (km/ui-row 20.0 2)
             (when (km/ui-button "p2-twr" "Tower") (load-preset2! "box-tower"))
             (when (km/ui-button "p2-chn" "Chain") (load-preset2! "chain"))
             (km/ui-row 20.0 2)
             (when (km/ui-button "p2-fnl" "Funnel") (load-preset2! "funnel"))
-            (when (km/ui-button "p2-brg" "Bridge") (load-preset2! "bridge"))))
+            (when (km/ui-button "p2-brg" "Bridge") (load-preset2! "bridge"))
+            (km/ui-row 20.0 1)
+            (when (km/ui-button "p2-ccd" "CCD Wall") (load-preset2! "ccd-wall"))))
 
       (km/ui-row 20.0 1)
       (let ((ng (km/ui-slider "grav" "Grav" grav-mag 0.0 25.0)))

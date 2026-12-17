@@ -1280,6 +1280,33 @@ sb3_raw_body_set_sensor(size_t argc, const KmHostValue* argv, KmHostValue* out, 
 }
 
 static bool
+sb3_raw_body_bullet(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, bh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &bh)) {
+        return hv_set_err(err, cap, "spitball-body-bullet? expects (world body)");
+    }
+    const SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    *out                        = km_host_bool(w ? summa_spitball_body_is_bullet(w, sb3_unpack_body(bh)) : false);
+    return true;
+}
+
+static bool
+sb3_raw_body_set_bullet(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, bh = 0;
+    if (argc != 3u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &bh)) {
+        return hv_set_err(err, cap, "spitball-body-set-bullet! expects (world body is-bullet?)");
+    }
+    SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    if (w) {
+        summa_spitball_body_set_bullet(w, sb3_unpack_body(bh), hv_as_bool(&argv[2]));
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool
 sb3_raw_body_sleeping(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
     SpitballSchemeContext* ctx = ud;
     int64_t                wh = 0, bh = 0;
@@ -1543,6 +1570,14 @@ static bool sb3_create_axis_joint_common(SummaSpitballJointType type,
     if (argc >= 14u) {
         desc.collide_connected = hv_as_bool(&argv[13]);
     }
+    if (argc >= 15u && !hv_as_float(&argv[14], &desc.motor_damping)) {
+        snprintf(err, cap, "%s: invalid motor damping", fn_name);
+        return false;
+    }
+    if (argc >= 16u && !hv_as_float(&argv[15], &desc.break_impulse)) {
+        snprintf(err, cap, "%s: invalid break impulse", fn_name);
+        return false;
+    }
     *out = km_host_int(sb3_pack_joint(summa_spitball_world_create_joint(w, &desc)));
     return true;
 }
@@ -1568,6 +1603,120 @@ sb3_raw_destroy_joint(size_t argc, const KmHostValue* argv, KmHostValue* out, ch
     }
     SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
     *out                  = km_host_bool(w ? summa_spitball_world_destroy_joint(w, sb3_unpack_joint(jh)) : false);
+    return true;
+}
+
+static bool
+sb3_raw_joint_valid(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh)) {
+        return hv_set_err(err, cap, "spitball-joint-valid? expects (world joint)");
+    }
+    const SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    *out                        = km_host_bool(w ? summa_spitball_joint_is_valid(w, sb3_unpack_joint(jh)) : false);
+    return true;
+}
+
+static bool
+sb3_raw_joint_set_limits(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    float                  lo = 0.0f, hi = 0.0f;
+    if (argc != 5u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh) || !hv_as_float(&argv[3], &lo) ||
+        !hv_as_float(&argv[4], &hi)) {
+        return hv_set_err(err, cap, "spitball-joint-set-limits! expects (world joint enable? lower upper)");
+    }
+    SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    if (w) {
+        summa_spitball_joint_set_limits(w, sb3_unpack_joint(jh), hv_as_bool(&argv[2]), lo, hi);
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool
+sb3_raw_joint_set_motor(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    float                  spd = 0.0f, max_f = 0.0f;
+    if (argc != 5u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh) || !hv_as_float(&argv[3], &spd) ||
+        !hv_as_float(&argv[4], &max_f)) {
+        return hv_set_err(err, cap, "spitball-joint-set-motor! expects (world joint enable? speed max-force)");
+    }
+    SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    if (w) {
+        summa_spitball_joint_set_motor(w, sb3_unpack_joint(jh), hv_as_bool(&argv[2]), spd, max_f);
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool sb3_raw_joint_set_motor_damping(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    float                  damp = 0.0f;
+    if (argc != 3u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh) || !hv_as_float(&argv[2], &damp)) {
+        return hv_set_err(err, cap, "spitball-joint-set-motor-damping! expects (world joint damping)");
+    }
+    SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    if (w) {
+        summa_spitball_joint_set_motor_damping(w, sb3_unpack_joint(jh), damp);
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool sb3_raw_joint_set_break_impulse(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    float                  bi = 0.0f;
+    if (argc != 3u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh) || !hv_as_float(&argv[2], &bi)) {
+        return hv_set_err(err, cap, "spitball-joint-set-break-impulse! expects (world joint break-impulse)");
+    }
+    SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    if (w) {
+        summa_spitball_joint_set_break_impulse(w, sb3_unpack_joint(jh), bi);
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool sb3_raw_joint_reaction_impulse(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh)) {
+        return hv_set_err(err, cap, "spitball-joint-reaction-impulse expects (world joint)");
+    }
+    const SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    *out = km_host_float(w ? (double)summa_spitball_joint_get_reaction_impulse(w, sb3_unpack_joint(jh)) : 0.0);
+    return true;
+}
+
+static bool
+sb3_raw_joint_hinge_angle(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh)) {
+        return hv_set_err(err, cap, "spitball-joint-hinge-angle expects (world joint)");
+    }
+    const SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    *out = km_host_float(w ? (double)summa_spitball_joint_get_hinge_angle(w, sb3_unpack_joint(jh)) : 0.0);
+    return true;
+}
+
+static bool sb3_raw_joint_slider_position(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh)) {
+        return hv_set_err(err, cap, "spitball-joint-slider-position expects (world joint)");
+    }
+    const SummaSpitballWorld* w = sb_lookup_3d_world(ctx, wh);
+    *out = km_host_float(w ? (double)summa_spitball_joint_get_slider_position(w, sb3_unpack_joint(jh)) : 0.0);
     return true;
 }
 
@@ -2601,6 +2750,33 @@ sb2_raw_body_set_sensor(size_t argc, const KmHostValue* argv, KmHostValue* out, 
 }
 
 static bool
+sb2_raw_body_bullet(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, bh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &bh)) {
+        return hv_set_err(err, cap, "spitflat-body-bullet? expects (world body)");
+    }
+    const SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    *out                        = km_host_bool(w ? summa_spitflat_body_is_bullet(w, sb2_unpack_body(bh)) : false);
+    return true;
+}
+
+static bool
+sb2_raw_body_set_bullet(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, bh = 0;
+    if (argc != 3u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &bh)) {
+        return hv_set_err(err, cap, "spitflat-body-set-bullet! expects (world body is-bullet?)");
+    }
+    SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    if (w) {
+        summa_spitflat_body_set_bullet(w, sb2_unpack_body(bh), hv_as_bool(&argv[2]));
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool
 sb2_raw_body_sleeping(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
     SpitballSchemeContext* ctx = ud;
     int64_t                wh = 0, bh = 0;
@@ -2744,6 +2920,60 @@ static bool sb2_raw_create_revolute_joint(
     }
     if (argc >= 11u && !hv_as_double(&argv[10], &def.as.revolute.max_motor_torque)) {
         return hv_set_err(err, cap, "spitflat-create-revolute-joint: invalid max motor torque");
+    }
+    if (argc >= 12u && !hv_as_double(&argv[11], &def.as.revolute.motor_damping)) {
+        return hv_set_err(err, cap, "spitflat-create-revolute-joint: invalid motor damping");
+    }
+    if (argc >= 13u && !hv_as_double(&argv[12], &def.break_impulse)) {
+        return hv_set_err(err, cap, "spitflat-create-revolute-joint: invalid break impulse");
+    }
+    *out = km_host_int(sb2_pack_joint(summa_spitflat_joint_create(w, &def)));
+    return true;
+}
+
+static bool sb2_raw_create_prismatic_joint(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, ba = 0, bb = 0;
+    SummaSpitflatVec2      anchor = {}, axis = {1.0, 0.0};
+    if (argc < 5u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &ba) || !hv_as_i64(&argv[2], &bb) ||
+        !hv_as_vec2(&argv[3], &anchor) || !hv_as_vec2(&argv[4], &axis)) {
+        return hv_set_err(
+            err, cap, "spitflat-create-prismatic-joint expects (world body-a body-b world-anchor world-axis ...)");
+    }
+    SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    if (!w) {
+        *out = km_host_int(0);
+        return true;
+    }
+    SummaSpitflatJointDef def =
+        summa_spitflat_joint_def_prismatic(sb2_unpack_body(ba), sb2_unpack_body(bb), anchor, axis);
+    if (argc >= 6u) {
+        def.collide_connected = hv_as_bool(&argv[5]);
+    }
+    if (argc >= 7u) {
+        def.as.prismatic.enable_limit = hv_as_bool(&argv[6]);
+    }
+    if (argc >= 8u && !hv_as_double(&argv[7], &def.as.prismatic.lower_translation)) {
+        return hv_set_err(err, cap, "spitflat-create-prismatic-joint: invalid lower translation");
+    }
+    if (argc >= 9u && !hv_as_double(&argv[8], &def.as.prismatic.upper_translation)) {
+        return hv_set_err(err, cap, "spitflat-create-prismatic-joint: invalid upper translation");
+    }
+    if (argc >= 10u) {
+        def.as.prismatic.enable_motor = hv_as_bool(&argv[9]);
+    }
+    if (argc >= 11u && !hv_as_double(&argv[10], &def.as.prismatic.motor_speed)) {
+        return hv_set_err(err, cap, "spitflat-create-prismatic-joint: invalid motor speed");
+    }
+    if (argc >= 12u && !hv_as_double(&argv[11], &def.as.prismatic.max_motor_force)) {
+        return hv_set_err(err, cap, "spitflat-create-prismatic-joint: invalid max motor force");
+    }
+    if (argc >= 13u && !hv_as_double(&argv[12], &def.as.prismatic.motor_damping)) {
+        return hv_set_err(err, cap, "spitflat-create-prismatic-joint: invalid motor damping");
+    }
+    if (argc >= 14u && !hv_as_double(&argv[13], &def.break_impulse)) {
+        return hv_set_err(err, cap, "spitflat-create-prismatic-joint: invalid break impulse");
     }
     *out = km_host_int(sb2_pack_joint(summa_spitflat_joint_create(w, &def)));
     return true;
@@ -2899,6 +3129,120 @@ sb2_raw_destroy_joint(size_t argc, const KmHostValue* argv, KmHostValue* out, ch
     return true;
 }
 
+static bool
+sb2_raw_joint_valid(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh)) {
+        return hv_set_err(err, cap, "spitflat-joint-valid? expects (world joint)");
+    }
+    const SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    *out                        = km_host_bool(w ? summa_spitflat_joint_is_valid(w, sb2_unpack_joint(jh)) : false);
+    return true;
+}
+
+static bool
+sb2_raw_joint_set_limits(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    double                 lo = 0.0, hi = 0.0;
+    if (argc != 5u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh) || !hv_as_double(&argv[3], &lo) ||
+        !hv_as_double(&argv[4], &hi)) {
+        return hv_set_err(err, cap, "spitflat-joint-set-limits! expects (world joint enable? lower upper)");
+    }
+    SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    if (w) {
+        summa_spitflat_joint_set_limits(w, sb2_unpack_joint(jh), hv_as_bool(&argv[2]), lo, hi);
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool
+sb2_raw_joint_set_motor(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    double                 spd = 0.0, max_f = 0.0;
+    if (argc != 5u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh) || !hv_as_double(&argv[3], &spd) ||
+        !hv_as_double(&argv[4], &max_f)) {
+        return hv_set_err(err, cap, "spitflat-joint-set-motor! expects (world joint enable? speed max-force)");
+    }
+    SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    if (w) {
+        summa_spitflat_joint_set_motor(w, sb2_unpack_joint(jh), hv_as_bool(&argv[2]), spd, max_f);
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool sb2_raw_joint_set_motor_damping(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    double                 damp = 0.0;
+    if (argc != 3u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh) || !hv_as_double(&argv[2], &damp)) {
+        return hv_set_err(err, cap, "spitflat-joint-set-motor-damping! expects (world joint damping)");
+    }
+    SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    if (w) {
+        summa_spitflat_joint_set_motor_damping(w, sb2_unpack_joint(jh), damp);
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool sb2_raw_joint_set_break_impulse(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    double                 bi = 0.0;
+    if (argc != 3u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh) || !hv_as_double(&argv[2], &bi)) {
+        return hv_set_err(err, cap, "spitflat-joint-set-break-impulse! expects (world joint break-impulse)");
+    }
+    SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    if (w) {
+        summa_spitflat_joint_set_break_impulse(w, sb2_unpack_joint(jh), bi);
+    }
+    *out = km_host_nil();
+    return true;
+}
+
+static bool sb2_raw_joint_reaction_impulse(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh)) {
+        return hv_set_err(err, cap, "spitflat-joint-reaction-impulse expects (world joint)");
+    }
+    const SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    *out = km_host_float(w ? summa_spitflat_joint_get_reaction_impulse(w, sb2_unpack_joint(jh)) : 0.0);
+    return true;
+}
+
+static bool
+sb2_raw_joint_revolute_angle(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh)) {
+        return hv_set_err(err, cap, "spitflat-joint-revolute-angle expects (world joint)");
+    }
+    const SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    *out = km_host_float(w ? summa_spitflat_joint_get_revolute_angle(w, sb2_unpack_joint(jh)) : 0.0);
+    return true;
+}
+
+static bool sb2_raw_joint_prismatic_translation(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SpitballSchemeContext* ctx = ud;
+    int64_t                wh = 0, jh = 0;
+    if (argc != 2u || !hv_as_i64(&argv[0], &wh) || !hv_as_i64(&argv[1], &jh)) {
+        return hv_set_err(err, cap, "spitflat-joint-prismatic-translation expects (world joint)");
+    }
+    const SummaSpitflatWorld* w = sb_lookup_2d_world(ctx, wh);
+    *out = km_host_float(w ? summa_spitflat_joint_get_prismatic_translation(w, sb2_unpack_joint(jh)) : 0.0);
+    return true;
+}
+
 static const char* sb2_joint_type_str(SummaSpitflatJointType t) {
     switch (t) {
     case SUMMA_SPITFLAT_JOINT_REVOLUTE:
@@ -2909,6 +3253,8 @@ static const char* sb2_joint_type_str(SummaSpitflatJointType t) {
         return "spring";
     case SUMMA_SPITFLAT_JOINT_WELD:
         return "weld";
+    case SUMMA_SPITFLAT_JOINT_PRISMATIC:
+        return "prismatic";
     case SUMMA_SPITFLAT_JOINT_MOUSE:
     default:
         return "mouse";
@@ -2955,6 +3301,10 @@ sb2_raw_joint_anchors(size_t argc, const KmHostValue* argv, KmHostValue* out, ch
     case SUMMA_SPITFLAT_JOINT_MOUSE:
         wa = summa_spitflat_transform_point(bb->xf, j->def.as.mouse.local_anchor);
         wb = j->def.as.mouse.target;
+        break;
+    case SUMMA_SPITFLAT_JOINT_PRISMATIC:
+        wa = summa_spitflat_transform_point(ba->xf, j->def.as.prismatic.local_anchor_a);
+        wb = summa_spitflat_transform_point(bb->xf, j->def.as.prismatic.local_anchor_b);
         break;
     }
     KmHostValue list = km_host_list_new(5u);
@@ -3196,6 +3546,8 @@ bool spitball_scheme_register(KmCartridge* cart, SpitballSchemeContext* ctx) {
         {"raw-body-set-axis-locks!", sb3_raw_body_set_axis_locks, ctx},
         {"raw-body-set-filter!", sb3_raw_body_set_filter, ctx},
         {"raw-body-set-sensor!", sb3_raw_body_set_sensor, ctx},
+        {"raw-body-bullet?", sb3_raw_body_bullet, ctx},
+        {"raw-body-set-bullet!", sb3_raw_body_set_bullet, ctx},
         {"raw-body-sleeping?", sb3_raw_body_sleeping, ctx},
         {"raw-body-wake!", sb3_raw_body_wake, ctx},
         {"raw-apply-force!", sb3_raw_apply_force, ctx},
@@ -3210,6 +3562,14 @@ bool spitball_scheme_register(KmCartridge* cart, SpitballSchemeContext* ctx) {
         {"raw-create-hinge-joint", sb3_raw_create_hinge_joint, ctx},
         {"raw-create-slider-joint", sb3_raw_create_slider_joint, ctx},
         {"raw-destroy-joint", sb3_raw_destroy_joint, ctx},
+        {"raw-joint-valid?", sb3_raw_joint_valid, ctx},
+        {"raw-joint-set-limits!", sb3_raw_joint_set_limits, ctx},
+        {"raw-joint-set-motor!", sb3_raw_joint_set_motor, ctx},
+        {"raw-joint-set-motor-damping!", sb3_raw_joint_set_motor_damping, ctx},
+        {"raw-joint-set-break-impulse!", sb3_raw_joint_set_break_impulse, ctx},
+        {"raw-joint-reaction-impulse", sb3_raw_joint_reaction_impulse, ctx},
+        {"raw-joint-hinge-angle", sb3_raw_joint_hinge_angle, ctx},
+        {"raw-joint-slider-position", sb3_raw_joint_slider_position, ctx},
         {"raw-joint-anchors", sb3_raw_joint_anchors, ctx},
 
         {"raw-raycast-closest", sb3_raw_raycast_closest, ctx},
@@ -3259,6 +3619,8 @@ bool spitball_scheme_register(KmCartridge* cart, SpitballSchemeContext* ctx) {
         {"raw-body-set-fixed-rotation!", sb2_raw_body_set_fixed_rotation, ctx},
         {"raw-body-set-filter!", sb2_raw_body_set_filter, ctx},
         {"raw-body-set-sensor!", sb2_raw_body_set_sensor, ctx},
+        {"raw-body-bullet?", sb2_raw_body_bullet, ctx},
+        {"raw-body-set-bullet!", sb2_raw_body_set_bullet, ctx},
         {"raw-body-sleeping?", sb2_raw_body_sleeping, ctx},
         {"raw-body-wake!", sb2_raw_body_wake, ctx},
         {"raw-apply-force!", sb2_raw_apply_force, ctx},
@@ -3272,8 +3634,17 @@ bool spitball_scheme_register(KmCartridge* cart, SpitballSchemeContext* ctx) {
         {"raw-create-spring-joint", sb2_raw_create_spring_joint, ctx},
         {"raw-create-weld-joint", sb2_raw_create_weld_joint, ctx},
         {"raw-create-mouse-joint", sb2_raw_create_mouse_joint, ctx},
+        {"raw-create-prismatic-joint", sb2_raw_create_prismatic_joint, ctx},
         {"raw-joint-set-target!", sb2_raw_joint_set_target, ctx},
         {"raw-destroy-joint", sb2_raw_destroy_joint, ctx},
+        {"raw-joint-valid?", sb2_raw_joint_valid, ctx},
+        {"raw-joint-set-limits!", sb2_raw_joint_set_limits, ctx},
+        {"raw-joint-set-motor!", sb2_raw_joint_set_motor, ctx},
+        {"raw-joint-set-motor-damping!", sb2_raw_joint_set_motor_damping, ctx},
+        {"raw-joint-set-break-impulse!", sb2_raw_joint_set_break_impulse, ctx},
+        {"raw-joint-reaction-impulse", sb2_raw_joint_reaction_impulse, ctx},
+        {"raw-joint-revolute-angle", sb2_raw_joint_revolute_angle, ctx},
+        {"raw-joint-prismatic-translation", sb2_raw_joint_prismatic_translation, ctx},
         {"raw-joint-anchors", sb2_raw_joint_anchors, ctx},
 
         {"raw-raycast-closest", sb2_raw_raycast_closest, ctx},
