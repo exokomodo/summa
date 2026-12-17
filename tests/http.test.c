@@ -133,6 +133,94 @@ tcp_roundtrip(uint16_t port, const char* req_bytes, size_t req_len, char* out, s
     return used > 0u;
 }
 
+static bool tcp_expect_100_continue_roundtrip(uint16_t    port,
+                                              const char* hdr_bytes,
+                                              size_t      hdr_len,
+                                              const char* body_bytes,
+                                              size_t      body_len,
+                                              char*       out_interim,
+                                              size_t      interim_cap,
+                                              char*       out_final,
+                                              size_t      final_cap) {
+    char pstr[16];
+    snprintf(pstr, sizeof(pstr), "%u", (unsigned)port);
+    struct addrinfo  hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
+    struct addrinfo* res   = nullptr;
+    if (getaddrinfo("127.0.0.1", pstr, &hints, &res) != 0 || !res)
+        return false;
+
+    int fd = -1;
+    for (struct addrinfo* it = res; it; it = it->ai_next) {
+        fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (fd < 0)
+            continue;
+        if (connect(fd, it->ai_addr, it->ai_addrlen) == 0)
+            break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0)
+        return false;
+
+    size_t sent = 0u;
+    while (sent < hdr_len) {
+        ssize_t n = send(fd, hdr_bytes + sent, hdr_len - sent, 0);
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        sent += (size_t)n;
+    }
+
+    size_t      i_used = 0u;
+    const char* end_i  = nullptr;
+    while (i_used + 1u < interim_cap) {
+        ssize_t n = recv(fd, out_interim + i_used, interim_cap - 1u - i_used, 0);
+        if (n <= 0)
+            break;
+        i_used += (size_t)n;
+        out_interim[i_used] = '\0';
+        end_i               = strstr(out_interim, "\r\n\r\n");
+        if (end_i)
+            break;
+    }
+    if (!end_i) {
+        close(fd);
+        return false;
+    }
+
+    size_t f_used  = 0u;
+    size_t i_frame = (size_t)((end_i + 4) - out_interim);
+    if (i_used > i_frame) {
+        size_t extra = i_used - i_frame;
+        if (extra >= final_cap)
+            extra = final_cap - 1u;
+        memcpy(out_final, out_interim + i_frame, extra);
+        f_used = extra;
+    }
+
+    sent = 0u;
+    while (sent < body_len) {
+        ssize_t n = send(fd, body_bytes + sent, body_len - sent, 0);
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        sent += (size_t)n;
+    }
+
+    while (f_used + 1u < final_cap) {
+        ssize_t n = recv(fd, out_final + f_used, final_cap - 1u - f_used, 0);
+        if (n <= 0)
+            break;
+        f_used += (size_t)n;
+    }
+    out_final[f_used] = '\0';
+    close(fd);
+    return f_used > 0u;
+}
+
 void test_http_parse_and_serialize(void) {
     /* 1. GET with query and mixed-case headers */
     static const char GET_RAW[] = "GET /items/search?q=scheme&n=10 HTTP/1.1\r\n"
@@ -435,10 +523,264 @@ void test_http_scheme_worker_queue_echo_server(void) {
     }
 }
 
+void test_http_query_method_rfc10008(void) {
+    /* 1. C method metadata & status reasons */
+    SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_METHOD_QUERY, summa_http_method_parse("QUERY"));
+    SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_METHOD_UNKNOWN, summa_http_method_parse("query"));
+    SUMMA_TEST_ASSERT_EQ_STR("QUERY", summa_http_method_name(SUMMA_HTTP_METHOD_QUERY));
+    SUMMA_TEST_ASSERT(summa_http_method_is_safe("QUERY"));
+    SUMMA_TEST_ASSERT(!summa_http_method_is_safe("POST"));
+    SUMMA_TEST_ASSERT(summa_http_method_is_idempotent("QUERY"));
+    SUMMA_TEST_ASSERT(!summa_http_method_is_idempotent("POST"));
+    SUMMA_TEST_ASSERT(!summa_http_method_is_idempotent("PATCH"));
+    SUMMA_TEST_ASSERT(summa_http_method_is_cacheable("QUERY"));
+    SUMMA_TEST_ASSERT(summa_http_method_is_cacheable("GET"));
+    SUMMA_TEST_ASSERT(summa_http_method_is_cacheable("HEAD"));
+    SUMMA_TEST_ASSERT(summa_http_method_is_cacheable("POST"));
+    SUMMA_TEST_ASSERT(!summa_http_method_is_cacheable("PUT"));
+    SUMMA_TEST_ASSERT(!summa_http_method_is_cacheable("DELETE"));
+    SUMMA_TEST_ASSERT_EQ_STR("Continue", summa_http_status_reason(100));
+    SUMMA_TEST_ASSERT_EQ_STR("See Other", summa_http_status_reason(303));
+    SUMMA_TEST_ASSERT_EQ_STR("Unsupported Media Type", summa_http_status_reason(415));
+    SUMMA_TEST_ASSERT_EQ_STR("Unprocessable Content", summa_http_status_reason(422));
+
+    /* 2. Standalone parser with Content-Length, chunked, missing Content-Type, and invalid token */
+    static const char QUERY_CL_RAW[] = "QUERY /contacts?limit=5 HTTP/1.1\r\n"
+                                       "Host: localhost\r\n"
+                                       "Content-Type: application/sql\r\n"
+                                       "Content-Length: 27\r\n\r\n"
+                                       "select surname, givenname\n\n";
+    SCOPED_HTTP_REQ(req) {
+        size_t consumed = 0u;
+        SUMMA_TEST_ASSERT_EQ(
+            SUMMA_HTTP_PARSE_OK,
+            summa_http_parse_request(QUERY_CL_RAW, strlen(QUERY_CL_RAW), 65536u, 65536u, req, &consumed));
+        SUMMA_TEST_ASSERT_EQ(strlen(QUERY_CL_RAW), consumed);
+        SUMMA_TEST_ASSERT_EQ_STR("QUERY", req->method);
+        SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_METHOD_QUERY, req->method_kind);
+        SUMMA_TEST_ASSERT_EQ_STR("/contacts", req->path);
+        SUMMA_TEST_ASSERT_EQ_STR("limit=5", req->query);
+        SUMMA_TEST_ASSERT(summa_http_request_validate_query(req));
+        SUMMA_TEST_ASSERT_EQ(27u, req->body_len);
+        SUMMA_TEST_ASSERT_EQ_STR("select surname, givenname\n\n", req->body);
+    }
+
+    static const char QUERY_CHUNK_RAW[] = "QUERY /contacts HTTP/1.1\r\n"
+                                          "Content-Type: text/plain\r\n"
+                                          "Transfer-Encoding: chunked\r\n\r\n"
+                                          "6\r\nactive\r\n6\r\n=true\n\r\n0\r\n\r\n";
+    SCOPED_HTTP_REQ(req) {
+        size_t consumed = 0u;
+        SUMMA_TEST_ASSERT_EQ(
+            SUMMA_HTTP_PARSE_OK,
+            summa_http_parse_request(QUERY_CHUNK_RAW, strlen(QUERY_CHUNK_RAW), 65536u, 65536u, req, &consumed));
+        SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_METHOD_QUERY, req->method_kind);
+        SUMMA_TEST_ASSERT(summa_http_request_validate_query(req));
+        SUMMA_TEST_ASSERT_EQ(12u, req->body_len);
+        SUMMA_TEST_ASSERT_EQ_STR("active=true\n", req->body);
+    }
+
+    static const char QUERY_NO_CT_RAW[] = "QUERY /contacts HTTP/1.1\r\nContent-Length: 4\r\n\r\nping";
+    SCOPED_HTTP_REQ(req) {
+        SUMMA_TEST_ASSERT_EQ(
+            SUMMA_HTTP_PARSE_OK,
+            summa_http_parse_request(QUERY_NO_CT_RAW, strlen(QUERY_NO_CT_RAW), 65536u, 65536u, req, nullptr));
+        SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_METHOD_QUERY, req->method_kind);
+        SUMMA_TEST_ASSERT(!summa_http_request_validate_query(req));
+    }
+
+    SCOPED_HTTP_REQ(req) {
+        static const char BAD_CTRL[] = "QU\x01RY / HTTP/1.1\r\n\r\n";
+        SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_PARSE_BAD_REQUEST,
+                             summa_http_parse_request(BAD_CTRL, sizeof(BAD_CTRL) - 1u, 65536u, 65536u, req, nullptr));
+        static const char BAD_DELIM[] = "QU(RY / HTTP/1.1\r\n\r\n";
+        SUMMA_TEST_ASSERT_EQ(
+            SUMMA_HTTP_PARSE_BAD_REQUEST,
+            summa_http_parse_request(BAD_DELIM, sizeof(BAD_DELIM) - 1u, 65536u, 65536u, req, nullptr));
+    }
+
+    /* 3. Serializer HEAD (omit_body) and 204 semantics */
+    SCOPED_HTTP_RESP(resp) {
+        resp->status = 200;
+        SUMMA_TEST_ASSERT(summa_http_response_set_body_cstr(resp, "abcdef"));
+        char*  wire     = nullptr;
+        size_t wire_len = 0u;
+        SUMMA_TEST_ASSERT(summa_http_serialize_response_ex(resp, true, &wire, &wire_len));
+        SCOPED_STR(owned_wire, wire) {
+            SUMMA_TEST_ASSERT(strstr(owned_wire, "Content-Length: 6\r\n") != nullptr);
+            const char* sep = strstr(owned_wire, "\r\n\r\n");
+            SUMMA_TEST_ASSERT_NOT_NULL(sep);
+            SUMMA_TEST_ASSERT_EQ((size_t)((sep + 4) - owned_wire), wire_len);
+        }
+    }
+    SCOPED_HTTP_RESP(resp) {
+        resp->status    = 204;
+        char*  wire     = nullptr;
+        size_t wire_len = 0u;
+        SUMMA_TEST_ASSERT(summa_http_serialize_response_ex(resp, false, &wire, &wire_len));
+        SCOPED_STR(owned_wire, wire) {
+            SUMMA_TEST_ASSERT(strstr(owned_wire, "HTTP/1.1 204 No Content\r\n") == owned_wire);
+            SUMMA_TEST_ASSERT(strstr(owned_wire, "Content-Length:") == nullptr);
+        }
+    }
+
+    /* 4. Live Scheme (summa http) QUERY server end-to-end */
+    SCOPED_SCM_ENV(env) {
+        SUMMA_TEST_ASSERT_NOT_NULL(env);
+        SUMMA_TEST_ASSERT(summa_http_scheme_register(env));
+
+        SummaSchemeValue pred_ok = summa_make_scheme_unspecified();
+        SummaSchemeError err     = summa_scheme_eval_cstr(env,
+                                                          "(and (http-method-safe? \"QUERY\")"
+                                                          "     (http-method-idempotent? \"QUERY\")"
+                                                          "     (http-method-cacheable? \"QUERY\")"
+                                                          "     (not (http-method-safe? \"POST\")))",
+                                                          &pred_ok);
+        SUMMA_TEST_ASSERT(!err.had);
+        SUMMA_TEST_ASSERT(pred_ok.type == SummaSchemeBooleanType && pred_ok.value.boolean.value);
+        summa_scheme_value_free(&pred_ok);
+
+        static const char QUERY_PROG[] =
+            "(define accepted-types '(\"text/plain\" \"application/json\"))\n"
+            "(define (supported-ct? ct)\n"
+            "  (or (string=? ct \"text/plain\") (string=? ct \"application/json\")))\n"
+            "(define srv\n"
+            "  (make-web-server\n"
+            "    `((hostname . \"127.0.0.1\")\n"
+            "      (port . 0)\n"
+            "      (thread-count . 2)\n"
+            "      (handler . ,(lambda (req)\n"
+            "                    (let* ((m (http-request-method req))\n"
+            "                           (ct (http-request-content-type req))\n"
+            "                           (base (http-response-with-accept-query\n"
+            "                                   (http-response)\n"
+            "                                   accepted-types)))\n"
+            "                      (cond\n"
+            "                        ((and (http-request-query-method? req)\n"
+            "                              (string=? (http-request-path req) \"/redirect\"))\n"
+            "                         (http-response-query-redirect \"/results/42\"))\n"
+            "                        ((and (http-request-query-method? req)\n"
+            "                              (or (not ct) (string=? ct \"\")))\n"
+            "                         (http-response-with-status\n"
+            "                           (http-response-with-body base \"missing content-type\\n\")\n"
+            "                           400))\n"
+            "                        ((and (http-request-query-method? req) (not (supported-ct? ct)))\n"
+            "                         (http-response-unsupported-query-media-type accepted-types))\n"
+            "                        (else\n"
+            "                         (http-response-with-body base\n"
+            "                           (string-append m \"|\"\n"
+            "                                          (http-request-path req) \"|\"\n"
+            "                                          (http-request-query req) \"|\"\n"
+            "                                          (if (http-method-safe? m) \"safe=yes\" \"safe=no\") \"|\"\n"
+            "                                          (if (http-method-idempotent? m) \"idempotent=yes\" "
+            "\"idempotent=no\") \"|\"\n"
+            "                                          (http-request-body req)))))))))))\n"
+            "(web-server-start! srv)\n"
+            "(web-server-port srv)\n";
+
+        SummaSchemeValue port_val = summa_make_scheme_unspecified();
+        err                       = summa_scheme_eval_cstr(env, QUERY_PROG, &port_val);
+        if (err.had)
+            printf("scheme query eval err: %s\n", err.message);
+        SUMMA_TEST_ASSERT(!err.had);
+        SUMMA_TEST_ASSERT(port_val.type == SummaSchemeIntegerType && port_val.value.integer.value > 0);
+        uint16_t port = (uint16_t)port_val.value.integer.value;
+        summa_scheme_value_free(&port_val);
+
+        char   resp_buf[2048];
+        size_t got = 0u;
+
+        /* 4a. QUERY with Content-Length body */
+        static const char Q_CL[] = "QUERY /search?limit=5 HTTP/1.1\r\n"
+                                   "Host: localhost\r\n"
+                                   "Content-Type: text/plain\r\n"
+                                   "Content-Length: 13\r\n\r\n"
+                                   "filter=active";
+        SUMMA_TEST_ASSERT(tcp_roundtrip(port, Q_CL, strlen(Q_CL), resp_buf, sizeof(resp_buf), &got));
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "HTTP/1.1 200 OK") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "Accept-Query: text/plain, application/json\r\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "QUERY|/search|limit=5|safe=yes|idempotent=yes|filter=active") != nullptr);
+
+        /* 4b. QUERY with chunked body */
+        static const char Q_CH[] = "QUERY /search HTTP/1.1\r\n"
+                                   "Host: localhost\r\n"
+                                   "Content-Type: application/json\r\n"
+                                   "Transfer-Encoding: chunked\r\n\r\n"
+                                   "8\r\n{\"tags\":\r\n10\r\n[\"c23\",\"http\"]}\r\n0\r\n\r\n";
+        SUMMA_TEST_ASSERT(tcp_roundtrip(port, Q_CH, strlen(Q_CH), resp_buf, sizeof(resp_buf), &got));
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "HTTP/1.1 200 OK") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "{\"tags\":[\"c23\",\"http\"]}") != nullptr);
+
+        /* 4c. QUERY missing Content-Type -> 400 + Accept-Query */
+        static const char Q_NO_CT[] = "QUERY /search HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ntest";
+        SUMMA_TEST_ASSERT(tcp_roundtrip(port, Q_NO_CT, strlen(Q_NO_CT), resp_buf, sizeof(resp_buf), &got));
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "HTTP/1.1 400 Bad Request") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "Accept-Query: text/plain, application/json\r\n") != nullptr);
+
+        /* 4d. QUERY unsupported Content-Type -> 415 + Accept-Query */
+        static const char Q_415[] = "QUERY /search HTTP/1.1\r\n"
+                                    "Host: localhost\r\n"
+                                    "Content-Type: application/xml\r\n"
+                                    "Content-Length: 4\r\n\r\n"
+                                    "<q/>";
+        SUMMA_TEST_ASSERT(tcp_roundtrip(port, Q_415, strlen(Q_415), resp_buf, sizeof(resp_buf), &got));
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "HTTP/1.1 415 Unsupported Media Type") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "Accept-Query: text/plain, application/json\r\n") != nullptr);
+
+        /* 4e. QUERY 303 See Other redirect */
+        static const char Q_303[] = "QUERY /redirect HTTP/1.1\r\n"
+                                    "Host: localhost\r\n"
+                                    "Content-Type: text/plain\r\n"
+                                    "Content-Length: 4\r\n\r\n"
+                                    "find";
+        SUMMA_TEST_ASSERT(tcp_roundtrip(port, Q_303, strlen(Q_303), resp_buf, sizeof(resp_buf), &got));
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "HTTP/1.1 303 See Other") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "Location: /results/42\r\n") != nullptr);
+
+        /* 4f. HEAD discovery emits Content-Length and Accept-Query with 0 body bytes */
+        static const char HEAD_REQ[] = "HEAD /search HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        SUMMA_TEST_ASSERT(tcp_roundtrip(port, HEAD_REQ, strlen(HEAD_REQ), resp_buf, sizeof(resp_buf), &got));
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "HTTP/1.1 200 OK") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "Accept-Query: text/plain, application/json\r\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "Content-Length: ") != nullptr);
+        const char* hdr_sep = strstr(resp_buf, "\r\n\r\n");
+        SUMMA_TEST_ASSERT_NOT_NULL(hdr_sep);
+        if (hdr_sep)
+            SUMMA_TEST_ASSERT_EQ((size_t)((hdr_sep + 4) - resp_buf), got);
+
+        /* 4g. QUERY Expect: 100-continue handshake */
+        static const char Q_100_HDR[]  = "QUERY /search HTTP/1.1\r\n"
+                                         "Host: localhost\r\n"
+                                         "Content-Type: text/plain\r\n"
+                                         "Expect: 100-continue\r\n"
+                                         "Content-Length: 14\r\n\r\n";
+        static const char Q_100_BODY[] = "continued-body";
+        char              interim[256] = {0};
+        SUMMA_TEST_ASSERT(tcp_expect_100_continue_roundtrip(port,
+                                                            Q_100_HDR,
+                                                            strlen(Q_100_HDR),
+                                                            Q_100_BODY,
+                                                            strlen(Q_100_BODY),
+                                                            interim,
+                                                            sizeof(interim),
+                                                            resp_buf,
+                                                            sizeof(resp_buf)));
+        SUMMA_TEST_ASSERT(strstr(interim, "HTTP/1.1 100 Continue\r\n\r\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "HTTP/1.1 200 OK") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(resp_buf, "QUERY|/search||safe=yes|idempotent=yes|continued-body") != nullptr);
+
+        SummaSchemeValue stop_v = summa_make_scheme_unspecified();
+        err = summa_scheme_eval_cstr(env, "(begin (web-server-stop! srv) (web-server-destroy! srv))", &stop_v);
+        SUMMA_TEST_ASSERT(!err.had);
+        summa_scheme_value_free(&stop_v);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("http", argc, argv);
     SUMMA_TEST_RUN(test_http_parse_and_serialize);
     SUMMA_TEST_RUN(test_http_c_server_concurrent_worker_pool);
     SUMMA_TEST_RUN(test_http_scheme_worker_queue_echo_server);
+    SUMMA_TEST_RUN(test_http_query_method_rfc10008);
     return summa_test_end();
 }

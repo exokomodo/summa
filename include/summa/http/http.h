@@ -13,6 +13,22 @@
 
 /* ── Types ────────────────────────────────────────────────────────────────── */
 
+#define SUMMA_HTTP_HEADER_ACCEPT_QUERY "Accept-Query"
+
+typedef enum SummaHttpMethod {
+    SUMMA_HTTP_METHOD_UNKNOWN = 0,
+    SUMMA_HTTP_METHOD_GET,
+    SUMMA_HTTP_METHOD_HEAD,
+    SUMMA_HTTP_METHOD_POST,
+    SUMMA_HTTP_METHOD_PUT,
+    SUMMA_HTTP_METHOD_DELETE,
+    SUMMA_HTTP_METHOD_CONNECT,
+    SUMMA_HTTP_METHOD_OPTIONS,
+    SUMMA_HTTP_METHOD_TRACE,
+    SUMMA_HTTP_METHOD_PATCH,
+    SUMMA_HTTP_METHOD_QUERY, /* RFC 10008: safe, idempotent method with request content */
+} SummaHttpMethod;
+
 typedef struct SummaHttpHeader {
     char* name;
     char* value;
@@ -20,6 +36,7 @@ typedef struct SummaHttpHeader {
 
 typedef struct SummaHttpRequest {
     char*            method;
+    SummaHttpMethod  method_kind;
     char*            raw_target;
     char*            path;
     char*            query;
@@ -90,6 +107,14 @@ bool summa_http_response_set_body(SummaHttpResponse* resp, const char* data, siz
 bool summa_http_response_set_body_cstr(SummaHttpResponse* resp, const char* cstr);
 void summa_http_response_free(SummaHttpResponse* resp);
 
+SummaHttpMethod summa_http_method_parse(const char* method);
+const char*     summa_http_method_name(SummaHttpMethod method);
+bool            summa_http_method_is_safe(const char* method);
+bool            summa_http_method_is_idempotent(const char* method);
+bool            summa_http_method_is_cacheable(const char* method);
+/* Returns true iff req is a QUERY request carrying a non-empty Content-Type header per RFC 10008 §2. */
+bool summa_http_request_validate_query(const SummaHttpRequest* req);
+
 const char* summa_http_status_reason(int status);
 
 SummaHttpParseStatus summa_http_parse_request(const char*       raw,
@@ -100,6 +125,7 @@ SummaHttpParseStatus summa_http_parse_request(const char*       raw,
                                               size_t*           out_consumed);
 
 bool summa_http_serialize_response(const SummaHttpResponse* resp, char** out_buf, size_t* out_len);
+bool summa_http_serialize_response_ex(const SummaHttpResponse* resp, bool omit_body, char** out_buf, size_t* out_len);
 
 SummaHttpServerConfig summa_http_server_config_default(void);
 SummaHttpServer*      summa_http_server_create(const SummaHttpServerConfig* cfg);
@@ -287,8 +313,113 @@ void summa_http_response_free(SummaHttpResponse* resp) {
     memset(resp, 0, sizeof(*resp));
 }
 
+SummaHttpMethod summa_http_method_parse(const char* method) {
+    if (!method)
+        return SUMMA_HTTP_METHOD_UNKNOWN;
+    if (strcmp(method, "GET") == 0)
+        return SUMMA_HTTP_METHOD_GET;
+    if (strcmp(method, "HEAD") == 0)
+        return SUMMA_HTTP_METHOD_HEAD;
+    if (strcmp(method, "POST") == 0)
+        return SUMMA_HTTP_METHOD_POST;
+    if (strcmp(method, "PUT") == 0)
+        return SUMMA_HTTP_METHOD_PUT;
+    if (strcmp(method, "DELETE") == 0)
+        return SUMMA_HTTP_METHOD_DELETE;
+    if (strcmp(method, "CONNECT") == 0)
+        return SUMMA_HTTP_METHOD_CONNECT;
+    if (strcmp(method, "OPTIONS") == 0)
+        return SUMMA_HTTP_METHOD_OPTIONS;
+    if (strcmp(method, "TRACE") == 0)
+        return SUMMA_HTTP_METHOD_TRACE;
+    if (strcmp(method, "PATCH") == 0)
+        return SUMMA_HTTP_METHOD_PATCH;
+    if (strcmp(method, "QUERY") == 0)
+        return SUMMA_HTTP_METHOD_QUERY;
+    return SUMMA_HTTP_METHOD_UNKNOWN;
+}
+
+const char* summa_http_method_name(SummaHttpMethod method) {
+    switch (method) {
+    case SUMMA_HTTP_METHOD_GET:
+        return "GET";
+    case SUMMA_HTTP_METHOD_HEAD:
+        return "HEAD";
+    case SUMMA_HTTP_METHOD_POST:
+        return "POST";
+    case SUMMA_HTTP_METHOD_PUT:
+        return "PUT";
+    case SUMMA_HTTP_METHOD_DELETE:
+        return "DELETE";
+    case SUMMA_HTTP_METHOD_CONNECT:
+        return "CONNECT";
+    case SUMMA_HTTP_METHOD_OPTIONS:
+        return "OPTIONS";
+    case SUMMA_HTTP_METHOD_TRACE:
+        return "TRACE";
+    case SUMMA_HTTP_METHOD_PATCH:
+        return "PATCH";
+    case SUMMA_HTTP_METHOD_QUERY:
+        return "QUERY";
+    case SUMMA_HTTP_METHOD_UNKNOWN:
+    default:
+        return "";
+    }
+}
+
+bool summa_http_method_is_safe(const char* method) {
+    switch (summa_http_method_parse(method)) {
+    case SUMMA_HTTP_METHOD_GET:
+    case SUMMA_HTTP_METHOD_HEAD:
+    case SUMMA_HTTP_METHOD_OPTIONS:
+    case SUMMA_HTTP_METHOD_TRACE:
+    case SUMMA_HTTP_METHOD_QUERY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool summa_http_method_is_idempotent(const char* method) {
+    switch (summa_http_method_parse(method)) {
+    case SUMMA_HTTP_METHOD_GET:
+    case SUMMA_HTTP_METHOD_HEAD:
+    case SUMMA_HTTP_METHOD_OPTIONS:
+    case SUMMA_HTTP_METHOD_TRACE:
+    case SUMMA_HTTP_METHOD_PUT:
+    case SUMMA_HTTP_METHOD_DELETE:
+    case SUMMA_HTTP_METHOD_QUERY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool summa_http_method_is_cacheable(const char* method) {
+    switch (summa_http_method_parse(method)) {
+    case SUMMA_HTTP_METHOD_GET:
+    case SUMMA_HTTP_METHOD_HEAD:
+    case SUMMA_HTTP_METHOD_POST:
+    case SUMMA_HTTP_METHOD_QUERY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool summa_http_request_validate_query(const SummaHttpRequest* req) {
+    if (!req)
+        return false;
+    if (req->method_kind != SUMMA_HTTP_METHOD_QUERY && !(req->method && strcmp(req->method, "QUERY") == 0))
+        return false;
+    const char* ct = summa_http_request_header(req, "content-type");
+    return ct != nullptr && *ct != '\0';
+}
+
 const char* summa_http_status_reason(int status) {
     switch (status) {
+    case 100:
+        return "Continue";
     case 200:
         return "OK";
     case 201:
@@ -297,10 +428,14 @@ const char* summa_http_status_reason(int status) {
         return "Accepted";
     case 204:
         return "No Content";
+    case 206:
+        return "Partial Content";
     case 301:
         return "Moved Permanently";
     case 302:
         return "Found";
+    case 303:
+        return "See Other";
     case 304:
         return "Not Modified";
     case 307:
@@ -319,8 +454,20 @@ const char* summa_http_status_reason(int status) {
         return "Method Not Allowed";
     case 408:
         return "Request Timeout";
+    case 409:
+        return "Conflict";
+    case 411:
+        return "Length Required";
+    case 412:
+        return "Precondition Failed";
     case 413:
         return "Content Too Large";
+    case 414:
+        return "URI Too Long";
+    case 415:
+        return "Unsupported Media Type";
+    case 422:
+        return "Unprocessable Content";
     case 429:
         return "Too Many Requests";
     case 500:
@@ -335,6 +482,32 @@ const char* summa_http_status_reason(int status) {
 }
 
 /* ── Request Parser ───────────────────────────────────────────────────────── */
+
+/* RFC 9110 §5.6.2 token character (`tchar`). */
+static bool summa_http_is_tchar(unsigned char c) {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+        return true;
+    switch (c) {
+    case '!':
+    case '#':
+    case '$':
+    case '%':
+    case '&':
+    case '\'':
+    case '*':
+    case '+':
+    case '-':
+    case '.':
+    case '^':
+    case '_':
+    case '`':
+    case '|':
+    case '~':
+        return true;
+    default:
+        return false;
+    }
+}
 
 static bool
 summa_http_find_header_end(const char* raw, size_t len, size_t max_hdr, size_t* out_end, size_t* out_sep_len) {
@@ -518,10 +691,16 @@ SummaHttpParseStatus summa_http_parse_request(const char*       raw,
         summa_http_request_free(out_req);
         return SUMMA_HTTP_PARSE_BAD_REQUEST;
     }
-    size_t      method_len = (size_t)(sp1 - (raw + pos));
-    const char* tgt_start  = sp1 + 1;
-    size_t      rem        = rl_len - method_len - 1u;
-    const char* sp2        = memchr(tgt_start, ' ', rem);
+    size_t method_len = (size_t)(sp1 - (raw + pos));
+    for (size_t i = 0u; i < method_len; ++i) {
+        if (!summa_http_is_tchar((unsigned char)raw[pos + i])) {
+            summa_http_request_free(out_req);
+            return SUMMA_HTTP_PARSE_BAD_REQUEST;
+        }
+    }
+    const char* tgt_start = sp1 + 1;
+    size_t      rem       = rl_len - method_len - 1u;
+    const char* sp2       = memchr(tgt_start, ' ', rem);
     if (!sp2 || sp2 == tgt_start) {
         summa_http_request_free(out_req);
         return SUMMA_HTTP_PARSE_BAD_REQUEST;
@@ -541,7 +720,8 @@ SummaHttpParseStatus summa_http_parse_request(const char*       raw,
         summa_http_request_free(out_req);
         return SUMMA_HTTP_PARSE_ERR_MEM;
     }
-    const char* q = memchr(tgt_start, '?', tgt_len);
+    out_req->method_kind = summa_http_method_parse(out_req->method);
+    const char* q        = memchr(tgt_start, '?', tgt_len);
     if (q) {
         size_t plen    = (size_t)(q - tgt_start);
         out_req->path  = summa_http_strdup_n(tgt_start, plen);
@@ -663,11 +843,13 @@ static void summa_http_append_sanitized(char* dst, size_t* io_w, const char* s) 
     }
 }
 
-bool summa_http_serialize_response(const SummaHttpResponse* resp, char** out_buf, size_t* out_len) {
+bool summa_http_serialize_response_ex(const SummaHttpResponse* resp, bool omit_body, char** out_buf, size_t* out_len) {
     if (!resp || !out_buf)
         return false;
-    int         status = (resp->status >= 100 && resp->status <= 599) ? resp->status : 200;
-    const char* reason = summa_http_status_reason(status);
+    int         status         = (resp->status >= 100 && resp->status <= 599) ? resp->status : 200;
+    const char* reason         = summa_http_status_reason(status);
+    bool        no_body_status = (status >= 100 && status <= 199) || status == 204 || status == 304;
+    bool        write_body     = !omit_body && !no_body_status;
 
     bool   has_cl   = false;
     bool   has_conn = false;
@@ -684,9 +866,10 @@ bool summa_http_serialize_response(const SummaHttpResponse* resp, char** out_buf
         hdr_sz += strlen(k) + strlen(v) + 4u;
     }
 
-    size_t blen = resp->body ? resp->body_len : 0u;
-    size_t cap  = hdr_sz + 128u + blen + 1u;
-    char*  buf  = malloc(cap);
+    size_t blen           = resp->body ? resp->body_len : 0u;
+    size_t body_write_len = (write_body && resp->body) ? blen : 0u;
+    size_t cap            = hdr_sz + 128u + body_write_len + 1u;
+    char*  buf            = malloc(cap);
     if (!buf)
         return false;
 
@@ -703,21 +886,25 @@ bool summa_http_serialize_response(const SummaHttpResponse* resp, char** out_buf
         buf[w++] = '\r';
         buf[w++] = '\n';
     }
-    if (!has_cl)
+    if (!has_cl && !(status >= 100 && status <= 199) && status != 204)
         w += (size_t)snprintf(buf + w, cap - w, "Content-Length: %zu\r\n", blen);
     if (!has_conn)
         w += (size_t)snprintf(buf + w, cap - w, "Connection: close\r\n");
     buf[w++] = '\r';
     buf[w++] = '\n';
-    if (blen > 0u && resp->body) {
-        memcpy(buf + w, resp->body, blen);
-        w += blen;
+    if (body_write_len > 0u) {
+        memcpy(buf + w, resp->body, body_write_len);
+        w += body_write_len;
     }
     buf[w]   = '\0';
     *out_buf = buf;
     if (out_len)
         *out_len = w;
     return true;
+}
+
+bool summa_http_serialize_response(const SummaHttpResponse* resp, char** out_buf, size_t* out_len) {
+    return summa_http_serialize_response_ex(resp, false, out_buf, out_len);
 }
 
 /* ── Server & Socket Runtime ──────────────────────────────────────────────── */
@@ -803,9 +990,10 @@ static void summa_http_worker_job(void* raw_item, uint32_t worker_id, void* work
         summa_http_response_set_body_cstr(&resp, "No handler configured\n");
     }
 
-    char*  wire     = nullptr;
-    size_t wire_len = 0u;
-    if (summa_http_serialize_response(&resp, &wire, &wire_len)) {
+    bool   omit_body = (item->req.method_kind == SUMMA_HTTP_METHOD_HEAD);
+    char*  wire      = nullptr;
+    size_t wire_len  = 0u;
+    if (summa_http_serialize_response_ex(&resp, omit_body, &wire, &wire_len)) {
         summa_http_send_all(item->client_fd, wire, wire_len);
         free(wire);
     }
@@ -815,6 +1003,70 @@ static void summa_http_worker_job(void* raw_item, uint32_t worker_id, void* work
     summa_http_request_free(&item->req);
     close(item->client_fd);
     free(item);
+}
+
+static bool summa_http_slice_eq_ci(const char* a, size_t alen, const char* b) {
+    size_t blen = strlen(b);
+    if (alen != blen)
+        return false;
+    for (size_t i = 0u; i < alen; ++i) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
+            return false;
+    }
+    return true;
+}
+
+static bool summa_http_slice_contains_ci(const char* hay, size_t hlen, const char* needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0u)
+        return true;
+    if (hlen < nlen)
+        return false;
+    for (size_t i = 0u; i + nlen <= hlen; ++i) {
+        size_t j = 0u;
+        while (j < nlen && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j]))
+            ++j;
+        if (j == nlen)
+            return true;
+    }
+    return false;
+}
+
+static bool summa_http_headers_expect_100_continue(const char* raw, size_t hdr_end) {
+    if (!raw || hdr_end == 0u)
+        return false;
+    size_t r_end = 0u;
+    while (r_end < hdr_end && raw[r_end] != '\n')
+        ++r_end;
+    size_t rl_len = (r_end > 0u && raw[r_end - 1u] == '\r') ? (r_end - 1u) : r_end;
+    if (rl_len < 9u || raw[rl_len - 9u] != ' ' || memcmp(raw + rl_len - 8u, "HTTP/1.1", 8u) != 0)
+        return false;
+
+    size_t pos = (r_end < hdr_end) ? (r_end + 1u) : hdr_end;
+    while (pos < hdr_end) {
+        size_t le = pos;
+        while (le < hdr_end && raw[le] != '\n')
+            ++le;
+        size_t line_end = (le > pos && raw[le - 1u] == '\r') ? (le - 1u) : le;
+        if (line_end > pos) {
+            const char* colon = memchr(raw + pos, ':', line_end - pos);
+            if (colon && colon > raw + pos) {
+                size_t klen = (size_t)(colon - (raw + pos));
+                if (summa_http_slice_eq_ci(raw + pos, klen, "expect")) {
+                    size_t vs = (size_t)((colon + 1) - raw);
+                    size_t ve = line_end;
+                    while (vs < ve && (raw[vs] == ' ' || raw[vs] == '\t'))
+                        ++vs;
+                    while (ve > vs && (raw[ve - 1u] == ' ' || raw[ve - 1u] == '\t'))
+                        --ve;
+                    if (summa_http_slice_contains_ci(raw + vs, ve - vs, "100-continue"))
+                        return true;
+                }
+            }
+        }
+        pos = (le < hdr_end) ? (le + 1u) : hdr_end;
+    }
+    return false;
 }
 
 static bool summa_http_read_request_from_fd(
@@ -827,8 +1079,9 @@ static bool summa_http_read_request_from_fd(
         return false;
     }
 
-    int elapsed_ms = 0;
-    int max_wait   = srv->cfg.read_timeout_ms > 0 ? srv->cfg.read_timeout_ms : 5000;
+    int  elapsed_ms        = 0;
+    int  max_wait          = srv->cfg.read_timeout_ms > 0 ? srv->cfg.read_timeout_ms : 5000;
+    bool sent_100_continue = false;
     for (;;) {
         size_t               consumed = 0u;
         SummaHttpParseStatus pst      = summa_http_parse_request(
@@ -857,6 +1110,16 @@ static bool summa_http_read_request_from_fd(
             *out_err_status = 408;
             free(buf);
             return false;
+        }
+
+        if (!sent_100_continue) {
+            size_t hdr_end = 0u, sep_len = 0u;
+            if (summa_http_find_header_end(buf, used, srv->cfg.max_header_bytes, &hdr_end, &sep_len) &&
+                summa_http_headers_expect_100_continue(buf, hdr_end)) {
+                sent_100_continue        = true;
+                static const char CONT[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                (void)summa_http_send_all(fd, CONT, sizeof(CONT) - 1u);
+            }
         }
 
         struct pollfd pfd   = {.fd = fd, .events = POLLIN};
