@@ -83,7 +83,9 @@ typedef struct SummaSchemeEnvSpec_t*      SummaSchemeEnvSpec;
 typedef struct SummaSchemeLibRegistry_t*  SummaSchemeLibRegistry;
 typedef struct SummaSchemeVmBox_t*        SummaSchemeVmBox;
 typedef struct SummaSchemeVmProto_t*      SummaSchemeVmProto;
-typedef struct SummaSchemeVmUpval_t       SummaSchemeVmUpval;
+typedef uint64_t                          SummaVmVal;
+static_assert(sizeof(SummaVmVal) == 8, "SummaVmVal must be 8 bytes");
+typedef SummaVmVal SummaSchemeVmUpval;
 
 SUMMA_ARRAY_GENERATE_TYPE_DEF(SummaList, list, SummaSchemeValue)
 
@@ -110,6 +112,7 @@ typedef enum {
     SUMMA_GC_ENV_SPEC,
     SUMMA_GC_LIB_REGISTRY,
     SUMMA_GC_VM_BOX,
+    SUMMA_GC_VM_BOXED,
 } SummaSchemeGCNodeKind;
 
 typedef struct SummaSchemeGCNode {
@@ -353,6 +356,8 @@ typedef enum {
     SUMMA_FAST_OP_VEC_SET,
 } SummaSchemeFastOp;
 
+#define SUMMA_SCHEME_PROC_INLINE_UPVALS 4u
+
 struct SummaSchemeProcedure_t {
     SummaSchemeGCNode        gc;
     SummaSchemeSymbolName    name;
@@ -377,6 +382,7 @@ struct SummaSchemeProcedure_t {
     SummaSchemeVmUpval*      vm_upvals;
     uint16_t                 vm_upval_count;
     uint8_t                  vm_compile_state; /* 0 = uncompiled, 1 = compiled, 2 = rejected (CEK) */
+    SummaVmVal               vm_inline_upvals[SUMMA_SCHEME_PROC_INLINE_UPVALS];
 };
 
 SummaSchemeValue
@@ -876,6 +882,7 @@ static void                 summa_scheme_proc_init_metadata(SummaSchemeProcedure
 
 inline static void summa_scheme_value_copy_fast(SummaSchemeValue* dest, const SummaSchemeValue* src);
 inline static void summa_scheme_value_free_fast(SummaSchemeValue* value);
+static void        summa_scheme_pair_ensure_gc_registered(SummaSchemePair pair);
 
 SummaSchemeError summa_scheme_procedure_dispatch(SummaSchemeEnvironment env,
                                                  SummaSchemeProcedure   proc,
@@ -3163,8 +3170,9 @@ static SummaSchemeError summa_scheme_read_datum_state(const char*               
         SummaSchemePair arg_pair = summa_scheme_pair_make_raw(summa_make_scheme_null(), summa_make_scheme_null());
         SummaSchemePair head_pair =
             summa_scheme_pair_make_raw(summa_make_scheme_symbol(sym_name), summa_make_scheme_pair(arg_pair));
-        SummaSchemeValue wrapper = summa_make_scheme_pair(head_pair);
-        if (state->pending_len > pending_mark) {
+        SummaSchemeValue wrapper         = summa_make_scheme_pair(head_pair);
+        const bool       had_quote_label = (state->pending_len > pending_mark);
+        if (had_quote_label) {
             const SummaSchemeError ferr = summa_scheme_read_state_flush_pending(state, pending_mark, &wrapper, true);
             if (ferr.had) {
                 summa_scheme_value_free(&wrapper);
@@ -3184,6 +3192,9 @@ static SummaSchemeError summa_scheme_read_datum_state(const char*               
         if (quoted_kind != SummaSchemeReadDatumValue) {
             summa_scheme_value_free(&wrapper);
             return summa_make_error("summa_scheme_read - quote has nothing to quote");
+        }
+        if (had_quote_label) {
+            summa_scheme_pair_ensure_gc_registered(arg_pair);
         }
         arg_pair->car = quoted;
         *out          = wrapper;
@@ -3397,6 +3408,7 @@ static SummaSchemeError summa_scheme_read_list_state(const char*           input
             for (size_t k = items.length; k > 1; k--) {
                 acc = summa_scheme_pair_make(items.value[k - 1], acc);
             }
+            summa_scheme_pair_ensure_gc_registered(head_pair);
             head_pair->car = items.value[0];
             head_pair->cdr = acc;
             items.length   = 0;
@@ -4581,10 +4593,20 @@ inline static void summa_scheme_gc_collect_if_due(void) {
     }
 }
 
-static void summa_scheme_gc_register(SummaSchemeGCNode* node, SummaSchemeGCNodeKind kind, void* payload_base) {
+#define SUMMA_GC_FLAG_REGISTERED ((uint16_t)1u << 0)
+#define SUMMA_GC_FLAG_SLAB_PAIR ((uint16_t)1u << 1)
+#define SUMMA_GC_FLAG_SLAB_PROC ((uint16_t)1u << 2)
+#define SUMMA_GC_FLAG_SLAB_VM_BOX ((uint16_t)1u << 3)
+#define SUMMA_GC_FLAG_TEMP_DISCOVERED ((uint16_t)1u << 4)
+#define SUMMA_GC_FLAG_ANY_SLAB (SUMMA_GC_FLAG_SLAB_PAIR | SUMMA_GC_FLAG_SLAB_PROC | SUMMA_GC_FLAG_SLAB_VM_BOX)
+
+static void summa_scheme_gc_register_flagged(SummaSchemeGCNode*    node,
+                                             SummaSchemeGCNodeKind kind,
+                                             void*                 payload_base,
+                                             uint16_t              extra_flags) {
     node->kind          = (uint8_t)kind;
     node->reachable     = 0u;
-    node->flags         = 0u;
+    node->flags         = (uint16_t)(SUMMA_GC_FLAG_REGISTERED | extra_flags);
     node->trial_count   = 0u;
     node->payload_base  = payload_base;
     node->registry_prev = nullptr;
@@ -4599,7 +4621,14 @@ static void summa_scheme_gc_register(SummaSchemeGCNode* node, SummaSchemeGCNodeK
     }
 }
 
+static void summa_scheme_gc_register(SummaSchemeGCNode* node, SummaSchemeGCNodeKind kind, void* payload_base) {
+    summa_scheme_gc_register_flagged(node, kind, payload_base, 0u);
+}
+
 static void summa_scheme_gc_unregister(SummaSchemeGCNode* node) {
+    if (!(node->flags & SUMMA_GC_FLAG_REGISTERED)) {
+        return;
+    }
     if (node->registry_prev) {
         node->registry_prev->registry_next = node->registry_next;
     } else if (SUMMA_SCHEME_GC_REGISTRY == node) {
@@ -4610,6 +4639,7 @@ static void summa_scheme_gc_unregister(SummaSchemeGCNode* node) {
     }
     node->registry_prev = nullptr;
     node->registry_next = nullptr;
+    node->flags &= (uint16_t)~(SUMMA_GC_FLAG_REGISTERED | SUMMA_GC_FLAG_TEMP_DISCOVERED);
     if (SUMMA_SCHEME_LIVE_GC_NODES > 0) {
         SUMMA_SCHEME_LIVE_GC_NODES--;
     }
@@ -4628,6 +4658,498 @@ size_t summa_scheme_environment_live_count(void) {
 
 size_t summa_scheme_gc_live_count(void) {
     return SUMMA_SCHEME_LIVE_GC_NODES;
+}
+
+/* ── Bump-Pointer Slab / Nursery Allocator & 8-Byte NaN-Boxed SummaVmVal ─── */
+
+struct SummaSchemeVmBox_t {
+    SummaSchemeGCNode gc;
+    SummaVmVal        value;
+};
+
+static_assert(offsetof(struct SummaSchemePair_t, gc) == 0, "Pair gc must be at offset 0");
+static_assert(offsetof(struct SummaSchemeProcedure_t, gc) == 0, "Procedure gc must be at offset 0");
+static_assert(offsetof(struct SummaSchemeVmBox_t, gc) == 0, "VmBox gc must be at offset 0");
+
+typedef struct {
+#ifdef SUMMA_SCHEME_THREADSAFE
+    alignas(max_align_t) atomic_size_t count;
+#else
+    alignas(max_align_t) size_t count;
+#endif
+    void* slab;
+} SummaSchemeSlabSlotHeader;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SUMMA_SCHEME_NOINLINE __attribute__((noinline))
+#else
+#define SUMMA_SCHEME_NOINLINE
+#endif
+
+static_assert(sizeof(struct RefCount_t) == sizeof(SummaSchemeSlabSlotHeader),
+              "RefCount_t and SummaSchemeSlabSlotHeader sizes must match");
+static_assert(offsetof(struct RefCount_t, count) == 0 && offsetof(SummaSchemeSlabSlotHeader, count) == 0,
+              "RefCount_t and SummaSchemeSlabSlotHeader count must be at offset 0");
+
+inline static SummaSchemeSlabSlotHeader* summa_scheme_slab_hdr(const void* payload) {
+    return (SummaSchemeSlabSlotHeader*)(void*)payload - 1;
+}
+
+inline static size_t summa_scheme_slab_ref_load(const SummaSchemeSlabSlotHeader* hdr) {
+#ifdef SUMMA_SCHEME_THREADSAFE
+    return atomic_load(&hdr->count);
+#else
+    return hdr->count;
+#endif
+}
+
+inline static void summa_scheme_slab_ref_acquire(SummaSchemeSlabSlotHeader* hdr) {
+#ifdef SUMMA_SCHEME_THREADSAFE
+    atomic_fetch_add(&hdr->count, 1u);
+#else
+    hdr->count++;
+#endif
+}
+
+inline static bool summa_scheme_slab_ref_dec_is_zero(SummaSchemeSlabSlotHeader* hdr) {
+#ifdef SUMMA_SCHEME_THREADSAFE
+    return atomic_fetch_sub(&hdr->count, 1u) == 1u;
+#else
+    if (hdr->count > 0u) {
+        hdr->count--;
+        return hdr->count == 0u;
+    }
+    return false;
+#endif
+}
+
+#define SUMMA_SCHEME_DEFINE_SLAB_POOL(PREFIX, PAYLOAD_T, SLAB_CAP)                                                   \
+    typedef struct SummaSchemeSlab_##PREFIX##_Slot_t {                                                               \
+        SummaSchemeSlabSlotHeader hdr;                                                                               \
+        union {                                                                                                      \
+            PAYLOAD_T                                 payload;                                                       \
+            struct SummaSchemeSlab_##PREFIX##_Slot_t* next_free;                                                     \
+        } u;                                                                                                         \
+    } SummaSchemeSlab_##PREFIX##_Slot;                                                                               \
+    static_assert(offsetof(SummaSchemeSlab_##PREFIX##_Slot, u.payload) == sizeof(SummaSchemeSlabSlotHeader),         \
+                  "Slab slot payload must immediately follow header");                                               \
+    typedef struct SummaSchemeSlab_##PREFIX##_Slab_t {                                                               \
+        struct SummaSchemeSlab_##PREFIX##_Slab_t* prev;                                                              \
+        struct SummaSchemeSlab_##PREFIX##_Slab_t* next;                                                              \
+        SummaSchemeSlab_##PREFIX##_Slot*          free_head;                                                         \
+        uint32_t                                  bump;                                                              \
+        uint32_t                                  live_count;                                                        \
+        uint32_t                                  cap;                                                               \
+        bool                                      in_full;                                                           \
+        SummaSchemeSlab_##PREFIX##_Slot           slots[];                                                           \
+    } SummaSchemeSlab_##PREFIX##_Slab;                                                                               \
+    typedef struct {                                                                                                 \
+        SummaSchemeSlab_##PREFIX##_Slab* partial_head;                                                               \
+        SummaSchemeSlab_##PREFIX##_Slab* full_head;                                                                  \
+        size_t                           slab_count;                                                                 \
+        size_t                           empty_count;                                                                \
+    } SummaSchemeSlab_##PREFIX##_Pool;                                                                               \
+    static SUMMA_SCHEME_TLS SummaSchemeSlab_##PREFIX##_Pool SUMMA_SCHEME_SLAB_##PREFIX##_POOL = {};                  \
+    static SummaSchemeSlab_##PREFIX##_Slab*                 summa_scheme_slab_##PREFIX##_grow(void) {                \
+        SummaSchemeSlab_##PREFIX##_Pool* const pool = &SUMMA_SCHEME_SLAB_##PREFIX##_POOL;                            \
+        SummaSchemeSlab_##PREFIX##_Slab* const s    = malloc(                                                        \
+            sizeof(SummaSchemeSlab_##PREFIX##_Slab) + (size_t)(SLAB_CAP) * sizeof(SummaSchemeSlab_##PREFIX##_Slot)); \
+        assert(s);                                                                                                   \
+        s->prev            = nullptr;                                                                                \
+        s->next            = nullptr;                                                                                \
+        s->free_head       = nullptr;                                                                                \
+        s->bump            = 0u;                                                                                     \
+        s->live_count      = 0u;                                                                                     \
+        s->cap             = (uint32_t)(SLAB_CAP);                                                                   \
+        s->in_full         = false;                                                                                  \
+        pool->partial_head = s;                                                                                      \
+        pool->slab_count++;                                                                                          \
+        pool->empty_count++;                                                                                         \
+        return s;                                                                                                    \
+    }                                                                                                                \
+    inline static PAYLOAD_T* summa_scheme_slab_##PREFIX##_alloc(void) {                                              \
+        SummaSchemeSlab_##PREFIX##_Pool* const pool = &SUMMA_SCHEME_SLAB_##PREFIX##_POOL;                            \
+        SummaSchemeSlab_##PREFIX##_Slab*       s    = pool->partial_head;                                            \
+        if (s == nullptr) {                                                                                          \
+            s = summa_scheme_slab_##PREFIX##_grow();                                                                 \
+        }                                                                                                            \
+        SummaSchemeSlab_##PREFIX##_Slot* slot = nullptr;                                                             \
+        if (s->free_head != nullptr) {                                                                               \
+            slot         = s->free_head;                                                                             \
+            s->free_head = slot->u.next_free;                                                                        \
+        } else {                                                                                                     \
+            slot           = &s->slots[s->bump++];                                                                   \
+            slot->hdr.slab = s;                                                                                      \
+        }                                                                                                            \
+        slot->hdr.count = 1u;                                                                                        \
+        if (s->live_count++ == 0u) {                                                                                 \
+            pool->empty_count--;                                                                                     \
+        }                                                                                                            \
+        if (s->free_head == nullptr && s->bump == s->cap) {                                                          \
+            pool->partial_head = s->next;                                                                            \
+            if (s->next) {                                                                                           \
+                s->next->prev = nullptr;                                                                             \
+            }                                                                                                        \
+            s->prev = nullptr;                                                                                       \
+            s->next = pool->full_head;                                                                               \
+            if (pool->full_head) {                                                                                   \
+                pool->full_head->prev = s;                                                                           \
+            }                                                                                                        \
+            pool->full_head = s;                                                                                     \
+            s->in_full      = true;                                                                                  \
+        }                                                                                                            \
+        return &slot->u.payload;                                                                                     \
+    }                                                                                                                \
+    inline static void summa_scheme_slab_##PREFIX##_free(PAYLOAD_T* payload) {                                       \
+        SummaSchemeSlab_##PREFIX##_Slot* const slot =                                                                \
+            (SummaSchemeSlab_##PREFIX##_Slot*)(void*)((char*)payload -                                               \
+                                                      offsetof(SummaSchemeSlab_##PREFIX##_Slot, u.payload));         \
+        SummaSchemeSlab_##PREFIX##_Slab* const s    = (SummaSchemeSlab_##PREFIX##_Slab*)slot->hdr.slab;              \
+        SummaSchemeSlab_##PREFIX##_Pool* const pool = &SUMMA_SCHEME_SLAB_##PREFIX##_POOL;                            \
+        s->live_count--;                                                                                             \
+        if (s->live_count == 0u) {                                                                                   \
+            if (pool->empty_count >= 2u) {                                                                           \
+                SummaSchemeSlab_##PREFIX##_Slab** head = s->in_full ? &pool->full_head : &pool->partial_head;        \
+                if (s->prev) {                                                                                       \
+                    s->prev->next = s->next;                                                                         \
+                } else {                                                                                             \
+                    *head = s->next;                                                                                 \
+                }                                                                                                    \
+                if (s->next) {                                                                                       \
+                    s->next->prev = s->prev;                                                                         \
+                }                                                                                                    \
+                pool->slab_count--;                                                                                  \
+                free(s);                                                                                             \
+                return;                                                                                              \
+            }                                                                                                        \
+            pool->empty_count++;                                                                                     \
+            s->bump      = 0u;                                                                                       \
+            s->free_head = nullptr;                                                                                  \
+            if (s->in_full) {                                                                                        \
+                if (s->prev) {                                                                                       \
+                    s->prev->next = s->next;                                                                         \
+                } else {                                                                                             \
+                    pool->full_head = s->next;                                                                       \
+                }                                                                                                    \
+                if (s->next) {                                                                                       \
+                    s->next->prev = s->prev;                                                                         \
+                }                                                                                                    \
+                s->prev = nullptr;                                                                                   \
+                s->next = pool->partial_head;                                                                        \
+                if (pool->partial_head) {                                                                            \
+                    pool->partial_head->prev = s;                                                                    \
+                }                                                                                                    \
+                pool->partial_head = s;                                                                              \
+                s->in_full         = false;                                                                          \
+            }                                                                                                        \
+            return;                                                                                                  \
+        }                                                                                                            \
+        slot->u.next_free = s->free_head;                                                                            \
+        s->free_head      = slot;                                                                                    \
+        if (s->in_full) {                                                                                            \
+            if (s->prev) {                                                                                           \
+                s->prev->next = s->next;                                                                             \
+            } else {                                                                                                 \
+                pool->full_head = s->next;                                                                           \
+            }                                                                                                        \
+            if (s->next) {                                                                                           \
+                s->next->prev = s->prev;                                                                             \
+            }                                                                                                        \
+            s->prev = nullptr;                                                                                       \
+            s->next = pool->partial_head;                                                                            \
+            if (pool->partial_head) {                                                                                \
+                pool->partial_head->prev = s;                                                                        \
+            }                                                                                                        \
+            pool->partial_head = s;                                                                                  \
+            s->in_full         = false;                                                                              \
+        }                                                                                                            \
+    }                                                                                                                \
+    static void summa_scheme_slab_##PREFIX##_reclaim_empty(void) {                                                   \
+        SummaSchemeSlab_##PREFIX##_Pool* const pool = &SUMMA_SCHEME_SLAB_##PREFIX##_POOL;                            \
+        SummaSchemeSlab_##PREFIX##_Slab*       s    = pool->partial_head;                                            \
+        while (s != nullptr) {                                                                                       \
+            SummaSchemeSlab_##PREFIX##_Slab* const next = s->next;                                                   \
+            if (s->live_count == 0u) {                                                                               \
+                if (s->prev) {                                                                                       \
+                    s->prev->next = next;                                                                            \
+                } else {                                                                                             \
+                    pool->partial_head = next;                                                                       \
+                }                                                                                                    \
+                if (next) {                                                                                          \
+                    next->prev = s->prev;                                                                            \
+                }                                                                                                    \
+                pool->slab_count--;                                                                                  \
+                pool->empty_count--;                                                                                 \
+                free(s);                                                                                             \
+            }                                                                                                        \
+            s = next;                                                                                                \
+        }                                                                                                            \
+    }
+
+#define SUMMA_SCHEME_PAIR_SLAB_CAP 512u
+#define SUMMA_SCHEME_PROC_SLAB_CAP 64u
+#define SUMMA_SCHEME_VM_BOX_SLAB_CAP 128u
+
+SUMMA_SCHEME_DEFINE_SLAB_POOL(pair, struct SummaSchemePair_t, SUMMA_SCHEME_PAIR_SLAB_CAP)
+SUMMA_SCHEME_DEFINE_SLAB_POOL(proc, struct SummaSchemeProcedure_t, SUMMA_SCHEME_PROC_SLAB_CAP)
+SUMMA_SCHEME_DEFINE_SLAB_POOL(vm_box, struct SummaSchemeVmBox_t, SUMMA_SCHEME_VM_BOX_SLAB_CAP)
+
+static void summa_scheme_slab_pools_reclaim_empty(void) {
+    summa_scheme_slab_pair_reclaim_empty();
+    summa_scheme_slab_proc_reclaim_empty();
+    summa_scheme_slab_vm_box_reclaim_empty();
+}
+
+/* ── 8-Byte NaN-Boxed SummaVmVal Encoding (Biased Double + Zero-Tag Fixnum)
+ *
+ * IEEE-754 binary64 floats are stored unboxed after canonicalizing NaNs to
+ * 0x7FF8_0000_0000_0000 and adding SUMMA_VM_DOUBLE_OFFSET (0x0007_0000_0000_0000),
+ * mapping all doubles into [0x0007.., 0x7FFF..] U [0x8007.., 0xFFF7..]:
+ *   - 0x0000 (top 16 bits == 0): 48-bit signed fixnums (1-shift tag check!)
+ *   - 0x0001..0x0006: Immediate symbols, singletons, chars, static builtins
+ *   - 0xFFF8..0xFFFF (v >= HEAP_MIN): Refcounted heap handles (1-cmp check!)
+ */
+#define SUMMA_VM_TAG_MASK UINT64_C(0xFFFF000000000000)
+#define SUMMA_VM_PAYLOAD_MASK UINT64_C(0x0000FFFFFFFFFFFF)
+#define SUMMA_VM_DOUBLE_OFFSET UINT64_C(0x0007000000000000)
+#define SUMMA_VM_CANON_NAN_RAW UINT64_C(0x7FF8000000000000)
+
+#define SUMMA_VM_TAG_FIXNUM UINT64_C(0x0000000000000000)
+#define SUMMA_VM_TAG_SYMBOL UINT64_C(0x0001000000000000)
+#define SUMMA_VM_TAG_IMM UINT64_C(0x0002000000000000)
+#define SUMMA_VM_TAG_SPROC UINT64_C(0x0003000000000000)
+#define SUMMA_VM_TAG_SSYNTAX UINT64_C(0x0004000000000000)
+#define SUMMA_VM_NULL UINT64_C(0x0005000000000000)
+#define SUMMA_VM_TAG_BOOL UINT64_C(0x0006000000000000)
+
+#define SUMMA_VM_UNSPEC (SUMMA_VM_TAG_IMM | UINT64_C(0))
+#define SUMMA_VM_EOF (SUMMA_VM_TAG_IMM | UINT64_C(1))
+#define SUMMA_VM_TAG_CHAR (SUMMA_VM_TAG_IMM | UINT64_C(0x000100000000))
+#define SUMMA_VM_CHAR_MASK UINT64_C(0xFFFFFFFF00000000)
+
+#define SUMMA_VM_FALSE (SUMMA_VM_TAG_BOOL | UINT64_C(0))
+#define SUMMA_VM_TRUE (SUMMA_VM_TAG_BOOL | UINT64_C(1))
+
+#define SUMMA_VM_HEAP_MIN UINT64_C(0xFFF8000000000000)
+#define SUMMA_VM_TAG_PAIR UINT64_C(0xFFF8000000000000)
+#define SUMMA_VM_TAG_VM_BOX UINT64_C(0xFFFA000000000000)
+#define SUMMA_VM_TAG_VECTOR UINT64_C(0xFFFB000000000000)
+#define SUMMA_VM_TAG_PROC UINT64_C(0xFFFC000000000000)
+#define SUMMA_VM_TAG_STRING UINT64_C(0xFFFD000000000000)
+#define SUMMA_VM_TAG_VALUES UINT64_C(0xFFFE000000000000)
+#define SUMMA_VM_TAG_BOXED UINT64_C(0xFFFF000000000000)
+
+#define SUMMA_VM_FIXNUM_MIN (-(INT64_C(1) << 47))
+#define SUMMA_VM_FIXNUM_MAX ((INT64_C(1) << 47) - 1)
+#define SUMMA_VM_FIXNUM_ZERO UINT64_C(0)
+
+typedef struct SummaVmBoxedVal_t {
+    SummaSchemeGCNode gc;
+    SummaSchemeValue  val;
+    bool              gc_registered;
+} SummaVmBoxedVal_t;
+typedef SummaVmBoxedVal_t* SummaVmBoxedVal;
+
+inline static bool summa_vm_is_heap(SummaVmVal v) {
+    return v >= SUMMA_VM_HEAP_MIN;
+}
+
+inline static bool summa_vm_is_double(SummaVmVal v) {
+    return v >= SUMMA_VM_DOUBLE_OFFSET && v < SUMMA_VM_HEAP_MIN;
+}
+
+inline static bool summa_vm_i64_fits_fixnum(int64_t n) {
+    return ((uint64_t)n + (UINT64_C(1) << 47)) < (UINT64_C(1) << 48);
+}
+
+inline static bool summa_vm_is_fixnum(SummaVmVal v) {
+    return (v >> 48) == 0u;
+}
+
+inline static bool summa_vm_both_fixnum(SummaVmVal a, SummaVmVal b) {
+    return ((a | b) >> 48) == 0u;
+}
+
+inline static SummaVmVal summa_vm_from_fixnum(int64_t n) {
+    return (uint64_t)n & SUMMA_VM_PAYLOAD_MASK;
+}
+
+inline static int64_t summa_vm_as_fixnum(SummaVmVal v) {
+    return (int64_t)(v << 16) >> 16;
+}
+
+inline static SummaVmVal summa_vm_from_double(double d) {
+    uint64_t bits = 0u;
+    memcpy(&bits, &d, sizeof(bits));
+    if ((bits & UINT64_C(0x7FF0000000000000)) == UINT64_C(0x7FF0000000000000) &&
+        (bits & UINT64_C(0x000FFFFFFFFFFFFF)) != 0u) {
+        bits = SUMMA_VM_CANON_NAN_RAW;
+    }
+    return bits + SUMMA_VM_DOUBLE_OFFSET;
+}
+
+inline static double summa_vm_as_double(SummaVmVal v) {
+    const uint64_t bits = v - SUMMA_VM_DOUBLE_OFFSET;
+    double         d    = 0.0;
+    memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
+inline static SummaVmVal summa_vm_from_bool(bool b) {
+    return SUMMA_VM_FALSE | (uint64_t)(b ? 1u : 0u);
+}
+
+inline static bool summa_vm_is_truthy(SummaVmVal v) {
+    return v != SUMMA_VM_FALSE;
+}
+
+inline static bool summa_vm_is_null(SummaVmVal v) {
+    return v == SUMMA_VM_NULL;
+}
+
+inline static SummaVmVal summa_vm_from_char(uint32_t cp) {
+    return SUMMA_VM_TAG_CHAR | (uint64_t)cp;
+}
+
+inline static bool summa_vm_is_char(SummaVmVal v) {
+    return (v & SUMMA_VM_CHAR_MASK) == SUMMA_VM_TAG_CHAR;
+}
+
+inline static uint32_t summa_vm_as_char(SummaVmVal v) {
+    return (uint32_t)(v & UINT64_C(0xFFFFFFFF));
+}
+
+inline static SummaVmVal summa_vm_tag_ptr(uint64_t tag, const void* ptr) {
+    const uintptr_t addr = (uintptr_t)ptr;
+    assert((addr & ~(uintptr_t)SUMMA_VM_PAYLOAD_MASK) == 0u);
+    return tag | (uint64_t)addr;
+}
+
+inline static SummaVmVal summa_vm_from_symbol(SummaSchemeSymbolName sym) {
+    return summa_vm_tag_ptr(SUMMA_VM_TAG_SYMBOL, sym);
+}
+
+inline static SummaSchemeSymbolName summa_vm_as_symbol(SummaVmVal v) {
+    return (SummaSchemeSymbolName)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK);
+}
+
+inline static bool summa_vm_is_pair(SummaVmVal v) {
+    return (v & SUMMA_VM_TAG_MASK) == SUMMA_VM_TAG_PAIR;
+}
+
+inline static SummaVmVal summa_vm_from_pair(SummaSchemePair p) {
+    return summa_vm_tag_ptr(SUMMA_VM_TAG_PAIR, p);
+}
+
+inline static SummaSchemePair summa_vm_as_pair(SummaVmVal v) {
+    return (SummaSchemePair)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK);
+}
+
+inline static bool summa_vm_is_proc(SummaVmVal v) {
+    const uint64_t tag = v & SUMMA_VM_TAG_MASK;
+    return tag == SUMMA_VM_TAG_PROC || tag == SUMMA_VM_TAG_SPROC;
+}
+
+inline static SummaVmVal summa_vm_from_proc(SummaSchemeProcedure p) {
+    return summa_vm_tag_ptr(p->is_static ? SUMMA_VM_TAG_SPROC : SUMMA_VM_TAG_PROC, p);
+}
+
+inline static SummaSchemeProcedure summa_vm_as_proc(SummaVmVal v) {
+    return (SummaSchemeProcedure)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK);
+}
+
+inline static SummaVmVal summa_vm_from_ssyntax(SummaSchemeSyntax s) {
+    return summa_vm_tag_ptr(SUMMA_VM_TAG_SSYNTAX, s);
+}
+
+inline static SummaSchemeSyntax summa_vm_as_ssyntax(SummaVmVal v) {
+    return (SummaSchemeSyntax)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK);
+}
+
+inline static SummaVmVal summa_vm_from_vm_box(SummaSchemeVmBox b) {
+    return summa_vm_tag_ptr(SUMMA_VM_TAG_VM_BOX, b);
+}
+
+inline static SummaSchemeVmBox summa_vm_as_vm_box(SummaVmVal v) {
+    return (SummaSchemeVmBox)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK);
+}
+
+inline static bool summa_vm_is_vector(SummaVmVal v) {
+    return (v & SUMMA_VM_TAG_MASK) == SUMMA_VM_TAG_VECTOR;
+}
+
+inline static SummaVmVal summa_vm_from_vector(SummaList vec) {
+    return summa_vm_tag_ptr(SUMMA_VM_TAG_VECTOR, vec);
+}
+
+inline static SummaList summa_vm_as_vector(SummaVmVal v) {
+    return (SummaList)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK);
+}
+
+inline static SummaVmVal summa_vm_from_string(SummaString s) {
+    return summa_vm_tag_ptr(SUMMA_VM_TAG_STRING, s);
+}
+
+inline static SummaString summa_vm_as_string(SummaVmVal v) {
+    return (SummaString)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK);
+}
+
+inline static bool summa_vm_is_values(SummaVmVal v) {
+    return (v & SUMMA_VM_TAG_MASK) == SUMMA_VM_TAG_VALUES;
+}
+
+inline static SummaVmVal summa_vm_from_values(SummaList vals) {
+    return summa_vm_tag_ptr(SUMMA_VM_TAG_VALUES, vals);
+}
+
+inline static SummaList summa_vm_as_values(SummaVmVal v) {
+    return (SummaList)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK);
+}
+
+inline static SummaVmVal summa_vm_from_boxed(SummaVmBoxedVal bv) {
+    return summa_vm_tag_ptr(SUMMA_VM_TAG_BOXED, bv);
+}
+
+inline static SummaVmBoxedVal summa_vm_as_boxed(SummaVmVal v) {
+    return (SummaVmBoxedVal)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK);
+}
+
+#ifdef SUMMA_SCHEME_COPY_PAYLOADS
+static SUMMA_SCHEME_NOINLINE SummaVmVal summa_vm_val_retain_heap(SummaVmVal v);
+#endif
+static SUMMA_SCHEME_NOINLINE void summa_vm_val_destroy_heap(SummaVmVal v);
+
+inline static SummaVmVal summa_vm_val_retain(SummaVmVal v) {
+    if (summa_vm_is_heap(v)) {
+#ifdef SUMMA_SCHEME_COPY_PAYLOADS
+        return summa_vm_val_retain_heap(v);
+#else
+        summa_scheme_slab_ref_acquire(summa_scheme_slab_hdr((const void*)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK)));
+#endif
+    }
+    return v;
+}
+
+inline static void summa_vm_val_release(SummaVmVal v) {
+    if (summa_vm_is_heap(v)) {
+        SummaSchemeSlabSlotHeader* const hdr =
+            summa_scheme_slab_hdr((const void*)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK));
+        if (summa_scheme_slab_ref_dec_is_zero(hdr)) {
+            summa_vm_val_destroy_heap(v);
+        }
+    }
+}
+
+inline static void summa_vm_set_reg(SummaVmVal* slot, SummaVmVal val) {
+    const SummaVmVal old = *slot;
+    *slot                = val;
+    if (summa_vm_is_heap(old)) {
+        SummaSchemeSlabSlotHeader* const hdr =
+            summa_scheme_slab_hdr((const void*)(uintptr_t)(old & SUMMA_VM_PAYLOAD_MASK));
+        if (summa_scheme_slab_ref_dec_is_zero(hdr)) {
+            summa_vm_val_destroy_heap(old);
+        }
+    }
 }
 
 static RefCount summa_scheme_list_ref(const SummaList list) {
@@ -4696,10 +5218,6 @@ size_t summa_scheme_bytevector_ref_count(const SummaSchemeBytevectorData bv) {
     return bv ? summa_scheme_bytevector_ref(bv)->count : 0;
 }
 
-static RefCount summa_scheme_pair_ref(const SummaSchemePair pair) {
-    return (RefCount)(void*)pair - 1;
-}
-
 static RefCount summa_scheme_symbol_list_ref(const SummaSchemeSymbolList list) {
     return (RefCount)(void*)list - 1;
 }
@@ -4717,31 +5235,30 @@ static void summa_scheme_string_destroy(void* payload) {
     summa_string_dispose((SummaString)payload);
 }
 
-static void summa_scheme_pair_destroy(void* payload) {
-    const SummaSchemePair pair = (SummaSchemePair)payload;
-    summa_scheme_gc_unregister(&pair->gc);
-    SummaSchemeValue car = pair->car;
-    SummaSchemeValue cdr = pair->cdr;
-    pair->car            = summa_make_scheme_null();
-    pair->cdr            = summa_make_scheme_null();
-    summa_scheme_value_free_fast(&car);
-
-    while (cdr.type == SummaSchemePairType && cdr.value.pair) {
-        const SummaSchemePair next = cdr.value.pair;
-        const RefCount        nref = summa_scheme_pair_ref(next);
-        if (nref->count != 1) {
-            ref_count_release(nref);
-            return;
+static void summa_scheme_pair_dispose_chain(SummaSchemePair pair) {
+    for (;;) {
+        if (pair->gc.flags & SUMMA_GC_FLAG_REGISTERED) {
+            summa_scheme_gc_unregister(&pair->gc);
         }
-        nref->count = 0;
-        summa_scheme_gc_unregister(&next->gc);
-        SummaSchemeValue ncar = next->car;
-        SummaSchemeValue ncdr = next->cdr;
-        free(nref);
-        summa_scheme_value_free_fast(&ncar);
-        cdr = ncdr;
+        SummaSchemeValue car = pair->car;
+        SummaSchemeValue cdr = pair->cdr;
+        pair->car            = summa_make_scheme_null();
+        pair->cdr            = summa_make_scheme_null();
+        summa_scheme_slab_pair_free(pair);
+        summa_scheme_value_free_fast(&car);
+
+        if (cdr.type == SummaSchemePairType && cdr.value.pair) {
+            const SummaSchemePair            next = cdr.value.pair;
+            SummaSchemeSlabSlotHeader* const nhdr = summa_scheme_slab_hdr(next);
+            if (!summa_scheme_slab_ref_dec_is_zero(nhdr)) {
+                return;
+            }
+            pair = next;
+            continue;
+        }
+        summa_scheme_value_free_fast(&cdr);
+        return;
     }
-    summa_scheme_value_free_fast(&cdr);
 }
 
 static void summa_scheme_symbol_list_destroy(void* payload) {
@@ -4752,79 +5269,60 @@ static void              summa_scheme_list_free_deep(SummaList list);
 static void              summa_scheme_symbols_ensure(void);
 static SummaSchemeSyntax summa_scheme_static_syntax_find(SummaSchemeSymbolName name, SummaSchemeBuiltinFormId id);
 
-struct SummaSchemeVmBox_t {
-    SummaSchemeGCNode gc;
-    SummaSchemeValue  value;
-};
-
-struct SummaSchemeVmUpval_t {
-    SummaSchemeVmBox box; /* non-null iff captured mutable/letrec box */
-    SummaSchemeValue val; /* valid iff box == nullptr */
-};
-
 static void summa_scheme_vm_proto_release(SummaSchemeVmProto proto);
 
-static RefCount summa_scheme_vm_box_ref(const SummaSchemeVmBox b) {
-    return (RefCount)(void*)b - 1;
+static void summa_scheme_vm_box_dispose(const SummaSchemeVmBox b) {
+    if (b->gc.flags & SUMMA_GC_FLAG_REGISTERED) {
+        summa_scheme_gc_unregister(&b->gc);
+    }
+    const SummaVmVal v = b->value;
+    b->value           = SUMMA_VM_NULL;
+    summa_scheme_slab_vm_box_free(b);
+    summa_vm_val_release(v);
 }
 
-static void summa_scheme_vm_box_destroy(void* payload) {
-    const SummaSchemeVmBox b = (SummaSchemeVmBox)payload;
-    summa_scheme_gc_unregister(&b->gc);
-    SummaSchemeValue v = b->value;
-    b->value           = summa_make_scheme_null();
-    summa_scheme_value_free_fast(&v);
-}
-
-static SummaSchemeVmBox summa_scheme_vm_box_make(SummaSchemeValue moved_val) {
+static SummaSchemeVmBox summa_scheme_vm_box_make(SummaVmVal moved_val) {
     summa_scheme_gc_collect_if_due();
-    const RefCount ref = ref_count_make_with_destructor(struct SummaSchemeVmBox_t, summa_scheme_vm_box_destroy);
-    assert(ref);
-    const SummaSchemeVmBox b = ref_count_as(ref, SummaSchemeVmBox);
+    const SummaSchemeVmBox b = summa_scheme_slab_vm_box_alloc();
     b->value                 = moved_val;
-    summa_scheme_gc_register(&b->gc, SUMMA_GC_VM_BOX, b);
+    summa_scheme_gc_register_flagged(&b->gc, SUMMA_GC_VM_BOX, b, SUMMA_GC_FLAG_SLAB_VM_BOX);
     return b;
 }
 
 static SummaSchemeVmBox summa_scheme_vm_box_retain(const SummaSchemeVmBox b) {
     if (b) {
-        ref_count_acquire(summa_scheme_vm_box_ref(b));
+        summa_scheme_slab_ref_acquire(summa_scheme_slab_hdr(b));
     }
     return b;
 }
 
 static void summa_scheme_vm_box_release(const SummaSchemeVmBox b) {
-    if (b) {
-        ref_count_release(summa_scheme_vm_box_ref(b));
+    if (b && summa_scheme_slab_ref_dec_is_zero(summa_scheme_slab_hdr(b))) {
+        summa_scheme_vm_box_dispose(b);
     }
-}
-
-static RefCount summa_scheme_procedure_ref(const SummaSchemeProcedure proc) {
-    return (RefCount)(void*)proc - 1;
 }
 
 static RefCount summa_scheme_syntax_ref(const SummaSchemeSyntax syn) {
     return (RefCount)(void*)syn - 1;
 }
 
-static void summa_scheme_procedure_destroy(void* payload) {
-    const SummaSchemeProcedure p = (SummaSchemeProcedure)payload;
-    summa_scheme_gc_unregister(&p->gc);
+static void summa_scheme_procedure_dispose(const SummaSchemeProcedure p) {
+    if (p->gc.flags & SUMMA_GC_FLAG_REGISTERED) {
+        summa_scheme_gc_unregister(&p->gc);
+    }
     if (p->vm_proto) {
         summa_scheme_vm_proto_release(p->vm_proto);
         p->vm_proto = nullptr;
     }
     if (p->vm_upvals) {
         for (uint16_t i = 0; i < p->vm_upval_count; i++) {
-            if (p->vm_upvals[i].box) {
-                summa_scheme_vm_box_release(p->vm_upvals[i].box);
-                p->vm_upvals[i].box = nullptr;
-            } else {
-                summa_scheme_value_free_fast(&p->vm_upvals[i].val);
-                p->vm_upvals[i].val = summa_make_scheme_null();
-            }
+            const SummaVmVal uv = p->vm_upvals[i];
+            p->vm_upvals[i]     = SUMMA_VM_UNSPEC;
+            summa_vm_val_release(uv);
         }
-        free(p->vm_upvals);
+        if (p->vm_upvals != p->vm_inline_upvals) {
+            free(p->vm_upvals);
+        }
         p->vm_upvals      = nullptr;
         p->vm_upval_count = 0;
     }
@@ -4850,18 +5348,19 @@ static void summa_scheme_procedure_destroy(void* payload) {
             p->body = nullptr;
         }
     }
+    summa_scheme_slab_proc_free(p);
 }
 
 static SummaSchemeProcedure summa_scheme_procedure_retain(const SummaSchemeProcedure proc) {
     if (proc && !proc->is_static) {
-        ref_count_acquire(summa_scheme_procedure_ref(proc));
+        summa_scheme_slab_ref_acquire(summa_scheme_slab_hdr(proc));
     }
     return proc;
 }
 
 static void summa_scheme_procedure_release(const SummaSchemeProcedure proc) {
-    if (proc && !proc->is_static) {
-        ref_count_release(summa_scheme_procedure_ref(proc));
+    if (proc && !proc->is_static && summa_scheme_slab_ref_dec_is_zero(summa_scheme_slab_hdr(proc))) {
+        summa_scheme_procedure_dispose(proc);
     }
 }
 
@@ -4910,17 +5409,19 @@ static void summa_scheme_syntax_release(const SummaSchemeSyntax syn) {
 }
 
 static SummaSchemeProcedure summa_scheme_procedure_alloc(void) {
-    summa_scheme_gc_collect_if_due();
-    const RefCount ref = ref_count_make_with_destructor(struct SummaSchemeProcedure_t, summa_scheme_procedure_destroy);
-    assert(ref);
-    const SummaSchemeProcedure p = ref_count_as(ref, SummaSchemeProcedure);
+    const SummaSchemeProcedure p = summa_scheme_slab_proc_alloc();
     *p                           = (struct SummaSchemeProcedure_t){
+        .gc =
+            {
+                .kind         = (uint8_t)SUMMA_GC_PROC,
+                .flags        = SUMMA_GC_FLAG_SLAB_PROC,
+                .payload_base = p,
+            },
         .builtin_id   = -1,
         .intrinsic_id = -1,
         .role         = SUMMA_SCHEME_PROC_NORMAL,
         .fast_op      = SUMMA_FAST_OP_NONE,
     };
-    summa_scheme_gc_register(&p->gc, SUMMA_GC_PROC, p);
     return p;
 }
 
@@ -5070,15 +5571,25 @@ void summa_scheme_string_release(const SummaString string) {
     }
 }
 
-SummaSchemePair summa_scheme_pair_make_raw(SummaSchemeValue car, SummaSchemeValue cdr) {
-    summa_scheme_gc_collect_if_due();
-    const RefCount ref = ref_count_make_with_destructor(struct SummaSchemePair_t, summa_scheme_pair_destroy);
-    assert(ref);
-    const SummaSchemePair pair = ref_count_as(ref, SummaSchemePair);
+static void summa_scheme_pair_ensure_gc_registered(SummaSchemePair pair) {
+    if (pair && !(pair->gc.flags & SUMMA_GC_FLAG_REGISTERED)) {
+        summa_scheme_gc_collect_if_due();
+        summa_scheme_gc_register_flagged(&pair->gc, SUMMA_GC_PAIR, pair, SUMMA_GC_FLAG_SLAB_PAIR);
+    }
+}
+
+inline static SummaSchemePair summa_scheme_pair_make_raw_fast(SummaSchemeValue car, SummaSchemeValue cdr) {
+    const SummaSchemePair pair = summa_scheme_slab_pair_alloc();
+    pair->gc.kind              = (uint8_t)SUMMA_GC_PAIR;
+    pair->gc.flags             = SUMMA_GC_FLAG_SLAB_PAIR;
+    pair->gc.payload_base      = pair;
     pair->car                  = car;
     pair->cdr                  = cdr;
-    summa_scheme_gc_register(&pair->gc, SUMMA_GC_PAIR, pair);
     return pair;
+}
+
+SummaSchemePair summa_scheme_pair_make_raw(SummaSchemeValue car, SummaSchemeValue cdr) {
+    return summa_scheme_pair_make_raw_fast(car, cdr);
 }
 
 SummaSchemeValue summa_scheme_pair_make(SummaSchemeValue car, SummaSchemeValue cdr) {
@@ -5087,14 +5598,14 @@ SummaSchemeValue summa_scheme_pair_make(SummaSchemeValue car, SummaSchemeValue c
 
 SummaSchemePair summa_scheme_pair_retain(const SummaSchemePair pair) {
     if (pair) {
-        ref_count_acquire(summa_scheme_pair_ref(pair));
+        summa_scheme_slab_ref_acquire(summa_scheme_slab_hdr(pair));
     }
     return pair;
 }
 
 void summa_scheme_pair_release(const SummaSchemePair pair) {
-    if (pair) {
-        ref_count_release(summa_scheme_pair_ref(pair));
+    if (pair && summa_scheme_slab_ref_dec_is_zero(summa_scheme_slab_hdr(pair))) {
+        summa_scheme_pair_dispose_chain(pair);
     }
 }
 
@@ -5161,7 +5672,7 @@ size_t summa_scheme_string_ref_count(const SummaString string) {
 }
 
 size_t summa_scheme_pair_ref_count(const SummaSchemePair pair) {
-    return pair ? summa_scheme_pair_ref(pair)->count : 0;
+    return pair ? summa_scheme_slab_ref_load(summa_scheme_slab_hdr(pair)) : 0;
 }
 
 #pragma endregion Unified GC registry and counted payloads
@@ -5427,6 +5938,349 @@ void summa_scheme_value_free(SummaSchemeValue* value) {
     summa_scheme_value_free_heap(value);
 }
 
+/* ── SummaVmVal Boxed Fallback & Conversion Helpers ──────────────────────── */
+
+static bool summa_scheme_value_eq(const SummaSchemeValue* left, const SummaSchemeValue* right);
+
+static bool summa_vm_val_needs_boxed_gc(const SummaSchemeValue* val) {
+    switch (val->type) {
+    case SummaSchemeContinuationType:
+    case SummaSchemeEnvType:
+    case SummaSchemeErrorObjType:
+    case SummaSchemeParameterType:
+    case SummaSchemePortType:
+    case SummaSchemePromiseType:
+    case SummaSchemeRecordDescType:
+    case SummaSchemeRecordType:
+    case SummaSchemeSynIdType:
+        return true;
+    case SummaSchemeSyntaxType:
+        return val->value.syntax != nullptr && !val->value.syntax->is_static;
+    default:
+        return false;
+    }
+}
+
+static void summa_vm_boxed_destroy(void* payload) {
+    const SummaVmBoxedVal bv = (SummaVmBoxedVal)payload;
+    if (bv->gc_registered) {
+        summa_scheme_gc_unregister(&bv->gc);
+        bv->gc_registered = false;
+    }
+    SummaSchemeValue v = bv->val;
+    bv->val            = summa_make_scheme_null();
+    summa_scheme_value_free_fast(&v);
+}
+
+static SummaVmVal summa_vm_boxed_make(SummaSchemeValue moved_val) {
+    const bool needs_gc = summa_vm_val_needs_boxed_gc(&moved_val);
+    if (needs_gc) {
+        summa_scheme_gc_collect_if_due();
+    }
+    const RefCount ref = ref_count_make_with_destructor(SummaVmBoxedVal_t, summa_vm_boxed_destroy);
+    assert(ref);
+    const SummaVmBoxedVal bv = ref_count_as(ref, SummaVmBoxedVal);
+    bv->val                  = moved_val;
+    bv->gc_registered        = needs_gc;
+    if (needs_gc) {
+        summa_scheme_gc_register(&bv->gc, SUMMA_GC_VM_BOXED, bv);
+    } else {
+        bv->gc = (SummaSchemeGCNode){};
+    }
+    return summa_vm_from_boxed(bv);
+}
+
+#ifdef SUMMA_SCHEME_COPY_PAYLOADS
+static SUMMA_SCHEME_NOINLINE SummaVmVal summa_vm_val_retain_heap(SummaVmVal v) {
+    switch (v & SUMMA_VM_TAG_MASK) {
+    case SUMMA_VM_TAG_PAIR:
+        summa_scheme_pair_retain(summa_vm_as_pair(v));
+        return v;
+    case SUMMA_VM_TAG_PROC:
+        summa_scheme_procedure_retain(summa_vm_as_proc(v));
+        return v;
+    case SUMMA_VM_TAG_VM_BOX:
+        summa_scheme_vm_box_retain(summa_vm_as_vm_box(v));
+        return v;
+    case SUMMA_VM_TAG_VECTOR:
+        return summa_vm_from_vector(summa_scheme_list_copy_deep_counted(summa_vm_as_vector(v)));
+    case SUMMA_VM_TAG_STRING: {
+        const SummaString s = summa_vm_as_string(v);
+        return summa_vm_from_string(summa_scheme_string_make_n(s->value, s->length));
+    }
+    case SUMMA_VM_TAG_VALUES:
+        summa_scheme_list_retain(summa_vm_as_values(v));
+        return v;
+    case SUMMA_VM_TAG_BOXED:
+        summa_scheme_rc_retain(summa_vm_as_boxed(v));
+        return v;
+    default:
+        return v;
+    }
+}
+#endif
+
+static SUMMA_SCHEME_NOINLINE void summa_vm_val_destroy_heap(SummaVmVal v) {
+    switch (v & SUMMA_VM_TAG_MASK) {
+    case SUMMA_VM_TAG_PAIR:
+        summa_scheme_pair_dispose_chain(summa_vm_as_pair(v));
+        return;
+    case SUMMA_VM_TAG_PROC:
+        summa_scheme_procedure_dispose(summa_vm_as_proc(v));
+        return;
+    case SUMMA_VM_TAG_VM_BOX:
+        summa_scheme_vm_box_dispose(summa_vm_as_vm_box(v));
+        return;
+    case SUMMA_VM_TAG_VECTOR:
+    case SUMMA_VM_TAG_STRING:
+    case SUMMA_VM_TAG_VALUES:
+    case SUMMA_VM_TAG_BOXED: {
+        const RefCount rc = (RefCount)(void*)(uintptr_t)(v & SUMMA_VM_PAYLOAD_MASK) - 1;
+        rc->count         = 1u;
+        ref_count_release(rc);
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+static SUMMA_SCHEME_NOINLINE SummaVmVal summa_vm_box_move_slow(SummaSchemeValue moved_val) {
+    if ((int)moved_val.type == (int)SUMMA_SCHEME_VM_BOX_TYPE) {
+        return moved_val.value.vm_box ? summa_vm_from_vm_box(moved_val.value.vm_box) : summa_vm_boxed_make(moved_val);
+    }
+    switch (moved_val.type) {
+    case SummaSchemeCharacterType:
+        return summa_vm_from_char(moved_val.value.character.value);
+    case SummaSchemeEofType:
+        return SUMMA_VM_EOF;
+    case SummaSchemeUnspecifiedType:
+        return SUMMA_VM_UNSPEC;
+    case SummaSchemeFloatingType:
+        return summa_vm_from_double(moved_val.value.floating.value);
+    case SummaSchemeProcedureType:
+        return moved_val.value.procedure ? summa_vm_from_proc(moved_val.value.procedure)
+                                         : summa_vm_boxed_make(moved_val);
+    case SummaSchemeSyntaxType:
+        if (moved_val.value.syntax && moved_val.value.syntax->is_static) {
+            return summa_vm_from_ssyntax(moved_val.value.syntax);
+        }
+        return summa_vm_boxed_make(moved_val);
+    case SummaSchemeVectorType:
+        return moved_val.value.vector.value ? summa_vm_from_vector(moved_val.value.vector.value)
+                                            : summa_vm_boxed_make(moved_val);
+    case SummaSchemeStringType:
+        return moved_val.value.string.value ? summa_vm_from_string(moved_val.value.string.value)
+                                            : summa_vm_boxed_make(moved_val);
+    case SummaSchemeValuesType:
+        return moved_val.value.values_list ? summa_vm_from_values(moved_val.value.values_list)
+                                           : summa_vm_boxed_make(moved_val);
+    default:
+        return summa_vm_boxed_make(moved_val);
+    }
+}
+
+inline static SummaVmVal summa_vm_box_move(SummaSchemeValue moved_val) {
+    switch (moved_val.type) {
+    case SummaSchemeIntegerType:
+        if (summa_vm_i64_fits_fixnum(moved_val.value.integer.value)) {
+            return summa_vm_from_fixnum(moved_val.value.integer.value);
+        }
+        return summa_vm_boxed_make(moved_val);
+    case SummaSchemePairType:
+        if (moved_val.value.pair != nullptr) {
+            return summa_vm_from_pair(moved_val.value.pair);
+        }
+        return summa_vm_boxed_make(moved_val);
+    case SummaSchemeNullType:
+        return SUMMA_VM_NULL;
+    case SummaSchemeBooleanType:
+        return summa_vm_from_bool(moved_val.value.boolean.value);
+    case SummaSchemeSymbolType:
+        return summa_vm_from_symbol(moved_val.value.symbol.value);
+    case SummaSchemeFloatingType:
+        return summa_vm_from_double(moved_val.value.floating.value);
+    case SummaSchemeUnspecifiedType:
+        return SUMMA_VM_UNSPEC;
+    default:
+        return summa_vm_box_move_slow(moved_val);
+    }
+}
+
+static SUMMA_SCHEME_NOINLINE SummaVmVal summa_vm_box_copy_slow(const SummaSchemeValue* src) {
+    SummaSchemeValue cp = {};
+    summa_scheme_value_copy_fast(&cp, src);
+    return summa_vm_box_move(cp);
+}
+
+inline static SummaVmVal summa_vm_box_copy(const SummaSchemeValue* src) {
+    switch (src->type) {
+    case SummaSchemeIntegerType:
+        if (summa_vm_i64_fits_fixnum(src->value.integer.value)) {
+            return summa_vm_from_fixnum(src->value.integer.value);
+        }
+        return summa_vm_boxed_make(*src);
+    case SummaSchemePairType:
+        if (src->value.pair != nullptr) {
+            return summa_vm_from_pair(summa_scheme_pair_retain(src->value.pair));
+        }
+        return summa_vm_boxed_make(*src);
+    case SummaSchemeNullType:
+        return SUMMA_VM_NULL;
+    case SummaSchemeBooleanType:
+        return summa_vm_from_bool(src->value.boolean.value);
+    case SummaSchemeSymbolType:
+        return summa_vm_from_symbol(src->value.symbol.value);
+    case SummaSchemeFloatingType:
+        return summa_vm_from_double(src->value.floating.value);
+    case SummaSchemeUnspecifiedType:
+        return SUMMA_VM_UNSPEC;
+    case SummaSchemeProcedureType:
+        if (src->value.procedure != nullptr) {
+            return summa_vm_from_proc(summa_scheme_procedure_retain(src->value.procedure));
+        }
+        return summa_vm_boxed_make(*src);
+    case SummaSchemeVectorType:
+        if (src->value.vector.value != nullptr) {
+            return summa_vm_from_vector(SUMMA_SCHEME_VECTOR_SHARE(src->value.vector.value));
+        }
+        return summa_vm_boxed_make(*src);
+    case SummaSchemeStringType:
+        if (src->value.string.value != nullptr) {
+            return summa_vm_from_string(SUMMA_SCHEME_STRING_SHARE(src->value.string.value));
+        }
+        return summa_vm_boxed_make(*src);
+    default:
+        return summa_vm_box_copy_slow(src);
+    }
+}
+
+static SUMMA_SCHEME_NOINLINE SummaSchemeValue summa_vm_unbox_borrow_slow(SummaVmVal v) {
+    if (summa_vm_is_double(v)) {
+        return summa_make_scheme_floating(summa_vm_as_double(v));
+    }
+    switch (v & SUMMA_VM_TAG_MASK) {
+    case SUMMA_VM_TAG_BOOL:
+        return summa_make_scheme_boolean(v != SUMMA_VM_FALSE);
+    case SUMMA_VM_NULL:
+        return summa_make_scheme_null();
+    case SUMMA_VM_TAG_IMM:
+        if (v == SUMMA_VM_UNSPEC) {
+            return summa_make_scheme_unspecified();
+        }
+        if (v == SUMMA_VM_EOF) {
+            return summa_make_scheme_eof();
+        }
+        return summa_make_scheme_character(summa_vm_as_char(v));
+    case SUMMA_VM_TAG_SPROC:
+    case SUMMA_VM_TAG_PROC:
+        return (SummaSchemeValue){.type = SummaSchemeProcedureType, .value.procedure = summa_vm_as_proc(v)};
+    case SUMMA_VM_TAG_SSYNTAX:
+        return (SummaSchemeValue){.type = SummaSchemeSyntaxType, .value.syntax = summa_vm_as_ssyntax(v)};
+    case SUMMA_VM_TAG_VM_BOX:
+        return (SummaSchemeValue){.type = SUMMA_SCHEME_VM_BOX_TYPE, .value.vm_box = summa_vm_as_vm_box(v)};
+    case SUMMA_VM_TAG_VECTOR:
+        return summa_make_scheme_vector(summa_vm_as_vector(v));
+    case SUMMA_VM_TAG_STRING:
+        return (SummaSchemeValue){.type = SummaSchemeStringType, .value.string = {.value = summa_vm_as_string(v)}};
+    case SUMMA_VM_TAG_VALUES:
+        return (SummaSchemeValue){.type = SummaSchemeValuesType, .value.values_list = summa_vm_as_values(v)};
+    case SUMMA_VM_TAG_BOXED:
+        return summa_vm_as_boxed(v)->val;
+    default:
+        return summa_make_scheme_unspecified();
+    }
+}
+
+inline static SummaSchemeValue summa_vm_unbox_borrow(SummaVmVal v) {
+    const uint64_t tag = v & SUMMA_VM_TAG_MASK;
+    if (tag == SUMMA_VM_TAG_FIXNUM) {
+        return summa_make_scheme_integer(summa_vm_as_fixnum(v));
+    }
+    if (tag == SUMMA_VM_TAG_PAIR) {
+        return summa_make_scheme_pair(summa_vm_as_pair(v));
+    }
+    if (v == SUMMA_VM_NULL) {
+        return summa_make_scheme_null();
+    }
+    if (tag == SUMMA_VM_TAG_SYMBOL) {
+        return summa_make_scheme_symbol_name(summa_vm_as_symbol(v));
+    }
+    return summa_vm_unbox_borrow_slow(v);
+}
+
+static SUMMA_SCHEME_NOINLINE SummaSchemeValue summa_vm_unbox_copy_slow(SummaVmVal v) {
+    const SummaSchemeValue borrowed = summa_vm_unbox_borrow_slow(v);
+    SummaSchemeValue       out      = {};
+    summa_scheme_value_copy_fast(&out, &borrowed);
+    return out;
+}
+
+inline static SummaSchemeValue summa_vm_unbox_copy(SummaVmVal v) {
+    const uint64_t tag = v & SUMMA_VM_TAG_MASK;
+    if (tag == SUMMA_VM_TAG_FIXNUM) {
+        return summa_make_scheme_integer(summa_vm_as_fixnum(v));
+    }
+    if (tag == SUMMA_VM_TAG_PAIR) {
+        return summa_make_scheme_pair(summa_scheme_pair_retain(summa_vm_as_pair(v)));
+    }
+    if (v == SUMMA_VM_NULL) {
+        return summa_make_scheme_null();
+    }
+    if (tag == SUMMA_VM_TAG_SYMBOL) {
+        return summa_make_scheme_symbol_name(summa_vm_as_symbol(v));
+    }
+    if (v == SUMMA_VM_FALSE || v == SUMMA_VM_TRUE) {
+        return summa_make_scheme_boolean(v != SUMMA_VM_FALSE);
+    }
+    return summa_vm_unbox_copy_slow(v);
+}
+
+static SUMMA_SCHEME_NOINLINE SummaSchemeValue summa_vm_unbox_move_slow(SummaVmVal v) {
+    if ((v & SUMMA_VM_TAG_MASK) == SUMMA_VM_TAG_BOXED) {
+        const SummaVmBoxedVal bv  = summa_vm_as_boxed(v);
+        SummaSchemeValue      out = {};
+        summa_scheme_value_copy_fast(&out, &bv->val);
+        summa_scheme_rc_release(bv);
+        return out;
+    }
+    return summa_vm_unbox_borrow_slow(v);
+}
+
+inline static SummaSchemeValue summa_vm_unbox_move(SummaVmVal v) {
+    const uint64_t tag = v & SUMMA_VM_TAG_MASK;
+    if (tag == SUMMA_VM_TAG_FIXNUM) {
+        return summa_make_scheme_integer(summa_vm_as_fixnum(v));
+    }
+    if (tag == SUMMA_VM_TAG_PAIR) {
+        return summa_make_scheme_pair(summa_vm_as_pair(v));
+    }
+    if (v == SUMMA_VM_NULL) {
+        return summa_make_scheme_null();
+    }
+    if (tag == SUMMA_VM_TAG_SYMBOL) {
+        return summa_make_scheme_symbol_name(summa_vm_as_symbol(v));
+    }
+    return summa_vm_unbox_move_slow(v);
+}
+
+static SUMMA_SCHEME_NOINLINE bool summa_vm_val_eq_slow(SummaVmVal a, SummaVmVal b) {
+    const SummaSchemeValue va = summa_vm_unbox_borrow(a);
+    const SummaSchemeValue vb = summa_vm_unbox_borrow(b);
+    return summa_scheme_value_eq(&va, &vb);
+}
+
+inline static bool summa_vm_val_eq(SummaVmVal a, SummaVmVal b) {
+    if (a == b) {
+        return true;
+    }
+    if (((a & SUMMA_VM_TAG_MASK) == SUMMA_VM_TAG_BOXED && (b & SUMMA_VM_TAG_MASK) == SUMMA_VM_TAG_BOXED) ||
+        (summa_vm_is_proc(a) && summa_vm_is_proc(b))) {
+        return summa_vm_val_eq_slow(a, b);
+    }
+    return false;
+}
+
 typedef struct {
     const void* a;
     const void* b;
@@ -5649,7 +6503,40 @@ typedef enum {
     SUMMA_GC_EDGE_SUBTRACT = 0,
     SUMMA_GC_EDGE_MARK,
     SUMMA_GC_EDGE_BREAK,
+    SUMMA_GC_EDGE_DISCOVER,
 } SummaSchemeGCOp;
+
+static size_t summa_scheme_gc_node_ref_count(const SummaSchemeGCNode* node) {
+    if (node->flags & SUMMA_GC_FLAG_ANY_SLAB) {
+        return summa_scheme_slab_ref_load(summa_scheme_slab_hdr(node->payload_base));
+    }
+    return summa_scheme_gc_node_ref(node)->count;
+}
+
+static void summa_scheme_gc_node_acquire(SummaSchemeGCNode* node) {
+    if (node->flags & SUMMA_GC_FLAG_ANY_SLAB) {
+        summa_scheme_slab_ref_acquire(summa_scheme_slab_hdr(node->payload_base));
+        return;
+    }
+    ref_count_acquire(summa_scheme_gc_node_ref(node));
+}
+
+static void summa_scheme_gc_node_release(SummaSchemeGCNode* node) {
+    const uint16_t flags = node->flags;
+    if (flags & SUMMA_GC_FLAG_SLAB_PAIR) {
+        summa_scheme_pair_release((SummaSchemePair)node->payload_base);
+        return;
+    }
+    if (flags & SUMMA_GC_FLAG_SLAB_PROC) {
+        summa_scheme_procedure_release((SummaSchemeProcedure)node->payload_base);
+        return;
+    }
+    if (flags & SUMMA_GC_FLAG_SLAB_VM_BOX) {
+        summa_scheme_vm_box_release((SummaSchemeVmBox)node->payload_base);
+        return;
+    }
+    ref_count_release(summa_scheme_gc_node_ref(node));
+}
 
 static void
 summa_scheme_gc_visit_child(SummaSchemeGCNode* target, SummaSchemeGCOp op, SummaSchemeGCNodeList worklist) {
@@ -5657,6 +6544,22 @@ summa_scheme_gc_visit_child(SummaSchemeGCNode* target, SummaSchemeGCOp op, Summa
         return;
     }
     switch (op) {
+    case SUMMA_GC_EDGE_DISCOVER: {
+        if (!(target->flags & SUMMA_GC_FLAG_REGISTERED)) {
+            target->payload_base = (void*)target;
+            target->flags |= (uint16_t)(SUMMA_GC_FLAG_REGISTERED | SUMMA_GC_FLAG_TEMP_DISCOVERED);
+            target->reachable     = 0u;
+            target->trial_count   = 0u;
+            target->registry_prev = nullptr;
+            target->registry_next = SUMMA_SCHEME_GC_REGISTRY;
+            if (target->registry_next) {
+                target->registry_next->registry_prev = target;
+            }
+            SUMMA_SCHEME_GC_REGISTRY = target;
+            SUMMA_SCHEME_LIVE_GC_NODES++;
+            summa_gc_node_list_push(worklist, &target);
+        }
+    } break;
     case SUMMA_GC_EDGE_SUBTRACT: {
         assert(target->trial_count > 0);
         target->trial_count--;
@@ -5668,9 +6571,50 @@ summa_scheme_gc_visit_child(SummaSchemeGCNode* target, SummaSchemeGCOp op, Summa
         }
     } break;
     case SUMMA_GC_EDGE_BREAK: {
-        ref_count_release(summa_scheme_gc_node_ref(target));
+        summa_scheme_gc_node_release(target);
     } break;
     }
+}
+
+static void summa_scheme_gc_visit_vmval(SummaVmVal* slot, SummaSchemeGCOp op, SummaSchemeGCNodeList worklist) {
+    const SummaVmVal v = *slot;
+    if (!summa_vm_is_heap(v)) {
+        return;
+    }
+    SummaSchemeGCNode* target = nullptr;
+    switch (v & SUMMA_VM_TAG_MASK) {
+    case SUMMA_VM_TAG_PAIR:
+        target = &summa_vm_as_pair(v)->gc;
+        break;
+    case SUMMA_VM_TAG_PROC:
+        target = &summa_vm_as_proc(v)->gc;
+        break;
+    case SUMMA_VM_TAG_VM_BOX:
+        target = &summa_vm_as_vm_box(v)->gc;
+        break;
+    case SUMMA_VM_TAG_VECTOR:
+        target = &((SummaSchemeCountedList_t*)summa_vm_as_vector(v))->gc;
+        break;
+    case SUMMA_VM_TAG_VALUES:
+        target = &((SummaSchemeCountedList_t*)summa_vm_as_values(v))->gc;
+        break;
+    case SUMMA_VM_TAG_BOXED: {
+        const SummaVmBoxedVal bv = summa_vm_as_boxed(v);
+        if (bv->gc_registered) {
+            target = &bv->gc;
+        }
+    } break;
+    case SUMMA_VM_TAG_STRING:
+    default:
+        return;
+    }
+    if (!target) {
+        return;
+    }
+    if (op == SUMMA_GC_EDGE_BREAK) {
+        *slot = SUMMA_VM_NULL;
+    }
+    summa_scheme_gc_visit_child(target, op, worklist);
 }
 
 static void summa_scheme_gc_visit_value(SummaSchemeValue* val, SummaSchemeGCOp op, SummaSchemeGCNodeList worklist);
@@ -5816,11 +6760,7 @@ static void summa_scheme_gc_visit_node(SummaSchemeGCNode* node, SummaSchemeGCOp 
         SUMMA_SCHEME_GC_VISIT_PTR(p->closure, &p->closure->gc, op, worklist);
         if (p->vm_upvals) {
             for (uint16_t i = 0; i < p->vm_upval_count; i++) {
-                if (p->vm_upvals[i].box) {
-                    SUMMA_SCHEME_GC_VISIT_PTR(p->vm_upvals[i].box, &p->vm_upvals[i].box->gc, op, worklist);
-                } else {
-                    summa_scheme_gc_visit_value(&p->vm_upvals[i].val, op, worklist);
-                }
+                summa_scheme_gc_visit_vmval(&p->vm_upvals[i], op, worklist);
             }
         }
         if (p->body) {
@@ -5956,7 +6896,11 @@ static void summa_scheme_gc_visit_node(SummaSchemeGCNode* node, SummaSchemeGCOp 
     } break;
     case SUMMA_GC_VM_BOX: {
         const SummaSchemeVmBox b = (SummaSchemeVmBox)node->payload_base;
-        summa_scheme_gc_visit_value(&b->value, op, worklist);
+        summa_scheme_gc_visit_vmval(&b->value, op, worklist);
+    } break;
+    case SUMMA_GC_VM_BOXED: {
+        const SummaVmBoxedVal bv = (SummaVmBoxedVal)node->payload_base;
+        summa_scheme_gc_visit_value(&bv->val, op, worklist);
     } break;
     }
 }
@@ -7058,10 +8002,24 @@ size_t summa_scheme_collect_cycles(void) {
     if (SUMMA_SCHEME_GC_RUNNING) {
         return 0;
     }
+    if (SUMMA_SCHEME_GC_REGISTRY == nullptr) {
+        summa_scheme_slab_pools_reclaim_empty();
+        SUMMA_SCHEME_GC_THRESHOLD = SUMMA_SCHEME_GC_MIN_THRESHOLD;
+        return 0;
+    }
     SUMMA_SCHEME_GC_RUNNING = true;
 
+    const SummaSchemeGCNodeList discovered = summa_gc_node_list_make_empty();
     for (SummaSchemeGCNode* node = SUMMA_SCHEME_GC_REGISTRY; node; node = node->registry_next) {
-        node->trial_count = (uint32_t)summa_scheme_gc_node_ref(node)->count;
+        summa_scheme_gc_visit_node(node, SUMMA_GC_EDGE_DISCOVER, discovered);
+    }
+    for (size_t i = 0; i < discovered->length; i++) {
+        summa_scheme_gc_visit_node(discovered->value[i], SUMMA_GC_EDGE_DISCOVER, discovered);
+    }
+    summa_gc_node_list_free(discovered);
+
+    for (SummaSchemeGCNode* node = SUMMA_SCHEME_GC_REGISTRY; node; node = node->registry_next) {
+        node->trial_count = (uint32_t)summa_scheme_gc_node_ref_count(node);
         node->reachable   = 0u;
     }
     for (SummaSchemeGCNode* node = SUMMA_SCHEME_GC_REGISTRY; node; node = node->registry_next) {
@@ -7083,7 +8041,7 @@ size_t summa_scheme_collect_cycles(void) {
     const SummaSchemeGCNodeList condemned = summa_gc_node_list_make_empty();
     for (SummaSchemeGCNode* node = SUMMA_SCHEME_GC_REGISTRY; node; node = node->registry_next) {
         if (!node->reachable) {
-            ref_count_acquire(summa_scheme_gc_node_ref(node));
+            summa_scheme_gc_node_acquire(node);
             summa_gc_node_list_push(condemned, &node);
         }
     }
@@ -7092,9 +8050,21 @@ size_t summa_scheme_collect_cycles(void) {
     }
     const size_t collected = condemned->length;
     for (size_t i = 0; i < collected; i++) {
-        ref_count_release(summa_scheme_gc_node_ref(condemned->value[i]));
+        summa_scheme_gc_node_release(condemned->value[i]);
     }
     summa_gc_node_list_free(condemned);
+
+    /* Detach surviving transiently-discovered acyclic pairs/procedures so they stay
+     * outside SUMMA_SCHEME_GC_REGISTRY and do not inflate GC threshold or live count. */
+    for (SummaSchemeGCNode* node = SUMMA_SCHEME_GC_REGISTRY; node != nullptr;) {
+        SummaSchemeGCNode* const next = node->registry_next;
+        if (node->flags & SUMMA_GC_FLAG_TEMP_DISCOVERED) {
+            summa_scheme_gc_unregister(node);
+        }
+        node = next;
+    }
+
+    summa_scheme_slab_pools_reclaim_empty();
 
     const size_t next         = SUMMA_SCHEME_LIVE_GC_NODES * 2;
     SUMMA_SCHEME_GC_THRESHOLD = next > SUMMA_SCHEME_GC_MIN_THRESHOLD ? next : (size_t)SUMMA_SCHEME_GC_MIN_THRESHOLD;
@@ -7448,6 +8418,7 @@ static SummaSchemeError summa_scheme_strip_syntax_rec(
         SummaSchemeValue ca = {}, cd = {};
         summa_scheme_strip_syntax_rec(&sp->car, map, len, cap, &ca);
         summa_scheme_strip_syntax_rec(&sp->cdr, map, len, cap, &cd);
+        summa_scheme_pair_ensure_gc_registered(np);
         np->car = ca;
         np->cdr = cd;
         *out    = summa_make_scheme_pair(np);
@@ -8899,6 +9870,7 @@ static SummaSchemeError summa_scheme_builtin_set_car([[maybe_unused]] const Summ
     }
     SummaSchemeValue copy = {};
     summa_scheme_value_copy(&copy, &args->value[1]);
+    summa_scheme_pair_ensure_gc_registered(args->value[0].value.pair);
     summa_scheme_value_free(&args->value[0].value.pair->car);
     args->value[0].value.pair->car = copy;
     *out                           = summa_scheme_unspecified();
@@ -8918,6 +9890,7 @@ static SummaSchemeError summa_scheme_builtin_set_cdr([[maybe_unused]] const Summ
     }
     SummaSchemeValue copy = {};
     summa_scheme_value_copy(&copy, &args->value[1]);
+    summa_scheme_pair_ensure_gc_registered(args->value[0].value.pair);
     summa_scheme_value_free(&args->value[0].value.pair->cdr);
     args->value[0].value.pair->cdr = copy;
     *out                           = summa_scheme_unspecified();
@@ -12231,6 +13204,7 @@ static SummaSchemeError summa_scheme_builtin_list_set([[maybe_unused]] const Sum
         if (pos == idx) {
             SummaSchemeValue copy = {};
             summa_scheme_value_copy(&copy, &args->value[2]);
+            summa_scheme_pair_ensure_gc_registered(cur->value.pair);
             summa_scheme_value_free(&cur->value.pair->car);
             cur->value.pair->car = copy;
             *out                 = summa_scheme_unspecified();
@@ -21407,7 +22381,7 @@ struct SummaSchemeVmProto_t {
     SummaList                 source_body;
     uint32_t*                 code;
     uint32_t                  code_len;
-    SummaSchemeValue*         consts;
+    SummaVmVal*               consts;
     uint32_t                  const_count;
     SummaSchemeVmProto*       children;
     uint32_t                  child_count;
@@ -21450,7 +22424,7 @@ static void summa_scheme_vm_proto_release(SummaSchemeVmProto proto) {
     }
     free(proto->code);
     for (uint32_t i = 0; i < proto->const_count; i++) {
-        summa_scheme_value_free_fast(&proto->consts[i]);
+        summa_vm_val_release(proto->consts[i]);
     }
     free(proto->consts);
     for (uint32_t i = 0; i < proto->child_count; i++) {
@@ -21593,23 +22567,19 @@ inline static uint16_t summa_vm_bx(uint32_t ins) {
 }
 
 inline static int32_t summa_vm_sb(uint32_t ins) {
-    const uint32_t v = (ins >> 16) & 0xFFu;
-    return (v & 0x80u) ? (int32_t)(v | 0xFFFFFF00u) : (int32_t)v;
+    return (int32_t)(int8_t)((ins >> 16) & 0xFFu);
 }
 
 inline static int32_t summa_vm_sc(uint32_t ins) {
-    const uint32_t v = (ins >> 24) & 0xFFu;
-    return (v & 0x80u) ? (int32_t)(v | 0xFFFFFF00u) : (int32_t)v;
+    return (int32_t)(int8_t)(ins >> 24);
 }
 
 inline static int32_t summa_vm_sbx(uint32_t ins) {
-    const uint32_t v = (ins >> 16) & 0xFFFFu;
-    return (v & 0x8000u) ? (int32_t)(v | 0xFFFF0000u) : (int32_t)v;
+    return (int32_t)(int16_t)(ins >> 16);
 }
 
 inline static int32_t summa_vm_sjx(uint32_t ins) {
-    const uint32_t v = (ins >> 8) & 0x00FFFFFFu;
-    return (v & 0x00800000u) ? (int32_t)(v | 0xFF000000u) : (int32_t)v;
+    return (int32_t)ins >> 8;
 }
 
 /* ── Single-Pass Register Bytecode Compiler ──────────────────────────────── */
@@ -22501,7 +23471,7 @@ typedef struct SummaVmFuncCompiler {
     uint32_t*                   code;
     uint32_t                    code_len;
     uint32_t                    code_cap;
-    SummaSchemeValue*           consts;
+    SummaVmVal*                 consts;
     uint32_t                    const_len;
     uint32_t                    const_cap;
     SummaSchemeVmProto*         children;
@@ -22557,7 +23527,7 @@ static void vm_fc_init(SummaVmFuncCompiler*  fc,
 static void vm_fc_dispose_buffers(SummaVmFuncCompiler* fc, bool release_children) {
     free(fc->code);
     for (uint32_t i = 0; i < fc->const_len; i++) {
-        summa_scheme_value_free_fast(&fc->consts[i]);
+        summa_vm_val_release(fc->consts[i]);
     }
     free(fc->consts);
     if (release_children) {
@@ -22660,35 +23630,26 @@ static uint16_t vm_add_const(SummaVmFuncCompiler* fc, const SummaSchemeValue* va
     if (fc->root->failed) {
         return 0u;
     }
-    for (uint32_t i = 0; i < fc->const_len; i++) {
-        const SummaSchemeValue* ex = &fc->consts[i];
-        if (ex->type != val->type) {
-            continue;
-        }
-        if (val->type == SummaSchemeIntegerType && ex->value.integer.value == val->value.integer.value) {
-            return (uint16_t)i;
-        }
-        if (val->type == SummaSchemeSymbolType && ex->value.symbol.value == val->value.symbol.value) {
-            return (uint16_t)i;
-        }
-        if (val->type == SummaSchemeFloatingType &&
-            memcmp(&ex->value.floating.value, &val->value.floating.value, sizeof(double)) == 0) {
-            return (uint16_t)i;
+    const SummaVmVal cv = summa_vm_box_copy(val);
+    if (!summa_vm_is_heap(cv)) {
+        for (uint32_t i = 0; i < fc->const_len; i++) {
+            if (fc->consts[i] == cv) {
+                return (uint16_t)i;
+            }
         }
     }
     if (fc->const_len >= 65535u) {
+        summa_vm_val_release(cv);
         fc->root->failed = true;
         return 0u;
     }
     if (fc->const_len == fc->const_cap) {
         fc->const_cap = fc->const_cap ? fc->const_cap * 2u : 16u;
-        fc->consts    = realloc(fc->consts, fc->const_cap * sizeof(SummaSchemeValue));
+        fc->consts    = realloc(fc->consts, fc->const_cap * sizeof(SummaVmVal));
         assert(fc->consts);
     }
-    SummaSchemeValue cp = {};
-    summa_scheme_value_copy_fast(&cp, val);
     const uint16_t idx = (uint16_t)fc->const_len++;
-    fc->consts[idx]    = cp;
+    fc->consts[idx]    = cv;
     return idx;
 }
 
@@ -24933,20 +25894,24 @@ static SummaSchemeVmProto summa_scheme_vm_compile_expr(const SummaSchemeValue* e
 #define SUMMA_SCHEME_VM_INLINE_STACK 512u
 #define SUMMA_SCHEME_VM_INLINE_FRAMES 64u
 
+#define SUMMA_VM_FR_EXPECT_SINGLE ((uint8_t)1u << 0)
+#define SUMMA_VM_FR_OWNS_PROC ((uint8_t)1u << 1)
+#define SUMMA_VM_FR_OWNS_PROTO ((uint8_t)1u << 2)
+#define SUMMA_VM_FR_NO_DEST ((uint8_t)1u << 3)
+
 typedef struct {
     SummaSchemeProcedure   proc;
     SummaSchemeVmProto     proto;
     SummaSchemeEnvironment base_env;
     uint32_t               bp;
-    uint32_t               saved_pc;
-    int16_t                dest_reg;
-    bool                   expect_single;
-    bool                   owns_proc;
-    bool                   owns_proto;
+    uint16_t               saved_pc;
+    uint8_t                dest_reg;
+    uint8_t                flags;
 } SummaSchemeVmFrame;
+static_assert(sizeof(SummaSchemeVmFrame) == 32, "SummaSchemeVmFrame must be 32 bytes");
 
 typedef struct {
-    SummaSchemeValue*   stack;
+    SummaVmVal*         stack;
     uint32_t            stack_cap;
     SummaSchemeVmFrame* frames;
     uint32_t            frames_cap;
@@ -24954,7 +25919,7 @@ typedef struct {
     SummaSchemeVmProto* deferred_protos;
     uint32_t            deferred_proto_len;
     uint32_t            deferred_proto_cap;
-    SummaSchemeValue    inline_stack[SUMMA_SCHEME_VM_INLINE_STACK];
+    SummaVmVal          inline_stack[SUMMA_SCHEME_VM_INLINE_STACK];
     SummaSchemeVmFrame  inline_frames[SUMMA_SCHEME_VM_INLINE_FRAMES];
 } SummaSchemeVmState;
 
@@ -24964,13 +25929,6 @@ typedef enum {
     SUMMA_VM_EXIT_ERROR,
     SUMMA_VM_EXIT_HARD_ERROR,
 } SummaSchemeVmExit;
-
-inline static void summa_scheme_vm_set_reg(SummaSchemeValue* slot, SummaSchemeValue val) {
-    if ((unsigned)slot->type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-        summa_scheme_value_free_fast(slot);
-    }
-    *slot = val;
-}
 
 static void summa_scheme_vm_defer_proto(SummaSchemeVmState* vm, SummaSchemeVmProto proto) {
     if (!proto) {
@@ -24995,9 +25953,9 @@ static void summa_scheme_vm_flush_deferred_protos(SummaSchemeVmState* vm) {
 static void summa_scheme_vm_pin_borrowed_frames(SummaSchemeVmState* vm) {
     for (uint32_t i = 0; i <= vm->fp; i++) {
         SummaSchemeVmFrame* const f = &vm->frames[i];
-        if (f->proc && !f->owns_proc) {
+        if (f->proc && !(f->flags & SUMMA_VM_FR_OWNS_PROC)) {
             summa_scheme_procedure_retain(f->proc);
-            f->owns_proc = true;
+            f->flags |= SUMMA_VM_FR_OWNS_PROC;
         }
     }
 }
@@ -25030,7 +25988,7 @@ static void summa_scheme_vm_state_dispose(SummaSchemeVmState* vm) {
     vm->frames_cap = 0u;
 }
 
-static void summa_scheme_vm_ensure_stack(SummaSchemeVmState* vm, uint32_t needed) {
+static SUMMA_SCHEME_NOINLINE void summa_scheme_vm_ensure_stack(SummaSchemeVmState* vm, uint32_t needed) {
     if (needed <= vm->stack_cap) {
         return;
     }
@@ -25039,19 +25997,19 @@ static void summa_scheme_vm_ensure_stack(SummaSchemeVmState* vm, uint32_t needed
         new_cap *= 2u;
     }
     if (vm->stack == vm->inline_stack) {
-        SummaSchemeValue* ns = malloc((size_t)new_cap * sizeof(SummaSchemeValue));
+        SummaVmVal* ns = malloc((size_t)new_cap * sizeof(SummaVmVal));
         assert(ns);
-        memcpy(ns, vm->inline_stack, (size_t)vm->stack_cap * sizeof(SummaSchemeValue));
+        memcpy(ns, vm->inline_stack, (size_t)vm->stack_cap * sizeof(SummaVmVal));
         vm->stack = ns;
     } else {
-        SummaSchemeValue* ns = realloc(vm->stack, (size_t)new_cap * sizeof(SummaSchemeValue));
+        SummaVmVal* ns = realloc(vm->stack, (size_t)new_cap * sizeof(SummaVmVal));
         assert(ns);
         vm->stack = ns;
     }
     vm->stack_cap = new_cap;
 }
 
-static void summa_scheme_vm_ensure_frames(SummaSchemeVmState* vm, uint32_t needed) {
+static SUMMA_SCHEME_NOINLINE void summa_scheme_vm_ensure_frames(SummaSchemeVmState* vm, uint32_t needed) {
     if (needed <= vm->frames_cap) {
         return;
     }
@@ -25075,16 +26033,15 @@ static void summa_scheme_vm_ensure_frames(SummaSchemeVmState* vm, uint32_t neede
 static void summa_scheme_vm_pop_top_frame(SummaSchemeVmState* vm) {
     SummaSchemeVmFrame* const fr   = &vm->frames[vm->fp];
     const uint32_t            regs = fr->proto->max_regs;
-    SummaSchemeValue* const   base = vm->stack + fr->bp;
+    SummaVmVal* const         base = vm->stack + fr->bp;
     for (uint32_t i = 0; i < regs; i++) {
-        if ((unsigned)base[i].type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-            summa_scheme_value_free_fast(&base[i]);
-        }
-        base[i] = summa_make_scheme_unspecified();
+        const SummaVmVal v = base[i];
+        base[i]            = SUMMA_VM_UNSPEC;
+        summa_vm_val_release(v);
     }
-    if (fr->owns_proc) {
+    if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
         summa_scheme_procedure_release(fr->proc);
-    } else if (fr->owns_proto) {
+    } else if (fr->flags & SUMMA_VM_FR_OWNS_PROTO) {
         summa_scheme_vm_proto_release(fr->proto);
     }
     *fr = (SummaSchemeVmFrame){};
@@ -25101,13 +26058,13 @@ static void summa_scheme_vm_clear_all(SummaSchemeVmState* vm) {
     summa_scheme_vm_flush_deferred_protos(vm);
 }
 
-static void summa_scheme_vm_reify_frames(SummaSchemeVmState*       vm,
-                                         SummaSchemeContFramePool* frame_pool,
-                                         SummaSchemeWindNode       winds,
-                                         SummaSchemeParamFrame     params,
-                                         SummaSchemeHandlerNode    handlers,
-                                         SummaSchemeContFrame*     io_k,
-                                         uint32_t                  top_fp) {
+static SUMMA_SCHEME_NOINLINE void summa_scheme_vm_reify_frames(SummaSchemeVmState*       vm,
+                                                               SummaSchemeContFramePool* frame_pool,
+                                                               SummaSchemeWindNode       winds,
+                                                               SummaSchemeParamFrame     params,
+                                                               SummaSchemeHandlerNode    handlers,
+                                                               SummaSchemeContFrame*     io_k,
+                                                               uint32_t                  top_fp) {
     for (uint32_t i = 0; i <= top_fp; i++) {
         SummaSchemeVmFrame* const fr = &vm->frames[i];
         SummaSchemeProcedure      fp = fr->proc;
@@ -25123,25 +26080,24 @@ static void summa_scheme_vm_reify_frames(SummaSchemeVmState*       vm,
         }
         const SummaSchemeContFrame cf = summa_scheme_cont_frame_acquire(
             frame_pool, SUMMA_CONT_VM_FRAME, *io_k, fr->base_env, winds, params, handlers);
-        cf->a                         = (SummaSchemeValue){.type = SummaSchemeProcedureType, .value.procedure = fp};
-        cf->idx                       = (size_t)fr->saved_pc;
-        cf->count                     = (fr->dest_reg >= 0) ? (size_t)fr->dest_reg : 0u;
-        cf->substate                  = (fr->dest_reg < 0) ? 1u : 0u;
-        cf->flag                      = fr->expect_single;
-        const uint32_t          nregs = fr->proto->max_regs;
-        SummaSchemeValue* const base  = vm->stack + fr->bp;
+        cf->a                   = (SummaSchemeValue){.type = SummaSchemeProcedureType, .value.procedure = fp};
+        cf->idx                 = (size_t)fr->saved_pc;
+        cf->count               = (fr->flags & SUMMA_VM_FR_NO_DEST) ? 0u : (size_t)fr->dest_reg;
+        cf->substate            = (fr->flags & SUMMA_VM_FR_NO_DEST) ? 1u : 0u;
+        cf->flag                = (fr->flags & SUMMA_VM_FR_EXPECT_SINGLE) != 0u;
+        const uint32_t    nregs = fr->proto->max_regs;
+        SummaVmVal* const base  = vm->stack + fr->bp;
         summa_scheme_cont_list0_init(cf, nregs);
         for (uint32_t r = 0; r < nregs; r++) {
-            SummaSchemeValue rv =
-                (base[r].type == SummaSchemeUnspecifiedType) ? summa_make_scheme_unspecified() : base[r];
+            SummaSchemeValue rv = summa_vm_unbox_move(base[r]);
+            base[r]             = SUMMA_VM_UNSPEC;
             summa_scheme_cont_list0_push(cf, &rv);
-            base[r] = summa_make_scheme_unspecified();
         }
         summa_scheme_rc_release(*io_k);
         *io_k = cf;
-        if (fr->owns_proc) {
+        if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
             summa_scheme_procedure_release(fr->proc);
-        } else if (fr->owns_proto) {
+        } else if (fr->flags & SUMMA_VM_FR_OWNS_PROTO) {
             summa_scheme_vm_proto_release(fr->proto);
         }
         *fr = (SummaSchemeVmFrame){};
@@ -25183,6 +26139,31 @@ static SummaSchemeError summa_scheme_vm_call_direct_c(SummaSchemeEnvironment env
     return err;
 }
 
+static SUMMA_SCHEME_NOINLINE SummaSchemeError summa_scheme_vm_call_direct_c_vm(SummaSchemeEnvironment env,
+                                                                               SummaSchemeProcedure   target,
+                                                                               const SummaVmVal*      vm_args,
+                                                                               size_t                 argc,
+                                                                               SummaSchemeParamFrame  params,
+                                                                               SummaSchemeValue*      out) {
+    SummaSchemeValue  inline_argv[16];
+    SummaSchemeValue* argv = (argc <= 16u) ? inline_argv : malloc(argc * sizeof(SummaSchemeValue));
+    assert(argv);
+    for (size_t i = 0; i < argc; i++) {
+        argv[i] = summa_vm_unbox_borrow(vm_args[i]);
+    }
+    SummaList_t av = {
+        .value        = argv,
+        .length       = argc,
+        .capacity     = argc,
+        .element_size = sizeof(SummaSchemeValue),
+    };
+    const SummaSchemeError err = summa_scheme_vm_call_direct_c(env, target, &av, params, out);
+    if (argv != inline_argv) {
+        free(argv);
+    }
+    return err;
+}
+
 static SummaSchemeError summa_scheme_vm_builtin_eq_fn([[maybe_unused]] const SummaSchemeEnvironment env,
                                                       const SummaList                               args,
                                                       SummaSchemeValue*                             out) {
@@ -25195,26 +26176,26 @@ static SummaSchemeError summa_scheme_vm_builtin_eq_fn([[maybe_unused]] const Sum
 #define SUMMA_SCHEME_VM_THREADED 0
 #endif
 
-static SummaSchemeVmExit summa_scheme_vm_handoff_to_cek(SummaSchemeVmState*       vm,
-                                                        SummaSchemeEnvPool*       env_pool,
-                                                        SummaSchemeContFramePool* frame_pool,
-                                                        SummaSchemeContFrame*     io_k,
-                                                        SummaSchemeWindNode       winds,
-                                                        SummaSchemeParamFrame     params,
-                                                        SummaSchemeHandlerNode    handlers,
-                                                        SummaSchemeEnvironment*   io_cur_env,
-                                                        SummaSchemeValue          callee_moved,
-                                                        SummaSchemeValue*         args_ptr,
-                                                        size_t                    argc,
-                                                        bool                      args_are_copied,
-                                                        uint32_t                  resume_pc,
-                                                        int16_t                   dest_reg,
-                                                        bool                      expect_single,
-                                                        bool                      is_tail,
-                                                        SummaSchemeValue*         out_handoff_proc,
-                                                        SummaList_t*              out_handoff_args,
-                                                        SummaSchemeValue*         inline_call_args,
-                                                        SummaSchemeError*         out_err) {
+static SUMMA_SCHEME_NOINLINE SummaSchemeVmExit summa_scheme_vm_handoff_to_cek(SummaSchemeVmState*       vm,
+                                                                              SummaSchemeEnvPool*       env_pool,
+                                                                              SummaSchemeContFramePool* frame_pool,
+                                                                              SummaSchemeContFrame*     io_k,
+                                                                              SummaSchemeWindNode       winds,
+                                                                              SummaSchemeParamFrame     params,
+                                                                              SummaSchemeHandlerNode    handlers,
+                                                                              SummaSchemeEnvironment*   io_cur_env,
+                                                                              SummaSchemeValue          callee_moved,
+                                                                              SummaVmVal*               args_ptr,
+                                                                              size_t                    argc,
+                                                                              bool              args_are_copied,
+                                                                              uint32_t          resume_pc,
+                                                                              int16_t           dest_reg,
+                                                                              bool              expect_single,
+                                                                              bool              is_tail,
+                                                                              SummaSchemeValue* out_handoff_proc,
+                                                                              SummaList_t*      out_handoff_args,
+                                                                              SummaSchemeValue* inline_call_args,
+                                                                              SummaSchemeError* out_err) {
     if (!is_tail) {
         const size_t cur_k_depth = (*io_k) ? (size_t)(*io_k)->depth : 0u;
         if (cur_k_depth + SUMMA_SCHEME_DEPTH + (size_t)vm->fp + 1u >= SUMMA_SCHEME_MAX_DEPTH) {
@@ -25232,12 +26213,10 @@ static SummaSchemeVmExit summa_scheme_vm_handoff_to_cek(SummaSchemeVmState*     
     summa_scheme_call_args_init(out_handoff_args, inline_call_args, argc);
     for (size_t i = 0; i < argc; i++) {
         if (args_are_copied) {
-            SummaSchemeValue cp = {};
-            summa_scheme_value_copy_fast(&cp, &args_ptr[i]);
-            out_handoff_args->value[out_handoff_args->length++] = cp;
+            out_handoff_args->value[out_handoff_args->length++] = summa_vm_unbox_copy(args_ptr[i]);
         } else {
-            out_handoff_args->value[out_handoff_args->length++] = args_ptr[i];
-            args_ptr[i]                                         = summa_make_scheme_unspecified();
+            out_handoff_args->value[out_handoff_args->length++] = summa_vm_unbox_move(args_ptr[i]);
+            args_ptr[i]                                         = SUMMA_VM_UNSPEC;
         }
     }
 
@@ -25251,9 +26230,11 @@ static SummaSchemeVmExit summa_scheme_vm_handoff_to_cek(SummaSchemeVmState*     
         }
         vm->fp--;
     } else {
-        fr->saved_pc      = resume_pc;
-        fr->dest_reg      = dest_reg;
-        fr->expect_single = expect_single;
+        fr->saved_pc = (uint16_t)resume_pc;
+        fr->dest_reg = (dest_reg >= 0) ? (uint8_t)dest_reg : 0u;
+        fr->flags =
+            (uint8_t)((fr->flags & ~(SUMMA_VM_FR_EXPECT_SINGLE | SUMMA_VM_FR_NO_DEST)) |
+                      (expect_single ? SUMMA_VM_FR_EXPECT_SINGLE : 0u) | (dest_reg < 0 ? SUMMA_VM_FR_NO_DEST : 0u));
     }
     summa_scheme_vm_reify_frames(vm, frame_pool, winds, params, handlers, io_k, vm->fp);
     summa_scheme_env_recycle(env_pool, *io_cur_env);
@@ -25279,22 +26260,28 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
     SummaSchemeVmProto  proto      = fr->proto;
     const uint32_t*     code       = proto->code;
     const uint32_t*     pc         = code + fr->saved_pc;
-    SummaSchemeValue*   base       = vm->stack + fr->bp;
-    bool fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
-    bool self_ok =
+    SummaVmVal*         base       = vm->stack + fr->bp;
+    uint64_t fast_ops_bad = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH)
+                                ? 0u
+                                : (UINT64_C(1) << 48);
+    bool     self_ok =
         (!proto->uses_proc_rebind_epoch || proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+#define VM_FAST_OPS_OK() (fast_ops_bad == 0u)
+#define VM_REFRESH_FAST_OPS()                                                                              \
+    (fast_ops_bad = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH) \
+                        ? 0u                                                                               \
+                        : (UINT64_C(1) << 48))
     SummaSchemeError        err         = summa_success();
     SummaSchemeVmFastSymIdx dyn_fsym    = SUMMA_VM_FSYM_ADD;
     SummaSchemeBuiltinFn    builtin_fn  = nullptr;
     int16_t                 dyn_dst     = 0;
     bool                    dyn_effect  = false;
-    SummaSchemeValue        dyn_argv[3] = {};
-    const SummaSchemeValue* dyn_ptr     = dyn_argv;
+    SummaVmVal              dyn_argv[3] = {};
+    const SummaVmVal*       dyn_ptr     = dyn_argv;
     size_t                  dyn_argc    = 0u;
     bool                    br_is_not   = false;
     int32_t                 br_off      = 0;
     uint32_t                ins         = 0u;
-    uint8_t                 op          = 0u;
 
 #if SUMMA_SCHEME_VM_THREADED
     __extension__ static const void* const vm_dispatch_table[] = {
@@ -25379,11 +26366,11 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
     };
     static_assert(sizeof(vm_dispatch_table) / sizeof(vm_dispatch_table[0]) == VM_OP_COUNT,
                   "vm_dispatch_table must match SummaSchemeVmOp");
-#define VM_NEXT()                                        \
-    do {                                                 \
-        ins = *pc++;                                     \
-        op  = summa_vm_op(ins);                          \
-        __extension__({ goto* vm_dispatch_table[op]; }); \
+#define VM_NEXT()                                                      \
+    do {                                                               \
+        __asm__ __volatile__("" : "+r"(pc));                           \
+        ins = *pc++;                                                   \
+        __extension__({ goto* vm_dispatch_table[summa_vm_op(ins)]; }); \
     } while (0)
 #define VM_TARGET(name_) L_##name_:
     VM_NEXT();
@@ -25393,16 +26380,13 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
 #define VM_TARGET(name_) case name_:
     for (;;) {
         ins = *pc++;
-        op  = summa_vm_op(ins);
-        switch ((SummaSchemeVmOp)op) {
+        switch ((SummaSchemeVmOp)summa_vm_op(ins)) {
 #endif
         VM_TARGET(VM_OP_MOVE) {
             const uint8_t a = summa_vm_a(ins);
             const uint8_t b = summa_vm_b(ins);
             if (a != b) {
-                SummaSchemeValue v = {};
-                summa_scheme_value_copy_fast(&v, &base[b]);
-                summa_scheme_vm_set_reg(&base[a], v);
+                summa_vm_set_reg(&base[a], summa_vm_val_retain(base[b]));
             }
             VM_NEXT();
         }
@@ -25410,89 +26394,79 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             const uint8_t a = summa_vm_a(ins);
             const uint8_t b = summa_vm_b(ins);
             if (a != b) {
-                const SummaSchemeValue v = base[b];
-                if ((unsigned)v.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                    base[b] = summa_make_scheme_unspecified();
-                }
-                summa_scheme_vm_set_reg(&base[a], v);
+                const SummaVmVal v = base[b];
+                base[b]            = SUMMA_VM_UNSPEC;
+                summa_vm_set_reg(&base[a], v);
             }
             VM_NEXT();
         }
         VM_TARGET(VM_OP_LOAD_K) {
-            const uint8_t    a  = summa_vm_a(ins);
-            const uint16_t   bx = summa_vm_bx(ins);
-            SummaSchemeValue v  = {};
-            summa_scheme_value_copy_fast(&v, &proto->consts[bx]);
-            summa_scheme_vm_set_reg(&base[a], v);
+            const uint8_t  a  = summa_vm_a(ins);
+            const uint16_t bx = summa_vm_bx(ins);
+            summa_vm_set_reg(&base[a], summa_vm_val_retain(proto->consts[bx]));
             VM_NEXT();
         }
         VM_TARGET(VM_OP_LOAD_SI) {
             const uint8_t a   = summa_vm_a(ins);
             const int32_t sbx = summa_vm_sbx(ins);
-            summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(sbx));
+            summa_vm_set_reg(&base[a], summa_vm_from_fixnum((int64_t)sbx));
             VM_NEXT();
         }
         VM_TARGET(VM_OP_LOAD_BOOL) {
             const uint8_t a = summa_vm_a(ins);
             const uint8_t b = summa_vm_b(ins);
-            summa_scheme_vm_set_reg(&base[a], summa_make_scheme_boolean(b != 0u));
+            summa_vm_set_reg(&base[a], summa_vm_from_bool(b != 0u));
             VM_NEXT();
         }
         VM_TARGET(VM_OP_LOAD_NULL) {
-            summa_scheme_vm_set_reg(&base[summa_vm_a(ins)], summa_make_scheme_null());
+            summa_vm_set_reg(&base[summa_vm_a(ins)], SUMMA_VM_NULL);
             VM_NEXT();
         }
         VM_TARGET(VM_OP_LOAD_UNSPEC) {
-            summa_scheme_vm_set_reg(&base[summa_vm_a(ins)], summa_make_scheme_unspecified());
+            summa_vm_set_reg(&base[summa_vm_a(ins)], SUMMA_VM_UNSPEC);
             VM_NEXT();
         }
         VM_TARGET(VM_OP_MAKE_BOX) {
-            const uint8_t          a     = summa_vm_a(ins);
-            const SummaSchemeValue inner = base[a];
-            base[a]                      = summa_make_scheme_unspecified();
-            const SummaSchemeVmBox bx    = summa_scheme_vm_box_make(inner);
-            base[a]                      = (SummaSchemeValue){.type = SUMMA_SCHEME_VM_BOX_TYPE, .value.vm_box = bx};
+            const uint8_t    a        = summa_vm_a(ins);
+            const SummaVmVal inner    = base[a];
+            base[a]                   = SUMMA_VM_UNSPEC;
+            const SummaSchemeVmBox bx = summa_scheme_vm_box_make(inner);
+            base[a]                   = summa_vm_from_vm_box(bx);
             VM_NEXT();
         }
         VM_TARGET(VM_OP_GET_BOX) {
-            const uint8_t    a = summa_vm_a(ins);
-            const uint8_t    b = summa_vm_b(ins);
-            SummaSchemeValue v = {};
-            summa_scheme_value_copy_fast(&v, &base[b].value.vm_box->value);
-            summa_scheme_vm_set_reg(&base[a], v);
+            const uint8_t a = summa_vm_a(ins);
+            const uint8_t b = summa_vm_b(ins);
+            summa_vm_set_reg(&base[a], summa_vm_val_retain(summa_vm_as_vm_box(base[b])->value));
             VM_NEXT();
         }
         VM_TARGET(VM_OP_SET_BOX) {
-            const uint8_t    a = summa_vm_a(ins);
-            const uint8_t    b = summa_vm_b(ins);
-            SummaSchemeValue v = {};
-            summa_scheme_value_copy_fast(&v, &base[b]);
-            const SummaSchemeVmBox bx  = base[a].value.vm_box;
-            SummaSchemeValue       old = bx->value;
+            const uint8_t          a   = summa_vm_a(ins);
+            const uint8_t          b   = summa_vm_b(ins);
+            const SummaVmVal       v   = summa_vm_val_retain(base[b]);
+            const SummaSchemeVmBox bx  = summa_vm_as_vm_box(base[a]);
+            const SummaVmVal       old = bx->value;
             bx->value                  = v;
-            summa_scheme_value_free_fast(&old);
+            summa_vm_val_release(old);
             VM_NEXT();
         }
         VM_TARGET(VM_OP_GET_UPVAL) {
-            const uint8_t             a   = summa_vm_a(ins);
-            const uint8_t             b   = summa_vm_b(ins);
-            const uint8_t             c   = summa_vm_c(ins);
-            const SummaSchemeVmUpval* uv  = &fr->proc->vm_upvals[b];
-            const SummaSchemeValue*   src = c ? &uv->box->value : &uv->val;
-            SummaSchemeValue          v   = {};
-            summa_scheme_value_copy_fast(&v, src);
-            summa_scheme_vm_set_reg(&base[a], v);
+            const uint8_t    a   = summa_vm_a(ins);
+            const uint8_t    b   = summa_vm_b(ins);
+            const uint8_t    c   = summa_vm_c(ins);
+            const SummaVmVal uv  = fr->proc->vm_upvals[b];
+            const SummaVmVal src = c ? summa_vm_as_vm_box(uv)->value : uv;
+            summa_vm_set_reg(&base[a], summa_vm_val_retain(src));
             VM_NEXT();
         }
         VM_TARGET(VM_OP_SET_UPVAL) {
-            const uint8_t    a = summa_vm_a(ins);
-            const uint8_t    b = summa_vm_b(ins);
-            SummaSchemeValue v = {};
-            summa_scheme_value_copy_fast(&v, &base[b]);
-            const SummaSchemeVmBox bx  = fr->proc->vm_upvals[a].box;
-            SummaSchemeValue       old = bx->value;
+            const uint8_t          a   = summa_vm_a(ins);
+            const uint8_t          b   = summa_vm_b(ins);
+            const SummaVmVal       v   = summa_vm_val_retain(base[b]);
+            const SummaSchemeVmBox bx  = summa_vm_as_vm_box(fr->proc->vm_upvals[a]);
+            const SummaVmVal       old = bx->value;
             bx->value                  = v;
-            summa_scheme_value_free_fast(&old);
+            summa_vm_val_release(old);
             VM_NEXT();
         }
         VM_TARGET(VM_OP_GET_GLOBAL) {
@@ -25534,9 +26508,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                 err = summa_make_error(ERROR_MESSAGE);
                 goto vm_error_label;
             }
-            SummaSchemeValue v = {};
-            summa_scheme_value_copy_fast(&v, gv);
-            summa_scheme_vm_set_reg(&base[a], v);
+            summa_vm_set_reg(&base[a], summa_vm_box_copy(gv));
             VM_NEXT();
         }
         VM_TARGET(VM_OP_SET_GLOBAL) {
@@ -25544,245 +26516,188 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             const uint16_t                  bx = summa_vm_bx(ins);
             SummaSchemeVmGlobalCache* const gc = &proto->globals[bx];
             summa_scheme_vm_pin_borrowed_frames(vm);
-            SummaSchemeValue v = {};
-            summa_scheme_value_copy_fast(&v, &base[a]);
-            err = summa_scheme_environment_assign(fr->base_env, gc->name, v);
+            SummaSchemeValue v = summa_vm_unbox_copy(base[a]);
+            err                = summa_scheme_environment_assign(fr->base_env, gc->name, v);
             if (err.had) {
                 summa_scheme_value_free_fast(&v);
                 goto vm_error_label;
             }
-            fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
-            self_ok     = (!proto->uses_proc_rebind_epoch ||
-                           proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+            VM_REFRESH_FAST_OPS();
+            self_ok = (!proto->uses_proc_rebind_epoch ||
+                       proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
             VM_NEXT();
         }
 
         /* ── Fast Arithmetic & Predicates ──────────────────────────────── */
         VM_TARGET(VM_OP_ADD_RR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
-                int64_t r = 0;
-                if (summa_scheme_i64_add_checked(base[b].value.integer.value, base[c].value.integer.value, &r)) {
-                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
+                int64_t sum = 0;
+                if (summa_scheme_i64_add_checked((int64_t)(vb << 16), (int64_t)(vc << 16), &sum)) {
+                    summa_vm_set_reg(&base[a], (uint64_t)sum >> 16);
                     VM_NEXT();
                 }
-            }
-            SummaSchemeValue argv[2] = {base[b], base[c]};
-            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
-            if (fast_ops_ok) {
-                SummaSchemeValue res = {};
-                err                  = summa_scheme_builtin_add(fr->base_env, &av, &res);
-                if (err.had) {
-                    goto vm_error_label;
-                }
-                summa_scheme_vm_set_reg(&base[a], res);
-                VM_NEXT();
             }
             goto vm_dyn_fastop_2args_add;
         }
         VM_TARGET(VM_OP_ADD_RI) {
-            const uint8_t a   = summa_vm_a(ins);
-            const uint8_t b   = summa_vm_b(ins);
-            const int64_t imm = (int64_t)summa_vm_sc(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType) {
-                int64_t r = 0;
-                if (summa_scheme_i64_add_checked(base[b].value.integer.value, imm, &r)) {
-                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+            const uint8_t    a   = summa_vm_a(ins);
+            const uint8_t    b   = summa_vm_b(ins);
+            const int64_t    imm = (int64_t)summa_vm_sc(ins);
+            const SummaVmVal vb  = base[b];
+            if (((vb | fast_ops_bad) >> 48) == 0u) {
+                int64_t sum = 0;
+                if (summa_scheme_i64_add_checked((int64_t)(vb << 16), (int64_t)((uint64_t)imm << 16), &sum)) {
+                    summa_vm_set_reg(&base[a], (uint64_t)sum >> 16);
                     VM_NEXT();
                 }
-            }
-            SummaSchemeValue argv[2] = {base[b], summa_make_scheme_integer(imm)};
-            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
-            if (fast_ops_ok) {
-                SummaSchemeValue res = {};
-                err                  = summa_scheme_builtin_add(fr->base_env, &av, &res);
-                if (err.had) {
-                    goto vm_error_label;
-                }
-                summa_scheme_vm_set_reg(&base[a], res);
-                VM_NEXT();
             }
             goto vm_dyn_fastop_imm_add;
         }
         VM_TARGET(VM_OP_SUB_RR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
-                int64_t r = 0;
-                if (summa_scheme_i64_sub_checked(base[b].value.integer.value, base[c].value.integer.value, &r)) {
-                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
+                int64_t diff = 0;
+                if (summa_scheme_i64_sub_checked((int64_t)(vb << 16), (int64_t)(vc << 16), &diff)) {
+                    summa_vm_set_reg(&base[a], (uint64_t)diff >> 16);
                     VM_NEXT();
                 }
-            }
-            SummaSchemeValue argv[2] = {base[b], base[c]};
-            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
-            if (fast_ops_ok) {
-                SummaSchemeValue res = {};
-                err                  = summa_scheme_builtin_subtract(fr->base_env, &av, &res);
-                if (err.had) {
-                    goto vm_error_label;
-                }
-                summa_scheme_vm_set_reg(&base[a], res);
-                VM_NEXT();
             }
             goto vm_dyn_fastop_2args_sub;
         }
         VM_TARGET(VM_OP_SUB_RI) {
-            const uint8_t a   = summa_vm_a(ins);
-            const uint8_t b   = summa_vm_b(ins);
-            const int64_t imm = (int64_t)summa_vm_sc(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType) {
-                int64_t r = 0;
-                if (summa_scheme_i64_sub_checked(base[b].value.integer.value, imm, &r)) {
-                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+            const uint8_t    a   = summa_vm_a(ins);
+            const uint8_t    b   = summa_vm_b(ins);
+            const int64_t    imm = (int64_t)summa_vm_sc(ins);
+            const SummaVmVal vb  = base[b];
+            if (((vb | fast_ops_bad) >> 48) == 0u) {
+                int64_t diff = 0;
+                if (summa_scheme_i64_sub_checked((int64_t)(vb << 16), (int64_t)((uint64_t)imm << 16), &diff)) {
+                    summa_vm_set_reg(&base[a], (uint64_t)diff >> 16);
                     VM_NEXT();
                 }
-            }
-            SummaSchemeValue argv[2] = {base[b], summa_make_scheme_integer(imm)};
-            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
-            if (fast_ops_ok) {
-                SummaSchemeValue res = {};
-                err                  = summa_scheme_builtin_subtract(fr->base_env, &av, &res);
-                if (err.had) {
-                    goto vm_error_label;
-                }
-                summa_scheme_vm_set_reg(&base[a], res);
-                VM_NEXT();
             }
             goto vm_dyn_fastop_imm_sub;
         }
         VM_TARGET(VM_OP_NEG_R) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[b].value.integer.value != INT64_MIN) {
-                summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(-base[b].value.integer.value));
-                VM_NEXT();
-            }
-            SummaSchemeValue argv[1] = {base[b]};
-            SummaList_t av = {.value = argv, .length = 1u, .capacity = 1u, .element_size = sizeof(SummaSchemeValue)};
-            if (fast_ops_ok) {
-                SummaSchemeValue res = {};
-                err                  = summa_scheme_builtin_subtract(fr->base_env, &av, &res);
-                if (err.had) {
-                    goto vm_error_label;
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const SummaVmVal vb = base[b];
+            if (((vb | fast_ops_bad) >> 48) == 0u) {
+                const int64_t sx = (int64_t)(vb << 16);
+                if (sx != INT64_MIN) {
+                    summa_vm_set_reg(&base[a], (uint64_t)(-sx) >> 16);
+                    VM_NEXT();
                 }
-                summa_scheme_vm_set_reg(&base[a], res);
-                VM_NEXT();
             }
             goto vm_dyn_fastop_1arg_sub;
         }
         VM_TARGET(VM_OP_MUL_RR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
                 int64_t r = 0;
-                if (summa_scheme_i64_mul_checked(base[b].value.integer.value, base[c].value.integer.value, &r)) {
-                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(r));
+                if (summa_scheme_i64_mul_checked(summa_vm_as_fixnum(vb), summa_vm_as_fixnum(vc), &r) &&
+                    summa_vm_i64_fits_fixnum(r)) {
+                    summa_vm_set_reg(&base[a], summa_vm_from_fixnum(r));
                     VM_NEXT();
                 }
-            }
-            SummaSchemeValue argv[2] = {base[b], base[c]};
-            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
-            if (fast_ops_ok) {
-                SummaSchemeValue res = {};
-                err                  = summa_scheme_builtin_multiply(fr->base_env, &av, &res);
-                if (err.had) {
-                    goto vm_error_label;
-                }
-                summa_scheme_vm_set_reg(&base[a], res);
-                VM_NEXT();
             }
             goto vm_dyn_fastop_2args_mul;
         }
         VM_TARGET(VM_OP_REM_RR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
-                const int64_t x = base[b].value.integer.value;
-                const int64_t y = base[c].value.integer.value;
-                if (y != 0 && !(x == INT64_MIN && y == -1)) {
-                    summa_scheme_vm_set_reg(&base[a], summa_make_scheme_integer(x % y));
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
+                const int64_t x = summa_vm_as_fixnum(vb);
+                const int64_t y = summa_vm_as_fixnum(vc);
+                if (y != 0) {
+                    summa_vm_set_reg(&base[a], summa_vm_from_fixnum(x % y));
                     VM_NEXT();
                 }
-            }
-            SummaSchemeValue argv[2] = {base[b], base[c]};
-            SummaList_t av = {.value = argv, .length = 2u, .capacity = 2u, .element_size = sizeof(SummaSchemeValue)};
-            if (fast_ops_ok) {
-                SummaSchemeValue res = {};
-                err                  = summa_scheme_builtin_remainder(fr->base_env, &av, &res);
-                if (err.had) {
-                    goto vm_error_label;
-                }
-                summa_scheme_vm_set_reg(&base[a], res);
-                VM_NEXT();
             }
             goto vm_dyn_fastop_2args_rem;
         }
         VM_TARGET(VM_OP_NUM_EQ_RR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
-                summa_scheme_vm_set_reg(
-                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value == base[c].value.integer.value));
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool(vb == vc));
                 VM_NEXT();
             }
             goto vm_slow_bin_eq;
         }
         VM_TARGET(VM_OP_LT_RR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
-                summa_scheme_vm_set_reg(
-                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value < base[c].value.integer.value));
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool((int64_t)(vb << 16) < (int64_t)(vc << 16)));
                 VM_NEXT();
             }
             goto vm_slow_bin_lt;
         }
         VM_TARGET(VM_OP_GT_RR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
-                summa_scheme_vm_set_reg(
-                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value > base[c].value.integer.value));
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool((int64_t)(vb << 16) > (int64_t)(vc << 16)));
                 VM_NEXT();
             }
             goto vm_slow_bin_gt;
         }
         VM_TARGET(VM_OP_LE_RR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
-                summa_scheme_vm_set_reg(
-                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value <= base[c].value.integer.value));
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool((int64_t)(vb << 16) <= (int64_t)(vc << 16)));
                 VM_NEXT();
             }
             goto vm_slow_bin_le;
         }
         VM_TARGET(VM_OP_GE_RR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType && base[c].type == SummaSchemeIntegerType) {
-                summa_scheme_vm_set_reg(
-                    &base[a], summa_make_scheme_boolean(base[b].value.integer.value >= base[c].value.integer.value));
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (((vb | vc | fast_ops_bad) >> 48) == 0u) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool((int64_t)(vb << 16) >= (int64_t)(vc << 16)));
                 VM_NEXT();
             }
             goto vm_slow_bin_ge;
         }
         VM_TARGET(VM_OP_ZERO_P) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeIntegerType) {
-                summa_scheme_vm_set_reg(&base[a], summa_make_scheme_boolean(base[b].value.integer.value == 0));
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const SummaVmVal vb = base[b];
+            if (((vb | fast_ops_bad) >> 48) == 0u) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool(vb == SUMMA_VM_FIXNUM_ZERO));
                 VM_NEXT();
             }
             goto vm_slow_un_zero;
@@ -25790,8 +26705,8 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         VM_TARGET(VM_OP_NOT) {
             const uint8_t a = summa_vm_a(ins);
             const uint8_t b = summa_vm_b(ins);
-            if (fast_ops_ok) {
-                summa_scheme_vm_set_reg(&base[a], summa_make_scheme_boolean(!summa_scheme_truthy(&base[b])));
+            if (VM_FAST_OPS_OK()) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool(base[b] == SUMMA_VM_FALSE));
                 VM_NEXT();
             }
             goto vm_slow_un_not;
@@ -25800,58 +26715,71 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             const uint8_t a = summa_vm_a(ins);
             const uint8_t b = summa_vm_b(ins);
             const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok) {
-                summa_scheme_vm_set_reg(&base[a],
-                                        summa_make_scheme_boolean(summa_scheme_value_eq(&base[b], &base[c])));
+            if (VM_FAST_OPS_OK()) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool(summa_vm_val_eq(base[b], base[c])));
                 VM_NEXT();
             }
             goto vm_slow_bin_eqp;
         }
         VM_TARGET(VM_OP_CAR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemePairType && base[b].value.pair != nullptr) {
-                SummaSchemeValue res = {};
-                summa_scheme_value_copy_fast(&res, &base[b].value.pair->car);
-                summa_scheme_vm_set_reg(&base[a], res);
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const SummaVmVal vb = base[b];
+            if (VM_FAST_OPS_OK() && summa_vm_is_pair(vb)) {
+                summa_vm_set_reg(&base[a], summa_vm_box_copy(&summa_vm_as_pair(vb)->car));
                 VM_NEXT();
             }
             goto vm_slow_un_car;
         }
         VM_TARGET(VM_OP_CDR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemePairType && base[b].value.pair != nullptr) {
-                SummaSchemeValue res = {};
-                summa_scheme_value_copy_fast(&res, &base[b].value.pair->cdr);
-                summa_scheme_vm_set_reg(&base[a], res);
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const SummaVmVal vb = base[b];
+            if (VM_FAST_OPS_OK() && summa_vm_is_pair(vb)) {
+                const SummaSchemeValue* d = &summa_vm_as_pair(vb)->cdr;
+                SummaVmVal              r = 0u;
+                if (d->type == SummaSchemePairType && d->value.pair != nullptr) {
+                    r = summa_vm_from_pair(summa_scheme_pair_retain(d->value.pair));
+                } else if (d->type == SummaSchemeNullType) {
+                    r = SUMMA_VM_NULL;
+                } else {
+                    r = summa_vm_box_copy(d);
+                }
+                summa_vm_set_reg(&base[a], r);
                 VM_NEXT();
             }
             goto vm_slow_un_cdr;
         }
         VM_TARGET(VM_OP_CADR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemePairType && base[b].value.pair != nullptr) {
-                const SummaSchemeValue* d = &base[b].value.pair->cdr;
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const SummaVmVal vb = base[b];
+            if (VM_FAST_OPS_OK() && summa_vm_is_pair(vb)) {
+                const SummaSchemeValue* d = &summa_vm_as_pair(vb)->cdr;
                 if (d->type == SummaSchemePairType && d->value.pair != nullptr) {
-                    SummaSchemeValue res = {};
-                    summa_scheme_value_copy_fast(&res, &d->value.pair->car);
-                    summa_scheme_vm_set_reg(&base[a], res);
+                    summa_vm_set_reg(&base[a], summa_vm_box_copy(&d->value.pair->car));
                     VM_NEXT();
                 }
             }
             goto vm_slow_cadr;
         }
         VM_TARGET(VM_OP_CDDR) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemePairType && base[b].value.pair != nullptr) {
-                const SummaSchemeValue* d = &base[b].value.pair->cdr;
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const SummaVmVal vb = base[b];
+            if (VM_FAST_OPS_OK() && summa_vm_is_pair(vb)) {
+                const SummaSchemeValue* d = &summa_vm_as_pair(vb)->cdr;
                 if (d->type == SummaSchemePairType && d->value.pair != nullptr) {
-                    SummaSchemeValue res = {};
-                    summa_scheme_value_copy_fast(&res, &d->value.pair->cdr);
-                    summa_scheme_vm_set_reg(&base[a], res);
+                    const SummaSchemeValue* dd = &d->value.pair->cdr;
+                    SummaVmVal              r  = 0u;
+                    if (dd->type == SummaSchemePairType && dd->value.pair != nullptr) {
+                        r = summa_vm_from_pair(summa_scheme_pair_retain(dd->value.pair));
+                    } else if (dd->type == SummaSchemeNullType) {
+                        r = SUMMA_VM_NULL;
+                    } else {
+                        r = summa_vm_box_copy(dd);
+                    }
+                    summa_vm_set_reg(&base[a], r);
                     VM_NEXT();
                 }
             }
@@ -25861,11 +26789,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             const uint8_t a = summa_vm_a(ins);
             const uint8_t b = summa_vm_b(ins);
             const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok) {
-                SummaSchemeValue car_v = {}, cdr_v = {};
-                summa_scheme_value_copy_fast(&car_v, &base[b]);
-                summa_scheme_value_copy_fast(&cdr_v, &base[c]);
-                summa_scheme_vm_set_reg(&base[a], summa_scheme_pair_make(car_v, cdr_v));
+            if (VM_FAST_OPS_OK()) {
+                const SummaSchemePair p =
+                    summa_scheme_pair_make_raw_fast(summa_vm_unbox_copy(base[b]), summa_vm_unbox_copy(base[c]));
+                summa_vm_set_reg(&base[a], summa_vm_from_pair(p));
                 VM_NEXT();
             }
             goto vm_slow_bin_cons;
@@ -25874,14 +26801,13 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             const uint8_t a = summa_vm_a(ins);
             const uint8_t b = summa_vm_b(ins);
             const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok) {
+            if (VM_FAST_OPS_OK()) {
                 SummaSchemeValue head = summa_make_scheme_null();
                 for (size_t i = c; i > 0u; i--) {
-                    SummaSchemeValue el = {};
-                    summa_scheme_value_copy_fast(&el, &base[b + i - 1u]);
-                    head = summa_scheme_pair_make(el, head);
+                    head = summa_make_scheme_pair(
+                        summa_scheme_pair_make_raw_fast(summa_vm_unbox_copy(base[b + i - 1u]), head));
                 }
-                summa_scheme_vm_set_reg(&base[a], head);
+                summa_vm_set_reg(&base[a], summa_vm_box_move(head));
                 VM_NEXT();
             }
             goto vm_slow_list;
@@ -25889,8 +26815,8 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         VM_TARGET(VM_OP_NULL_P) {
             const uint8_t a = summa_vm_a(ins);
             const uint8_t b = summa_vm_b(ins);
-            if (fast_ops_ok) {
-                summa_scheme_vm_set_reg(&base[a], summa_make_scheme_boolean(base[b].type == SummaSchemeNullType));
+            if (VM_FAST_OPS_OK()) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool(base[b] == SUMMA_VM_NULL));
                 VM_NEXT();
             }
             goto vm_slow_un_null;
@@ -25898,40 +26824,39 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         VM_TARGET(VM_OP_PAIR_P) {
             const uint8_t a = summa_vm_a(ins);
             const uint8_t b = summa_vm_b(ins);
-            if (fast_ops_ok) {
-                summa_scheme_vm_set_reg(
-                    &base[a],
-                    summa_make_scheme_boolean(base[b].type == SummaSchemePairType && base[b].value.pair != nullptr));
+            if (VM_FAST_OPS_OK()) {
+                summa_vm_set_reg(&base[a], summa_vm_from_bool(summa_vm_is_pair(base[b])));
                 VM_NEXT();
             }
             goto vm_slow_un_pair;
         }
         VM_TARGET(VM_OP_VEC_REF) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[b].type == SummaSchemeVectorType && base[c].type == SummaSchemeIntegerType) {
-                const SummaList vec = base[b].value.vector.value;
-                const int64_t   idx = base[c].value.integer.value;
-                if (vec && idx >= 0 && (size_t)idx < vec->length) {
-                    SummaSchemeValue res = {};
-                    summa_scheme_value_copy_fast(&res, &vec->value[idx]);
-                    summa_scheme_vm_set_reg(&base[a], res);
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal vb = base[b];
+            const SummaVmVal vc = base[c];
+            if (VM_FAST_OPS_OK() && summa_vm_is_vector(vb) && summa_vm_is_fixnum(vc)) {
+                const SummaList vec = summa_vm_as_vector(vb);
+                const int64_t   idx = summa_vm_as_fixnum(vc);
+                if (idx >= 0 && (size_t)idx < vec->length) {
+                    summa_vm_set_reg(&base[a], summa_vm_box_copy(&vec->value[idx]));
                     VM_NEXT();
                 }
             }
             goto vm_slow_vec_ref;
         }
         VM_TARGET(VM_OP_VEC_SET) {
-            const uint8_t a = summa_vm_a(ins);
-            const uint8_t b = summa_vm_b(ins);
-            const uint8_t c = summa_vm_c(ins);
-            if (fast_ops_ok && base[a].type == SummaSchemeVectorType && base[b].type == SummaSchemeIntegerType) {
-                const SummaList vec = base[a].value.vector.value;
-                const int64_t   idx = base[b].value.integer.value;
-                if (vec && idx >= 0 && (size_t)idx < vec->length) {
-                    SummaSchemeValue nv = {};
-                    summa_scheme_value_copy_fast(&nv, &base[c]);
+            const uint8_t    a  = summa_vm_a(ins);
+            const uint8_t    b  = summa_vm_b(ins);
+            const uint8_t    c  = summa_vm_c(ins);
+            const SummaVmVal va = base[a];
+            const SummaVmVal vb = base[b];
+            if (VM_FAST_OPS_OK() && summa_vm_is_vector(va) && summa_vm_is_fixnum(vb)) {
+                const SummaList vec = summa_vm_as_vector(va);
+                const int64_t   idx = summa_vm_as_fixnum(vb);
+                if (idx >= 0 && (size_t)idx < vec->length) {
+                    SummaSchemeValue nv     = summa_vm_unbox_copy(base[c]);
                     SummaSchemeValue old_el = vec->value[idx];
                     vec->value[idx]         = nv;
                     summa_scheme_value_free_fast(&old_el);
@@ -25960,20 +26885,20 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             VM_NEXT();
         }
         VM_TARGET(VM_OP_JMP_FALSE) {
-            if (!summa_scheme_truthy(&base[summa_vm_a(ins)])) {
+            if (base[summa_vm_a(ins)] == SUMMA_VM_FALSE) {
                 pc += summa_vm_sbx(ins);
             }
             VM_NEXT();
         }
         VM_TARGET(VM_OP_JMP_TRUE) {
-            if (summa_scheme_truthy(&base[summa_vm_a(ins)])) {
+            if (base[summa_vm_a(ins)] != SUMMA_VM_FALSE) {
                 pc += summa_vm_sbx(ins);
             }
             VM_NEXT();
         }
         VM_TARGET(VM_OP_JMP_NULL) {
-            if (fast_ops_ok) {
-                if (base[summa_vm_a(ins)].type == SummaSchemeNullType) {
+            if (VM_FAST_OPS_OK()) {
+                if (base[summa_vm_a(ins)] == SUMMA_VM_NULL) {
                     pc += summa_vm_sbx(ins);
                 }
                 VM_NEXT();
@@ -25981,8 +26906,8 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_un;
         }
         VM_TARGET(VM_OP_JMP_NOT_NULL) {
-            if (fast_ops_ok) {
-                if (base[summa_vm_a(ins)].type != SummaSchemeNullType) {
+            if (VM_FAST_OPS_OK()) {
+                if (base[summa_vm_a(ins)] != SUMMA_VM_NULL) {
                     pc += summa_vm_sbx(ins);
                 }
                 VM_NEXT();
@@ -25990,9 +26915,8 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_un;
         }
         VM_TARGET(VM_OP_JMP_PAIR) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok) {
-                if (v->type == SummaSchemePairType && v->value.pair != nullptr) {
+            if (VM_FAST_OPS_OK()) {
+                if (summa_vm_is_pair(base[summa_vm_a(ins)])) {
                     pc += summa_vm_sbx(ins);
                 }
                 VM_NEXT();
@@ -26000,9 +26924,8 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_un;
         }
         VM_TARGET(VM_OP_JMP_NOT_PAIR) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok) {
-                if (v->type != SummaSchemePairType || v->value.pair == nullptr) {
+            if (VM_FAST_OPS_OK()) {
+                if (!summa_vm_is_pair(base[summa_vm_a(ins)])) {
                     pc += summa_vm_sbx(ins);
                 }
                 VM_NEXT();
@@ -26010,9 +26933,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_un;
         }
         VM_TARGET(VM_OP_JMP_ZERO) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (v->value.integer.value == 0) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if (v == SUMMA_VM_FIXNUM_ZERO) {
                     pc += summa_vm_sbx(ins);
                 }
                 VM_NEXT();
@@ -26020,9 +26943,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_un;
         }
         VM_TARGET(VM_OP_JMP_NOT_ZERO) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (v->value.integer.value != 0) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if (v != SUMMA_VM_FIXNUM_ZERO) {
                     pc += summa_vm_sbx(ins);
                 }
                 VM_NEXT();
@@ -26031,9 +26954,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         }
 
         VM_TARGET(VM_OP_JEQ_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (v->value.integer.value == (int64_t)summa_vm_sb(ins)) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if (v == summa_vm_from_fixnum((int64_t)summa_vm_sb(ins))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26041,9 +26964,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_ri;
         }
         VM_TARGET(VM_OP_JNE_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (v->value.integer.value != (int64_t)summa_vm_sb(ins)) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if (v != summa_vm_from_fixnum((int64_t)summa_vm_sb(ins))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26051,9 +26974,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_ri;
         }
         VM_TARGET(VM_OP_JLT_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (v->value.integer.value < (int64_t)summa_vm_sb(ins)) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if ((int64_t)(v << 16) < (int64_t)((uint64_t)(int64_t)summa_vm_sb(ins) << 16)) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26061,9 +26984,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_ri;
         }
         VM_TARGET(VM_OP_JNOT_LT_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (!(v->value.integer.value < (int64_t)summa_vm_sb(ins))) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if (!((int64_t)(v << 16) < (int64_t)((uint64_t)(int64_t)summa_vm_sb(ins) << 16))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26071,9 +26994,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_ri;
         }
         VM_TARGET(VM_OP_JGT_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (v->value.integer.value > (int64_t)summa_vm_sb(ins)) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if ((int64_t)(v << 16) > (int64_t)((uint64_t)(int64_t)summa_vm_sb(ins) << 16)) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26081,9 +27004,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_ri;
         }
         VM_TARGET(VM_OP_JNOT_GT_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (!(v->value.integer.value > (int64_t)summa_vm_sb(ins))) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if (!((int64_t)(v << 16) > (int64_t)((uint64_t)(int64_t)summa_vm_sb(ins) << 16))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26091,9 +27014,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_ri;
         }
         VM_TARGET(VM_OP_JLE_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (v->value.integer.value <= (int64_t)summa_vm_sb(ins)) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if ((int64_t)(v << 16) <= (int64_t)((uint64_t)(int64_t)summa_vm_sb(ins) << 16)) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26101,9 +27024,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_ri;
         }
         VM_TARGET(VM_OP_JNOT_LE_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (!(v->value.integer.value <= (int64_t)summa_vm_sb(ins))) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if (!((int64_t)(v << 16) <= (int64_t)((uint64_t)(int64_t)summa_vm_sb(ins) << 16))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26111,9 +27034,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_ri;
         }
         VM_TARGET(VM_OP_JGE_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (v->value.integer.value >= (int64_t)summa_vm_sb(ins)) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if ((int64_t)(v << 16) >= (int64_t)((uint64_t)(int64_t)summa_vm_sb(ins) << 16)) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26121,9 +27044,9 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_ri;
         }
         VM_TARGET(VM_OP_JNOT_GE_RI) {
-            const SummaSchemeValue* v = &base[summa_vm_a(ins)];
-            if (fast_ops_ok && v->type == SummaSchemeIntegerType) {
-                if (!(v->value.integer.value >= (int64_t)summa_vm_sb(ins))) {
+            const SummaVmVal v = base[summa_vm_a(ins)];
+            if (((v | fast_ops_bad) >> 48) == 0u) {
+                if (!((int64_t)(v << 16) >= (int64_t)((uint64_t)(int64_t)summa_vm_sb(ins) << 16))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26132,10 +27055,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         }
 
         VM_TARGET(VM_OP_JEQ_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (v1->value.integer.value == v2->value.integer.value) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if (v1 == v2) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26143,10 +27066,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_rr;
         }
         VM_TARGET(VM_OP_JNE_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (v1->value.integer.value != v2->value.integer.value) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if (v1 != v2) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26154,10 +27077,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_rr;
         }
         VM_TARGET(VM_OP_JLT_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (v1->value.integer.value < v2->value.integer.value) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if ((int64_t)(v1 << 16) < (int64_t)(v2 << 16)) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26165,10 +27088,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_rr;
         }
         VM_TARGET(VM_OP_JNOT_LT_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (!(v1->value.integer.value < v2->value.integer.value)) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if (!((int64_t)(v1 << 16) < (int64_t)(v2 << 16))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26176,10 +27099,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_rr;
         }
         VM_TARGET(VM_OP_JGT_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (v1->value.integer.value > v2->value.integer.value) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if ((int64_t)(v1 << 16) > (int64_t)(v2 << 16)) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26187,10 +27110,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_rr;
         }
         VM_TARGET(VM_OP_JNOT_GT_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (!(v1->value.integer.value > v2->value.integer.value)) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if (!((int64_t)(v1 << 16) > (int64_t)(v2 << 16))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26198,10 +27121,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_rr;
         }
         VM_TARGET(VM_OP_JLE_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (v1->value.integer.value <= v2->value.integer.value) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if ((int64_t)(v1 << 16) <= (int64_t)(v2 << 16)) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26209,10 +27132,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_rr;
         }
         VM_TARGET(VM_OP_JNOT_LE_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (!(v1->value.integer.value <= v2->value.integer.value)) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if (!((int64_t)(v1 << 16) <= (int64_t)(v2 << 16))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26220,10 +27143,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_rr;
         }
         VM_TARGET(VM_OP_JGE_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (v1->value.integer.value >= v2->value.integer.value) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if ((int64_t)(v1 << 16) >= (int64_t)(v2 << 16)) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26231,10 +27154,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_branch_rr;
         }
         VM_TARGET(VM_OP_JNOT_GE_RR) {
-            const SummaSchemeValue* v1 = &base[summa_vm_a(ins)];
-            const SummaSchemeValue* v2 = &base[summa_vm_b(ins)];
-            if (fast_ops_ok && v1->type == SummaSchemeIntegerType && v2->type == SummaSchemeIntegerType) {
-                if (!(v1->value.integer.value >= v2->value.integer.value)) {
+            const SummaVmVal v1 = base[summa_vm_a(ins)];
+            const SummaVmVal v2 = base[summa_vm_b(ins)];
+            if (((v1 | v2 | fast_ops_bad) >> 48) == 0u) {
+                if (!((int64_t)(v1 << 16) >= (int64_t)(v2 << 16))) {
                     pc += summa_vm_c(ins);
                 }
                 VM_NEXT();
@@ -26244,29 +27167,22 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
 
         /* ── Closures, Calls & Return ──────────────────────────────────── */
         VM_TARGET(VM_OP_MAKE_CLOSURE) {
-            const uint8_t            a     = summa_vm_a(ins);
-            const uint16_t           bx    = summa_vm_bx(ins);
-            const SummaSchemeVmProto child = proto->children[bx];
-            SummaSchemeVmUpval*      uvals = nullptr;
+            const uint8_t              a     = summa_vm_a(ins);
+            const uint16_t             bx    = summa_vm_bx(ins);
+            const SummaSchemeVmProto   child = proto->children[bx];
+            const SummaSchemeProcedure cp    = summa_scheme_procedure_alloc();
+            SummaSchemeVmUpval*        uvals = nullptr;
             if (child->upval_count > 0u) {
-                uvals = calloc(child->upval_count, sizeof(SummaSchemeVmUpval));
-                assert(uvals);
+                if (child->upval_count <= SUMMA_SCHEME_PROC_INLINE_UPVALS) {
+                    uvals = cp->vm_inline_upvals;
+                } else {
+                    uvals = malloc((size_t)child->upval_count * sizeof(SummaSchemeVmUpval));
+                    assert(uvals);
+                }
                 for (uint16_t i = 0; i < child->upval_count; i++) {
                     const SummaSchemeVmUpvalDesc ud = child->upvals[i];
-                    if (ud.is_local) {
-                        if (ud.is_boxed) {
-                            uvals[i].box = summa_scheme_vm_box_retain(base[ud.index].value.vm_box);
-                        } else {
-                            summa_scheme_value_copy_fast(&uvals[i].val, &base[ud.index]);
-                        }
-                    } else {
-                        const SummaSchemeVmUpval* puv = &fr->proc->vm_upvals[ud.index];
-                        if (ud.is_boxed) {
-                            uvals[i].box = summa_scheme_vm_box_retain(puv->box);
-                        } else {
-                            summa_scheme_value_copy_fast(&uvals[i].val, &puv->val);
-                        }
-                    }
+                    const SummaVmVal             sv = ud.is_local ? base[ud.index] : fr->proc->vm_upvals[ud.index];
+                    uvals[i]                        = summa_vm_val_retain(sv);
                 }
             }
             SummaSchemeEnvironment cenv = nullptr;
@@ -26274,15 +27190,13 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                 const uint32_t cnt = child->enclosing_scope.count;
                 cenv               = summa_scheme_env_acquire_pooled(env_pool, fr->base_env, cnt);
                 for (uint32_t i = 0; i < cnt; i++) {
-                    const uint8_t           slot = child->enclosing_scope.slots[i];
-                    const SummaSchemeValue* src =
-                        child->enclosing_scope.is_boxed[i] ? &base[slot].value.vm_box->value : &base[slot];
-                    SummaSchemeValue cp = {};
-                    summa_scheme_value_copy_fast(&cp, src);
+                    const uint8_t    slot = child->enclosing_scope.slots[i];
+                    const SummaVmVal src =
+                        child->enclosing_scope.is_boxed[i] ? summa_vm_as_vm_box(base[slot])->value : base[slot];
                     cenv->bindings.value[i] = (SummaSchemeBinding){
                         .name  = child->enclosing_scope.names[i],
                         .mark  = 0u,
-                        .value = cp,
+                        .value = summa_vm_unbox_copy(src),
                     };
                 }
                 cenv->bindings.length = cnt;
@@ -26292,21 +27206,19 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             } else {
                 cenv = summa_scheme_environment_acquire(fr->base_env);
             }
-            const SummaSchemeProcedure cp = summa_scheme_procedure_alloc();
-            cp->name                      = child->name;
-            cp->bindings                  = summa_scheme_symbol_list_retain(child->source_bindings);
-            cp->rest_param                = child->rest_param;
-            cp->body                      = summa_scheme_list_retain(child->source_body);
-            cp->closure                   = cenv;
-            cp->proc_id                   = ++SUMMA_SCHEME_PROC_ID_COUNTER;
-            cp->body_counted              = true;
-            cp->params_unique             = true;
-            cp->vm_proto                  = summa_scheme_vm_proto_retain(child);
-            cp->vm_upvals                 = uvals;
-            cp->vm_upval_count            = child->upval_count;
-            cp->vm_compile_state          = 1u;
-            summa_scheme_vm_set_reg(&base[a],
-                                    (SummaSchemeValue){.type = SummaSchemeProcedureType, .value.procedure = cp});
+            cp->name             = child->name;
+            cp->bindings         = summa_scheme_symbol_list_retain(child->source_bindings);
+            cp->rest_param       = child->rest_param;
+            cp->body             = summa_scheme_list_retain(child->source_body);
+            cp->closure          = cenv;
+            cp->proc_id          = ++SUMMA_SCHEME_PROC_ID_COUNTER;
+            cp->body_counted     = true;
+            cp->params_unique    = true;
+            cp->vm_proto         = summa_scheme_vm_proto_retain(child);
+            cp->vm_upvals        = uvals;
+            cp->vm_upval_count   = child->upval_count;
+            cp->vm_compile_state = 1u;
+            summa_vm_set_reg(&base[a], summa_vm_from_proc(cp));
             VM_NEXT();
         }
         VM_TARGET(VM_OP_TAIL_SELF) {
@@ -26321,27 +27233,21 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                 if (proto->has_rest) {
                     SummaSchemeValue rest_list = summa_make_scheme_null();
                     for (size_t i = argc; i > fixed; i--) {
-                        SummaSchemeValue el = base[arg_start + i - 1u];
-                        if ((unsigned)el.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                            base[arg_start + i - 1u] = summa_make_scheme_unspecified();
-                        }
-                        rest_list = summa_scheme_pair_make(el, rest_list);
+                        const SummaVmVal el      = base[arg_start + i - 1u];
+                        base[arg_start + i - 1u] = SUMMA_VM_UNSPEC;
+                        rest_list                = summa_scheme_pair_make(summa_vm_unbox_move(el), rest_list);
                     }
                     for (size_t i = 0; i < fixed; i++) {
-                        SummaSchemeValue v = base[arg_start + i];
-                        if ((unsigned)v.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                            base[arg_start + i] = summa_make_scheme_unspecified();
-                        }
-                        summa_scheme_vm_set_reg(&base[i], v);
+                        const SummaVmVal v  = base[arg_start + i];
+                        base[arg_start + i] = SUMMA_VM_UNSPEC;
+                        summa_vm_set_reg(&base[i], v);
                     }
-                    summa_scheme_vm_set_reg(&base[fixed], rest_list);
+                    summa_vm_set_reg(&base[fixed], summa_vm_box_move(rest_list));
                 } else {
                     for (size_t i = 0; i < fixed; i++) {
-                        SummaSchemeValue v = base[arg_start + i];
-                        if ((unsigned)v.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                            base[arg_start + i] = summa_make_scheme_unspecified();
-                        }
-                        summa_scheme_vm_set_reg(&base[i], v);
+                        const SummaVmVal v  = base[arg_start + i];
+                        base[arg_start + i] = SUMMA_VM_UNSPEC;
+                        summa_vm_set_reg(&base[i], v);
                     }
                 }
                 pc = code;
@@ -26366,9 +27272,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                                                 "needs a C frame per level)");
                     return SUMMA_VM_EXIT_HARD_ERROR;
                 }
-                fr->saved_pc          = (uint32_t)(pc - code);
-                fr->dest_reg          = (int16_t)dest;
-                fr->expect_single     = !multi_ok;
+                fr->saved_pc = (uint16_t)(pc - code);
+                fr->dest_reg = dest;
+                fr->flags =
+                    (uint8_t)((fr->flags & ~SUMMA_VM_FR_EXPECT_SINGLE) | (multi_ok ? 0u : SUMMA_VM_FR_EXPECT_SINGLE));
                 const uint32_t new_bp = fr->bp + proto->max_regs;
                 if (new_bp + proto->max_regs > vm->stack_cap) {
                     summa_scheme_vm_ensure_stack(vm, new_bp + proto->max_regs);
@@ -26376,51 +27283,43 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                 if (vm->fp + 2u > vm->frames_cap) {
                     summa_scheme_vm_ensure_frames(vm, vm->fp + 2u);
                 }
-                fr                      = &vm->frames[vm->fp];
-                base                    = vm->stack + fr->bp;
-                SummaSchemeValue* cbase = vm->stack + new_bp;
+                fr                = &vm->frames[vm->fp];
+                base              = vm->stack + fr->bp;
+                SummaVmVal* cbase = vm->stack + new_bp;
                 if (proto->has_rest) {
                     SummaSchemeValue rest_list = summa_make_scheme_null();
                     for (size_t i = argc; i > fixed; i--) {
-                        SummaSchemeValue el = base[arg_start + i - 1u];
-                        if ((unsigned)el.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                            base[arg_start + i - 1u].type = SummaSchemeUnspecifiedType;
-                        }
-                        rest_list = summa_scheme_pair_make(el, rest_list);
+                        const SummaVmVal el      = base[arg_start + i - 1u];
+                        base[arg_start + i - 1u] = SUMMA_VM_UNSPEC;
+                        rest_list                = summa_scheme_pair_make(summa_vm_unbox_move(el), rest_list);
                     }
                     for (size_t i = 0; i < fixed; i++) {
-                        const SummaSchemeValue v = base[arg_start + i];
-                        cbase[i]                 = v;
-                        if ((unsigned)v.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                            base[arg_start + i].type = SummaSchemeUnspecifiedType;
-                        }
+                        cbase[i]            = base[arg_start + i];
+                        base[arg_start + i] = SUMMA_VM_UNSPEC;
                     }
-                    cbase[fixed] = rest_list;
+                    cbase[fixed] = summa_vm_box_move(rest_list);
                 } else {
                     for (size_t i = 0; i < fixed; i++) {
-                        const SummaSchemeValue v = base[arg_start + i];
-                        cbase[i]                 = v;
-                        if ((unsigned)v.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                            base[arg_start + i].type = SummaSchemeUnspecifiedType;
-                        }
+                        cbase[i]            = base[arg_start + i];
+                        base[arg_start + i] = SUMMA_VM_UNSPEC;
                     }
                 }
                 const uint32_t pslots = (uint32_t)fixed + (proto->has_rest ? 1u : 0u);
                 for (uint32_t i = pslots; i < proto->max_regs; i++) {
-                    cbase[i].type = SummaSchemeUnspecifiedType;
+                    cbase[i] = SUMMA_VM_UNSPEC;
                 }
                 const SummaSchemeProcedure   tproc = fr->proc;
                 const SummaSchemeEnvironment tenv  = fr->base_env;
                 vm->fp++;
                 fr  = &vm->frames[vm->fp];
                 *fr = (SummaSchemeVmFrame){
-                    .proc       = tproc,
-                    .proto      = proto,
-                    .base_env   = tenv,
-                    .bp         = new_bp,
-                    .saved_pc   = 0u,
-                    .owns_proc  = false,
-                    .owns_proto = false,
+                    .proc     = tproc,
+                    .proto    = proto,
+                    .base_env = tenv,
+                    .bp       = new_bp,
+                    .saved_pc = 0u,
+                    .dest_reg = 0u,
+                    .flags    = 0u,
                 };
                 pc   = code;
                 base = cbase;
@@ -26444,9 +27343,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                                 "per level)");
                             return SUMMA_VM_EXIT_HARD_ERROR;
                         }
-                        fr->saved_pc          = (uint32_t)(pc - code);
-                        fr->dest_reg          = (int16_t)cs->dest_reg;
-                        fr->expect_single     = !cs->multi_ok;
+                        fr->saved_pc          = (uint16_t)(pc - code);
+                        fr->dest_reg          = cs->dest_reg;
+                        fr->flags             = (uint8_t)((fr->flags & ~SUMMA_VM_FR_EXPECT_SINGLE) |
+                                                          (cs->multi_ok ? 0u : SUMMA_VM_FR_EXPECT_SINGLE));
                         const uint32_t new_bp = fr->bp + proto->max_regs;
                         if (new_bp + tp->max_regs > vm->stack_cap) {
                             summa_scheme_vm_ensure_stack(vm, new_bp + tp->max_regs);
@@ -26454,58 +27354,49 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         if (vm->fp + 2u > vm->frames_cap) {
                             summa_scheme_vm_ensure_frames(vm, vm->fp + 2u);
                         }
-                        fr                      = &vm->frames[vm->fp];
-                        base                    = vm->stack + fr->bp;
-                        SummaSchemeValue* cbase = vm->stack + new_bp;
-                        const uint16_t    fixed = tp->arity;
-                        const uint8_t     argc  = cs->argc;
+                        fr                   = &vm->frames[vm->fp];
+                        base                 = vm->stack + fr->bp;
+                        SummaVmVal*    cbase = vm->stack + new_bp;
+                        const uint16_t fixed = tp->arity;
+                        const uint8_t  argc  = cs->argc;
                         if (tp->has_rest) {
                             SummaSchemeValue rest_list = summa_make_scheme_null();
                             for (size_t i = argc; i > fixed; i--) {
-                                SummaSchemeValue el = base[arg_start + i - 1u];
-                                if ((unsigned)el.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                                    base[arg_start + i - 1u].type = SummaSchemeUnspecifiedType;
-                                }
-                                rest_list = summa_scheme_pair_make(el, rest_list);
+                                const SummaVmVal el      = base[arg_start + i - 1u];
+                                base[arg_start + i - 1u] = SUMMA_VM_UNSPEC;
+                                rest_list                = summa_scheme_pair_make(summa_vm_unbox_move(el), rest_list);
                             }
                             for (size_t i = 0; i < fixed; i++) {
-                                const SummaSchemeValue v = base[arg_start + i];
-                                cbase[i]                 = v;
-                                if ((unsigned)v.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                                    base[arg_start + i].type = SummaSchemeUnspecifiedType;
-                                }
+                                cbase[i]            = base[arg_start + i];
+                                base[arg_start + i] = SUMMA_VM_UNSPEC;
                             }
-                            cbase[fixed] = rest_list;
+                            cbase[fixed] = summa_vm_box_move(rest_list);
                         } else {
                             for (size_t i = 0; i < fixed; i++) {
-                                const SummaSchemeValue v = base[arg_start + i];
-                                cbase[i]                 = v;
-                                if ((unsigned)v.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                                    base[arg_start + i].type = SummaSchemeUnspecifiedType;
-                                }
+                                cbase[i]            = base[arg_start + i];
+                                base[arg_start + i] = SUMMA_VM_UNSPEC;
                             }
                         }
                         const uint32_t pslots = (uint32_t)fixed + (tp->has_rest ? 1u : 0u);
                         for (uint32_t i = pslots; i < tp->max_regs; i++) {
-                            cbase[i].type = SummaSchemeUnspecifiedType;
+                            cbase[i] = SUMMA_VM_UNSPEC;
                         }
                         vm->fp++;
                         fr  = &vm->frames[vm->fp];
                         *fr = (SummaSchemeVmFrame){
-                            .proc       = target,
-                            .proto      = tp,
-                            .base_env   = target->closure,
-                            .bp         = new_bp,
-                            .saved_pc   = 0u,
-                            .owns_proc  = false,
-                            .owns_proto = false,
+                            .proc     = target,
+                            .proto    = tp,
+                            .base_env = target->closure,
+                            .bp       = new_bp,
+                            .saved_pc = 0u,
+                            .dest_reg = 0u,
+                            .flags    = 0u,
                         };
                         proto = tp;
                         code  = proto->code;
                         pc    = code;
                         base  = cbase;
-                        fast_ops_ok =
-                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                         VM_NEXT();
@@ -26518,25 +27409,19 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         const SummaSchemeVmCallSite* const cs        = &proto->call_sites[summa_vm_bx(ins)];
                         const SummaSchemeProcedure         target    = cs->proc;
                         const uint8_t                      argc      = cs->argc;
-                        SummaList_t                        av        = {
-                            .value        = &base[arg_start],
-                            .length       = argc,
-                            .capacity     = argc,
-                            .element_size = sizeof(SummaSchemeValue),
-                        };
                         if (target->native != nullptr) {
                             summa_scheme_vm_pin_borrowed_frames(vm);
                         }
                         const SummaSchemeProcedure keep =
                             target->is_static ? target : summa_scheme_procedure_retain(target);
                         SummaSchemeValue res = {};
-                        err                  = summa_scheme_vm_call_direct_c(fr->base_env, keep, &av, params, &res);
+                        err =
+                            summa_scheme_vm_call_direct_c_vm(fr->base_env, keep, &base[arg_start], argc, params, &res);
                         if (!keep->is_static) {
                             summa_scheme_procedure_release(keep);
                         }
                         if (target->native != nullptr) {
-                            fast_ops_ok =
-                                (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                            VM_REFRESH_FAST_OPS();
                             self_ok = (!proto->uses_proc_rebind_epoch ||
                                        proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                         }
@@ -26552,12 +27437,11 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                             goto vm_error_label;
                         }
                         for (uint8_t i = 0; i < argc; i++) {
-                            if ((unsigned)base[arg_start + i].type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                                summa_scheme_value_free_fast(&base[arg_start + i]);
-                                base[arg_start + i] = summa_make_scheme_unspecified();
-                            }
+                            const SummaVmVal av = base[arg_start + i];
+                            base[arg_start + i] = SUMMA_VM_UNSPEC;
+                            summa_vm_val_release(av);
                         }
-                        summa_scheme_vm_set_reg(&base[cs->dest_reg], res);
+                        summa_vm_set_reg(&base[cs->dest_reg], summa_vm_box_move(res));
                         VM_NEXT();
                     }
                 }
@@ -26586,54 +27470,56 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         if (tp->has_rest) {
                             SummaSchemeValue rest_list = summa_make_scheme_null();
                             for (size_t i = argc; i > fixed; i--) {
-                                SummaSchemeValue el      = base[arg_start + i - 1u];
-                                base[arg_start + i - 1u] = summa_make_scheme_unspecified();
-                                rest_list                = summa_scheme_pair_make(el, rest_list);
+                                const SummaVmVal el      = base[arg_start + i - 1u];
+                                base[arg_start + i - 1u] = SUMMA_VM_UNSPEC;
+                                rest_list                = summa_scheme_pair_make(summa_vm_unbox_move(el), rest_list);
                             }
                             for (size_t i = 0; i < fixed; i++) {
-                                SummaSchemeValue v  = base[arg_start + i];
-                                base[arg_start + i] = summa_make_scheme_unspecified();
-                                summa_scheme_vm_set_reg(&base[i], v);
+                                const SummaVmVal v  = base[arg_start + i];
+                                base[arg_start + i] = SUMMA_VM_UNSPEC;
+                                summa_vm_set_reg(&base[i], v);
                             }
-                            summa_scheme_vm_set_reg(&base[fixed], rest_list);
+                            summa_vm_set_reg(&base[fixed], summa_vm_box_move(rest_list));
                         } else if (arg_start != 0u) {
                             for (size_t i = 0; i < fixed; i++) {
-                                SummaSchemeValue v  = base[arg_start + i];
-                                base[arg_start + i] = summa_make_scheme_unspecified();
-                                summa_scheme_vm_set_reg(&base[i], v);
+                                const SummaVmVal v  = base[arg_start + i];
+                                base[arg_start + i] = SUMMA_VM_UNSPEC;
+                                summa_vm_set_reg(&base[i], v);
                             }
                         }
                         const uint32_t pslots = (uint32_t)fixed + (tp->has_rest ? 1u : 0u);
                         for (uint32_t i = pslots; i < old_max; i++) {
-                            if ((unsigned)base[i].type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                                summa_scheme_value_free_fast(&base[i]);
-                                base[i] = summa_make_scheme_unspecified();
-                            }
+                            const SummaVmVal ov = base[i];
+                            base[i]             = SUMMA_VM_UNSPEC;
+                            summa_vm_val_release(ov);
                         }
                         for (uint32_t i = old_max; i < new_max; i++) {
-                            base[i] = summa_make_scheme_unspecified();
+                            base[i] = SUMMA_VM_UNSPEC;
                         }
-                        const bool can_borrow = (cs->owner == *io_cur_env || cs->owner->parent == nullptr) ||
-                                                (!fr->owns_proc && fr->base_env == target->closure);
+                        const bool can_borrow =
+                            (cs->owner == *io_cur_env || cs->owner->parent == nullptr) ||
+                            (!(fr->flags & SUMMA_VM_FR_OWNS_PROC) && fr->base_env == target->closure);
                         if (can_borrow) {
-                            if (fr->owns_proc) {
-                                summa_scheme_procedure_release(fr->proc);
-                                fr->owns_proc = false;
-                            } else if (fr->owns_proto) {
-                                summa_scheme_vm_proto_release(fr->proto);
-                                fr->owns_proto = false;
+                            if (fr->flags & (SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO)) {
+                                if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
+                                    summa_scheme_procedure_release(fr->proc);
+                                } else {
+                                    summa_scheme_vm_proto_release(fr->proto);
+                                }
+                                fr->flags &= (uint8_t)~(SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO);
                             }
                             fr->proc = target;
                         } else {
                             summa_scheme_procedure_retain(target);
-                            if (fr->owns_proc) {
-                                summa_scheme_procedure_release(fr->proc);
-                            } else if (fr->owns_proto) {
-                                summa_scheme_vm_proto_release(fr->proto);
-                                fr->owns_proto = false;
+                            if (fr->flags & (SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO)) {
+                                if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
+                                    summa_scheme_procedure_release(fr->proc);
+                                } else {
+                                    summa_scheme_vm_proto_release(fr->proto);
+                                }
                             }
-                            fr->proc      = target;
-                            fr->owns_proc = true;
+                            fr->proc  = target;
+                            fr->flags = (uint8_t)((fr->flags & ~SUMMA_VM_FR_OWNS_PROTO) | SUMMA_VM_FR_OWNS_PROC);
                         }
                         fr->proto    = tp;
                         fr->base_env = target->closure;
@@ -26641,8 +27527,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         proto        = tp;
                         code         = proto->code;
                         pc           = code;
-                        fast_ops_ok =
-                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                         VM_NEXT();
@@ -26655,26 +27540,20 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         const SummaSchemeVmCallSite* const cs        = &proto->call_sites[summa_vm_bx(ins)];
                         const SummaSchemeProcedure         target    = cs->proc;
                         const uint8_t                      argc      = cs->argc;
-                        SummaList_t                        av        = {
-                            .value        = &base[arg_start],
-                            .length       = argc,
-                            .capacity     = argc,
-                            .element_size = sizeof(SummaSchemeValue),
-                        };
                         if (target->native != nullptr) {
                             summa_scheme_vm_pin_borrowed_frames(vm);
                         }
                         const SummaSchemeProcedure keep =
                             target->is_static ? target : summa_scheme_procedure_retain(target);
                         SummaSchemeValue ret = {};
-                        err                  = summa_scheme_vm_call_direct_c(fr->base_env, keep, &av, params, &ret);
+                        err =
+                            summa_scheme_vm_call_direct_c_vm(fr->base_env, keep, &base[arg_start], argc, params, &ret);
                         if (!keep->is_static) {
                             summa_scheme_procedure_release(keep);
                         }
                         if (err.had) {
                             summa_scheme_value_free_fast(&ret);
-                            fast_ops_ok =
-                                (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                            VM_REFRESH_FAST_OPS();
                             self_ok = (!proto->uses_proc_rebind_epoch ||
                                        proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                             goto vm_error_label;
@@ -26692,20 +27571,18 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         code  = proto->code;
                         pc    = code + fr->saved_pc;
                         base  = vm->stack + fr->bp;
-                        if (fr->expect_single && ret.type == SummaSchemeValuesType) {
+                        if ((fr->flags & SUMMA_VM_FR_EXPECT_SINGLE) && ret.type == SummaSchemeValuesType) {
                             const size_t nvals = ret.value.values_list ? ret.value.values_list->length : 0u;
                             summa_scheme_value_free_fast(&ret);
                             snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
                             err = summa_make_error(ERROR_MESSAGE);
-                            fast_ops_ok =
-                                (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                            VM_REFRESH_FAST_OPS();
                             self_ok = (!proto->uses_proc_rebind_epoch ||
                                        proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                             goto vm_error_label;
                         }
-                        summa_scheme_vm_set_reg(&base[fr->dest_reg], ret);
-                        fast_ops_ok =
-                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        summa_vm_set_reg(&base[fr->dest_reg], summa_vm_box_move(ret));
+                        VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                         VM_NEXT();
@@ -26715,15 +27592,16 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_tail_call_known;
         }
         VM_TARGET(VM_OP_CALL) {
-            const uint8_t dest       = summa_vm_a(ins);
-            const uint8_t callee_reg = summa_vm_b(ins);
-            const uint8_t c_raw      = summa_vm_c(ins);
-            const uint8_t argc       = (uint8_t)(c_raw & 0x7Fu);
-            const bool    multi_ok   = (c_raw & 0x80u) != 0u;
-            const uint8_t arg_start  = (uint8_t)(callee_reg + 1u);
-            if (base[callee_reg].type == SummaSchemeProcedureType) {
-                SummaSchemeProcedure target = base[callee_reg].value.procedure;
-                if (target && target->role == SUMMA_SCHEME_PROC_NORMAL && target->body != nullptr) {
+            const uint8_t    dest       = summa_vm_a(ins);
+            const uint8_t    callee_reg = summa_vm_b(ins);
+            const uint8_t    c_raw      = summa_vm_c(ins);
+            const uint8_t    argc       = (uint8_t)(c_raw & 0x7Fu);
+            const bool       multi_ok   = (c_raw & 0x80u) != 0u;
+            const uint8_t    arg_start  = (uint8_t)(callee_reg + 1u);
+            const SummaVmVal cv         = base[callee_reg];
+            if (summa_vm_is_proc(cv)) {
+                SummaSchemeProcedure target = summa_vm_as_proc(cv);
+                if (target->role == SUMMA_SCHEME_PROC_NORMAL && target->body != nullptr) {
                     if (target->vm_compile_state == 1u && target->vm_upval_count == 0u && target->vm_proto &&
                         !target->vm_proto->is_child_proto) {
                         const SummaSchemeVmProto tp = target->vm_proto;
@@ -26760,9 +27638,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                                 "per level)");
                             return SUMMA_VM_EXIT_HARD_ERROR;
                         }
-                        fr->saved_pc          = (uint32_t)(pc - code);
+                        fr->saved_pc          = (uint16_t)(pc - code);
                         fr->dest_reg          = dest;
-                        fr->expect_single     = !multi_ok;
+                        fr->flags             = (uint8_t)((fr->flags & ~SUMMA_VM_FR_EXPECT_SINGLE) |
+                                                          (multi_ok ? 0u : SUMMA_VM_FR_EXPECT_SINGLE));
                         const uint32_t new_bp = fr->bp + proto->max_regs;
                         if (new_bp + tp->max_regs > vm->stack_cap) {
                             summa_scheme_vm_ensure_stack(vm, new_bp + tp->max_regs);
@@ -26770,81 +27649,65 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         if (vm->fp + 2u > vm->frames_cap) {
                             summa_scheme_vm_ensure_frames(vm, vm->fp + 2u);
                         }
-                        fr                      = &vm->frames[vm->fp];
-                        base                    = vm->stack + fr->bp;
-                        SummaSchemeValue* cbase = vm->stack + new_bp;
+                        fr                = &vm->frames[vm->fp];
+                        base              = vm->stack + fr->bp;
+                        SummaVmVal* cbase = vm->stack + new_bp;
                         if (tp->has_rest) {
                             SummaSchemeValue rest_list = summa_make_scheme_null();
                             for (size_t i = argc; i > fixed; i--) {
-                                SummaSchemeValue el = base[arg_start + i - 1u];
-                                if ((unsigned)el.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                                    base[arg_start + i - 1u].type = SummaSchemeUnspecifiedType;
-                                }
-                                rest_list = summa_scheme_pair_make(el, rest_list);
+                                const SummaVmVal el      = base[arg_start + i - 1u];
+                                base[arg_start + i - 1u] = SUMMA_VM_UNSPEC;
+                                rest_list                = summa_scheme_pair_make(summa_vm_unbox_move(el), rest_list);
                             }
                             for (size_t i = 0; i < fixed; i++) {
-                                const SummaSchemeValue v = base[arg_start + i];
-                                cbase[i]                 = v;
-                                if ((unsigned)v.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                                    base[arg_start + i].type = SummaSchemeUnspecifiedType;
-                                }
+                                cbase[i]            = base[arg_start + i];
+                                base[arg_start + i] = SUMMA_VM_UNSPEC;
                             }
-                            cbase[fixed] = rest_list;
+                            cbase[fixed] = summa_vm_box_move(rest_list);
                         } else {
                             for (size_t i = 0; i < fixed; i++) {
-                                const SummaSchemeValue v = base[arg_start + i];
-                                cbase[i]                 = v;
-                                if ((unsigned)v.type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                                    base[arg_start + i].type = SummaSchemeUnspecifiedType;
-                                }
+                                cbase[i]            = base[arg_start + i];
+                                base[arg_start + i] = SUMMA_VM_UNSPEC;
                             }
                         }
                         const uint32_t pslots = (uint32_t)fixed + (tp->has_rest ? 1u : 0u);
                         for (uint32_t i = pslots; i < tp->max_regs; i++) {
-                            cbase[i].type = SummaSchemeUnspecifiedType;
+                            cbase[i] = SUMMA_VM_UNSPEC;
                         }
                         /* Move ownership of target from caller's callee_reg into callee frame (0 retains). */
-                        base[callee_reg] = summa_make_scheme_unspecified();
+                        base[callee_reg] = SUMMA_VM_UNSPEC;
                         vm->fp++;
                         fr  = &vm->frames[vm->fp];
                         *fr = (SummaSchemeVmFrame){
-                            .proc       = target,
-                            .proto      = tp,
-                            .base_env   = target->closure,
-                            .bp         = new_bp,
-                            .saved_pc   = 0u,
-                            .owns_proc  = true,
-                            .owns_proto = false,
+                            .proc     = target,
+                            .proto    = tp,
+                            .base_env = target->closure,
+                            .bp       = new_bp,
+                            .saved_pc = 0u,
+                            .dest_reg = 0u,
+                            .flags    = target->is_static ? 0u : SUMMA_VM_FR_OWNS_PROC,
                         };
                         proto = tp;
                         code  = proto->code;
                         pc    = code;
                         base  = cbase;
-                        fast_ops_ok =
-                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                         VM_NEXT();
                     }
                 } else if (summa_scheme_vm_is_direct_c_proc(target)) {
-                    SummaList_t av = {
-                        .value        = &base[arg_start],
-                        .length       = argc,
-                        .capacity     = argc,
-                        .element_size = sizeof(SummaSchemeValue),
-                    };
                     if (target->native != nullptr) {
                         summa_scheme_vm_pin_borrowed_frames(vm);
                     }
                     const SummaSchemeProcedure keep =
                         target->is_static ? target : summa_scheme_procedure_retain(target);
                     SummaSchemeValue res = {};
-                    err                  = summa_scheme_vm_call_direct_c(fr->base_env, keep, &av, params, &res);
+                    err = summa_scheme_vm_call_direct_c_vm(fr->base_env, keep, &base[arg_start], argc, params, &res);
                     if (!keep->is_static) {
                         summa_scheme_procedure_release(keep);
                     }
-                    fast_ops_ok =
-                        (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                    VM_REFRESH_FAST_OPS();
                     self_ok = (!proto->uses_proc_rebind_epoch ||
                                proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                     if (err.had) {
@@ -26858,20 +27721,20 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         err = summa_make_error(ERROR_MESSAGE);
                         goto vm_error_label;
                     }
-                    summa_scheme_value_free_fast(&base[callee_reg]);
-                    base[callee_reg] = summa_make_scheme_unspecified();
+                    const SummaVmVal old_callee = base[callee_reg];
+                    base[callee_reg]            = SUMMA_VM_UNSPEC;
+                    summa_vm_val_release(old_callee);
                     for (uint8_t i = 0; i < argc; i++) {
-                        if ((unsigned)base[arg_start + i].type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                            summa_scheme_value_free_fast(&base[arg_start + i]);
-                            base[arg_start + i] = summa_make_scheme_unspecified();
-                        }
+                        const SummaVmVal av = base[arg_start + i];
+                        base[arg_start + i] = SUMMA_VM_UNSPEC;
+                        summa_vm_val_release(av);
                     }
-                    summa_scheme_vm_set_reg(&base[dest], res);
+                    summa_vm_set_reg(&base[dest], summa_vm_box_move(res));
                     VM_NEXT();
                 }
             }
-            const SummaSchemeValue callee_mv = base[callee_reg];
-            base[callee_reg]                 = summa_make_scheme_unspecified();
+            const SummaSchemeValue callee_mv = summa_vm_unbox_move(cv);
+            base[callee_reg]                 = SUMMA_VM_UNSPEC;
             return summa_scheme_vm_handoff_to_cek(vm,
                                                   env_pool,
                                                   frame_pool,
@@ -26894,12 +27757,13 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                                                   out_err);
         }
         VM_TARGET(VM_OP_TAIL_CALL) {
-            const uint8_t callee_reg = summa_vm_a(ins);
-            const uint8_t argc       = summa_vm_b(ins);
-            const uint8_t arg_start  = (uint8_t)(callee_reg + 1u);
-            if (base[callee_reg].type == SummaSchemeProcedureType) {
-                SummaSchemeProcedure target = base[callee_reg].value.procedure;
-                if (target && target->role == SUMMA_SCHEME_PROC_NORMAL && target->body != nullptr) {
+            const uint8_t    callee_reg = summa_vm_a(ins);
+            const uint8_t    argc       = summa_vm_b(ins);
+            const uint8_t    arg_start  = (uint8_t)(callee_reg + 1u);
+            const SummaVmVal cv         = base[callee_reg];
+            if (summa_vm_is_proc(cv)) {
+                SummaSchemeProcedure target = summa_vm_as_proc(cv);
+                if (target->role == SUMMA_SCHEME_PROC_NORMAL && target->body != nullptr) {
                     if (target->vm_compile_state == 1u && target->vm_upval_count == 0u && target->vm_proto &&
                         !target->vm_proto->is_child_proto) {
                         const SummaSchemeVmProto tp = target->vm_proto;
@@ -26937,78 +27801,71 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                             base = vm->stack + fr->bp;
                         }
                         /* Steal owning ref to target directly from base[callee_reg] (0 retains). */
-                        base[callee_reg] = summa_make_scheme_unspecified();
+                        base[callee_reg] = SUMMA_VM_UNSPEC;
                         if (tp->has_rest) {
                             SummaSchemeValue rest_list = summa_make_scheme_null();
                             for (size_t i = argc; i > fixed; i--) {
-                                SummaSchemeValue el      = base[arg_start + i - 1u];
-                                base[arg_start + i - 1u] = summa_make_scheme_unspecified();
-                                rest_list                = summa_scheme_pair_make(el, rest_list);
+                                const SummaVmVal el      = base[arg_start + i - 1u];
+                                base[arg_start + i - 1u] = SUMMA_VM_UNSPEC;
+                                rest_list                = summa_scheme_pair_make(summa_vm_unbox_move(el), rest_list);
                             }
                             for (size_t i = 0; i < fixed; i++) {
-                                SummaSchemeValue v  = base[arg_start + i];
-                                base[arg_start + i] = summa_make_scheme_unspecified();
-                                summa_scheme_vm_set_reg(&base[i], v);
+                                const SummaVmVal v  = base[arg_start + i];
+                                base[arg_start + i] = SUMMA_VM_UNSPEC;
+                                summa_vm_set_reg(&base[i], v);
                             }
-                            summa_scheme_vm_set_reg(&base[fixed], rest_list);
+                            summa_vm_set_reg(&base[fixed], summa_vm_box_move(rest_list));
                         } else {
                             for (size_t i = 0; i < fixed; i++) {
-                                SummaSchemeValue v  = base[arg_start + i];
-                                base[arg_start + i] = summa_make_scheme_unspecified();
-                                summa_scheme_vm_set_reg(&base[i], v);
+                                const SummaVmVal v  = base[arg_start + i];
+                                base[arg_start + i] = SUMMA_VM_UNSPEC;
+                                summa_vm_set_reg(&base[i], v);
                             }
                         }
                         const uint32_t pslots = (uint32_t)fixed + (tp->has_rest ? 1u : 0u);
                         for (uint32_t i = pslots; i < old_max; i++) {
-                            if ((unsigned)base[i].type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                                summa_scheme_value_free_fast(&base[i]);
-                                base[i] = summa_make_scheme_unspecified();
-                            }
+                            const SummaVmVal ov = base[i];
+                            base[i]             = SUMMA_VM_UNSPEC;
+                            summa_vm_val_release(ov);
                         }
                         for (uint32_t i = old_max; i < new_max; i++) {
-                            base[i] = summa_make_scheme_unspecified();
+                            base[i] = SUMMA_VM_UNSPEC;
                         }
-                        if (fr->owns_proc) {
-                            summa_scheme_procedure_release(fr->proc);
-                        } else if (fr->owns_proto) {
-                            summa_scheme_vm_proto_release(fr->proto);
-                            fr->owns_proto = false;
+                        if (fr->flags & (SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO)) {
+                            if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
+                                summa_scheme_procedure_release(fr->proc);
+                            } else {
+                                summa_scheme_vm_proto_release(fr->proto);
+                            }
                         }
-                        fr->proc      = target;
-                        fr->proto     = tp;
-                        fr->base_env  = target->closure;
-                        fr->saved_pc  = 0u;
-                        fr->owns_proc = true;
-                        proto         = tp;
-                        code          = proto->code;
-                        pc            = code;
-                        fast_ops_ok =
-                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        fr->proc     = target;
+                        fr->proto    = tp;
+                        fr->base_env = target->closure;
+                        fr->saved_pc = 0u;
+                        fr->flags    = (uint8_t)((fr->flags & ~(SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO)) |
+                                                 (target->is_static ? 0u : SUMMA_VM_FR_OWNS_PROC));
+                        proto        = tp;
+                        code         = proto->code;
+                        pc           = code;
+                        VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                         VM_NEXT();
                     }
                 } else if (summa_scheme_vm_is_direct_c_proc(target)) {
-                    SummaList_t av = {
-                        .value        = &base[arg_start],
-                        .length       = argc,
-                        .capacity     = argc,
-                        .element_size = sizeof(SummaSchemeValue),
-                    };
                     if (target->native != nullptr) {
                         summa_scheme_vm_pin_borrowed_frames(vm);
                     }
                     const SummaSchemeProcedure keep =
                         target->is_static ? target : summa_scheme_procedure_retain(target);
                     SummaSchemeValue ret = {};
-                    err                  = summa_scheme_vm_call_direct_c(fr->base_env, keep, &av, params, &ret);
+                    err = summa_scheme_vm_call_direct_c_vm(fr->base_env, keep, &base[arg_start], argc, params, &ret);
                     if (!keep->is_static) {
                         summa_scheme_procedure_release(keep);
                     }
                     if (err.had) {
                         summa_scheme_value_free_fast(&ret);
-                        fast_ops_ok =
-                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                         goto vm_error_label;
@@ -27026,27 +27883,25 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                     code  = proto->code;
                     pc    = code + fr->saved_pc;
                     base  = vm->stack + fr->bp;
-                    if (fr->expect_single && ret.type == SummaSchemeValuesType) {
+                    if ((fr->flags & SUMMA_VM_FR_EXPECT_SINGLE) && ret.type == SummaSchemeValuesType) {
                         const size_t nvals = ret.value.values_list ? ret.value.values_list->length : 0u;
                         summa_scheme_value_free_fast(&ret);
                         snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
                         err = summa_make_error(ERROR_MESSAGE);
-                        fast_ops_ok =
-                            (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                        VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                         goto vm_error_label;
                     }
-                    summa_scheme_vm_set_reg(&base[fr->dest_reg], ret);
-                    fast_ops_ok =
-                        (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+                    summa_vm_set_reg(&base[fr->dest_reg], summa_vm_box_move(ret));
+                    VM_REFRESH_FAST_OPS();
                     self_ok = (!proto->uses_proc_rebind_epoch ||
                                proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                     VM_NEXT();
                 }
             }
-            const SummaSchemeValue callee_mv = base[callee_reg];
-            base[callee_reg]                 = summa_make_scheme_unspecified();
+            const SummaSchemeValue callee_mv = summa_vm_unbox_move(cv);
+            base[callee_reg]                 = SUMMA_VM_UNSPEC;
             return summa_scheme_vm_handoff_to_cek(vm,
                                                   env_pool,
                                                   frame_pool,
@@ -27070,45 +27925,46 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         }
         VM_TARGET(VM_OP_RET) {
             const uint8_t    a   = summa_vm_a(ins);
-            SummaSchemeValue ret = base[a];
-            base[a].type         = SummaSchemeUnspecifiedType;
+            const SummaVmVal ret = base[a];
+            base[a]              = SUMMA_VM_UNSPEC;
             const uint32_t regs  = proto->max_regs;
             for (uint32_t i = 0; i < regs; i++) {
-                if ((unsigned)base[i].type >= (unsigned)SUMMA_SCHEME_FIRST_HEAP_TYPE) {
-                    summa_scheme_value_free_fast(&base[i]);
-                }
+                summa_vm_val_release(base[i]);
             }
-            if (fr->owns_proc) {
-                summa_scheme_procedure_release(fr->proc);
-            } else if (fr->owns_proto) {
-                summa_scheme_vm_proto_release(fr->proto);
+            if (fr->flags & (SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO)) {
+                if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
+                    summa_scheme_procedure_release(fr->proc);
+                } else {
+                    summa_scheme_vm_proto_release(fr->proto);
+                }
             }
             if (vm->fp == 0u) {
                 *fr = (SummaSchemeVmFrame){};
                 summa_scheme_vm_flush_deferred_protos(vm);
                 summa_scheme_value_free_fast(io_cur_val);
-                *io_cur_val = ret;
+                *io_cur_val = summa_vm_unbox_move(ret);
                 return SUMMA_VM_EXIT_RETURN;
             }
             vm->fp--;
             fr = &vm->frames[vm->fp];
             if (fr->proto != proto) {
-                proto       = fr->proto;
-                code        = proto->code;
-                fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
-                self_ok     = (!proto->uses_proc_rebind_epoch ||
-                               proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                proto = fr->proto;
+                code  = proto->code;
+                VM_REFRESH_FAST_OPS();
+                self_ok = (!proto->uses_proc_rebind_epoch ||
+                           proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
             }
             pc   = code + fr->saved_pc;
             base = vm->stack + fr->bp;
-            if (fr->expect_single && ret.type == SummaSchemeValuesType) {
-                const size_t nvals = ret.value.values_list ? ret.value.values_list->length : 0u;
-                summa_scheme_value_free_fast(&ret);
+            if ((fr->flags & SUMMA_VM_FR_EXPECT_SINGLE) && summa_vm_is_values(ret)) {
+                const SummaList vl    = summa_vm_as_values(ret);
+                const size_t    nvals = vl ? vl->length : 0u;
+                summa_vm_val_release(ret);
                 snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
                 err = summa_make_error(ERROR_MESSAGE);
                 goto vm_error_label;
             }
-            summa_scheme_vm_set_reg(&base[fr->dest_reg], ret);
+            summa_vm_set_reg(&base[fr->dest_reg], ret);
             VM_NEXT();
         }
 #if !SUMMA_SCHEME_VM_THREADED
@@ -27268,7 +28124,7 @@ vm_slow_vec_set:
     dyn_argv[2] = base[summa_vm_c(ins)];
     dyn_ptr     = dyn_argv;
     dyn_argc    = 3u;
-    if (!fast_ops_ok && summa_vm_op(*pc) == VM_OP_LOAD_UNSPEC) {
+    if (!VM_FAST_OPS_OK() && summa_vm_op(*pc) == VM_OP_LOAD_UNSPEC) {
         dyn_dst = (int16_t)summa_vm_a(*pc);
         pc++;
         dyn_effect = false;
@@ -27292,7 +28148,7 @@ vm_dyn_fastop_imm_add:
     builtin_fn  = summa_scheme_builtin_add;
     dyn_dst     = (int16_t)summa_vm_a(ins);
     dyn_argv[0] = base[summa_vm_b(ins)];
-    dyn_argv[1] = summa_make_scheme_integer(summa_vm_sc(ins));
+    dyn_argv[1] = summa_vm_from_fixnum((int64_t)summa_vm_sc(ins));
     dyn_ptr     = dyn_argv;
     dyn_argc    = 2u;
     dyn_effect  = false;
@@ -27312,7 +28168,7 @@ vm_dyn_fastop_imm_sub:
     builtin_fn  = summa_scheme_builtin_subtract;
     dyn_dst     = (int16_t)summa_vm_a(ins);
     dyn_argv[0] = base[summa_vm_b(ins)];
-    dyn_argv[1] = summa_make_scheme_integer(summa_vm_sc(ins));
+    dyn_argv[1] = summa_vm_from_fixnum((int64_t)summa_vm_sc(ins));
     dyn_ptr     = dyn_argv;
     dyn_argc    = 2u;
     dyn_effect  = false;
@@ -27352,9 +28208,9 @@ vm_slow_cddr:
     if (true) {
         const uint8_t a      = summa_vm_a(ins);
         const uint8_t b      = summa_vm_b(ins);
-        const bool    is_car = (op == VM_OP_CADR);
-        if (fast_ops_ok) {
-            SummaSchemeValue a1 = base[b];
+        const bool    is_car = (summa_vm_op(ins) == VM_OP_CADR);
+        if (VM_FAST_OPS_OK()) {
+            SummaSchemeValue a1 = summa_vm_unbox_borrow(base[b]);
             SummaList_t av1 = {.value = &a1, .length = 1u, .capacity = 1u, .element_size = sizeof(SummaSchemeValue)};
             SummaSchemeValue mid = {};
             err                  = summa_scheme_builtin_cdr(fr->base_env, &av1, &mid);
@@ -27371,10 +28227,10 @@ vm_slow_cddr:
                 summa_scheme_value_free_fast(&res);
                 goto vm_error_label;
             }
-            summa_scheme_vm_set_reg(&base[a], res);
+            summa_vm_set_reg(&base[a], summa_vm_box_move(res));
             VM_NEXT();
         }
-        /* !fast_ops_ok: dynamically resolve cdr then car/cdr */
+        /* !VM_FAST_OPS_OK(): dynamically resolve cdr then car/cdr */
         summa_scheme_vm_pin_borrowed_frames(vm);
         const SummaSchemeBinding* cdr_b =
             summa_scheme_env_lookup_sym_fast(fr->base_env, SUMMA_SCHEME_VM_FAST_SYMS[SUMMA_VM_FSYM_CDR]);
@@ -27387,7 +28243,7 @@ vm_slow_cddr:
             err = summa_scheme_wrong_type_to_apply(&cdr_b->value);
             goto vm_error_label;
         }
-        SummaSchemeValue a1  = base[b];
+        SummaSchemeValue a1  = summa_vm_unbox_borrow(base[b]);
         SummaList_t      av1 = {.value = &a1, .length = 1u, .capacity = 1u, .element_size = sizeof(SummaSchemeValue)};
         SummaSchemeValue mid = {};
         const SummaSchemeParamFrame prev = SUMMA_SCHEME_ACTIVE_PARAMS;
@@ -27418,14 +28274,14 @@ vm_slow_cddr:
         err                        = summa_scheme_call_procedure(fr->base_env, sb->value.value.procedure, &av2, &res);
         SUMMA_SCHEME_ACTIVE_PARAMS = prev;
         summa_scheme_value_free_fast(&mid);
-        fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
+        VM_REFRESH_FAST_OPS();
         self_ok =
             (!proto->uses_proc_rebind_epoch || proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
         if (err.had) {
             summa_scheme_value_free_fast(&res);
             goto vm_error_label;
         }
-        summa_scheme_vm_set_reg(&base[a], res);
+        summa_vm_set_reg(&base[a], summa_vm_box_move(res));
         VM_NEXT();
     }
 
@@ -27433,15 +28289,24 @@ vm_slow_exec_op:
     if (true) {
         const bool want_effect = dyn_effect;
         dyn_effect             = false;
-        SummaList_t av         = {
-            .value        = (SummaSchemeValue*)dyn_ptr,
-            .length       = dyn_argc,
-            .capacity     = dyn_argc,
-            .element_size = sizeof(SummaSchemeValue),
-        };
-        SummaSchemeValue res = {};
-        if (fast_ops_ok) {
+        SummaSchemeValue res   = {};
+        if (VM_FAST_OPS_OK()) {
+            SummaSchemeValue  av_inline[16];
+            SummaSchemeValue* av_buf = (dyn_argc <= 16u) ? av_inline : malloc(dyn_argc * sizeof(SummaSchemeValue));
+            assert(av_buf);
+            for (size_t i = 0; i < dyn_argc; i++) {
+                av_buf[i] = summa_vm_unbox_borrow(dyn_ptr[i]);
+            }
+            SummaList_t av = {
+                .value        = av_buf,
+                .length       = dyn_argc,
+                .capacity     = dyn_argc,
+                .element_size = sizeof(SummaSchemeValue),
+            };
             err = builtin_fn(fr->base_env, &av, &res);
+            if (av_buf != av_inline) {
+                free(av_buf);
+            }
             if (err.had) {
                 summa_scheme_value_free_fast(&res);
                 goto vm_error_label;
@@ -27467,11 +28332,11 @@ vm_slow_exec_op:
                     summa_scheme_vm_pin_borrowed_frames(vm);
                 }
                 const SummaSchemeProcedure keep = summa_scheme_procedure_retain(target);
-                err                             = summa_scheme_vm_call_direct_c(fr->base_env, keep, &av, params, &res);
+                err = summa_scheme_vm_call_direct_c_vm(fr->base_env, keep, dyn_ptr, dyn_argc, params, &res);
                 summa_scheme_procedure_release(keep);
-                fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
-                self_ok     = (!proto->uses_proc_rebind_epoch ||
-                               proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                VM_REFRESH_FAST_OPS();
+                self_ok = (!proto->uses_proc_rebind_epoch ||
+                           proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
                 if (err.had) {
                     summa_scheme_value_free_fast(&res);
                     goto vm_error_label;
@@ -27488,7 +28353,7 @@ vm_slow_exec_op:
                                                       handlers,
                                                       io_cur_env,
                                                       callee_cp,
-                                                      (SummaSchemeValue*)dyn_ptr,
+                                                      (SummaVmVal*)dyn_ptr,
                                                       dyn_argc,
                                                       true,
                                                       (uint32_t)(pc - code),
@@ -27511,29 +28376,30 @@ vm_slow_exec_op:
                 err = summa_make_error(ERROR_MESSAGE);
                 goto vm_error_label;
             }
-            summa_scheme_vm_set_reg(&base[dyn_dst], res);
+            summa_vm_set_reg(&base[dyn_dst], summa_vm_box_move(res));
         }
         VM_NEXT();
     }
 
 vm_slow_branch_un:
     if (true) {
-        dyn_argv[0] = base[summa_vm_a(ins)];
-        dyn_ptr     = dyn_argv;
-        dyn_argc    = 1u;
-        br_off      = summa_vm_sbx(ins);
-        if (op == VM_OP_JMP_NULL || op == VM_OP_JMP_NOT_NULL) {
+        dyn_argv[0]       = base[summa_vm_a(ins)];
+        dyn_ptr           = dyn_argv;
+        dyn_argc          = 1u;
+        br_off            = summa_vm_sbx(ins);
+        const uint8_t sop = summa_vm_op(ins);
+        if (sop == VM_OP_JMP_NULL || sop == VM_OP_JMP_NOT_NULL) {
             dyn_fsym   = SUMMA_VM_FSYM_NULL_P;
             builtin_fn = summa_scheme_builtin_is_null;
-            br_is_not  = (op == VM_OP_JMP_NOT_NULL);
-        } else if (op == VM_OP_JMP_PAIR || op == VM_OP_JMP_NOT_PAIR) {
+            br_is_not  = (sop == VM_OP_JMP_NOT_NULL);
+        } else if (sop == VM_OP_JMP_PAIR || sop == VM_OP_JMP_NOT_PAIR) {
             dyn_fsym   = SUMMA_VM_FSYM_PAIR_P;
             builtin_fn = summa_scheme_builtin_is_pair;
-            br_is_not  = (op == VM_OP_JMP_NOT_PAIR);
+            br_is_not  = (sop == VM_OP_JMP_NOT_PAIR);
         } else {
             dyn_fsym   = SUMMA_VM_FSYM_ZERO_P;
             builtin_fn = summa_scheme_builtin_is_zero;
-            br_is_not  = (op == VM_OP_JMP_NOT_ZERO);
+            br_is_not  = (sop == VM_OP_JMP_NOT_ZERO);
         }
         goto vm_slow_branch_exec;
     }
@@ -27549,12 +28415,12 @@ vm_slow_branch_ri:
             summa_scheme_builtin_less_equal,
             summa_scheme_builtin_greater_equal,
         };
-        const uint32_t cidx = (uint32_t)(op - VM_OP_JEQ_RI);
+        const uint32_t cidx = (uint32_t)(summa_vm_op(ins) - VM_OP_JEQ_RI);
         dyn_fsym            = cmp_fsyms[cidx >> 1];
         builtin_fn          = cmp_fns[cidx >> 1];
         br_is_not           = (cidx & 1u) != 0u;
         dyn_argv[0]         = base[summa_vm_a(ins)];
-        dyn_argv[1]         = summa_make_scheme_integer(summa_vm_sb(ins));
+        dyn_argv[1]         = summa_vm_from_fixnum((int64_t)summa_vm_sb(ins));
         dyn_ptr             = dyn_argv;
         dyn_argc            = 2u;
         br_off              = (int32_t)summa_vm_c(ins);
@@ -27572,7 +28438,7 @@ vm_slow_branch_rr:
             summa_scheme_builtin_less_equal,
             summa_scheme_builtin_greater_equal,
         };
-        const uint32_t cidx = (uint32_t)(op - VM_OP_JEQ_RR);
+        const uint32_t cidx = (uint32_t)(summa_vm_op(ins) - VM_OP_JEQ_RR);
         dyn_fsym            = cmp_fsyms[cidx >> 1];
         builtin_fn          = cmp_fns[cidx >> 1];
         br_is_not           = (cidx & 1u) != 0u;
@@ -27585,14 +28451,18 @@ vm_slow_branch_rr:
 
 vm_slow_branch_exec:
     if (true) {
+        SummaSchemeValue av_buf[3] = {};
+        for (size_t i = 0; i < dyn_argc; i++) {
+            av_buf[i] = summa_vm_unbox_borrow(dyn_ptr[i]);
+        }
         SummaList_t av = {
-            .value        = (SummaSchemeValue*)dyn_ptr,
+            .value        = av_buf,
             .length       = dyn_argc,
             .capacity     = dyn_argc,
             .element_size = sizeof(SummaSchemeValue),
         };
         SummaSchemeValue res = {};
-        if (fast_ops_ok) {
+        if (VM_FAST_OPS_OK()) {
             err = builtin_fn(fr->base_env, &av, &res);
             if (err.had) {
                 summa_scheme_value_free_fast(&res);
@@ -27628,9 +28498,9 @@ vm_slow_branch_exec:
                 SUMMA_SCHEME_ACTIVE_PARAMS       = prev;
             }
             summa_scheme_procedure_release(keep);
-            fast_ops_ok = (!proto->uses_fast_ops || proto->compiled_fast_op_epoch == SUMMA_SCHEME_FAST_OP_EPOCH);
-            self_ok     = (!proto->uses_proc_rebind_epoch ||
-                           proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+            VM_REFRESH_FAST_OPS();
+            self_ok = (!proto->uses_proc_rebind_epoch ||
+                       proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
             if (err.had) {
                 summa_scheme_value_free_fast(&res);
                 goto vm_error_label;
@@ -27654,7 +28524,7 @@ vm_slow_branch_exec:
 vm_slow_call_known:
 vm_slow_tail_call_known:
     if (true) {
-        const bool                   is_tail   = (op == VM_OP_TAIL_CALL_KNOWN);
+        const bool                   is_tail   = (summa_vm_op(ins) == VM_OP_TAIL_CALL_KNOWN);
         const uint8_t                arg_start = summa_vm_a(ins);
         const uint16_t               cs_idx    = summa_vm_bx(ins);
         SummaSchemeVmCallSite* const cs        = &proto->call_sites[cs_idx];
@@ -27810,7 +28680,7 @@ vm_slow_jmp_self:
 vm_slow_tail_self:
 vm_slow_call_self:
     if (true) {
-        const bool                  is_tail = (op == VM_OP_TAIL_SELF);
+        const bool                  is_tail = (summa_vm_op(ins) == VM_OP_TAIL_SELF);
         const SummaSchemeSymbolName sname   = proto->globals[proto->self_global_idx].name;
         const SummaSchemeBinding*   sb      = summa_scheme_env_lookup_sym_fast(fr->base_env, sname);
         if (!sb || sb->value.type == SummaSchemeSyntaxType) {
@@ -27884,9 +28754,9 @@ vm_slow_call_self:
 vm_error_label:
     if (handlers != nullptr) {
         const SummaSchemeEnvironment err_env = summa_scheme_environment_acquire(fr->base_env);
-        fr->saved_pc                         = (uint32_t)(pc - code);
-        fr->dest_reg                         = 0;
-        fr->expect_single                    = false;
+        fr->saved_pc                         = (uint16_t)(pc - code);
+        fr->dest_reg                         = 0u;
+        fr->flags &= (uint8_t)~SUMMA_VM_FR_EXPECT_SINGLE;
         summa_scheme_vm_reify_frames(vm, frame_pool, winds, params, handlers, io_k, vm->fp);
         summa_scheme_env_recycle(env_pool, *io_cur_env);
         *io_cur_env = err_env;
@@ -27898,6 +28768,8 @@ vm_error_label:
 }
 #undef VM_NEXT
 #undef VM_TARGET
+#undef VM_FAST_OPS_OK
+#undef VM_REFRESH_FAST_OPS
 }
 
 static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry_env,
@@ -28455,7 +29327,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     }
                     summa_scheme_vm_ensure_stack(&vm_state, tp->max_regs);
                     summa_scheme_vm_ensure_frames(&vm_state, 1u);
-                    SummaSchemeValue* const cbase = vm_state.stack;
+                    SummaVmVal* const cbase = vm_state.stack;
                     if (tp->has_rest) {
                         SummaSchemeValue rest_list = summa_make_scheme_null();
                         for (size_t i = call_args.length; i > fixed; i--) {
@@ -28464,13 +29336,13 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                             rest_list               = summa_scheme_pair_make(el, rest_list);
                         }
                         for (size_t i = 0; i < fixed; i++) {
-                            cbase[i]           = call_args.value[i];
+                            cbase[i]           = summa_vm_box_move(call_args.value[i]);
                             call_args.value[i] = summa_make_scheme_unspecified();
                         }
-                        cbase[fixed] = rest_list;
+                        cbase[fixed] = summa_vm_box_move(rest_list);
                     } else {
                         for (size_t i = 0; i < fixed; i++) {
-                            cbase[i]           = call_args.value[i];
+                            cbase[i]           = summa_vm_box_move(call_args.value[i]);
                             call_args.value[i] = summa_make_scheme_unspecified();
                         }
                     }
@@ -28478,19 +29350,19 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     summa_scheme_call_args_release_buf(&call_args, inline_call_args);
                     const uint32_t pslots = (uint32_t)fixed + (tp->has_rest ? 1u : 0u);
                     for (uint32_t i = pslots; i < tp->max_regs; i++) {
-                        cbase[i] = summa_make_scheme_unspecified();
+                        cbase[i] = SUMMA_VM_UNSPEC;
                     }
                     const SummaSchemeProcedure fproc = proc;
                     cur_proc                         = summa_make_scheme_unspecified();
                     vm_state.fp                      = 0u;
                     vm_state.frames[0]               = (SummaSchemeVmFrame){
-                        .proc       = fproc,
-                        .proto      = tp,
-                        .base_env   = fproc->closure,
-                        .bp         = 0u,
-                        .saved_pc   = 0u,
-                        .owns_proc  = true,
-                        .owns_proto = false,
+                        .proc     = fproc,
+                        .proto    = tp,
+                        .base_env = fproc->closure,
+                        .bp       = 0u,
+                        .saved_pc = 0u,
+                        .dest_reg = 0u,
+                        .flags    = SUMMA_VM_FR_OWNS_PROC,
                     };
                     goto run_vm_label;
                 }
@@ -28723,17 +29595,17 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                         summa_scheme_vm_ensure_stack(&vm_state, expr_proto->max_regs);
                         summa_scheme_vm_ensure_frames(&vm_state, 1u);
                         for (uint32_t i = 0; i < expr_proto->max_regs; i++) {
-                            vm_state.stack[i] = summa_make_scheme_unspecified();
+                            vm_state.stack[i] = SUMMA_VM_UNSPEC;
                         }
                         vm_state.fp        = 0u;
                         vm_state.frames[0] = (SummaSchemeVmFrame){
-                            .proc       = nullptr,
-                            .proto      = expr_proto,
-                            .base_env   = cur_env,
-                            .bp         = 0u,
-                            .saved_pc   = 0u,
-                            .owns_proc  = false,
-                            .owns_proto = true,
+                            .proc     = nullptr,
+                            .proto    = expr_proto,
+                            .base_env = cur_env,
+                            .bp       = 0u,
+                            .saved_pc = 0u,
+                            .dest_reg = 0u,
+                            .flags    = SUMMA_VM_FR_OWNS_PROTO,
                         };
                         goto run_vm_label;
                     }
@@ -31884,16 +32756,14 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             const uint32_t             nregs  = rproto->max_regs;
             summa_scheme_vm_ensure_stack(&vm_state, nregs);
             summa_scheme_vm_ensure_frames(&vm_state, 1u);
-            SummaSchemeValue* const cbase = vm_state.stack;
+            SummaVmVal* const cbase = vm_state.stack;
             for (uint32_t r = 0; r < nregs; r++) {
-                SummaSchemeValue cp = {};
-                summa_scheme_value_copy_fast(&cp, &k->list0.value[r]);
-                cbase[r] = cp;
+                cbase[r] = summa_vm_box_copy(&k->list0.value[r]);
             }
             if (k->substate == 0u) {
                 SummaSchemeValue res = cur_val;
                 cur_val              = summa_make_scheme_unspecified();
-                summa_scheme_vm_set_reg(&cbase[k->count], res);
+                summa_vm_set_reg(&cbase[k->count], summa_vm_box_move(res));
             } else {
                 summa_scheme_value_free_fast(&cur_val);
                 cur_val = summa_make_scheme_unspecified();
@@ -31904,13 +32774,13 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             k                  = next;
             vm_state.fp        = 0u;
             vm_state.frames[0] = (SummaSchemeVmFrame){
-                .proc       = rproc,
-                .proto      = rproto,
-                .base_env   = rproc->closure,
-                .bp         = 0u,
-                .saved_pc   = resume_pc,
-                .owns_proc  = true,
-                .owns_proto = false,
+                .proc     = rproc,
+                .proto    = rproto,
+                .base_env = rproc->closure,
+                .bp       = 0u,
+                .saved_pc = (uint16_t)resume_pc,
+                .dest_reg = 0u,
+                .flags    = SUMMA_VM_FR_OWNS_PROC,
             };
             goto run_vm_label;
         }
