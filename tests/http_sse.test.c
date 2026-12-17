@@ -605,8 +605,8 @@ static void stop_interrupt_handler(
     SummaHttpSseWriter sse;
     if (!summa_http_sse_begin(&sse, conn, nullptr, 0u))
         return;
-    (void)summa_http_sse_send(&sse, "open", "waiting", "1", -1);
     atomic_store(&ctx->stream_entered, true);
+    (void)summa_http_sse_send(&sse, "open", "waiting", "1", -1);
 
     while (summa_http_sse_is_open(&sse)) {
         if (!summa_http_sse_wait(&sse, 50))
