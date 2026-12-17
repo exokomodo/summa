@@ -14,6 +14,22 @@
 #include <summa/http/http.h>
 #include <summa/scheme/scheme.h>
 
+typedef bool (*SummaHttpSchemeExtFn)(SummaSchemeEnvironment env);
+
+/* Registers an extension callback invoked at the end of every summa_http_scheme_register()
+ * call (including closure serialization probe and worker isolate VMs). Deduplicated, max 64. */
+bool summa_http_scheme_register_extension(SummaHttpSchemeExtFn fn);
+
+typedef bool (*SummaHttpSchemeStreamBodyFn)(SummaHttpConn* conn, int* out_err_status);
+typedef bool (*SummaHttpSchemeStreamRespFn)(SummaHttpConn*          conn,
+                                            const SummaSchemeValue* res_val,
+                                            SummaHttpResponse*      resp);
+
+/* Optional streaming hooks for extensions (e.g. summa/http/http_stream.h) so make-web-server
+ * can stream file/chunked responses with O(buffer) peak RAM. */
+bool summa_http_scheme_set_stream_body_reader(SummaHttpSchemeStreamBodyFn fn);
+bool summa_http_scheme_register_stream_response_hook(SummaHttpSchemeStreamRespFn fn);
+
 /* Registers (summa http) procedures and exports cleanly into `env`. */
 bool summa_http_scheme_register(SummaSchemeEnvironment env);
 
@@ -400,9 +416,15 @@ typedef struct SummaHttpScmServer {
 } SummaHttpScmServer;
 
 #define SUMMA_HTTP_SCM_MAX_SERVERS 64u
+#define SUMMA_HTTP_SCM_MAX_EXTS 64u
 
-static SummaHttpScmServer* SUMMA_HTTP_SCM_SERVERS[SUMMA_HTTP_SCM_MAX_SERVERS] = {nullptr};
-static uint64_t            SUMMA_HTTP_SCM_NEXT_ID                             = 1u;
+static SummaHttpScmServer*         SUMMA_HTTP_SCM_SERVERS[SUMMA_HTTP_SCM_MAX_SERVERS] = {nullptr};
+static uint64_t                    SUMMA_HTTP_SCM_NEXT_ID                             = 1u;
+static SummaHttpSchemeExtFn        SUMMA_HTTP_SCM_EXTS[SUMMA_HTTP_SCM_MAX_EXTS]       = {nullptr};
+static size_t                      SUMMA_HTTP_SCM_EXT_COUNT                           = 0u;
+static SummaHttpSchemeStreamBodyFn SUMMA_HTTP_SCM_STREAM_BODY_FN                      = nullptr;
+static SummaHttpSchemeStreamRespFn SUMMA_HTTP_SCM_RESP_HOOKS[SUMMA_HTTP_SCM_MAX_EXTS] = {nullptr};
+static size_t                      SUMMA_HTTP_SCM_RESP_HOOK_COUNT                     = 0u;
 
 #if SUMMA_WP_C11_THREADS
 static mtx_t     SUMMA_HTTP_SCM_MU;
@@ -637,10 +659,10 @@ static void summa_http_apply_scheme_response(const SummaSchemeValue* val, SummaH
     }
 }
 
-static void summa_http_scm_c_handler(
-    const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t worker_id, void* worker_tls, void* userdata) {
-    (void)worker_id;
-    (void)userdata;
+static void summa_http_scm_invoke_worker(SummaHttpConn*          conn,
+                                         const SummaHttpRequest* req,
+                                         SummaHttpResponse*      resp,
+                                         void*                   worker_tls) {
     SummaHttpWorkerVm* vm = worker_tls;
     if (!vm || !vm->ok || vm->handler_val.type != SummaSchemeProcedureType || !vm->handler_val.value.procedure) {
         resp->status = 500;
@@ -666,11 +688,56 @@ static void summa_http_scm_c_handler(
             msg, sizeof(msg), "500 Internal Server Error: %.1024s\n", err.message ? err.message : "handler error");
         summa_http_response_set_body_cstr(resp, msg);
     } else {
-        summa_http_apply_scheme_response(&res_val, resp);
+        bool handled = false;
+        if (conn) {
+            SummaHttpSchemeStreamRespFn hooks[SUMMA_HTTP_SCM_MAX_EXTS];
+            size_t                      hook_count = 0u;
+            summa_http_scm_lock();
+            hook_count = SUMMA_HTTP_SCM_RESP_HOOK_COUNT;
+            for (size_t i = 0u; i < hook_count; ++i)
+                hooks[i] = SUMMA_HTTP_SCM_RESP_HOOKS[i];
+            summa_http_scm_unlock();
+            for (size_t i = 0u; i < hook_count; ++i) {
+                if (hooks[i](conn, &res_val, resp)) {
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if (!handled)
+            summa_http_apply_scheme_response(&res_val, resp);
     }
     summa_scheme_value_free(&res_val);
     if (summa_scheme_gc_live_count() > 256u)
         summa_scheme_collect_cycles();
+}
+
+static void summa_http_scm_c_handler(
+    const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t worker_id, void* worker_tls, void* userdata) {
+    (void)worker_id;
+    (void)userdata;
+    summa_http_scm_invoke_worker(nullptr, req, resp, worker_tls);
+}
+
+static void summa_http_scm_c_stream_handler(
+    SummaHttpConn* conn, SummaHttpResponse* resp, uint32_t worker_id, void* worker_tls, void* userdata) {
+    (void)worker_id;
+    (void)userdata;
+    SummaHttpSchemeStreamBodyFn body_fn = nullptr;
+    summa_http_scm_lock();
+    body_fn = SUMMA_HTTP_SCM_STREAM_BODY_FN;
+    summa_http_scm_unlock();
+
+    if (body_fn) {
+        int body_err = 0;
+        if (!body_fn(conn, &body_err)) {
+            resp->status = (body_err >= 400 && body_err <= 599) ? body_err : 400;
+            summa_http_response_set_header(resp, "Content-Type", "text/plain; charset=utf-8");
+            summa_http_response_set_body_cstr(resp, summa_http_status_reason(resp->status));
+            return;
+        }
+    }
+    summa_http_scm_invoke_worker(conn, conn->req, resp, worker_tls);
 }
 
 /* ── Native Scheme Primitives for Server Config & Lifecycle ───────────────── */
@@ -765,9 +832,16 @@ static SummaSchemeError summa_http_native_make_server([[maybe_unused]] const Sum
         free(hexpr);
         return summa_make_error("make-web-server - out of memory");
     }
-    sc->bootstrap_src   = bootstrap;
-    sc->handler_expr    = hexpr;
-    cfg.handler         = summa_http_scm_c_handler;
+    sc->bootstrap_src = bootstrap;
+    sc->handler_expr  = hexpr;
+    bool use_stream   = false;
+    summa_http_scm_lock();
+    use_stream = (SUMMA_HTTP_SCM_STREAM_BODY_FN != nullptr && SUMMA_HTTP_SCM_RESP_HOOK_COUNT > 0u);
+    summa_http_scm_unlock();
+    if (use_stream)
+        cfg.stream_handler = summa_http_scm_c_stream_handler;
+    else
+        cfg.handler = summa_http_scm_c_handler;
     cfg.on_worker_start = summa_http_scm_worker_start;
     cfg.on_worker_stop  = summa_http_scm_worker_stop;
     cfg.worker_hook_ctx = sc;
@@ -1040,6 +1114,51 @@ static const char* const SUMMA_HTTP_SCHEME_PRELUDES[] = {
     "  (http-response 303 (list (cons \"Location\" location)) \"\"))\n",
 };
 
+bool summa_http_scheme_register_extension(SummaHttpSchemeExtFn fn) {
+    if (!fn)
+        return false;
+    summa_http_scm_lock();
+    for (size_t i = 0u; i < SUMMA_HTTP_SCM_EXT_COUNT; ++i) {
+        if (SUMMA_HTTP_SCM_EXTS[i] == fn) {
+            summa_http_scm_unlock();
+            return true;
+        }
+    }
+    if (SUMMA_HTTP_SCM_EXT_COUNT >= SUMMA_HTTP_SCM_MAX_EXTS) {
+        summa_http_scm_unlock();
+        return false;
+    }
+    SUMMA_HTTP_SCM_EXTS[SUMMA_HTTP_SCM_EXT_COUNT++] = fn;
+    summa_http_scm_unlock();
+    return true;
+}
+
+bool summa_http_scheme_set_stream_body_reader(SummaHttpSchemeStreamBodyFn fn) {
+    summa_http_scm_lock();
+    SUMMA_HTTP_SCM_STREAM_BODY_FN = fn;
+    summa_http_scm_unlock();
+    return true;
+}
+
+bool summa_http_scheme_register_stream_response_hook(SummaHttpSchemeStreamRespFn fn) {
+    if (!fn)
+        return false;
+    summa_http_scm_lock();
+    for (size_t i = 0u; i < SUMMA_HTTP_SCM_RESP_HOOK_COUNT; ++i) {
+        if (SUMMA_HTTP_SCM_RESP_HOOKS[i] == fn) {
+            summa_http_scm_unlock();
+            return true;
+        }
+    }
+    if (SUMMA_HTTP_SCM_RESP_HOOK_COUNT >= SUMMA_HTTP_SCM_MAX_EXTS) {
+        summa_http_scm_unlock();
+        return false;
+    }
+    SUMMA_HTTP_SCM_RESP_HOOKS[SUMMA_HTTP_SCM_RESP_HOOK_COUNT++] = fn;
+    summa_http_scm_unlock();
+    return true;
+}
+
 bool summa_http_scheme_register(SummaSchemeEnvironment env) {
     if (!env)
         return false;
@@ -1067,6 +1186,19 @@ bool summa_http_scheme_register(SummaSchemeEnvironment env) {
         SummaSchemeError err = summa_scheme_eval_cstr(env, SUMMA_HTTP_SCHEME_PRELUDES[i], &res);
         summa_scheme_value_free(&res);
         if (err.had)
+            return false;
+    }
+
+    SummaHttpSchemeExtFn exts[SUMMA_HTTP_SCM_MAX_EXTS];
+    size_t               ext_count = 0u;
+    summa_http_scm_lock();
+    ext_count = SUMMA_HTTP_SCM_EXT_COUNT;
+    for (size_t i = 0u; i < ext_count; ++i)
+        exts[i] = SUMMA_HTTP_SCM_EXTS[i];
+    summa_http_scm_unlock();
+
+    for (size_t i = 0u; i < ext_count; ++i) {
+        if (!exts[i](env))
             return false;
     }
     return true;
