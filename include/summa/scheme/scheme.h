@@ -26428,15 +26428,15 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             }
         }
         VM_TARGET(VM_OP_CALL_KNOWN) {
-            const uint8_t                arg_start = summa_vm_a(ins);
-            const uint16_t               cs_idx    = summa_vm_bx(ins);
-            SummaSchemeVmCallSite* const cs        = &proto->call_sites[cs_idx];
-            if (cs->ic_epoch == SUMMA_SCHEME_IC_EPOCH && cs->base_env_id == fr->base_env->env_id) {
-                if (cs->proto != nullptr) {
+            const SummaSchemeVmCallSite* const chk_cs = &proto->call_sites[summa_vm_bx(ins)];
+            if (chk_cs->ic_epoch == SUMMA_SCHEME_IC_EPOCH && chk_cs->base_env_id == fr->base_env->env_id) {
+                if (chk_cs->proto != nullptr) {
                 vm_do_call_known_vm:
                     if (true) {
-                        const SummaSchemeProcedure target = cs->proc;
-                        const SummaSchemeVmProto   tp     = cs->proto;
+                        const uint8_t                      arg_start = summa_vm_a(ins);
+                        const SummaSchemeVmCallSite* const cs        = &proto->call_sites[summa_vm_bx(ins)];
+                        const SummaSchemeProcedure         target    = cs->proc;
+                        const SummaSchemeVmProto           tp        = cs->proto;
                         if (base_depth + (size_t)vm->fp >= SUMMA_SCHEME_MAX_DEPTH) {
                             summa_scheme_vm_clear_all(vm);
                             *out_err = summa_make_error(
@@ -26511,12 +26511,14 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         VM_NEXT();
                     }
                 }
-                if (cs->is_direct_c) {
+                if (chk_cs->is_direct_c) {
                 vm_do_call_known_c:
                     if (true) {
-                        const SummaSchemeProcedure target = cs->proc;
-                        const uint8_t              argc   = cs->argc;
-                        SummaList_t                av     = {
+                        const uint8_t                      arg_start = summa_vm_a(ins);
+                        const SummaSchemeVmCallSite* const cs        = &proto->call_sites[summa_vm_bx(ins)];
+                        const SummaSchemeProcedure         target    = cs->proc;
+                        const uint8_t                      argc      = cs->argc;
+                        SummaList_t                        av        = {
                             .value        = &base[arg_start],
                             .length       = argc,
                             .capacity     = argc,
@@ -26563,19 +26565,19 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
             goto vm_slow_call_known;
         }
         VM_TARGET(VM_OP_TAIL_CALL_KNOWN) {
-            const uint8_t                arg_start = summa_vm_a(ins);
-            const uint16_t               cs_idx    = summa_vm_bx(ins);
-            SummaSchemeVmCallSite* const cs        = &proto->call_sites[cs_idx];
-            if (cs->ic_epoch == SUMMA_SCHEME_IC_EPOCH && cs->base_env_id == fr->base_env->env_id) {
-                if (cs->proto != nullptr) {
+            const SummaSchemeVmCallSite* const chk_cs = &proto->call_sites[summa_vm_bx(ins)];
+            if (chk_cs->ic_epoch == SUMMA_SCHEME_IC_EPOCH && chk_cs->base_env_id == fr->base_env->env_id) {
+                if (chk_cs->proto != nullptr) {
                 vm_do_tail_call_known_vm:
                     if (true) {
-                        const SummaSchemeProcedure target  = cs->proc;
-                        const SummaSchemeVmProto   tp      = cs->proto;
-                        const uint16_t             fixed   = tp->arity;
-                        const uint8_t              argc    = cs->argc;
-                        const uint32_t             old_max = proto->max_regs;
-                        const uint32_t             new_max = tp->max_regs;
+                        const uint8_t                      arg_start = summa_vm_a(ins);
+                        const SummaSchemeVmCallSite* const cs        = &proto->call_sites[summa_vm_bx(ins)];
+                        const SummaSchemeProcedure         target    = cs->proc;
+                        const SummaSchemeVmProto           tp        = cs->proto;
+                        const uint16_t                     fixed     = tp->arity;
+                        const uint8_t                      argc      = cs->argc;
+                        const uint32_t                     old_max   = proto->max_regs;
+                        const uint32_t                     new_max   = tp->max_regs;
                         if (new_max > old_max && fr->bp + new_max > vm->stack_cap) {
                             summa_scheme_vm_ensure_stack(vm, fr->bp + new_max);
                             fr   = &vm->frames[vm->fp];
@@ -26646,12 +26648,14 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         VM_NEXT();
                     }
                 }
-                if (cs->is_direct_c) {
+                if (chk_cs->is_direct_c) {
                 vm_do_tail_call_known_c:
                     if (true) {
-                        const SummaSchemeProcedure target = cs->proc;
-                        const uint8_t              argc   = cs->argc;
-                        SummaList_t                av     = {
+                        const uint8_t                      arg_start = summa_vm_a(ins);
+                        const SummaSchemeVmCallSite* const cs        = &proto->call_sites[summa_vm_bx(ins)];
+                        const SummaSchemeProcedure         target    = cs->proc;
+                        const uint8_t                      argc      = cs->argc;
+                        SummaList_t                        av        = {
                             .value        = &base[arg_start],
                             .length       = argc,
                             .capacity     = argc,
