@@ -31,17 +31,17 @@ bazel run //spitball:sandbox -- --headless --frames 20 --mode 2d --preset bridge
 
 ## Controls & Features
 
-| Control / UI        | Action                                                                            |
-| ------------------- | --------------------------------------------------------------------------------- |
-| Left click / drag   | Use active tool (`Launch`, `Grab`, `Box`, `Sphere`, `Caps`, `Hull/Poly`, `Blast`) |
-| Right drag          | Orbit camera (3D yaw/pitch) or pan camera (2D)                                    |
-| Mouse wheel         | Zoom camera distance (3D) or pixels-per-meter scale (2D)                          |
-| `3D` / `2D` toggle  | Switch between 3D Spitball and 2D Spitflat scenes                                 |
-| `Play` / `Step`     | Pause, resume, or single-step simulation by one frame                             |
+| Control / UI        | Action                                                                                      |
+| ------------------- | ------------------------------------------------------------------------------------------- |
+| Left click / drag   | Use active tool (`Launch`, `Grab`, `Box`, `Sphere`, `Caps`, `Hull/Poly`, `Blast`)           |
+| Right drag          | Orbit camera (3D yaw/pitch) or pan camera (2D)                                              |
+| Mouse wheel         | Zoom camera distance (3D) or pixels-per-meter scale (2D)                                    |
+| `3D` / `2D` toggle  | Switch between 3D Spitball and 2D Spitflat scenes                                           |
+| `Play` / `Step`     | Pause, resume, or single-step simulation by one frame                                       |
 | `Presets`           | 3D: Pyramid, Pendulum, Domino, Zero-G, CCD Wall; 2D: Tower, Chain, Funnel, Bridge, CCD Wall |
-| `Grav/Bounce/Frict` | Live sliders updating world gravity and dynamic body material properties          |
-| `Debug Overlays`    | Toggle `AABBs`, `Joints`, `Contacts`, and `Sleep` visualizations                  |
-| `Ray` tool          | Continuous laser sight using `raycast-closest` with hit normal vector             |
+| `Grav/Bounce/Frict` | Live sliders updating world gravity and dynamic body material properties                    |
+| `Debug Overlays`    | Toggle `AABBs`, `Joints`, `Contacts`, and `Sleep` visualizations                            |
+| `Ray` tool          | Continuous laser sight using `raycast-closest` with hit normal vector                       |
 
 ## Using the R7RS Scheme Libraries
 
