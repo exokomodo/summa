@@ -92,6 +92,25 @@
 (define hover-handle #f)
 (define hover-pin #f) ;; (list node-id 'in/'out pin-idx wx wy)
 
+;; ── Waveform / Logic Analyzer UI State ───────────────────────────────────────
+
+(define wave-panel-open? #f)
+(define wave-panel-h 224.0)
+(define wave-px-per-tick 16.0)
+(define wave-scroll-tick 0.0)
+(define wave-cursor-tick 0.0)
+(define wave-cursor-active? #t)
+(define wave-follow-latest? #t)
+(define wave-row-scroll 0)
+(define wave-drag-mode 'none) ;; 'none | 'cursor | 'pan
+(define wave-pan-btn 0)
+(define wave-pan-start-mx 0.0)
+(define wave-pan-start-scroll 0.0)
+(define wave-plot-origin-x 378.0)
+
+(define last-st-wave-open 'unset)
+(define last-st-wave-probes -1)
+
 (define (invalidate-wire-ortho!) #f)
 
 ;; ── Native Canvas Sync State & Helpers ───────────────────────────────────────
@@ -299,11 +318,23 @@
 
 ;; ── Viewport & Coordinate Helpers ────────────────────────────────────────────
 
+(define (wave-visible-h)
+  (if wave-panel-open?
+      (min wave-panel-h (max 120.0 (* 0.34 (- (km/height) 16.0))))
+      0.0))
+
 (define (canvas-x) (+ *palette-x* *palette-w* 8.0))
 (define (canvas-y) 8.0)
 (define (canvas-w) (max 140.0 (- (km/width) (+ (canvas-x) *inspect-w* 16.0))))
-(define (canvas-h) (max 140.0 (- (km/height) 16.0)))
+(define (canvas-h)
+  (let ((base (- (km/height) 16.0)))
+    (max 140.0 (if wave-panel-open? (- base (+ (wave-visible-h) 8.0)) base))))
 (define (inspect-x) (- (km/width) (+ *inspect-w* 8.0)))
+
+(define (wave-x) (canvas-x))
+(define (wave-y) (+ (canvas-y) (canvas-h) 8.0))
+(define (wave-w) (canvas-w))
+(define (wave-h) (wave-visible-h))
 
 (define (in-rect? px py rx ry rw rh)
   (and (>= px rx) (< px (+ rx rw))
@@ -311,6 +342,160 @@
 
 (define (in-canvas? sx sy)
   (in-rect? sx sy (canvas-x) (canvas-y) (canvas-w) (canvas-h)))
+
+(define (in-wave? sx sy)
+  (and wave-panel-open?
+       (in-rect? sx sy (wave-x) (wave-y) (wave-w) (wave-h))))
+
+(define (wave-gutter-w)
+  (min 196.0 (max 120.0 (* 0.28 (wave-w)))))
+
+(define (wave-plot-x) (+ (wave-x) (wave-gutter-w)))
+(define (wave-plot-w) (max 20.0 (- (wave-w) (wave-gutter-w) 2.0)))
+
+(define (wave-scroll-to-latest!)
+  (let* ((st (simplogic/wave-stats))
+         (scnt (list-ref st 1))
+         (lt (inexact (list-ref st 3)))
+         (vis-ticks (/ (wave-plot-w) (max 1.0 wave-px-per-tick))))
+    (if (> scnt 0)
+        (set! wave-scroll-tick (max 0.0 (- (+ lt 2.0) vis-ticks)))
+        (set! wave-scroll-tick 0.0))))
+
+(define (wave-record-current-tick!)
+  (let ((st (simplogic/wave-stats)))
+    (when (> (list-ref st 0) 0)
+      (ensure-canvas-synced!)
+      (let ((t (circuit-tick-count circuit)))
+        (simplogic/wave-sample-tick! t)
+        (when wave-follow-latest?
+          (wave-scroll-to-latest!)
+          (set! wave-cursor-tick (inexact t)))))))
+
+(define (step-circuit-tick!)
+  (circuit-tick! circuit)
+  (wave-record-current-tick!))
+
+(define (wave-register-mano-defaults!)
+  (simplogic/wave-reset!)
+  (simplogic/wave-set-radix! "HEX")
+  (for-each
+    (lambda (sp)
+      (if (eq? (car sp) 'signal)
+          (simplogic/wave-add-signal! (list-ref sp 1) 1 (list-ref sp 2) (list-ref sp 3))
+          (simplogic/wave-add-bus! (list-ref sp 1) (list-ref sp 2))))
+    (mano-default-probe-specs circuit))
+  (set! wave-scroll-tick 0.0)
+  (set! wave-cursor-tick (inexact (circuit-tick-count circuit)))
+  (set! wave-cursor-active? #t)
+  (set! wave-follow-latest? #t)
+  (set! wave-row-scroll 0)
+  (wave-record-current-tick!))
+
+(define (wave-find-probe-for-node nid)
+  (let loop ((ps (simplogic/wave-probes)))
+    (cond
+      ((null? ps) #f)
+      ((and (= (list-ref (car ps) 2) 0)
+            (= (list-ref (car ps) 4) 1)
+            (= (list-ref (car ps) 5) nid))
+       (list-ref (car ps) 0))
+      (else (loop (cdr ps))))))
+
+(define (wave-find-probe-for-wire wid)
+  (let loop ((ps (simplogic/wave-probes)))
+    (cond
+      ((null? ps) #f)
+      ((and (= (list-ref (car ps) 2) 0)
+            (= (list-ref (car ps) 4) 3)
+            (= (list-ref (car ps) 5) wid))
+       (list-ref (car ps) 0))
+      (else (loop (cdr ps))))))
+
+(define (waveform-set-visible! open?)
+  (set! wave-panel-open? (if open? #t #f))
+  (when wave-panel-open?
+    (wave-record-current-tick!))
+  wave-panel-open?)
+
+(define (waveform-set-zoom! ppt)
+  (let ((nz (max 2.0 (min 64.0 (inexact ppt)))))
+    (set! wave-px-per-tick nz)
+    (when wave-follow-latest?
+      (wave-scroll-to-latest!))
+    nz))
+
+(define (waveform-set-scroll! st)
+  (set! wave-follow-latest? #f)
+  (set! wave-scroll-tick (max 0.0 (inexact st)))
+  wave-scroll-tick)
+
+(define (waveform-pan! delta-ticks)
+  (waveform-set-scroll! (+ wave-scroll-tick (inexact delta-ticks))))
+
+(define (waveform-set-cursor! tick)
+  (set! wave-follow-latest? #f)
+  (set! wave-cursor-active? #t)
+  (set! wave-cursor-tick (max 0.0 (inexact tick)))
+  wave-cursor-tick)
+
+(define (waveform-toggle-node-probe! nid)
+  (let ((existing (wave-find-probe-for-node nid)))
+    (if existing
+        (begin
+          (simplogic/wave-remove-probe! existing)
+          (set! status-msg "Removed node probe")
+          #f)
+        (let ((n (circuit-find-node circuit nid)))
+          (if (not n)
+              #f
+              (let* ((lbl (node-label n))
+                     (pname (if (> (string-length lbl) 0)
+                                lbl
+                                (string-append "N" (number->string nid))))
+                     (pid (simplogic/wave-add-signal! pname 1 nid 0)))
+                (set! wave-panel-open? #t)
+                (wave-record-current-tick!)
+                (set! status-msg (string-append "Probed " pname))
+                pid))))))
+
+(define (waveform-toggle-wire-probe! wid)
+  (let ((existing (wave-find-probe-for-wire wid)))
+    (if existing
+        (begin
+          (simplogic/wave-remove-probe! existing)
+          (set! status-msg "Removed wire probe")
+          #f)
+        (let* ((pname (string-append "W" (number->string wid)))
+               (pid (simplogic/wave-add-signal! pname 3 wid 0)))
+          (set! wave-panel-open? #t)
+          (wave-record-current-tick!)
+          (set! status-msg (string-append "Probed " pname))
+          pid))))
+
+(define (waveform-probe-bus-nodes! name node-ids)
+  (if (or (null? node-ids) (> (length node-ids) 16))
+      #f
+      (let ((pid (simplogic/wave-add-bus! name node-ids)))
+        (set! wave-panel-open? #t)
+        (wave-record-current-tick!)
+        (set! status-msg (string-append "Probed bus " name))
+        pid)))
+
+(define (waveform-probe-ram-do! nid)
+  (let ((n (circuit-find-node circuit nid)))
+    (if (not n)
+        #f
+        (let* ((lbl (node-label n))
+               (pname (string-append (if (> (string-length lbl) 0) lbl "RAM") ".DO"))
+               (ids (let loop ((i 0) (acc '()))
+                      (if (= i 16) (reverse acc) (loop (+ i 1) (cons nid acc)))))
+               (pins '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))
+               (pid (simplogic/wave-add-bus! pname ids pins)))
+          (set! wave-panel-open? #t)
+          (wave-record-current-tick!)
+          (set! status-msg (string-append "Probed " pname))
+          pid))))
 
 (define (world->screen-x wx) (+ (canvas-x) (* (- wx cam-x) cam-zoom)))
 (define (world->screen-y wy) (+ (canvas-y) (* (- wy cam-y) cam-zoom)))
@@ -453,6 +638,11 @@
                 (set! mano-symtab (mano-asm-symtab res))
                 (set! mano-listing-text (mano-asm-format-listing res 'hex))
                 (set! mano-asm-error #f)
+                (simplogic/wave-clear!)
+                (set! wave-scroll-tick 0.0)
+                (set! wave-cursor-tick 0.0)
+                (set! wave-follow-latest? #t)
+                (wave-record-current-tick!)
                 (set! status-msg
                       (string-append "ASM OK: "
                                      (number->string (length (mano-asm-words res)))
@@ -501,7 +691,20 @@
     (set! sel-nodes '())
     (set! sel-wire-id #f)
     (set! drag-mode 'none)
+    (set! wave-drag-mode 'none)
     (ensure-all-wires-routed!)
+    (if (equal? current-preset "mano-computer")
+        (begin
+          (set! wave-panel-open? #t)
+          (ensure-canvas-synced!)
+          (wave-register-mano-defaults!))
+        (begin
+          (set! wave-panel-open? #f)
+          (simplogic/wave-reset!)
+          (set! wave-scroll-tick 0.0)
+          (set! wave-cursor-tick 0.0)
+          (set! wave-follow-latest? #t)
+          (set! wave-row-scroll 0)))
     (fit-camera!)
     (set! status-msg (string-append "Preset: " current-preset))))
 
@@ -541,6 +744,13 @@
     (when (or (not state-synced?) (not (string=? status-msg last-st-action)))
       (km/set-state! "last-action" status-msg)
       (set! last-st-action status-msg))
+    (let ((wpcnt (list-ref (simplogic/wave-stats) 0)))
+      (when (or (not state-synced?) (not (boolean=? wave-panel-open? last-st-wave-open)))
+        (km/set-state! "waveform-open" wave-panel-open?)
+        (set! last-st-wave-open wave-panel-open?))
+      (when (or (not state-synced?) (not (= wpcnt last-st-wave-probes)))
+        (km/set-state! "waveform-probes" wpcnt)
+        (set! last-st-wave-probes wpcnt)))
     (set! state-synced? #t)))
 
 (define (save-circuit!)
@@ -566,6 +776,7 @@
                 (set! sel-nodes '())
                 (set! sel-wire-id #f)
                 (set! drag-mode 'none)
+                (simplogic/wave-reset!)
                 (ensure-all-wires-routed!)
                 (fit-camera!)
                 (set! status-msg (string-append "Loaded " save-path))
@@ -732,8 +943,15 @@
 (define (delete-selection!)
   (when (or (pair? sel-nodes) sel-wire-id)
     (circuit-push-undo! circuit)
-    (for-each (lambda (nid) (circuit-remove-node! circuit nid)) sel-nodes)
+    (for-each
+      (lambda (nid)
+        (let ((pid (wave-find-probe-for-node nid)))
+          (when pid (simplogic/wave-remove-probe! pid)))
+        (circuit-remove-node! circuit nid))
+      sel-nodes)
     (when sel-wire-id
+      (let ((pid (wave-find-probe-for-wire sel-wire-id)))
+        (when pid (simplogic/wave-remove-probe! pid)))
       (circuit-remove-wire! circuit sel-wire-id))
     (set! sel-nodes '())
     (set! sel-wire-id #f)
@@ -755,7 +973,9 @@
         (init-rom (guard (err (#t "program.bin"))
                     (simplogic/default-rom-path)))
         (init-mano-asm (guard (err (#t ""))
-                         (simplogic/default-mano-asm-path))))
+                         (simplogic/default-mano-asm-path)))
+        (init-wave-open (guard (err (#t #f))
+                          (simplogic/default-waveform-open))))
     (when (and (string? init-save) (> (string-length init-save) 0))
       (set! save-path init-save))
     (when (and (string? init-part) (> (string-length init-part) 0))
@@ -765,6 +985,9 @@
     (when (and (string? init-mano-asm) (> (string-length init-mano-asm) 0))
       (set! mano-asm-path init-mano-asm))
     (load-preset-by-name! (if (string? init-preset) init-preset "half-adder"))
+    (when init-wave-open
+      (set! wave-panel-open? #t)
+      (fit-camera!))
     (when (and (string? mano-asm-path) (> (string-length mano-asm-path) 0))
       (load-mano-asm-file! mano-asm-path))
     (sync-state!)))
@@ -828,7 +1051,21 @@
       (set! hover-cache-topo-ver tver)
       (set! hover-cache-sel-wire sel-wire-id)))
 
-  ;; Scroll wheel zoom around cursor
+  ;; Scroll wheel zoom inside waveform panel or canvas
+  (when (and (in-wave? mx my) (not (= scroll 0.0)))
+    (if (or shift? (< mx (wave-plot-x)))
+        (let* ((pcnt (list-ref (simplogic/wave-stats) 0))
+               (max-sc (max 0 (- pcnt 1)))
+               (delta (if (> scroll 0.0) -1 1)))
+          (set! wave-row-scroll (max 0 (min max-sc (+ wave-row-scroll delta)))))
+        (let* ((px0 (wave-plot-x))
+               (anchor-tick (+ wave-scroll-tick (/ (- mx px0) (max 1.0 wave-px-per-tick))))
+               (factor (if (> scroll 0.0) 1.2 0.8333333))
+               (nz (max 2.0 (min 64.0 (* wave-px-per-tick factor)))))
+          (set! wave-px-per-tick nz)
+          (set! wave-follow-latest? #f)
+          (set! wave-scroll-tick (max 0.0 (- anchor-tick (/ (- mx px0) nz)))))))
+
   (when (and (in-canvas? mx my) (not (= scroll 0.0)))
     (let* ((wx0 (screen->world-x mx))
            (wy0 (screen->world-y my))
@@ -857,15 +1094,110 @@
     (set! playing (not playing))
     (set! status-msg (if playing "Playing" "Paused")))
   (when (and (not ctrl-or-cmd?) (km/key-pressed? 46)) ;; '.'
-    (circuit-tick! circuit)
+    (step-circuit-tick!)
     (set! status-msg "Step +1 tick"))
   (when (and (not ctrl-or-cmd?) (km/key-pressed? 114)) ;; 'r'
     (fit-camera!)
     (set! status-msg "Reset view"))
+  (when (and (not ctrl-or-cmd?) (km/key-pressed? 119)) ;; 'w'
+    (set! wave-panel-open? (not wave-panel-open?))
+    (when wave-panel-open?
+      (wave-record-current-tick!))
+    (set! status-msg (if wave-panel-open? "Waveform open" "Waveform hidden")))
+  (when (and wave-panel-open? (not ctrl-or-cmd?) (km/key-pressed? 91)) ;; '['
+    (waveform-set-cursor! (max 0.0 (- wave-cursor-tick 1.0))))
+  (when (and wave-panel-open? (not ctrl-or-cmd?) (km/key-pressed? 93)) ;; ']'
+    (waveform-set-cursor! (+ wave-cursor-tick 1.0)))
   (when (km/key-pressed? 27) ;; Escape
     (set! drag-mode 'none)
+    (set! wave-drag-mode 'none)
     (set! sel-nodes '())
     (set! sel-wire-id #f))
+
+  ;; Waveform panel mouse interactions (pan & toolbar/cursor/probe remove)
+  (when (and (eq? drag-mode 'none) (eq? wave-drag-mode 'none) (in-wave? mx my))
+    (cond
+      ((km/mouse-pressed? 2)
+       (set! wave-drag-mode 'pan)
+       (set! wave-pan-btn 2)
+       (set! wave-pan-start-mx mx)
+       (set! wave-pan-start-scroll wave-scroll-tick)
+       (set! wave-follow-latest? #f))
+      ((km/mouse-pressed? 1)
+       (set! wave-drag-mode 'pan)
+       (set! wave-pan-btn 1)
+       (set! wave-pan-start-mx mx)
+       (set! wave-pan-start-scroll wave-scroll-tick)
+       (set! wave-follow-latest? #f))
+      ((and (km/key-down? 32) (km/mouse-pressed? 0))
+       (set! wave-drag-mode 'pan)
+       (set! wave-pan-btn 0)
+       (set! wave-pan-start-mx mx)
+       (set! wave-pan-start-scroll wave-scroll-tick)
+       (set! wave-follow-latest? #f))
+      ((km/mouse-pressed? 0)
+       (let ((hit (simplogic/wave-hit-test
+                    mx my (wave-x) (wave-y) (wave-w) (wave-h)
+                    wave-px-per-tick wave-scroll-tick wave-row-scroll)))
+         (when (pair? hit)
+           (let ((tag (car hit)))
+             (cond
+               ((string=? tag "pause")
+                (let ((np (not (simplogic/wave-paused?))))
+                  (simplogic/wave-set-paused! np)
+                  (set! status-msg (if np "Waveform paused" "Waveform recording"))))
+               ((string=? tag "clear")
+                (simplogic/wave-clear!)
+                (set! wave-scroll-tick 0.0)
+                (set! wave-cursor-tick (inexact (circuit-tick-count circuit)))
+                (set! wave-follow-latest? #t)
+                (set! status-msg "Waveform cleared"))
+               ((string=? tag "bin")
+                (simplogic/wave-set-radix! "BIN")
+                (set! status-msg "Wave radix: BIN"))
+               ((string=? tag "oct")
+                (simplogic/wave-set-radix! "OCT")
+                (set! status-msg "Wave radix: OCT"))
+               ((string=? tag "hex")
+                (simplogic/wave-set-radix! "HEX")
+                (set! status-msg "Wave radix: HEX"))
+               ((string=? tag "zoom-in")
+                (waveform-set-zoom! (* wave-px-per-tick 1.25))
+                (set! status-msg "Wave zoom +"))
+               ((string=? tag "zoom-out")
+                (waveform-set-zoom! (* wave-px-per-tick 0.8))
+                (set! status-msg "Wave zoom -"))
+               ((string=? tag "follow")
+                (set! wave-follow-latest? (not wave-follow-latest?))
+                (when wave-follow-latest?
+                  (wave-scroll-to-latest!))
+                (set! status-msg (if wave-follow-latest? "Wave: Live" "Wave: Hold")))
+               ((string=? tag "close")
+                (set! wave-panel-open? #f)
+                (set! status-msg "Waveform hidden"))
+               ((string=? tag "remove")
+                (simplogic/wave-remove-probe! (cadr hit))
+                (set! status-msg "Removed probe"))
+               ((string=? tag "plot")
+                (let ((tk (max 0.0 (floor (+ (list-ref hit 1) 0.5)))))
+                  (set! wave-plot-origin-x (list-ref hit 2))
+                  (set! wave-cursor-tick tk)
+                  (set! wave-cursor-active? #t)
+                  (set! wave-follow-latest? #f)
+                  (set! wave-drag-mode 'cursor))))))))))
+
+  ;; Active waveform drags
+  (case wave-drag-mode
+    ((cursor)
+     (if (km/mouse-down? 0)
+         (let ((tk (+ wave-scroll-tick (/ (- mx wave-plot-origin-x) (max 1.0 wave-px-per-tick)))))
+           (set! wave-cursor-tick (max 0.0 (floor (+ tk 0.5)))))
+         (set! wave-drag-mode 'none)))
+    ((pan)
+     (if (km/mouse-down? wave-pan-btn)
+         (let ((dtick (/ (- mx wave-pan-start-mx) (max 1.0 wave-px-per-tick))))
+           (set! wave-scroll-tick (max 0.0 (- wave-pan-start-scroll dtick))))
+         (set! wave-drag-mode 'none))))
 
   ;; Pan trigger (Right, Middle, or Space + Left)
   (when (and (eq? drag-mode 'none) (in-canvas? mx my))
@@ -881,7 +1213,7 @@
        (set! drag-pan-btn 0))))
 
   ;; Left click initiation
-  (when (and (eq? drag-mode 'none) (km/mouse-pressed? 0))
+  (when (and (eq? drag-mode 'none) (eq? wave-drag-mode 'none) (not (in-wave? mx my)) (km/mouse-pressed? 0))
     (let ((pcard (hit-palette-card mx my))
           (pbtn  (hit-preset-btn mx my)))
       (cond
@@ -1071,7 +1403,7 @@
     (let ((interval (/ 1.0 (max 0.5 tick-rate))))
       (let loop ((steps 0))
         (when (and (>= tick-accum interval) (< steps 4))
-          (circuit-tick! circuit)
+          (step-circuit-tick!)
           (set! tick-accum (- tick-accum interval))
           (loop (+ steps 1))))))
 
@@ -1170,7 +1502,7 @@
     (km/text "Drag wire H/V handle" (+ *palette-x* 10.0) 500.0 1.0 136 176 212 255)
     (km/text "RMB/Space: Pan" (+ *palette-x* 10.0) 514.0 1.0 136 176 212 255)
     (km/text "Scroll: Zoom" (+ *palette-x* 10.0) 528.0 1.0 136 176 212 255)
-    (km/text "Del: Remove  R: Fit" (+ *palette-x* 10.0) 542.0 1.0 136 176 212 255)))
+    (km/text "Del:Rm R:Fit W:Wave" (+ *palette-x* 10.0) 542.0 1.0 136 176 212 255)))
 
 (define (draw-sim-panel!)
   (define h (km/height))
@@ -1180,7 +1512,7 @@
       (set! playing (not playing))
       (set! status-msg (if playing "Playing" "Paused")))
     (when (km/ui-button "step" "Step +1")
-      (circuit-tick! circuit)
+      (step-circuit-tick!)
       (set! status-msg "Step +1 tick"))
 
     (km/ui-row 20.0 1)
@@ -1234,6 +1566,7 @@
     (when (km/ui-button "clear" "Clear")
       (circuit-push-undo! circuit)
       (circuit-clear! circuit)
+      (simplogic/wave-reset!)
       (set! sel-nodes '())
       (set! sel-wire-id #f)
       (invalidate-wire-ortho!)
@@ -1353,9 +1686,23 @@
                  (let ((p (if (> (string-length mano-asm-path) 0) mano-asm-path "program.asm")))
                    (circuit-push-undo! circuit)
                    (load-mano-asm-file! p)))))
-           (km/ui-row 19.0 1)
+           (km/ui-row 19.0 2)
+           (let ((probed? (wave-find-probe-for-node primary-id)))
+             (when (km/ui-button "node-probe" (if probed? "- Probe" "+ Probe"))
+               (waveform-toggle-node-probe! primary-id)))
            (when (km/ui-button "del-sel" "Delete Node")
-             (delete-selection!))))
+             (delete-selection!))
+           (when (and (> (length sel-nodes) 1) (<= (length sel-nodes) 16))
+             (km/ui-row 19.0 1)
+             (when (km/ui-button "bus-probe"
+                                 (string-append "+ Bus (" (number->string (length sel-nodes)) "-bit)"))
+               (waveform-probe-bus-nodes!
+                 (string-append "BUS" (number->string (length sel-nodes)))
+                 (reverse sel-nodes))))
+           (when (eq? kind 'RAM)
+             (km/ui-row 19.0 1)
+             (when (km/ui-button "ram-do-probe" "+ Probe DO[16]")
+               (waveform-probe-ram-do! primary-id)))))
 
         (swire
          (let ((wd (wire-delay swire)))
@@ -1385,7 +1732,11 @@
                (invalidate-wire-ortho!))
              (set! status-msg "Re-routed wire"))
            (when (km/ui-button "del-w" "Delete")
-             (delete-selection!))))
+             (delete-selection!))
+           (km/ui-row 19.0 1)
+           (let ((wprobed? (wave-find-probe-for-wire sel-wire-id)))
+             (when (km/ui-button "wire-probe" (if wprobed? "- Probe Wire" "+ Probe Wire"))
+               (waveform-toggle-wire-probe! sel-wire-id)))))
 
         (else
          (km/ui-row 16.0 1)
@@ -1428,7 +1779,11 @@
                    (lambda (line)
                      (km/ui-row 14.0 1)
                      (km/ui-label line))
-                   disasm))))))))
+                   disasm)
+                 (km/ui-row 19.0 1)
+                 (when (km/ui-button "mwave-tog" (if wave-panel-open? "Hide Waveform" "Show Waveform"))
+                   (waveform-set-visible! (not wave-panel-open?))
+                   (set! status-msg (if wave-panel-open? "Waveform open" "Waveform hidden"))))))))))
 
     (km/ui-row 15.0 1)
     (km/ui-label status-msg)
@@ -1476,6 +1831,13 @@
       preview-pts
       (eq? drag-mode 'marquee)
       marquee-x0 marquee-y0 marquee-x1 marquee-y1))
+
+  ;; Docked bottom waveform timing diagram view
+  (when wave-panel-open?
+    (simplogic/draw-waveform!
+      (wave-x) (wave-y) (wave-w) (wave-h)
+      wave-px-per-tick wave-scroll-tick wave-cursor-tick
+      wave-cursor-active? wave-follow-latest? wave-row-scroll))
 
   ;; Panels
   (draw-palette-panel!)

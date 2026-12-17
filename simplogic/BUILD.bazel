@@ -2,6 +2,15 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("//:defs.bzl", "SUMMA_COPTS")
 
 cc_library(
+    name = "simplogic_waveform",
+    srcs = ["src/simplogic_waveform.c"],
+    hdrs = ["include/simplogic/simplogic_waveform.h"],
+    copts = SUMMA_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "simplogic_canvas",
     srcs = ["src/simplogic_canvas.c"],
     hdrs = ["include/simplogic/simplogic_canvas.h"],
@@ -10,6 +19,7 @@ cc_library(
     linkopts = ["-lm"],
     visibility = ["//visibility:public"],
     deps = [
+        ":simplogic_waveform",
         "//komodo:core",
         "//komodo:scheme",
         "//:summa",
@@ -25,6 +35,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":simplogic_canvas",
+        ":simplogic_waveform",
         "//komodo:core",
         "//komodo:scheme",
         "//:summa",
@@ -43,6 +54,7 @@ cc_binary(
     deps = [
         ":kernel",
         ":simplogic_canvas",
+        ":simplogic_waveform",
         "//komodo:core",
         "//komodo:scheme",
         "//komodo:sdl3",
@@ -76,6 +88,24 @@ cc_test(
     ]),
     deps = [
         ":simplogic_canvas",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "waveform_test",
+    srcs = ["tests/waveform.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lib/**/*.sld",
+        "cartridges/**/*.scm",
+    ]),
+    deps = [
+        ":kernel",
+        ":simplogic_canvas",
+        ":simplogic_waveform",
         "//komodo:core",
         "//komodo:scheme",
         "//:summa",

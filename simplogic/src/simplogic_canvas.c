@@ -125,12 +125,16 @@ struct SimplogicCanvasContext {
     int32_t*               node_lut;
     size_t                 node_lut_len;
     size_t                 node_lut_cap;
+    int32_t*               wire_lut;
+    size_t                 wire_lut_len;
+    size_t                 wire_lut_cap;
     uint32_t*              pin_fan_counts;
     size_t                 pin_fan_cap;
     uint32_t*              sel_stamps;
     size_t                 sel_stamps_cap;
     uint32_t               sel_stamp_cur;
     bool                   all_wires_orthogonal;
+    SimplogicWaveform*     waveform;
 };
 
 static bool ensure_buf(void** ptr, size_t* cap, size_t need, size_t elem_size) {
@@ -419,6 +423,17 @@ static int32_t find_node_index_by_id(const SimplogicCanvasContext* ctx, int32_t 
     }
     for (size_t i = 0; i < ctx->node_count; ++i) {
         if (ctx->nodes[i].id == id)
+            return (int32_t)i;
+    }
+    return -1;
+}
+
+static int32_t find_wire_index_by_id(const SimplogicCanvasContext* ctx, int32_t id) {
+    if (id >= 0 && (size_t)id < ctx->wire_lut_len) {
+        return ctx->wire_lut[id];
+    }
+    for (size_t i = 0; i < ctx->wire_count; ++i) {
+        if (ctx->wires[i].id == id)
             return (int32_t)i;
     }
     return -1;
@@ -746,8 +761,9 @@ static bool host_sync_topology(
         ctx->wire_pts_y[i] = py;
     }
 
-    bool   all_ortho = true;
-    size_t pt_cursor = 0;
+    bool    all_ortho = true;
+    size_t  pt_cursor = 0;
+    int32_t max_wid   = 0;
     for (size_t i = 0; i < wcnt; ++i) {
         const KmHostValue* row = &wmeta->as.list.items[i * 7u];
         int64_t            id = 0, fn = 0, fp = 0, tn = 0, tp = 0, wd = 0, pc = 0;
@@ -764,15 +780,17 @@ static bool host_sync_topology(
 
         SimplogicWireSnap* ws = &ctx->wires[i];
         ws->id                = (int32_t)id;
-        ws->from_node         = (int32_t)fn;
-        ws->from_pin          = (int32_t)fp;
-        ws->to_node           = (int32_t)tn;
-        ws->to_pin            = (int32_t)tp;
-        ws->delay             = (int32_t)(wd < 0 ? 0 : wd);
-        ws->pt_off            = pt_cursor;
-        ws->pt_count          = (size_t)pc;
-        ws->pipe_off          = wp_tot;
-        ws->signal            = false;
+        if (ws->id > max_wid && ws->id <= 65536)
+            max_wid = ws->id;
+        ws->from_node = (int32_t)fn;
+        ws->from_pin  = (int32_t)fp;
+        ws->to_node   = (int32_t)tn;
+        ws->to_pin    = (int32_t)tp;
+        ws->delay     = (int32_t)(wd < 0 ? 0 : wd);
+        ws->pt_off    = pt_cursor;
+        ws->pt_count  = (size_t)pc;
+        ws->pipe_off  = wp_tot;
+        ws->signal    = false;
         wp_tot += (size_t)ws->delay;
 
         if (ws->pt_count < 2u)
@@ -863,6 +881,20 @@ static bool host_sync_topology(
                 };
             }
         }
+    }
+
+    size_t wlut_len = (size_t)(max_wid + 1);
+    if (!ensure_buf((void**)&ctx->wire_lut, &ctx->wire_lut_cap, wlut_len, sizeof(int32_t))) {
+        snprintf(err_buf, err_cap, "simplogic/sync-topology! wire lut OOM");
+        return false;
+    }
+    ctx->wire_lut_len = wlut_len;
+    for (size_t i = 0; i < wlut_len; ++i)
+        ctx->wire_lut[i] = -1;
+    for (size_t i = 0; i < wcnt; ++i) {
+        int32_t wid = ctx->wires[i].id;
+        if (wid >= 0 && (size_t)wid < wlut_len)
+            ctx->wire_lut[wid] = (int32_t)i;
     }
 
     ctx->all_wires_orthogonal = all_ortho;
@@ -1669,12 +1701,1142 @@ host_hit_test(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_
     }
 }
 
+/* ── Docked Waveform Timing Diagram Renderer & Native Bindings ───────────── */
+
+typedef struct {
+    KmRect panel;
+    KmRect header;
+    KmRect gutter_hdr;
+    KmRect ruler;
+    KmRect gutter;
+    KmRect plot;
+    KmRect btn_pause;
+    KmRect btn_clear;
+    KmRect btn_bin;
+    KmRect btn_oct;
+    KmRect btn_hex;
+    KmRect btn_zoom_out;
+    KmRect btn_zoom_in;
+    KmRect btn_follow;
+    KmRect btn_close;
+    float  row_h;
+} WavePanelLayout;
+
+static bool rect_contains(KmRect r, double px, double py) {
+    return px >= (double)r.x && px < (double)(r.x + r.w) && py >= (double)r.y && py < (double)(r.y + r.h);
+}
+
+static WavePanelLayout compute_wave_layout(float x, float y, float w, float h) {
+    WavePanelLayout L       = {};
+    float           hdr_h   = 26.0f;
+    float           ruler_h = 18.0f;
+    float           gw      = fminf(196.0f, fmaxf(120.0f, w * 0.28f));
+
+    L.panel      = (KmRect){x, y, w, h};
+    L.header     = (KmRect){x, y, w, hdr_h};
+    L.gutter_hdr = (KmRect){x, y + hdr_h, gw, ruler_h};
+    L.ruler      = (KmRect){x + gw, y + hdr_h, fmaxf(20.0f, w - gw - 2.0f), ruler_h};
+    L.gutter     = (KmRect){x, y + hdr_h + ruler_h, gw, fmaxf(0.0f, h - hdr_h - ruler_h)};
+    L.plot  = (KmRect){x + gw, y + hdr_h + ruler_h, fmaxf(20.0f, w - gw - 2.0f), fmaxf(0.0f, h - hdr_h - ruler_h)};
+    L.row_h = 22.0f;
+
+    /* Right-aligned toolbar controls */
+    float by  = y + 4.0f;
+    float bh  = 18.0f;
+    float gap = 4.0f;
+    float rx  = x + w - 6.0f;
+
+    float cw = 22.0f;
+    rx -= cw;
+    L.btn_close = (KmRect){rx, by, cw, bh};
+    rx -= gap;
+
+    float fw = 42.0f;
+    rx -= fw;
+    L.btn_follow = (KmRect){rx, by, fw, bh};
+    rx -= gap;
+
+    float zw = 22.0f;
+    rx -= zw;
+    L.btn_zoom_in = (KmRect){rx, by, zw, bh};
+    rx -= gap;
+
+    rx -= zw;
+    L.btn_zoom_out = (KmRect){rx, by, zw, bh};
+    rx -= gap + 4.0f;
+
+    float rw = 34.0f;
+    rx -= rw;
+    L.btn_hex = (KmRect){rx, by, rw, bh};
+    rx -= 2.0f;
+
+    rx -= rw;
+    L.btn_oct = (KmRect){rx, by, rw, bh};
+    rx -= 2.0f;
+
+    rx -= rw;
+    L.btn_bin = (KmRect){rx, by, rw, bh};
+    rx -= gap + 4.0f;
+
+    float clw = 44.0f;
+    rx -= clw;
+    L.btn_clear = (KmRect){rx, by, clw, bh};
+    rx -= gap;
+
+    float pw = 48.0f;
+    rx -= pw;
+    L.btn_pause = (KmRect){rx, by, pw, bh};
+
+    return L;
+}
+
+static KmColor wave_trace_color(uint8_t color_idx, uint8_t alpha) {
+    static const uint8_t PAL[8][3] = {
+        {46, 235, 168},  /* emerald */
+        {78, 205, 255},  /* sky cyan */
+        {255, 198, 76},  /* amber gold */
+        {184, 134, 255}, /* violet */
+        {255, 118, 146}, /* coral rose */
+        {142, 240, 112}, /* mint lime */
+        {110, 162, 255}, /* electric blue */
+        {255, 154, 86},  /* warm orange */
+    };
+    const uint8_t* rgb = PAL[color_idx & 7u];
+    return km_color_rgba(rgb[0], rgb[1], rgb[2], alpha);
+}
+
+static void draw_wave_btn(KmDrawList* dl, KmRect r, const char* label, bool active, KmColor active_col) {
+    KmColor fill   = active ? km_color_rgba(active_col.r / 3, active_col.g / 3, active_col.b / 3, 255)
+                            : km_color_rgba(24, 34, 52, 255);
+    KmColor border = active ? active_col : km_color_rgba(64, 90, 128, 255);
+    KmColor fg     = active ? km_color_rgba(245, 250, 255, 255) : km_color_rgba(195, 214, 236, 255);
+    km_draw_rect(dl, r, fill);
+    km_draw_rect_lines(dl, r, 1.0f, border);
+    KmVec2 sz = km_measure_text(label, 1.0f);
+    float  tx = r.x + fmaxf(3.0f, 0.5f * (r.w - sz.x));
+    float  ty = r.y + fmaxf(2.0f, 0.5f * (r.h - sz.y));
+    km_draw_text(dl, label, tx, ty, 1.0f, fg);
+}
+
+static bool canvas_read_node_bit(const SimplogicCanvasContext* ctx, int32_t node_id, int32_t pin_idx, bool is_input) {
+    int32_t idx = find_node_index_by_id(ctx, node_id);
+    if (idx < 0 || (size_t)idx >= ctx->node_count)
+        return false;
+    const SimplogicNodeSnap* sn = &ctx->nodes[idx];
+    if (is_input || sn->kind == SL_KIND_OUTPUT) {
+        if (pin_idx >= 0 && (size_t)pin_idx < sn->in_count)
+            return ctx->node_in_sigs[sn->in_off + (size_t)pin_idx];
+        return false;
+    }
+    if (pin_idx >= 0 && (size_t)pin_idx < sn->out_count)
+        return ctx->node_out_sigs[sn->out_off + (size_t)pin_idx];
+    return false;
+}
+
+static bool canvas_read_wire_bit(const SimplogicCanvasContext* ctx, int32_t wire_id) {
+    int32_t idx = find_wire_index_by_id(ctx, wire_id);
+    if (idx < 0 || (size_t)idx >= ctx->wire_count)
+        return false;
+    return ctx->wires[idx].signal;
+}
+
+SimplogicWaveform* simplogic_canvas_waveform(SimplogicCanvasContext* ctx) {
+    return ctx ? ctx->waveform : nullptr;
+}
+
+bool simplogic_canvas_sample_waveform_tick(SimplogicCanvasContext* ctx, uint64_t tick) {
+    if (!ctx || !ctx->waveform || simplogic_waveform_is_paused(ctx->waveform))
+        return false;
+    size_t pcnt = simplogic_waveform_probe_count(ctx->waveform);
+    if (pcnt == 0u)
+        return false;
+    if (!simplogic_waveform_begin_tick(ctx->waveform, tick))
+        return false;
+
+    for (size_t i = 0u; i < pcnt; ++i) {
+        const SimplogicWaveProbe* pr  = simplogic_waveform_probe_at(ctx->waveform, i);
+        uint16_t                  val = 0u;
+        if (pr) {
+            switch (pr->src_kind) {
+            case SIMPLOGIC_PROBE_SRC_NODE_OUT:
+                val = canvas_read_node_bit(ctx, pr->src_ids[0], pr->src_pins[0], false) ? 1u : 0u;
+                break;
+            case SIMPLOGIC_PROBE_SRC_NODE_IN:
+                val = canvas_read_node_bit(ctx, pr->src_ids[0], pr->src_pins[0], true) ? 1u : 0u;
+                break;
+            case SIMPLOGIC_PROBE_SRC_WIRE:
+                val = canvas_read_wire_bit(ctx, pr->src_ids[0]) ? 1u : 0u;
+                break;
+            case SIMPLOGIC_PROBE_SRC_BUS_NODES:
+                for (uint8_t b = 0u; b < pr->bit_width; ++b) {
+                    if (canvas_read_node_bit(ctx, pr->src_ids[b], pr->src_pins[b], false))
+                        val |= (uint16_t)(1u << b);
+                }
+                break;
+            case SIMPLOGIC_PROBE_SRC_CUSTOM:
+            default:
+                val = pr->last_value;
+                break;
+            }
+        }
+        simplogic_waveform_stage_value(ctx->waveform, i, val);
+    }
+    return simplogic_waveform_commit_tick(ctx->waveform);
+}
+
+static uint64_t choose_ruler_step(double px_per_tick) {
+    static const uint64_t STEPS[] = {1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000};
+    for (size_t i = 0u; i < sizeof(STEPS) / sizeof(STEPS[0]); ++i) {
+        if ((double)STEPS[i] * px_per_tick >= 44.0)
+            return STEPS[i];
+    }
+    return 10000u;
+}
+
+static void draw_bus_run(KmDrawList*        dl,
+                         float              x0,
+                         float              x1,
+                         float              y_top,
+                         float              y_bot,
+                         float              plot_x0,
+                         float              plot_x1,
+                         uint16_t           val,
+                         uint8_t            bit_width,
+                         SimplogicWaveRadix radix,
+                         KmColor            line_col,
+                         KmColor            fill_col) {
+    if (x1 <= plot_x0 || x0 >= plot_x1)
+        return;
+    float y_mid = 0.5f * (y_top + y_bot);
+    float span  = x1 - x0;
+    float bevel = fminf(4.5f, 0.28f * span);
+    if (bevel < 1.0f)
+        bevel = 0.0f;
+
+    float bx0 = x0 + bevel;
+    float bx1 = x1 - bevel;
+    if (bx1 > bx0) {
+        float fx0 = fmaxf(bx0, plot_x0);
+        float fx1 = fminf(bx1, plot_x1);
+        if (fx1 > fx0) {
+            km_draw_rect(dl, (KmRect){fx0, y_top, fx1 - fx0, y_bot - y_top}, fill_col);
+        }
+    }
+
+    if (bevel > 0.5f) {
+        /* Left diamond/hex bevel */
+        km_draw_line(dl, x0, y_mid, bx0, y_top, 1.3f, line_col);
+        km_draw_line(dl, x0, y_mid, bx0, y_bot, 1.3f, line_col);
+        /* Top and bottom horizontal rails */
+        km_draw_line(dl, bx0, y_top, bx1, y_top, 1.3f, line_col);
+        km_draw_line(dl, bx0, y_bot, bx1, y_bot, 1.3f, line_col);
+        /* Right diamond/hex bevel */
+        km_draw_line(dl, bx1, y_top, x1, y_mid, 1.3f, line_col);
+        km_draw_line(dl, bx1, y_bot, x1, y_mid, 1.3f, line_col);
+    } else {
+        km_draw_line(dl, x0, y_top, x1, y_bot, 1.2f, line_col);
+        km_draw_line(dl, x0, y_bot, x1, y_top, 1.2f, line_col);
+    }
+
+    /* Centered decoded label inside visible bus cell */
+    float vis_x0 = fmaxf(bx0 + 2.0f, plot_x0 + 2.0f);
+    float vis_x1 = fminf(bx1 - 2.0f, plot_x1 - 2.0f);
+    float vis_w  = vis_x1 - vis_x0;
+    if (vis_w >= 10.0f) {
+        char lbl[32];
+        simplogic_waveform_format_value(val, bit_width, radix, lbl, sizeof(lbl));
+        KmVec2 tsz = km_measure_text(lbl, 1.0f);
+        if (tsz.x <= vis_w) {
+            float tx = vis_x0 + 0.5f * (vis_w - tsz.x);
+            float ty = y_mid - 0.5f * tsz.y;
+            km_draw_text(dl, lbl, tx, ty, 1.0f, km_color_rgba(238, 244, 255, 250));
+        } else if (vis_w >= 24.0f) {
+            size_t max_chars = (size_t)(vis_w / 6.0f);
+            if (max_chars >= 3u && max_chars < sizeof(lbl)) {
+                lbl[max_chars - 2u] = '.';
+                lbl[max_chars - 1u] = '.';
+                lbl[max_chars]      = '\0';
+                KmVec2 ssz          = km_measure_text(lbl, 1.0f);
+                float  tx           = vis_x0 + fmaxf(0.0f, 0.5f * (vis_w - ssz.x));
+                float  ty           = y_mid - 0.5f * ssz.y;
+                km_draw_text(dl, lbl, tx, ty, 1.0f, km_color_rgba(218, 228, 244, 220));
+            }
+        }
+    }
+}
+
+void simplogic_canvas_draw_waveform(SimplogicCanvasContext* ctx, const SimplogicWaveViewParams* params) {
+    if (!ctx || !ctx->engine || !ctx->waveform || !params)
+        return;
+    if (params->w < 40.0f || params->h < 48.0f)
+        return;
+
+    KmDrawList*        dl          = &ctx->engine->draw;
+    SimplogicWaveform* wf          = ctx->waveform;
+    WavePanelLayout    L           = compute_wave_layout(params->x, params->y, params->w, params->h);
+    double             px_per_tick = params->px_per_tick < 1.0 ? 1.0 : params->px_per_tick;
+    double             scroll_tick = params->scroll_tick < 0.0 ? 0.0 : params->scroll_tick;
+    SimplogicWaveRadix radix       = params->radix;
+    bool               paused      = simplogic_waveform_is_paused(wf);
+    size_t             pcnt        = simplogic_waveform_probe_count(wf);
+    size_t             scnt        = simplogic_waveform_sample_count(wf);
+
+    km_draw_push_clip(dl, L.panel);
+
+    /* Panel background & header */
+    km_draw_rect(dl, L.panel, km_color_rgba(14, 18, 28, 250));
+    km_draw_rect(dl, L.header, km_color_rgba(20, 32, 52, 255));
+    km_draw_line(dl,
+                 L.panel.x,
+                 L.header.y + L.header.h,
+                 L.panel.x + L.panel.w,
+                 L.header.y + L.header.h,
+                 1.0f,
+                 km_color_rgba(54, 78, 114, 255));
+
+    char     title[96];
+    uint64_t last_t = 0u;
+    bool     has_t  = simplogic_waveform_last_tick(wf, &last_t);
+    if (has_t) {
+        snprintf(title,
+                 sizeof(title),
+                 "WAVEFORM | %zu ch | %zu smp | T:%llu%s",
+                 pcnt,
+                 scnt,
+                 (unsigned long long)last_t,
+                 paused ? " [PAUSED]" : "");
+    } else {
+        snprintf(title, sizeof(title), "WAVEFORM | %zu ch | 0 smp%s", pcnt, paused ? " [PAUSED]" : "");
+    }
+    km_draw_text(dl, title, L.header.x + 8.0f, L.header.y + 8.0f, 1.0f, km_color_rgba(222, 236, 252, 255));
+
+    /* Toolbar controls */
+    draw_wave_btn(dl,
+                  L.btn_pause,
+                  paused ? "Rec" : "Pause",
+                  paused,
+                  paused ? km_color_rgba(255, 196, 68, 255) : km_color_rgba(46, 220, 158, 255));
+    draw_wave_btn(dl, L.btn_clear, "Clear", false, km_color_rgba(92, 184, 255, 255));
+    draw_wave_btn(dl, L.btn_bin, "BIN", radix == SIMPLOGIC_WAVE_RADIX_BIN, km_color_rgba(78, 205, 255, 255));
+    draw_wave_btn(dl, L.btn_oct, "OCT", radix == SIMPLOGIC_WAVE_RADIX_OCT, km_color_rgba(78, 205, 255, 255));
+    draw_wave_btn(dl, L.btn_hex, "HEX", radix == SIMPLOGIC_WAVE_RADIX_HEX, km_color_rgba(78, 205, 255, 255));
+    draw_wave_btn(dl, L.btn_zoom_out, "-", false, km_color_rgba(92, 184, 255, 255));
+    draw_wave_btn(dl, L.btn_zoom_in, "+", false, km_color_rgba(92, 184, 255, 255));
+    draw_wave_btn(dl,
+                  L.btn_follow,
+                  params->follow_latest ? "Live" : "Hold",
+                  params->follow_latest,
+                  km_color_rgba(46, 220, 158, 255));
+    draw_wave_btn(dl, L.btn_close, "X", false, km_color_rgba(255, 118, 146, 255));
+
+    /* Gutter header & time axis ruler */
+    km_draw_rect(dl, L.gutter_hdr, km_color_rgba(18, 25, 38, 255));
+    km_draw_rect(dl, L.ruler, km_color_rgba(16, 22, 34, 255));
+    km_draw_line(dl,
+                 L.panel.x,
+                 L.ruler.y + L.ruler.h,
+                 L.panel.x + L.panel.w,
+                 L.ruler.y + L.ruler.h,
+                 1.0f,
+                 km_color_rgba(46, 62, 92, 255));
+    km_draw_line(dl, L.plot.x, L.ruler.y, L.plot.x, L.panel.y + L.panel.h, 1.0f, km_color_rgba(54, 74, 108, 255));
+
+    uint64_t query_tick = 0u;
+    bool     has_query  = false;
+    if (params->cursor_active && scnt > 0u) {
+        query_tick = params->cursor_tick >= 0.0 ? (uint64_t)llround(params->cursor_tick) : 0u;
+        has_query  = true;
+    } else if (has_t) {
+        query_tick = last_t;
+        has_query  = true;
+    }
+
+    char ghdr[48];
+    if (has_query) {
+        snprintf(ghdr, sizeof(ghdr), "SIGNAL  @T:%llu", (unsigned long long)query_tick);
+    } else {
+        snprintf(ghdr, sizeof(ghdr), "SIGNAL / VALUE");
+    }
+    km_draw_text(dl, ghdr, L.gutter_hdr.x + 8.0f, L.gutter_hdr.y + 5.0f, 1.0f, km_color_rgba(148, 182, 218, 255));
+
+    /* Time ruler ticks & vertical grid */
+    double   vis_ticks  = (double)L.plot.w / px_per_tick;
+    uint64_t tick_step  = choose_ruler_step(px_per_tick);
+    uint64_t first_grid = (uint64_t)floor(scroll_tick / (double)tick_step) * tick_step;
+    uint64_t end_grid   = (uint64_t)ceil(scroll_tick + vis_ticks) + tick_step;
+
+    km_draw_push_clip(dl, (KmRect){L.plot.x, L.ruler.y, L.plot.w, L.ruler.h + L.plot.h});
+    for (uint64_t gt = first_grid; gt <= end_grid; gt += tick_step) {
+        float gx = L.plot.x + (float)(((double)gt - scroll_tick) * px_per_tick);
+        if (gx < L.plot.x - 1.0f)
+            continue;
+        if (gx > L.plot.x + L.plot.w + 1.0f)
+            break;
+        km_draw_line(dl, gx, L.ruler.y + 12.0f, gx, L.ruler.y + L.ruler.h, 1.0f, km_color_rgba(92, 118, 156, 220));
+        km_draw_line(dl, gx, L.plot.y, gx, L.plot.y + L.plot.h, 1.0f, km_color_rgba(26, 33, 49, 255));
+        char tbuf[24];
+        snprintf(tbuf, sizeof(tbuf), "%llu", (unsigned long long)gt);
+        km_draw_text(dl, tbuf, gx + 3.0f, L.ruler.y + 3.0f, 1.0f, km_color_rgba(148, 174, 210, 225));
+        if (gt > UINT64_MAX - tick_step)
+            break;
+    }
+    km_draw_pop_clip(dl);
+
+    /* Query logical index for live cursor readout */
+    size_t cursor_lidx  = 0u;
+    bool   cursor_valid = has_query && simplogic_waveform_find_tick_le(wf, query_tick, &cursor_lidx);
+
+    /* Trace rows */
+    if (pcnt == 0u) {
+        km_draw_text(dl,
+                     "No probes active - select a node/wire and click + Probe, or load Mano 16-Bit",
+                     L.plot.x + 12.0f,
+                     L.plot.y + 18.0f,
+                     1.0f,
+                     km_color_rgba(136, 160, 196, 220));
+    } else {
+        size_t first_row = params->row_scroll > 0 ? (size_t)params->row_scroll : 0u;
+        size_t max_rows  = (size_t)fmaxf(1.0f, floorf(L.plot.h / L.row_h));
+
+        /* Compute visible sample range [vis_i0, vis_i1] once for all probes */
+        size_t vis_i0 = 0u;
+        size_t vis_i1 = scnt;
+        if (scnt > 0u) {
+            uint64_t t_lo   = scroll_tick > 1.0 ? (uint64_t)floor(scroll_tick - 1.0) : 0u;
+            uint64_t t_hi   = (uint64_t)ceil(scroll_tick + vis_ticks + 2.0);
+            size_t   idx_lo = 0u;
+            if (simplogic_waveform_find_tick_le(wf, t_lo, &idx_lo)) {
+                vis_i0 = idx_lo > 0u ? idx_lo - 1u : 0u;
+            }
+            size_t idx_hi = 0u;
+            if (simplogic_waveform_find_tick_le(wf, t_hi, &idx_hi)) {
+                vis_i1 = (idx_hi + 2u < scnt) ? (idx_hi + 2u) : scnt;
+            }
+        }
+
+        for (size_t r = 0u; r < max_rows && (first_row + r) < pcnt; ++r) {
+            size_t                    pidx = first_row + r;
+            const SimplogicWaveProbe* pr   = simplogic_waveform_probe_at(wf, pidx);
+            if (!pr)
+                continue;
+            float   ry     = L.plot.y + (float)r * L.row_h;
+            KmColor row_bg = (r & 1u) ? km_color_rgba(19, 25, 38, 255) : km_color_rgba(15, 20, 31, 255);
+            KmColor line_c = wave_trace_color(pr->color_index, 255);
+            KmColor fill_c = wave_trace_color(pr->color_index, 40);
+
+            km_draw_rect(dl, (KmRect){L.panel.x + 1.0f, ry, L.panel.w - 2.0f, L.row_h}, row_bg);
+            km_draw_line(dl,
+                         L.panel.x,
+                         ry + L.row_h,
+                         L.panel.x + L.panel.w,
+                         ry + L.row_h,
+                         1.0f,
+                         km_color_rgba(28, 36, 54, 255));
+
+            /* Gutter: remove [x] button, color bar, probe name, live decoded value */
+            KmRect rm_btn = {L.gutter.x + 4.0f, ry + 4.0f, 14.0f, L.row_h - 8.0f};
+            km_draw_rect(dl, rm_btn, km_color_rgba(32, 40, 58, 255));
+            km_draw_rect_lines(dl, rm_btn, 1.0f, km_color_rgba(72, 88, 118, 220));
+            km_draw_text(dl, "x", rm_btn.x + 4.0f, rm_btn.y + 3.0f, 1.0f, km_color_rgba(210, 140, 152, 235));
+
+            km_draw_rect(dl, (KmRect){L.gutter.x + 22.0f, ry + 4.0f, 3.0f, L.row_h - 8.0f}, line_c);
+            km_draw_text(dl, pr->name, L.gutter.x + 29.0f, ry + 7.0f, 1.0f, km_color_rgba(226, 236, 250, 255));
+
+            char     vbuf[32];
+            uint16_t cval = 0u;
+            if (cursor_valid && simplogic_waveform_sample_at_index(wf, pidx, cursor_lidx, &cval)) {
+                simplogic_waveform_format_value(cval, pr->bit_width, radix, vbuf, sizeof(vbuf));
+            } else {
+                snprintf(vbuf, sizeof(vbuf), "-");
+            }
+            KmVec2 vsz    = km_measure_text(vbuf, 1.0f);
+            float  vx     = L.gutter.x + L.gutter.w - vsz.x - 6.0f;
+            float  min_vx = L.gutter.x + 76.0f;
+            if (vx < min_vx)
+                vx = min_vx;
+            km_draw_push_clip(dl, (KmRect){min_vx - 2.0f, ry, L.gutter.w - (min_vx - L.gutter.x) - 2.0f, L.row_h});
+            km_draw_text(dl, vbuf, vx, ry + 7.0f, 1.0f, line_c);
+            km_draw_pop_clip(dl);
+
+            /* Plot trace */
+            if (scnt > 0u && vis_i0 < vis_i1) {
+                km_draw_push_clip(dl, (KmRect){L.plot.x, ry, L.plot.w, L.row_h});
+                float px0 = L.plot.x;
+                float px1 = L.plot.x + L.plot.w;
+
+                if (pr->kind == SIMPLOGIC_PROBE_SIGNAL && pr->bit_width == 1u) {
+                    float    y_hi      = ry + 4.0f;
+                    float    y_lo      = ry + L.row_h - 4.0f;
+                    bool     have_prev = false;
+                    uint16_t prev_val  = 0u;
+
+                    for (size_t si = vis_i0; si < vis_i1; ++si) {
+                        uint64_t t0  = 0u;
+                        uint16_t val = 0u;
+                        if (!simplogic_waveform_tick_at_index(wf, si, &t0) ||
+                            !simplogic_waveform_sample_at_index(wf, pidx, si, &val)) {
+                            have_prev = false;
+                            continue;
+                        }
+                        uint64_t t1 = t0 + 1u;
+                        if (si + 1u < scnt) {
+                            uint64_t nt = 0u;
+                            if (simplogic_waveform_tick_at_index(wf, si + 1u, &nt) && nt > t0)
+                                t1 = nt;
+                        }
+                        float sx0 = L.plot.x + (float)(((double)t0 - scroll_tick) * px_per_tick);
+                        float sx1 = L.plot.x + (float)(((double)t1 - scroll_tick) * px_per_tick);
+                        if (sx1 < px0) {
+                            have_prev = true;
+                            prev_val  = val;
+                            continue;
+                        }
+                        if (sx0 > px1)
+                            break;
+
+                        float cx0 = fmaxf(sx0, px0);
+                        float cx1 = fminf(sx1, px1);
+                        if (val != 0u && cx1 > cx0) {
+                            km_draw_rect(dl, (KmRect){cx0, y_hi, cx1 - cx0, y_lo - y_hi}, fill_c);
+                        }
+                        if (have_prev && prev_val != val && sx0 >= px0 && sx0 <= px1) {
+                            km_draw_line(dl, sx0, y_lo, sx0, y_hi, 1.6f, line_c);
+                        }
+                        float ylvl = (val != 0u) ? y_hi : y_lo;
+                        if (cx1 > cx0) {
+                            km_draw_line(dl, cx0, ylvl, cx1, ylvl, 1.6f, line_c);
+                        }
+                        have_prev = true;
+                        prev_val  = val;
+                    }
+                } else {
+                    /* Multi-bit bus: coalesce contiguous identical values into hexagonal/diamond bands */
+                    float    y_top   = ry + 3.0f;
+                    float    y_bot   = ry + L.row_h - 3.0f;
+                    bool     in_run  = false;
+                    uint16_t run_val = 0u;
+                    uint64_t run_t0  = 0u;
+                    uint64_t run_t1  = 0u;
+
+                    for (size_t si = vis_i0; si < vis_i1; ++si) {
+                        uint64_t t0  = 0u;
+                        uint16_t val = 0u;
+                        if (!simplogic_waveform_tick_at_index(wf, si, &t0) ||
+                            !simplogic_waveform_sample_at_index(wf, pidx, si, &val)) {
+                            if (in_run) {
+                                float sx0 = L.plot.x + (float)(((double)run_t0 - scroll_tick) * px_per_tick);
+                                float sx1 = L.plot.x + (float)(((double)run_t1 - scroll_tick) * px_per_tick);
+                                draw_bus_run(dl,
+                                             sx0,
+                                             sx1,
+                                             y_top,
+                                             y_bot,
+                                             px0,
+                                             px1,
+                                             run_val,
+                                             pr->bit_width,
+                                             radix,
+                                             line_c,
+                                             fill_c);
+                                in_run = false;
+                            }
+                            continue;
+                        }
+                        uint64_t t1 = t0 + 1u;
+                        if (si + 1u < scnt) {
+                            uint64_t nt = 0u;
+                            if (simplogic_waveform_tick_at_index(wf, si + 1u, &nt) && nt > t0)
+                                t1 = nt;
+                        }
+                        if (!in_run) {
+                            in_run  = true;
+                            run_val = val;
+                            run_t0  = t0;
+                            run_t1  = t1;
+                        } else if (val == run_val && t0 == run_t1) {
+                            run_t1 = t1;
+                        } else {
+                            float sx0 = L.plot.x + (float)(((double)run_t0 - scroll_tick) * px_per_tick);
+                            float sx1 = L.plot.x + (float)(((double)run_t1 - scroll_tick) * px_per_tick);
+                            draw_bus_run(
+                                dl, sx0, sx1, y_top, y_bot, px0, px1, run_val, pr->bit_width, radix, line_c, fill_c);
+                            run_val = val;
+                            run_t0  = t0;
+                            run_t1  = t1;
+                        }
+                    }
+                    if (in_run) {
+                        float sx0 = L.plot.x + (float)(((double)run_t0 - scroll_tick) * px_per_tick);
+                        float sx1 = L.plot.x + (float)(((double)run_t1 - scroll_tick) * px_per_tick);
+                        draw_bus_run(
+                            dl, sx0, sx1, y_top, y_bot, px0, px1, run_val, pr->bit_width, radix, line_c, fill_c);
+                    }
+                }
+                km_draw_pop_clip(dl);
+            }
+        }
+    }
+
+    /* Vertical cursor tick line + ruler badge */
+    if (params->cursor_active) {
+        float cx_line = L.plot.x + (float)((params->cursor_tick - scroll_tick) * px_per_tick);
+        if (cx_line >= L.plot.x && cx_line <= L.plot.x + L.plot.w) {
+            km_draw_line(
+                dl, cx_line, L.ruler.y, cx_line, L.panel.y + L.panel.h - 1.0f, 1.5f, km_color_rgba(255, 214, 82, 235));
+            char      cbuf[24];
+            long long ct = llround(params->cursor_tick < 0.0 ? 0.0 : params->cursor_tick);
+            snprintf(cbuf, sizeof(cbuf), "T%lld", ct);
+            KmVec2 csz = km_measure_text(cbuf, 1.0f);
+            float  bw  = csz.x + 8.0f;
+            float  bx  = cx_line - 0.5f * bw;
+            if (bx < L.plot.x + 1.0f)
+                bx = L.plot.x + 1.0f;
+            if (bx + bw > L.plot.x + L.plot.w - 1.0f)
+                bx = L.plot.x + L.plot.w - bw - 1.0f;
+            km_draw_rect(dl, (KmRect){bx, L.ruler.y + 1.0f, bw, L.ruler.h - 2.0f}, km_color_rgba(255, 214, 82, 240));
+            km_draw_text(dl, cbuf, bx + 4.0f, L.ruler.y + 4.0f, 1.0f, km_color_rgba(16, 20, 28, 255));
+        }
+    }
+
+    /* Gutter separator & outer border */
+    km_draw_line(
+        dl, L.plot.x, L.header.y + L.header.h, L.plot.x, L.panel.y + L.panel.h, 1.0f, km_color_rgba(54, 74, 108, 255));
+    km_draw_pop_clip(dl);
+    km_draw_rect_lines(dl, L.panel, 1.2f, km_color_rgba(62, 86, 122, 255));
+}
+
+static bool host_wave_add_signal(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || argc != 4 || argv[0].kind != KM_HOST_STRING) {
+        snprintf(err_buf, err_cap, "simplogic/wave-add-signal! expects (name src-kind src-id src-pin)");
+        return false;
+    }
+    int64_t sk = 0, sid = -1, spin = 0;
+    if (!host_val_to_int(&argv[1], &sk) || !host_val_to_int(&argv[2], &sid) || !host_val_to_int(&argv[3], &spin)) {
+        snprintf(err_buf, err_cap, "simplogic/wave-add-signal! invalid integer argument");
+        return false;
+    }
+    SimplogicWaveProbeSrcKind kind = SIMPLOGIC_PROBE_SRC_NODE_OUT;
+    if (sk == 0)
+        kind = SIMPLOGIC_PROBE_SRC_CUSTOM;
+    else if (sk == 1)
+        kind = SIMPLOGIC_PROBE_SRC_NODE_OUT;
+    else if (sk == 2)
+        kind = SIMPLOGIC_PROBE_SRC_NODE_IN;
+    else if (sk == 3)
+        kind = SIMPLOGIC_PROBE_SRC_WIRE;
+
+    int32_t pid =
+        simplogic_waveform_add_signal_probe(ctx->waveform, argv[0].as.string, kind, (int32_t)sid, (int32_t)spin);
+    *out = km_host_int(pid);
+    return true;
+}
+
+static bool host_wave_add_bus(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || (argc != 2 && argc != 3) || argv[0].kind != KM_HOST_STRING ||
+        argv[1].kind != KM_HOST_LIST) {
+        snprintf(err_buf, err_cap, "simplogic/wave-add-bus! expects (name node-id-list [pin-list])");
+        return false;
+    }
+    size_t n = argv[1].as.list.count;
+    if (n < 1u || n > SIMPLOGIC_WAVE_MAX_BUS_BITS) {
+        snprintf(err_buf, err_cap, "simplogic/wave-add-bus! expects 1..16 bit entries");
+        return false;
+    }
+    int32_t ids[SIMPLOGIC_WAVE_MAX_BUS_BITS]  = {};
+    int32_t pins[SIMPLOGIC_WAVE_MAX_BUS_BITS] = {};
+    for (size_t i = 0u; i < n; ++i) {
+        int64_t nid = -1;
+        if (!host_val_to_int(&argv[1].as.list.items[i], &nid)) {
+            snprintf(err_buf, err_cap, "simplogic/wave-add-bus! node ids must be integers");
+            return false;
+        }
+        ids[i] = (int32_t)nid;
+        if (argc == 3 && argv[2].kind == KM_HOST_LIST && i < argv[2].as.list.count) {
+            int64_t pin = 0;
+            if (host_val_to_int(&argv[2].as.list.items[i], &pin))
+                pins[i] = (int32_t)pin;
+        }
+    }
+    int32_t pid = simplogic_waveform_add_bus_probe(ctx->waveform, argv[0].as.string, (uint8_t)n, ids, pins);
+    *out        = km_host_int(pid);
+    return true;
+}
+
+static bool host_wave_remove_probe(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || argc != 1) {
+        snprintf(err_buf, err_cap, "simplogic/wave-remove-probe! expects (probe-id-or-name)");
+        return false;
+    }
+    if (argv[0].kind == KM_HOST_STRING) {
+        *out = km_host_bool(simplogic_waveform_remove_probe_by_name(ctx->waveform, argv[0].as.string));
+        return true;
+    }
+    int64_t pid = -1;
+    if (!host_val_to_int(&argv[0], &pid)) {
+        snprintf(err_buf, err_cap, "simplogic/wave-remove-probe! expects int id or string name");
+        return false;
+    }
+    *out = km_host_bool(simplogic_waveform_remove_probe(ctx->waveform, (int32_t)pid));
+    return true;
+}
+
+static bool host_wave_clear_probes(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    SimplogicCanvasContext* ctx = userdata;
+    if (ctx && ctx->waveform)
+        simplogic_waveform_clear_probes(ctx->waveform);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool host_wave_clear(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    SimplogicCanvasContext* ctx = userdata;
+    if (ctx && ctx->waveform)
+        simplogic_waveform_clear_samples(ctx->waveform);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool host_wave_reset(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    SimplogicCanvasContext* ctx = userdata;
+    if (ctx && ctx->waveform)
+        simplogic_waveform_reset(ctx->waveform);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool host_wave_set_paused(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || argc != 1) {
+        snprintf(err_buf, err_cap, "simplogic/wave-set-paused! expects (paused?)");
+        return false;
+    }
+    simplogic_waveform_set_paused(ctx->waveform, host_val_to_bool(&argv[0]));
+    *out = km_host_bool(simplogic_waveform_is_paused(ctx->waveform));
+    return true;
+}
+
+static bool host_wave_paused(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    SimplogicCanvasContext* ctx = userdata;
+    *out                        = km_host_bool(ctx && ctx->waveform && simplogic_waveform_is_paused(ctx->waveform));
+    return true;
+}
+
+static bool host_wave_set_radix(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || argc != 1) {
+        snprintf(err_buf, err_cap, "simplogic/wave-set-radix! expects (radix)");
+        return false;
+    }
+    SimplogicWaveRadix r = SIMPLOGIC_WAVE_RADIX_HEX;
+    if (argv[0].kind == KM_HOST_STRING) {
+        if (!simplogic_waveform_parse_radix(argv[0].as.string, &r)) {
+            *out = km_host_bool(false);
+            return true;
+        }
+    } else {
+        int64_t code = 2;
+        if (!host_val_to_int(&argv[0], &code) || code < 0 || code > 2) {
+            *out = km_host_bool(false);
+            return true;
+        }
+        r = (SimplogicWaveRadix)code;
+    }
+    simplogic_waveform_set_radix(ctx->waveform, r);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool host_wave_radix(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    SimplogicCanvasContext* ctx = userdata;
+    SimplogicWaveRadix r = (ctx && ctx->waveform) ? simplogic_waveform_radix(ctx->waveform) : SIMPLOGIC_WAVE_RADIX_HEX;
+    *out                 = km_host_string_dup(simplogic_waveform_radix_name(r));
+    return true;
+}
+
+static bool host_wave_sample_tick(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || argc != 1) {
+        snprintf(err_buf, err_cap, "simplogic/wave-sample-tick! expects (tick)");
+        return false;
+    }
+    int64_t tick = 0;
+    if (!host_val_to_int(&argv[0], &tick) || tick < 0) {
+        snprintf(err_buf, err_cap, "simplogic/wave-sample-tick! tick must be non-negative int");
+        return false;
+    }
+    *out = km_host_bool(simplogic_canvas_sample_waveform_tick(ctx, (uint64_t)tick));
+    return true;
+}
+
+static bool host_wave_record_values(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || argc != 2 || argv[1].kind != KM_HOST_LIST) {
+        snprintf(err_buf, err_cap, "simplogic/wave-record-values! expects (tick values-list)");
+        return false;
+    }
+    int64_t tick = 0;
+    if (!host_val_to_int(&argv[0], &tick) || tick < 0) {
+        snprintf(err_buf, err_cap, "simplogic/wave-record-values! tick must be non-negative int");
+        return false;
+    }
+    if (!simplogic_waveform_begin_tick(ctx->waveform, (uint64_t)tick)) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    size_t pcnt = simplogic_waveform_probe_count(ctx->waveform);
+    size_t vcnt = argv[1].as.list.count;
+    for (size_t i = 0u; i < pcnt && i < vcnt; ++i) {
+        int64_t v = 0;
+        if (host_val_to_int(&argv[1].as.list.items[i], &v)) {
+            simplogic_waveform_stage_value(ctx->waveform, i, (uint16_t)(v & 0xFFFF));
+        }
+    }
+    *out = km_host_bool(simplogic_waveform_commit_tick(ctx->waveform));
+    return true;
+}
+
+static bool host_wave_stats(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    SimplogicCanvasContext* ctx = userdata;
+    SimplogicWaveform*      wf  = ctx ? ctx->waveform : nullptr;
+    uint64_t                ft  = 0u;
+    uint64_t                lt  = 0u;
+    simplogic_waveform_first_tick(wf, &ft);
+    simplogic_waveform_last_tick(wf, &lt);
+
+    KmHostValue lv = km_host_list_new(8u);
+    km_host_list_push(&lv, km_host_int((int64_t)simplogic_waveform_probe_count(wf)));
+    km_host_list_push(&lv, km_host_int((int64_t)simplogic_waveform_sample_count(wf)));
+    km_host_list_push(&lv, km_host_int((int64_t)ft));
+    km_host_list_push(&lv, km_host_int((int64_t)lt));
+    km_host_list_push(&lv, km_host_bool(simplogic_waveform_is_paused(wf)));
+    km_host_list_push(&lv, km_host_string_dup(simplogic_waveform_radix_name(simplogic_waveform_radix(wf))));
+    km_host_list_push(&lv, km_host_int((int64_t)simplogic_waveform_capacity(wf)));
+    km_host_list_push(&lv, km_host_int((int64_t)simplogic_waveform_alloc_count(wf)));
+    *out = lv;
+    return true;
+}
+
+static bool host_wave_probes(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    SimplogicCanvasContext* ctx  = userdata;
+    SimplogicWaveform*      wf   = ctx ? ctx->waveform : nullptr;
+    size_t                  pcnt = simplogic_waveform_probe_count(wf);
+    KmHostValue             res  = km_host_list_new(pcnt);
+    for (size_t i = 0u; i < pcnt; ++i) {
+        const SimplogicWaveProbe* pr = simplogic_waveform_probe_at(wf, i);
+        if (!pr)
+            continue;
+        KmHostValue row = km_host_list_new(6u);
+        km_host_list_push(&row, km_host_int(pr->id));
+        km_host_list_push(&row, km_host_string_dup(pr->name));
+        km_host_list_push(&row, km_host_int((int64_t)pr->kind));
+        km_host_list_push(&row, km_host_int(pr->bit_width));
+        km_host_list_push(&row, km_host_int((int64_t)pr->src_kind));
+        km_host_list_push(&row, km_host_int(pr->src_ids[0]));
+        km_host_list_push(&res, row);
+    }
+    *out = res;
+    return true;
+}
+
+static bool host_wave_sample_at(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || argc != 2) {
+        snprintf(err_buf, err_cap, "simplogic/wave-sample-at expects (probe-id-or-name tick)");
+        return false;
+    }
+    int32_t pidx = -1;
+    if (argv[0].kind == KM_HOST_STRING) {
+        pidx = simplogic_waveform_find_probe_by_name(ctx->waveform, argv[0].as.string);
+    } else {
+        int64_t pid = -1;
+        if (host_val_to_int(&argv[0], &pid))
+            pidx = simplogic_waveform_find_probe_index(ctx->waveform, (int32_t)pid);
+    }
+    int64_t tick = 0;
+    if (!host_val_to_int(&argv[1], &tick) || tick < 0) {
+        snprintf(err_buf, err_cap, "simplogic/wave-sample-at invalid tick");
+        return false;
+    }
+    uint16_t val = 0u;
+    if (pidx < 0 || !simplogic_waveform_sample_at_tick(ctx->waveform, (size_t)pidx, (uint64_t)tick, &val)) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    *out = km_host_int((int64_t)val);
+    return true;
+}
+
+static bool host_wave_cursor_values(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || (argc != 1 && argc != 2)) {
+        snprintf(err_buf, err_cap, "simplogic/wave-cursor-values expects (tick [radix])");
+        return false;
+    }
+    int64_t tick = 0;
+    if (!host_val_to_int(&argv[0], &tick) || tick < 0) {
+        snprintf(err_buf, err_cap, "simplogic/wave-cursor-values invalid tick");
+        return false;
+    }
+    SimplogicWaveRadix rad = simplogic_waveform_radix(ctx->waveform);
+    if (argc == 2) {
+        if (argv[1].kind == KM_HOST_STRING) {
+            if (!simplogic_waveform_parse_radix(argv[1].as.string, &rad)) {
+                snprintf(err_buf, err_cap, "simplogic/wave-cursor-values invalid radix");
+                return false;
+            }
+        } else {
+            int64_t code = 2;
+            if (host_val_to_int(&argv[1], &code) && code >= 0 && code <= 2)
+                rad = (SimplogicWaveRadix)code;
+        }
+    }
+    size_t      pcnt = simplogic_waveform_probe_count(ctx->waveform);
+    size_t      lidx = 0u;
+    bool        hit  = simplogic_waveform_find_tick_le(ctx->waveform, (uint64_t)tick, &lidx);
+    KmHostValue res  = km_host_list_new(pcnt);
+    for (size_t i = 0u; i < pcnt; ++i) {
+        const SimplogicWaveProbe* pr = simplogic_waveform_probe_at(ctx->waveform, i);
+        if (!pr)
+            continue;
+        uint16_t val   = 0u;
+        bool     valid = hit && simplogic_waveform_sample_at_index(ctx->waveform, i, lidx, &val);
+        char     fbuf[32];
+        if (valid) {
+            simplogic_waveform_format_value(val, pr->bit_width, rad, fbuf, sizeof(fbuf));
+        } else {
+            snprintf(fbuf, sizeof(fbuf), "-");
+        }
+        KmHostValue row = km_host_list_new(5u);
+        km_host_list_push(&row, km_host_int(pr->id));
+        km_host_list_push(&row, km_host_string_dup(pr->name));
+        km_host_list_push(&row, km_host_int(pr->bit_width));
+        km_host_list_push(&row, valid ? km_host_int((int64_t)val) : km_host_bool(false));
+        km_host_list_push(&row, km_host_string_dup(fbuf));
+        km_host_list_push(&res, row);
+    }
+    *out = res;
+    return true;
+}
+
+static bool host_wave_format_value(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)userdata;
+    if (argc != 3) {
+        snprintf(err_buf, err_cap, "simplogic/wave-format-value expects (val width radix)");
+        return false;
+    }
+    int64_t val = 0, width = 1;
+    if (!host_val_to_int(&argv[0], &val) || !host_val_to_int(&argv[1], &width)) {
+        snprintf(err_buf, err_cap, "simplogic/wave-format-value invalid integer");
+        return false;
+    }
+    SimplogicWaveRadix rad = SIMPLOGIC_WAVE_RADIX_HEX;
+    if (argv[2].kind == KM_HOST_STRING) {
+        simplogic_waveform_parse_radix(argv[2].as.string, &rad);
+    } else {
+        int64_t rc = 2;
+        if (host_val_to_int(&argv[2], &rc) && rc >= 0 && rc <= 2)
+            rad = (SimplogicWaveRadix)rc;
+    }
+    char buf[32];
+    simplogic_waveform_format_value((uint16_t)(val & 0xFFFF), (uint8_t)width, rad, buf, sizeof(buf));
+    *out = km_host_string_dup(buf);
+    return true;
+}
+
+static bool host_draw_waveform(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || argc != 10) {
+        snprintf(err_buf,
+                 err_cap,
+                 "simplogic/draw-waveform! expects (x y w h px-per-tick scroll-tick cursor-tick cursor-active? "
+                 "follow-latest? row-scroll)");
+        return false;
+    }
+    double  x = 0.0, y = 0.0, w = 0.0, h = 0.0, ppt = 16.0, st = 0.0, ct = 0.0;
+    int64_t rscroll = 0;
+    if (!host_val_to_double(&argv[0], &x) || !host_val_to_double(&argv[1], &y) || !host_val_to_double(&argv[2], &w) ||
+        !host_val_to_double(&argv[3], &h) || !host_val_to_double(&argv[4], &ppt) ||
+        !host_val_to_double(&argv[5], &st) || !host_val_to_double(&argv[6], &ct) ||
+        !host_val_to_int(&argv[9], &rscroll)) {
+        snprintf(err_buf, err_cap, "simplogic/draw-waveform! invalid numeric argument");
+        return false;
+    }
+    SimplogicWaveViewParams vp = {
+        .x             = (float)x,
+        .y             = (float)y,
+        .w             = (float)w,
+        .h             = (float)h,
+        .px_per_tick   = ppt,
+        .scroll_tick   = st,
+        .cursor_tick   = ct,
+        .cursor_active = host_val_to_bool(&argv[7]),
+        .follow_latest = host_val_to_bool(&argv[8]),
+        .row_scroll    = (int32_t)rscroll,
+        .radix         = simplogic_waveform_radix(ctx->waveform),
+    };
+    simplogic_canvas_draw_waveform(ctx, &vp);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool host_wave_hit_test(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    SimplogicCanvasContext* ctx = userdata;
+    if (!ctx || !ctx->waveform || argc != 9) {
+        snprintf(
+            err_buf, err_cap, "simplogic/wave-hit-test expects (sx sy x y w h px-per-tick scroll-tick row-scroll)");
+        return false;
+    }
+    double  sx = 0.0, sy = 0.0, x = 0.0, y = 0.0, w = 0.0, h = 0.0, ppt = 16.0, st = 0.0;
+    int64_t rscroll = 0;
+    if (!host_val_to_double(&argv[0], &sx) || !host_val_to_double(&argv[1], &sy) ||
+        !host_val_to_double(&argv[2], &x) || !host_val_to_double(&argv[3], &y) || !host_val_to_double(&argv[4], &w) ||
+        !host_val_to_double(&argv[5], &h) || !host_val_to_double(&argv[6], &ppt) ||
+        !host_val_to_double(&argv[7], &st) || !host_val_to_int(&argv[8], &rscroll)) {
+        snprintf(err_buf, err_cap, "simplogic/wave-hit-test invalid numeric argument");
+        return false;
+    }
+    WavePanelLayout L = compute_wave_layout((float)x, (float)y, (float)w, (float)h);
+    if (!rect_contains(L.panel, sx, sy)) {
+        *out = km_host_bool(false);
+        return true;
+    }
+
+    const char* btn_hit = nullptr;
+    if (rect_contains(L.btn_pause, sx, sy))
+        btn_hit = "pause";
+    else if (rect_contains(L.btn_clear, sx, sy))
+        btn_hit = "clear";
+    else if (rect_contains(L.btn_bin, sx, sy))
+        btn_hit = "bin";
+    else if (rect_contains(L.btn_oct, sx, sy))
+        btn_hit = "oct";
+    else if (rect_contains(L.btn_hex, sx, sy))
+        btn_hit = "hex";
+    else if (rect_contains(L.btn_zoom_out, sx, sy))
+        btn_hit = "zoom-out";
+    else if (rect_contains(L.btn_zoom_in, sx, sy))
+        btn_hit = "zoom-in";
+    else if (rect_contains(L.btn_follow, sx, sy))
+        btn_hit = "follow";
+    else if (rect_contains(L.btn_close, sx, sy))
+        btn_hit = "close";
+
+    if (btn_hit) {
+        KmHostValue lv = km_host_list_new(1u);
+        km_host_list_push(&lv, km_host_string_dup(btn_hit));
+        *out = lv;
+        return true;
+    }
+
+    if (rect_contains(L.gutter, sx, sy)) {
+        size_t pcnt      = simplogic_waveform_probe_count(ctx->waveform);
+        size_t first_row = rscroll > 0 ? (size_t)rscroll : 0u;
+        size_t r         = (size_t)floor((sy - (double)L.gutter.y) / (double)L.row_h);
+        size_t pidx      = first_row + r;
+        if (pidx < pcnt) {
+            const SimplogicWaveProbe* pr = simplogic_waveform_probe_at(ctx->waveform, pidx);
+            if (pr) {
+                float  ry     = L.gutter.y + (float)r * L.row_h;
+                KmRect rm_btn = {L.gutter.x + 4.0f, ry + 4.0f, 14.0f, L.row_h - 8.0f};
+                if (rect_contains(rm_btn, sx, sy)) {
+                    KmHostValue lv = km_host_list_new(2u);
+                    km_host_list_push(&lv, km_host_string_dup("remove"));
+                    km_host_list_push(&lv, km_host_int(pr->id));
+                    *out = lv;
+                    return true;
+                }
+                KmHostValue lv = km_host_list_new(3u);
+                km_host_list_push(&lv, km_host_string_dup("row"));
+                km_host_list_push(&lv, km_host_int((int64_t)pidx));
+                km_host_list_push(&lv, km_host_int(pr->id));
+                *out = lv;
+                return true;
+            }
+        }
+        KmHostValue lv = km_host_list_new(1u);
+        km_host_list_push(&lv, km_host_string_dup("gutter"));
+        *out = lv;
+        return true;
+    }
+
+    KmRect plot_full = {L.plot.x, L.ruler.y, L.plot.w, L.ruler.h + L.plot.h};
+    if (rect_contains(plot_full, sx, sy)) {
+        double      tick = st + (sx - (double)L.plot.x) / (ppt < 1.0 ? 1.0 : ppt);
+        KmHostValue lv   = km_host_list_new(3u);
+        km_host_list_push(&lv, km_host_string_dup("plot"));
+        km_host_list_push(&lv, km_host_float(tick < 0.0 ? 0.0 : tick));
+        km_host_list_push(&lv, km_host_float((double)L.plot.x));
+        *out = lv;
+        return true;
+    }
+
+    KmHostValue lv = km_host_list_new(1u);
+    km_host_list_push(&lv, km_host_string_dup("header"));
+    *out = lv;
+    return true;
+}
+
 SimplogicCanvasContext* simplogic_canvas_create(KmEngine* engine) {
     if (!engine)
         return nullptr;
     SimplogicCanvasContext* ctx = calloc(1, sizeof(*ctx));
     if (!ctx)
         return nullptr;
+    ctx->waveform = simplogic_waveform_create(SIMPLOGIC_WAVE_DEFAULT_CAP, SIMPLOGIC_WAVE_DEFAULT_PROBES);
+    if (!ctx->waveform) {
+        free(ctx);
+        return nullptr;
+    }
     ctx->engine               = engine;
     ctx->all_wires_orthogonal = true;
     return ctx;
@@ -1683,6 +2845,7 @@ SimplogicCanvasContext* simplogic_canvas_create(KmEngine* engine) {
 void simplogic_canvas_destroy(SimplogicCanvasContext* ctx) {
     if (!ctx)
         return;
+    simplogic_waveform_destroy(ctx->waveform);
     free(ctx->nodes);
     free(ctx->wires);
     free(ctx->wire_pts_x);
@@ -1694,6 +2857,7 @@ void simplogic_canvas_destroy(SimplogicCanvasContext* ctx) {
     free(ctx->junctions);
     free(ctx->label_buf);
     free(ctx->node_lut);
+    free(ctx->wire_lut);
     free(ctx->pin_fan_counts);
     free(ctx->sel_stamps);
     free(ctx);
@@ -1706,5 +2870,24 @@ bool simplogic_canvas_register(KmCartridge* cart, SimplogicCanvasContext* ctx) {
            km_cartridge_define_native(cart, "simplogic/sync-signals!", host_sync_signals, ctx) &&
            km_cartridge_define_native(cart, "simplogic/draw-canvas!", host_draw_canvas, ctx) &&
            km_cartridge_define_native(cart, "simplogic/draw-overlay!", host_draw_overlay, ctx) &&
-           km_cartridge_define_native(cart, "simplogic/hit-test", host_hit_test, ctx);
+           km_cartridge_define_native(cart, "simplogic/hit-test", host_hit_test, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-add-signal!", host_wave_add_signal, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-add-bus!", host_wave_add_bus, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-remove-probe!", host_wave_remove_probe, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-clear-probes!", host_wave_clear_probes, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-clear!", host_wave_clear, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-reset!", host_wave_reset, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-set-paused!", host_wave_set_paused, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-paused?", host_wave_paused, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-set-radix!", host_wave_set_radix, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-radix", host_wave_radix, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-sample-tick!", host_wave_sample_tick, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-record-values!", host_wave_record_values, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-stats", host_wave_stats, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-probes", host_wave_probes, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-sample-at", host_wave_sample_at, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-cursor-values", host_wave_cursor_values, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-format-value", host_wave_format_value, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/draw-waveform!", host_draw_waveform, ctx) &&
+           km_cartridge_define_native(cart, "simplogic/wave-hit-test", host_wave_hit_test, ctx);
 }

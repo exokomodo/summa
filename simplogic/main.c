@@ -16,6 +16,7 @@ typedef struct {
     const char* default_part_path;
     const char* default_rom_path;
     const char* default_mano_asm_path;
+    bool        default_waveform_open;
 } SimplogicHostConfig;
 
 static void print_usage(void) {
@@ -31,6 +32,7 @@ static void print_usage(void) {
     printf("  --preset NAME      Initial preset (half-adder, mux4, decoder24, sr-latch, repeater-oscillator,\n");
     printf("                     16bit-computer, mano-computer)\n");
     printf("  --mano-asm FILE    Assemble and load Mano assembly source into Mano 16-bit Basic Computer\n");
+    printf("  --waveform         Open docked bottom waveform / logic-analyzer trace panel on startup\n");
     printf("  --cartridge FILE   Override path to cartridge main.scm\n");
     printf("  --save-path FILE   Default DRON sheet save/load path (default: sheet.dron)\n");
     printf("  --part-path FILE   Default reusable DRON part path (default: part.dron)\n");
@@ -365,11 +367,23 @@ static bool host_default_mano_asm_path(
     return true;
 }
 
+static bool host_default_waveform_open(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    const SimplogicHostConfig* cfg = userdata;
+    *out                           = km_host_bool(cfg && cfg->default_waveform_open);
+    return true;
+}
+
 int main(int argc, char** argv) {
     bool        mcp_mode        = false;
     bool        headless        = false;
     bool        dump_dron       = false;
     bool        preset_explicit = false;
+    bool        waveform_open   = false;
     int64_t     frames          = -1;
     uint32_t    width           = 1200;
     uint32_t    height          = 760;
@@ -409,6 +423,8 @@ int main(int argc, char** argv) {
             preset_explicit = true;
         } else if (strcmp(argv[i], "--mano-asm") == 0 && i + 1 < argc) {
             mano_asm_path = argv[++i];
+        } else if (strcmp(argv[i], "--waveform") == 0) {
+            waveform_open = true;
         } else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc) {
             cart_override = argv[++i];
         } else if (strcmp(argv[i], "--save-path") == 0 && i + 1 < argc) {
@@ -493,6 +509,7 @@ int main(int argc, char** argv) {
         .default_part_path     = part_path,
         .default_rom_path      = rom_path,
         .default_mano_asm_path = mano_asm_path,
+        .default_waveform_open = waveform_open,
     };
     km_cartridge_define_native(cart, "simplogic/write-file", host_write_file, nullptr);
     km_cartridge_define_native(cart, "simplogic/read-file", host_read_file, nullptr);
@@ -505,6 +522,7 @@ int main(int argc, char** argv) {
     km_cartridge_define_native(cart, "simplogic/default-part-path", host_default_part_path, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-rom-path", host_default_rom_path, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-mano-asm-path", host_default_mano_asm_path, &cfg);
+    km_cartridge_define_native(cart, "simplogic/default-waveform-open", host_default_waveform_open, &cfg);
 
     char err[256] = {};
     if (!km_cartridge_load_file(cart, resolved_cart, err, sizeof(err))) {

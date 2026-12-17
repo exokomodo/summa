@@ -16,14 +16,15 @@ bazel run //simplogic -- --headless --frames 15 --preset repeater-oscillator --c
 
 ## Architecture
 
-| Component                                    | Role                                                                                 |
-| -------------------------------------------- | ------------------------------------------------------------------------------------ |
-| [kernel.sld](lib/simplogic/kernel.sld)       | Pure R7RS `(simplogic kernel)`: gates, 8/12-bit RAM, tick engine, DRON & S-expr I/O  |
-| [mano.sld](lib/simplogic/mano.sld)           | Pure R7RS `(simplogic mano)`: two-pass Mano assembler, disassembler & CPU helpers    |
-| [routing.sld](lib/simplogic/routing.sld)     | Pure R7RS `(simplogic routing)`: strictly 90-degree wire routing & handles           |
-| [main.scm](cartridges/simplogic/main.scm)    | Interactive Komodo cartridge: infinite pan/zoom canvas, palette, sim controls        |
-| [simplogic_canvas.c](src/simplogic_canvas.c) | Native C23 batch canvas renderer & spatial hit-tester                                |
-| [main.c](main.c)                             | Thin C23 Komodo/SDL3 host executable                                                 |
+| Component                                        | Role                                                                                    |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| [kernel.sld](lib/simplogic/kernel.sld)           | Pure R7RS `(simplogic kernel)`: gates, 8/12-bit RAM, tick engine, waveforms, DRON I/O   |
+| [mano.sld](lib/simplogic/mano.sld)               | Pure R7RS `(simplogic mano)`: two-pass Mano assembler, disassembler & CPU/probe helpers |
+| [routing.sld](lib/simplogic/routing.sld)         | Pure R7RS `(simplogic routing)`: strictly 90-degree wire routing & handles              |
+| [main.scm](cartridges/simplogic/main.scm)        | Interactive Komodo cartridge: infinite pan/zoom canvas, palette, sim & waveform view    |
+| [simplogic_canvas.c](src/simplogic_canvas.c)     | Native C23 batch canvas renderer, spatial hit-tester & docked waveform timing renderer  |
+| [simplogic_waveform.c](src/simplogic_waveform.c) | Zero-steady-state-allocation C23 fixed-capacity ring buffer waveform recorder           |
+| [main.c](main.c)                                 | Thin C23 Komodo/SDL3 host executable                                                    |
 
 ## Supported Components
 
@@ -96,6 +97,7 @@ directly as DRON `#x"..."` byte literals:
 | Right / Middle / Space+LMB  | Pan the infinite canvas                                                |
 | Mouse wheel                 | Zoom around cursor (`25%` to `300%`)                                   |
 | `P` / `.` / `R`             | Play/Pause, Step 1 Tick, Fit View                                      |
+| `W` / `[` / `]`             | Toggle Waveform View, Step Waveform Cursor -1 / +1 Tick                |
 | `Ctrl/Cmd+Z` / `Ctrl/Cmd+Y` | Undo / Redo                                                            |
 | `Delete` / `Backspace`      | Remove selected nodes or wire                                          |
 
@@ -106,6 +108,7 @@ directly as DRON `#x"..."` byte literals:
 - `--width W`, `--height H` — Viewport dimensions (default: `1200x760`)
 - `--preset NAME` — `half-adder`, `mux4`, `decoder24`, `sr-latch`, `repeater-oscillator`, `16bit-computer`, or `mano-computer`
 - `--mano-asm FILE` — Assemble and load a Mano assembly source file into the Mano 16-bit Basic Computer preset
+- `--waveform` — Open the docked bottom waveform / logic-analyzer trace panel on startup
 - `--save-path FILE` — Default DRON sheet path for Save Sheet / Load Sheet (default: `sheet.dron`)
 - `--part-path FILE` — Default DRON part path for Save Part / Add Part (default: `part.dron`)
 - `--rom-path FILE` — Default straight-binary `.bin` path for `RAM` Load/Dump `.bin` (default: `program.bin`)

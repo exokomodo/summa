@@ -153,7 +153,38 @@
     circuit->dron-string
     dron-string->circuit
     circuit-extract-subset
-    circuit-merge-into!)
+    circuit-merge-into!
+
+    ;; Waveform / Logic Analyzer Recorder
+    make-waveform
+    waveform?
+    waveform-capacity
+    waveform-sample-count
+    waveform-probe-count
+    waveform-probes
+    waveform-probe-id
+    waveform-probe-name
+    waveform-probe-kind
+    waveform-probe-width
+    waveform-probe-target
+    waveform-add-signal!
+    waveform-add-wire!
+    waveform-add-bus!
+    waveform-remove-probe!
+    waveform-clear!
+    waveform-reset!
+    waveform-paused?
+    waveform-set-paused!
+    waveform-radix
+    waveform-set-radix!
+    waveform-record-tick!
+    waveform-tick-at-index
+    waveform-first-tick
+    waveform-last-tick
+    waveform-sample-at-index
+    waveform-sample-at-tick
+    waveform-format-value
+    waveform-cursor-values)
 
   (import (scheme base)
           (scheme write)
@@ -4041,4 +4072,314 @@
         (c-set-wires! c (reverse (c-wires c)))
         (invalidate-topology! c)
         (propagate-zero-delay! c)
-        c))))
+        c))
+
+    ;; ── Waveform / Logic Analyzer Ring Buffer Recorder ────────────────────────
+    ;; Waveform: #(simplogic-waveform cap write-pos count total-recorded paused? radix next-id ticks probes)
+    ;; Probe:    #(simplogic-probe id name kind width target-spec samples first-valid-seq)
+
+    (define (make-waveform . rest)
+      (let ((cap (if (and (pair? rest) (number? (car rest)) (> (to-exact-int (car rest)) 0))
+                     (to-exact-int (car rest))
+                     2048)))
+        (vector 'simplogic-waveform cap 0 0 0 #f 'hex 1 (make-vector cap 0) '())))
+
+    (define (waveform? x)
+      (and (vector? x)
+           (= (vector-length x) 10)
+           (eq? (vector-ref x 0) 'simplogic-waveform)))
+
+    (define (wf-cap wf) (vector-ref wf 1))
+    (define (wf-write-pos wf) (vector-ref wf 2))
+    (define (wf-set-write-pos! wf v) (vector-set! wf 2 v))
+    (define (wf-count wf) (vector-ref wf 3))
+    (define (wf-set-count! wf v) (vector-set! wf 3 v))
+    (define (wf-total wf) (vector-ref wf 4))
+    (define (wf-set-total! wf v) (vector-set! wf 4 v))
+    (define (wf-paused wf) (vector-ref wf 5))
+    (define (wf-set-paused-raw! wf v) (vector-set! wf 5 v))
+    (define (wf-radix-raw wf) (vector-ref wf 6))
+    (define (wf-set-radix-raw! wf v) (vector-set! wf 6 v))
+    (define (wf-next-id wf) (vector-ref wf 7))
+    (define (wf-set-next-id! wf v) (vector-set! wf 7 v))
+    (define (wf-ticks wf) (vector-ref wf 8))
+    (define (wf-probes-raw wf) (vector-ref wf 9))
+    (define (wf-set-probes! wf v) (vector-set! wf 9 v))
+
+    (define (waveform-probe-id p) (vector-ref p 1))
+    (define (waveform-probe-name p) (vector-ref p 2))
+    (define (waveform-probe-kind p) (vector-ref p 3))
+    (define (waveform-probe-width p) (vector-ref p 4))
+    (define (waveform-probe-target p) (vector-ref p 5))
+    (define (wf-probe-samples p) (vector-ref p 6))
+    (define (wf-probe-first-seq p) (vector-ref p 7))
+    (define (wf-probe-set-first-seq! p v) (vector-set! p 7 v))
+
+    (define (waveform-capacity wf) (if (waveform? wf) (wf-cap wf) 0))
+    (define (waveform-sample-count wf) (if (waveform? wf) (wf-count wf) 0))
+    (define (waveform-probes wf) (if (waveform? wf) (wf-probes-raw wf) '()))
+    (define (waveform-probe-count wf) (length (waveform-probes wf)))
+    (define (waveform-paused? wf) (and (waveform? wf) (wf-paused wf)))
+    (define (waveform-radix wf) (if (waveform? wf) (wf-radix-raw wf) 'hex))
+
+    (define (waveform-set-paused! wf paused?)
+      (when (waveform? wf)
+        (wf-set-paused-raw! wf (if paused? #t #f)))
+      (waveform-paused? wf))
+
+    (define (waveform-set-radix! wf rad)
+      (if (and (waveform? wf) (valid-radix? rad))
+          (let ((nr (normalize-radix rad)))
+            (wf-set-radix-raw! wf nr)
+            nr)
+          #f))
+
+    (define (wf-mask-width val width)
+      (let* ((w (max 1 (min 16 (to-exact-int width))))
+             (mod (expt 2 w)))
+        (modulo (to-exact-int val) mod)))
+
+    (define (wf-alloc-probe-id! wf)
+      (let ((id (wf-next-id wf)))
+        (wf-set-next-id! wf (+ id 1))
+        id))
+
+    (define (wf-append-probe! wf probe)
+      (wf-set-probes! wf (append (wf-probes-raw wf) (list probe)))
+      (waveform-probe-id probe))
+
+    (define (waveform-add-signal! wf name node-id . rest)
+      (if (not (waveform? wf))
+          #f
+          (let* ((pin (if (and (pair? rest) (number? (car rest))) (to-exact-int (car rest)) 0))
+                 (id (wf-alloc-probe-id! wf))
+                 (lbl (if (and (string? name) (> (string-length name) 0))
+                          name
+                          (string-append "SIG" (number->string id))))
+                 (probe (vector 'simplogic-probe id lbl 'signal 1
+                                (list 'node (to-exact-int node-id) pin)
+                                (make-vector (wf-cap wf) 0)
+                                (wf-total wf))))
+            (wf-append-probe! wf probe))))
+
+    (define (waveform-add-wire! wf name wire-id)
+      (if (not (waveform? wf))
+          #f
+          (let* ((id (wf-alloc-probe-id! wf))
+                 (lbl (if (and (string? name) (> (string-length name) 0))
+                          name
+                          (string-append "W" (number->string (to-exact-int wire-id)))))
+                 (probe (vector 'simplogic-probe id lbl 'signal 1
+                                (list 'wire (to-exact-int wire-id))
+                                (make-vector (wf-cap wf) 0)
+                                (wf-total wf))))
+            (wf-append-probe! wf probe))))
+
+    (define (waveform-add-bus! wf name bit-specs)
+      (if (or (not (waveform? wf))
+              (not (list? bit-specs))
+              (null? bit-specs)
+              (> (length bit-specs) 16))
+          #f
+          (let* ((id (wf-alloc-probe-id! wf))
+                 (lbl (if (and (string? name) (> (string-length name) 0))
+                          name
+                          (string-append "BUS" (number->string id))))
+                 (norm-bits
+                   (map (lambda (spec)
+                          (if (pair? spec)
+                              (cons (to-exact-int (car spec)) (to-exact-int (cdr spec)))
+                              (cons (to-exact-int spec) 0)))
+                        bit-specs))
+                 (width (length norm-bits))
+                 (probe (vector 'simplogic-probe id lbl 'bus width
+                                (list 'bus norm-bits)
+                                (make-vector (wf-cap wf) 0)
+                                (wf-total wf))))
+            (wf-append-probe! wf probe))))
+
+    (define (waveform-remove-probe! wf id-or-name)
+      (if (not (waveform? wf))
+          #f
+          (let loop ((ps (wf-probes-raw wf)) (acc '()) (removed? #f))
+            (cond
+              ((null? ps)
+               (when removed?
+                 (wf-set-probes! wf (reverse acc)))
+               removed?)
+              ((or (and (integer? id-or-name) (= (waveform-probe-id (car ps)) id-or-name))
+                   (and (string? id-or-name) (string=? (waveform-probe-name (car ps)) id-or-name)))
+               (loop (cdr ps) acc #t))
+              (else
+               (loop (cdr ps) (cons (car ps) acc) removed?))))))
+
+    (define (waveform-clear! wf)
+      (when (waveform? wf)
+        (wf-set-write-pos! wf 0)
+        (wf-set-count! wf 0)
+        (wf-set-total! wf 0)
+        (for-each (lambda (p) (wf-probe-set-first-seq! p 0)) (wf-probes-raw wf)))
+      #t)
+
+    (define (waveform-reset! wf)
+      (when (waveform? wf)
+        (wf-set-probes! wf '())
+        (wf-set-next-id! wf 1)
+        (wf-set-paused-raw! wf #f)
+        (waveform-clear! wf))
+      #t)
+
+    (define (wf-logical->slot wf idx)
+      (let* ((cap (wf-cap wf))
+             (cnt (wf-count wf))
+             (start (if (< cnt cap) 0 (wf-write-pos wf))))
+        (modulo (+ start idx) cap)))
+
+    (define (wf-sample-probe-from-circuit c p)
+      (let ((tgt (waveform-probe-target p)))
+        (case (car tgt)
+          ((node)
+           (if (circuit-node-output c (list-ref tgt 1) (list-ref tgt 2)) 1 0))
+          ((wire)
+           (if (circuit-wire-signal c (cadr tgt)) 1 0))
+          ((bus)
+           (let loop ((bs (cadr tgt)) (acc 0) (bit 1))
+             (if (null? bs)
+                 acc
+                 (let* ((b (car bs))
+                        (on? (circuit-node-output c (car b) (cdr b))))
+                   (loop (cdr bs) (if on? (+ acc bit) acc) (* bit 2))))))
+          (else 0))))
+
+    (define (waveform-record-tick! wf source . rest)
+      (if (or (not (waveform? wf)) (wf-paused wf))
+          #f
+          (let* ((cap (wf-cap wf))
+                 (cnt (wf-count wf))
+                 (wpos (wf-write-pos wf))
+                 (ticks (wf-ticks wf))
+                 (from-circuit? (circuit? source))
+                 (tick (cond
+                         ((and (pair? rest) (number? (car rest))) (to-exact-int (car rest)))
+                         (from-circuit? (circuit-tick-count source))
+                         (else (wf-total wf))))
+                 (last-slot (modulo (+ wpos (- cap 1)) cap))
+                 (overwrite? (and (> cnt 0) (= (vector-ref ticks last-slot) tick)))
+                 (slot (if overwrite? last-slot wpos))
+                 (cur-seq (if overwrite? (max 0 (- (wf-total wf) 1)) (wf-total wf))))
+            (vector-set! ticks slot tick)
+            (let loop ((ps (wf-probes-raw wf)) (i 0))
+              (when (pair? ps)
+                (let* ((p (car ps))
+                       (raw (cond
+                              (from-circuit? (wf-sample-probe-from-circuit source p))
+                              ((vector? source)
+                               (if (< i (vector-length source)) (vector-ref source i) 0))
+                              ((list? source)
+                               (if (< i (length source)) (list-ref source i) 0))
+                              (else 0)))
+                       (val (wf-mask-width raw (waveform-probe-width p))))
+                  (when (and overwrite? (> (wf-probe-first-seq p) cur-seq))
+                    (wf-probe-set-first-seq! p cur-seq))
+                  (vector-set! (wf-probe-samples p) slot val))
+                (loop (cdr ps) (+ i 1))))
+            (unless overwrite?
+              (wf-set-write-pos! wf (modulo (+ wpos 1) cap))
+              (when (< cnt cap)
+                (wf-set-count! wf (+ cnt 1)))
+              (wf-set-total! wf (+ (wf-total wf) 1)))
+            #t)))
+
+    (define (waveform-tick-at-index wf idx)
+      (if (and (waveform? wf) (integer? idx) (>= idx 0) (< idx (wf-count wf)))
+          (vector-ref (wf-ticks wf) (wf-logical->slot wf idx))
+          #f))
+
+    (define (waveform-first-tick wf)
+      (if (and (waveform? wf) (> (wf-count wf) 0))
+          (waveform-tick-at-index wf 0)
+          #f))
+
+    (define (waveform-last-tick wf)
+      (if (and (waveform? wf) (> (wf-count wf) 0))
+          (waveform-tick-at-index wf (- (wf-count wf) 1))
+          #f))
+
+    (define (wf-find-probe wf id-or-name)
+      (let loop ((ps (wf-probes-raw wf)))
+        (cond
+          ((null? ps) #f)
+          ((or (and (integer? id-or-name) (= (waveform-probe-id (car ps)) id-or-name))
+               (and (string? id-or-name) (string=? (waveform-probe-name (car ps)) id-or-name)))
+           (car ps))
+          (else (loop (cdr ps))))))
+
+    (define (wf-find-tick-idx wf tick exact?)
+      (let ((cnt (wf-count wf))
+            (t (to-exact-int tick)))
+        (let loop ((i (- cnt 1)))
+          (cond
+            ((< i 0) #f)
+            ((= (waveform-tick-at-index wf i) t) i)
+            ((and (not exact?) (<= (waveform-tick-at-index wf i) t)) i)
+            (else (loop (- i 1)))))))
+
+    (define (waveform-sample-at-index wf id-or-name idx)
+      (let ((p (and (waveform? wf) (wf-find-probe wf id-or-name))))
+        (if (and p (integer? idx) (>= idx 0) (< idx (wf-count wf)))
+            (let* ((base-seq (- (wf-total wf) (wf-count wf)))
+                   (seq (+ base-seq idx)))
+              (if (< seq (wf-probe-first-seq p))
+                  #f
+                  (vector-ref (wf-probe-samples p) (wf-logical->slot wf idx))))
+            #f)))
+
+    (define (waveform-sample-at-tick wf id-or-name tick)
+      (let ((idx (and (waveform? wf) (wf-find-tick-idx wf tick #t))))
+        (if idx
+            (waveform-sample-at-index wf id-or-name idx)
+            #f)))
+
+    (define (waveform-format-value val width radix)
+      (let* ((w (max 1 (min 16 (to-exact-int width))))
+             (v (wf-mask-width val w))
+             (r (normalize-radix radix)))
+        (cond
+          ((eq? r 'bin)
+           (let ((out (make-string w #\0)))
+             (let loop ((i (- w 1)) (cur v))
+               (when (>= i 0)
+                 (string-set! out i (if (= (modulo cur 2) 1) #\1 #\0))
+                 (loop (- i 1) (quotient cur 2))))
+             out))
+          ((eq? r 'oct)
+           (let* ((digits (quotient (+ w 2) 3))
+                  (out (make-string digits #\0)))
+             (let loop ((i (- digits 1)) (cur v))
+               (when (>= i 0)
+                 (string-set! out i (integer->char (+ 48 (modulo cur 8))))
+                 (loop (- i 1) (quotient cur 8))))
+             out))
+          (else
+           (let* ((digits (quotient (+ w 3) 4))
+                  (hex "0123456789ABCDEF")
+                  (out (make-string digits #\0)))
+             (let loop ((i (- digits 1)) (cur v))
+               (when (>= i 0)
+                 (string-set! out i (string-ref hex (modulo cur 16)))
+                 (loop (- i 1) (quotient cur 16))))
+             out)))))
+
+    (define (waveform-cursor-values wf tick . rest)
+      (if (not (waveform? wf))
+          '()
+          (let ((rad (if (pair? rest) (normalize-radix (car rest)) (wf-radix-raw wf)))
+                (idx (wf-find-tick-idx wf tick #f)))
+            (map (lambda (p)
+                   (let* ((pid (waveform-probe-id p))
+                          (name (waveform-probe-name p))
+                          (w (waveform-probe-width p))
+                          (val (and idx (waveform-sample-at-index wf pid idx)))
+                          (fmt (if val (waveform-format-value val w rad) "-")))
+                     (list pid name w val fmt)))
+                 (wf-probes-raw wf)))))))
