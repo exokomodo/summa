@@ -15,6 +15,7 @@ typedef struct {
     const char* default_save_path;
     const char* default_part_path;
     const char* default_rom_path;
+    const char* default_mano_asm_path;
 } SimplogicHostConfig;
 
 static void print_usage(void) {
@@ -27,8 +28,9 @@ static void print_usage(void) {
     printf("  --height H         Viewport height (default: 760)\n");
     printf("  --dt F             Fixed timestep in seconds (default: 0.016667)\n");
     printf("  --capture FILE     Write final rasterized frame to PNG\n");
-    printf("  --preset NAME      Initial preset (half-adder, mux4, decoder24, sr-latch, repeater-oscillator, "
-           "16bit-computer)\n");
+    printf("  --preset NAME      Initial preset (half-adder, mux4, decoder24, sr-latch, repeater-oscillator,\n");
+    printf("                     16bit-computer, mano-computer)\n");
+    printf("  --mano-asm FILE    Assemble and load Mano assembly source into Mano 16-bit Basic Computer\n");
     printf("  --cartridge FILE   Override path to cartridge main.scm\n");
     printf("  --save-path FILE   Default DRON sheet save/load path (default: sheet.dron)\n");
     printf("  --part-path FILE   Default reusable DRON part path (default: part.dron)\n");
@@ -352,22 +354,35 @@ static bool host_default_rom_path(
     return true;
 }
 
+static bool host_default_mano_asm_path(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    const SimplogicHostConfig* cfg = userdata;
+    *out = km_host_string_dup(cfg && cfg->default_mano_asm_path ? cfg->default_mano_asm_path : "");
+    return true;
+}
+
 int main(int argc, char** argv) {
-    bool        mcp_mode       = false;
-    bool        headless       = false;
-    bool        dump_dron      = false;
-    int64_t     frames         = -1;
-    uint32_t    width          = 1200;
-    uint32_t    height         = 760;
-    float       dt             = 1.0f / 60.0f;
-    const char* capture_path   = nullptr;
-    const char* cart_override  = nullptr;
-    const char* preset_name    = "half-adder";
-    const char* save_path      = "sheet.dron";
-    const char* part_path      = "part.dron";
-    const char* rom_path       = "program.bin";
-    const char* lib_paths[16]  = {};
-    size_t      lib_path_count = 0;
+    bool        mcp_mode        = false;
+    bool        headless        = false;
+    bool        dump_dron       = false;
+    bool        preset_explicit = false;
+    int64_t     frames          = -1;
+    uint32_t    width           = 1200;
+    uint32_t    height          = 760;
+    float       dt              = 1.0f / 60.0f;
+    const char* capture_path    = nullptr;
+    const char* cart_override   = nullptr;
+    const char* preset_name     = "half-adder";
+    const char* save_path       = "sheet.dron";
+    const char* part_path       = "part.dron";
+    const char* rom_path        = "program.bin";
+    const char* mano_asm_path   = "";
+    const char* lib_paths[16]   = {};
+    size_t      lib_path_count  = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -390,7 +405,10 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
             capture_path = argv[++i];
         } else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) {
-            preset_name = argv[++i];
+            preset_name     = argv[++i];
+            preset_explicit = true;
+        } else if (strcmp(argv[i], "--mano-asm") == 0 && i + 1 < argc) {
+            mano_asm_path = argv[++i];
         } else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc) {
             cart_override = argv[++i];
         } else if (strcmp(argv[i], "--save-path") == 0 && i + 1 < argc) {
@@ -408,6 +426,16 @@ int main(int argc, char** argv) {
         } else {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return 1;
+        }
+    }
+
+    if (mano_asm_path && *mano_asm_path) {
+        if (!file_exists(mano_asm_path)) {
+            fprintf(stderr, "Failed to open Mano assembly file: %s\n", mano_asm_path);
+            return 1;
+        }
+        if (!preset_explicit) {
+            preset_name = "mano-computer";
         }
     }
 
@@ -460,10 +488,11 @@ int main(int argc, char** argv) {
     register_lib_paths(cart, argc > 0 ? argv[0] : nullptr, lib_paths, lib_path_count);
 
     SimplogicHostConfig cfg = {
-        .default_preset    = preset_name,
-        .default_save_path = save_path,
-        .default_part_path = part_path,
-        .default_rom_path  = rom_path,
+        .default_preset        = preset_name,
+        .default_save_path     = save_path,
+        .default_part_path     = part_path,
+        .default_rom_path      = rom_path,
+        .default_mano_asm_path = mano_asm_path,
     };
     km_cartridge_define_native(cart, "simplogic/write-file", host_write_file, nullptr);
     km_cartridge_define_native(cart, "simplogic/read-file", host_read_file, nullptr);
@@ -475,6 +504,7 @@ int main(int argc, char** argv) {
     km_cartridge_define_native(cart, "simplogic/default-save-path", host_default_save_path, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-part-path", host_default_part_path, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-rom-path", host_default_rom_path, &cfg);
+    km_cartridge_define_native(cart, "simplogic/default-mano-asm-path", host_default_mano_asm_path, &cfg);
 
     char err[256] = {};
     if (!km_cartridge_load_file(cart, resolved_cart, err, sizeof(err))) {

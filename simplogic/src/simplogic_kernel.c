@@ -350,9 +350,13 @@ static bool sim_save_file(void* ptr, const char* path, char* err_buf, size_t err
         snprintf(err_buf, err_cap, "cannot write %.200s", target);
         return false;
     }
-    fwrite(txt, 1u, len, f);
-    fclose(f);
+    size_t written = fwrite(txt, 1u, len, f);
+    int    rc      = fclose(f);
     free(txt);
+    if (written != len || rc != 0) {
+        snprintf(err_buf, err_cap, "write failed for %.200s", target);
+        return false;
+    }
     snprintf(st->file_path, sizeof(st->file_path), "%.511s", target);
     return true;
 }

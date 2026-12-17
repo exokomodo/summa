@@ -51,6 +51,7 @@ typedef struct {
     uint8_t  in_count;
     uint8_t  out_count;
     bool     ram_ro;
+    bool     ram_addr12;
     bool     state_bit;
     double   x;
     double   y;
@@ -356,9 +357,9 @@ static const char* node_in_pin_name(uint8_t kind, int32_t idx) {
     static const char* const MUX4_NAMES[6] = {"D0", "D1", "D2", "D3", "S0", "S1"};
     static const char* const DEC2_NAMES[3] = {"A0", "A1", "EN"};
     static const char* const DEC3_NAMES[4] = {"A0", "A1", "A2", "EN"};
-    static const char* const RAM_NAMES[25] = {
-        "A0",  "A1",  "A2",  "A3",  "A4",  "A5",   "A6",   "A7",   "DI0",  "DI1",  "DI2",  "DI3", "DI4",
-        "DI5", "DI6", "DI7", "DI8", "DI9", "DI10", "DI11", "DI12", "DI13", "DI14", "DI15", "WE",
+    static const char* const RAM_NAMES[29] = {
+        "A0",  "A1",  "A2",  "A3",   "A4",   "A5",   "A6",   "A7",   "DI0",  "DI1", "DI2", "DI3", "DI4", "DI5", "DI6",
+        "DI7", "DI8", "DI9", "DI10", "DI11", "DI12", "DI13", "DI14", "DI15", "WE",  "A8",  "A9",  "A10", "A11",
     };
     if (idx < 0)
         return "";
@@ -372,7 +373,7 @@ static const char* node_in_pin_name(uint8_t kind, int32_t idx) {
     case SL_KIND_DEC3:
         return idx < 4 ? DEC3_NAMES[idx] : "";
     case SL_KIND_RAM:
-        return idx < 25 ? RAM_NAMES[idx] : "";
+        return idx < 29 ? RAM_NAMES[idx] : "";
     default:
         return "";
     }
@@ -666,11 +667,17 @@ static bool host_sync_topology(
             snprintf(err_buf, err_cap, "simplogic/sync-topology! invalid node entry");
             return false;
         }
-        uint8_t k = (kind >= 0 && kind < SL_KIND_COUNT) ? (uint8_t)kind : SL_KIND_INPUT;
-        double  w = 80.0;
-        double  h = 40.0;
+        uint8_t k          = (kind >= 0 && kind < SL_KIND_COUNT) ? (uint8_t)kind : SL_KIND_INPUT;
+        bool    ram_addr12 = (k == SL_KIND_RAM) && ((rad & 4) != 0);
+        int64_t rad_val    = rad & 3;
+        double  w          = 80.0;
+        double  h          = 40.0;
         node_kind_dims(k, &w, &h);
-        uint8_t     inc  = node_kind_in_count(k);
+        uint8_t inc = node_kind_in_count(k);
+        if (ram_addr12) {
+            inc = 29;
+            h   = 640.0;
+        }
         uint8_t     outc = node_kind_out_count(k);
         int32_t     plen = delay > 1 ? (int32_t)(delay - 1) : 0;
         const char* lbl  = row[4].as.string ? row[4].as.string : "";
@@ -695,7 +702,8 @@ static bool host_sync_topology(
         sn->delay        = (int32_t)(delay < 0 ? 0 : delay);
         sn->clock_period = (int32_t)(cp < 1 ? 1 : cp);
         sn->ram_ro       = host_val_to_bool(&row[7]);
-        sn->ram_radix    = (uint8_t)(rad >= 0 && rad <= 2 ? rad : 0);
+        sn->ram_addr12   = ram_addr12;
+        sn->ram_radix    = (uint8_t)(rad_val >= 0 && rad_val <= 2 ? rad_val : 0);
         sn->in_count     = inc;
         sn->out_count    = outc;
         sn->in_off       = in_tot;
@@ -963,12 +971,13 @@ static bool host_sync_signals(
             host_val_to_int(&rpreviews->as.list.items[i + 3u], &w1) &&
             host_val_to_int(&rpreviews->as.list.items[i + 4u], &w2) &&
             host_val_to_int(&rpreviews->as.list.items[i + 5u], &w3)) {
-            SimplogicNodeSnap* sn = &ctx->nodes[idx];
-            sn->ram_addr          = (uint16_t)(addr & 0xFF);
-            sn->ram_words[0]      = (uint16_t)(w0 & 0xFFFF);
-            sn->ram_words[1]      = (uint16_t)(w1 & 0xFFFF);
-            sn->ram_words[2]      = (uint16_t)(w2 & 0xFFFF);
-            sn->ram_words[3]      = (uint16_t)(w3 & 0xFFFF);
+            SimplogicNodeSnap* sn        = &ctx->nodes[idx];
+            uint16_t           addr_mask = sn->ram_addr12 ? 0x0FFFu : 0x00FFu;
+            sn->ram_addr                 = (uint16_t)(addr & addr_mask);
+            sn->ram_words[0]             = (uint16_t)(w0 & 0xFFFF);
+            sn->ram_words[1]             = (uint16_t)(w1 & 0xFFFF);
+            sn->ram_words[2]             = (uint16_t)(w2 & 0xFFFF);
+            sn->ram_words[3]             = (uint16_t)(w3 & 0xFFFF);
         }
     }
 
@@ -1303,12 +1312,13 @@ static bool host_draw_canvas(
                                1.0f,
                                ram_ro ? km_color_rgba(165, 118, 220, 220) : km_color_rgba(82, 175, 198, 220));
             if (cam_zoom >= 0.32) {
-                char hdr[32];
-                char word_buf[24];
+                char     hdr[32];
+                char     word_buf[24];
+                uint32_t addr_mask = n->ram_addr12 ? 0x0FFFu : 0x00FFu;
                 snprintf(hdr,
                          sizeof(hdr),
-                         "[%02X] %s %s",
-                         (unsigned)(n->ram_addr & 0xFFu),
+                         n->ram_addr12 ? "[%03X] %s %s" : "[%02X] %s %s",
+                         (unsigned)((uint32_t)n->ram_addr & addr_mask),
                          ram_ro ? "RO" : (ram_we ? "WE" : "RD"),
                          radix_label_str(n->ram_radix));
                 format_mem_word(n->ram_words[0], n->ram_radix, word_buf);
@@ -1317,15 +1327,20 @@ static bool host_draw_canvas(
                 km_draw_text(dl, word_buf, bx + 5.0f * zf, by + 19.0f * zf, ts, km_color_rgba(255, 215, 115, 255));
             }
             if (cam_zoom >= 0.65) {
+                uint32_t addr_mask = n->ram_addr12 ? 0x0FFFu : 0x00FFu;
                 for (int k = 1; k <= 3; ++k) {
-                    uint32_t na = ((uint32_t)n->ram_addr + (uint32_t)k) & 0xFFu;
+                    uint32_t na = ((uint32_t)n->ram_addr + (uint32_t)k) & addr_mask;
                     char     word_buf[24];
                     char     line_buf[48];
                     format_mem_word(n->ram_words[k], n->ram_radix, word_buf);
                     if (n->ram_radix == SL_RADIX_BIN) {
                         snprintf(line_buf, sizeof(line_buf), "%.23s", word_buf);
                     } else {
-                        snprintf(line_buf, sizeof(line_buf), "[%02X] %.20s", (unsigned)na, word_buf);
+                        snprintf(line_buf,
+                                 sizeof(line_buf),
+                                 n->ram_addr12 ? "[%03X] %.20s" : "[%02X] %.20s",
+                                 (unsigned)na,
+                                 word_buf);
                     }
                     km_draw_text(dl,
                                  line_buf,
