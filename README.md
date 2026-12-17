@@ -7,33 +7,35 @@ of them.
 
 Zero external dependencies — only standard C23:
 
-| Library       | Description                                                                                    |
-| ------------- | ---------------------------------------------------------------------------------------------- |
-| `arena/`      | Chained growing arena, scratch checkpoints, and O(1) fixed-size pool allocator                 |
-| `array/`      | Generic dynamic arrays (`SummaArray`, typed macro generators)                                  |
-| `bigint/`     | Arbitrary-precision signed integers                                                            |
-| `cli/`        | Declarative CLI option, positional, subcommand, and `--help` parser                            |
-| `daw/`        | Multi-track sequencer, piano roll, synths, mixer, `^DawSong` DRON, and WAV export              |
-| `dron/`       | S-expression DRON text & binary (`v1`) codec                                                   |
-| `hash_map/`   | Open-addressed hash maps                                                                       |
-| `hash_set/`   | Open-addressed hash sets                                                                       |
-| `hot_reload/` | Dynamic shared-library hot reloading helpers                                                   |
-| `json/`       | Strict RFC 8259 JSON parser, UTF-8 DOM/builder, and serializer                                 |
-| `macros/`     | Token pasting & utility macros                                                                 |
-| `modeler/`    | Half-edge/n-gon 3D mesh editor, UVs, modifiers, rigging, `.mesh.dron`, `.obj`/`.gltf`/`.glb`   |
-| `pixelart/`   | Multi-layer sprite studio, blends, dithering, symmetry, animation tags, `^PixelSprite` DRON    |
-| `ref_count/`  | Intrusive atomic/non-atomic reference counting                                                 |
-| `regex/`      | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine                         |
-| `scheme/`     | R7RS-small + R7RS-large (Red & Tangerine Editions) Scheme interpreter + native FFI             |
-| `sfx/`        | Procedural SFX synthesizer (FM/subtractive/noise, ADSR, SVF, delay), `^SfxPatch` DRON & WAV    |
-| `spirv/`      | Direct Scheme S-expression to SPIR-V 1.3 binary + Metal MSL                                    |
-| `spitball/`   | 3D rigid-body physics (15-axis SAT, GJK/EPA, 4-wide SIMD solver, BVH, joints)                  |
-| `spitflat/`   | Zero-dep 2D rigid-body physics engine (BVH, SAT, warm-started PGS, joints)                     |
-| `string/`     | Reference-tracked growable strings (`SummaString`)                                             |
-| `terminal/`   | VT100/ANSI/xterm grid kernel, alt screen, scrollback, UTF-8, TrueColor SGR, `^TerminalSession` |
-| `test/`       | Minimal unit test runner + scoped cleanup helpers                                              |
-| `texture/`    | Tileable 23-node procedural PBR texture graph, seamless paint, Cook-Torrance preview, DRON     |
-| `utf8/`       | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width                        |
+| Library        | Description                                                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------------- |
+| `arena/`       | Chained growing arena, scratch checkpoints, and O(1) fixed-size pool allocator                                |
+| `array/`       | Generic dynamic arrays (`SummaArray`, typed macro generators)                                                 |
+| `bigint/`      | Arbitrary-precision signed integers                                                                           |
+| `cli/`         | Declarative CLI option, positional, subcommand, and `--help` parser                                           |
+| `daw/`         | Multi-track sequencer, piano roll, synths, mixer, `^DawSong` DRON, and WAV export                             |
+| `dron/`        | S-expression DRON text & binary (`v1`) codec                                                                  |
+| `hash_map/`    | Open-addressed hash maps                                                                                      |
+| `hash_set/`    | Open-addressed hash sets                                                                                      |
+| `hot_reload/`  | Dynamic shared-library hot reloading helpers                                                                  |
+| `http/`        | HTTP/1.1 server & client suite (RFC 9110/10008, routing, JSON/forms, streaming, SSE, WebSockets, Scheme)      |
+| `json/`        | Strict RFC 8259 JSON parser, UTF-8 DOM/builder, and serializer                                                |
+| `macros/`      | Token pasting & utility macros                                                                                |
+| `modeler/`     | Half-edge/n-gon 3D mesh editor, UVs, modifiers, rigging, `.mesh.dron`, `.obj`/`.gltf`/`.glb`                  |
+| `pixelart/`    | Multi-layer sprite studio, blends, dithering, symmetry, animation tags, `^PixelSprite` DRON                   |
+| `ref_count/`   | Intrusive atomic/non-atomic reference counting                                                                |
+| `regex/`       | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine                                        |
+| `scheme/`      | R7RS-small + R7RS-large (Red & Tangerine Editions) Scheme interpreter, bytecode VM, and native FFI            |
+| `sfx/`         | Procedural SFX synthesizer (FM/subtractive/noise, ADSR, SVF, delay), `^SfxPatch` DRON & WAV                   |
+| `spirv/`       | Direct Scheme S-expression to SPIR-V 1.3 binary + Metal MSL                                                   |
+| `spitball/`    | 3D rigid-body physics (15-axis SAT, GJK/EPA, swept CCD, 4-wide SIMD solver, BVH, joints/limits/motors)        |
+| `spitflat/`    | Zero-dep 2D rigid-body physics engine (BVH, SAT, swept CCD, warm-started PGS, joints/limits/motors)           |
+| `string/`      | Reference-tracked growable strings (`SummaString`)                                                            |
+| `terminal/`    | VT100/ANSI/xterm grid kernel, alt screen, scrollback, UTF-8, TrueColor SGR, `^TerminalSession`                |
+| `test/`        | Minimal unit test runner + scoped cleanup helpers                                                             |
+| `texture/`     | Tileable 23-node procedural PBR texture graph, seamless paint, Cook-Torrance preview, DRON                    |
+| `utf8/`        | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width                                       |
+| `worker_pool/` | Work-stealing thread pool, strands, cancel tokens, futures/fences, IPC (mq/shm), and Scheme bindings          |
 
 ## Applications
 
@@ -43,13 +45,12 @@ Hardware-facing GUI apps depend on `@sdl3//:sdl3` exclusively for windowing, inp
 **Komodo is Summa's unified engine for both games and desktop applications**, and all creative tools
 standardize on **tagged `.dron` formats** and **PKZIP `.zip` (`DRON + assets`) bundles**:
 
-- **`studio/`** — Multi-threaded docked creative IDE & workbench (`starter`, `quad`, `code+term`,
-  `modeler+texture`, `pixelart+scene`, `daw+sfx`, with drag-and-drop tab docking and `+ Tools`
-  launcher) uniting **Scene** (2D stage editor + live `main.scm` runtime playback), **Bred**,
-  **Terminal**, **Modeler**, **Texture**, **PixelArt**, **SFX**, **DAW**, and **Spitball** over
-  isolated `KmPaneSurface` worker strands and deterministic `StudioAssetBus` hot-reload. Designed for
-  both human developers building full applications/games AND AI agents generating complete applications
-  via the unified MCP server (`--mcp` / `--gui-mcp`) and live Scheme REPL (`studio/eval`).
+- **`studio/`** — Multi-threaded docked creative IDE & workbench (`engine` classic layout with centered **Scene**,
+  right **Hierarchy**, and bottom **Assets** + **Terminal**; plus `starter`, `quad`, and workspace presets) with
+  universal drag-and-drop tab docking and persistent `~/.config/exokomodo/studio/settings.dron` settings. Unites
+  **Scene** (`main.scm` playback), **Bred**, **Terminal**, **Modeler**, **Texture**, **PixelArt**, **SFX**, **DAW**,
+  and **Spitball** over isolated `KmPaneSurface` worker strands and `StudioAssetBus` hot-reload, built for both humans
+  and AI agents via unified MCP (`--mcp` / `--gui-mcp`) and Scheme REPL (`studio/eval`).
 - **`komodo/`** — Unified game and application engine (`km_*`): batched GPU 2D draw lists with
   clip-safe compositing, native immediate-mode UI (`km_ui_*`), SDL3 GPU renderer with Scheme shaders,
   multi-threaded `KmJobSystem` + `KmStrand`, seeded deterministic loop + DRON input recording/replay,
@@ -64,8 +65,10 @@ standardize on **tagged `.dron` formats** and **PKZIP `.zip` (`DRON + assets`) b
 - **`modeler/`**, **`texture/`**, **`pixelart/`**, **`sfx/`**, **`daw/`** — Modular authoring tools
   for 3D meshes, procedural PBR textures, animated sprites, synthesized SFX, and multi-track audio; each
   runnable standalone, in MCP mode (`--mcp`), and inside `studio/`.
-- **`simplogic/`** — Interactive digital logic gate simulator and 16-bit stored-program computer preset
-  built on pure R7RS Scheme with 90-degree routing, RAM/ROM binary loading, and Studio kernel mode.
+- **`simplogic/`** — Interactive digital logic gate simulator, 16-bit Mano Machine Basic Computer preset & two-pass
+  assembler (`--mano-asm`), live zero-allocation waveform / logic-analyzer trace view (`BIN`/`OCT`/`HEX` bus decoding),
+  and reusable DRON subcircuit IC packaging on pure R7RS Scheme with 90-degree routing, RAM/ROM binary loading, and
+  Studio kernel mode.
 - **`spitball/`** — Interactive 3D (`Spitball`) and 2D (`Spitflat`) physics sandbox, R7RS Scheme
   physics bindings (`(summa spitball)`, `(summa spitflat)`), and Studio kernel mode.
 - **`daybreak/`** — Daybreak-to-C23 compiler and Summa-backed runtime (`//daybreak:daybreak`,
@@ -101,8 +104,12 @@ bazel run //daybreak:daybreak -- emit -I daybreak/examples daybreak/examples/eul
 bazel run --config=release //benchmarks:spitball
 bazel run --config=release //benchmarks:spitflat
 bazel run --config=release //benchmarks:arena
+bazel run --config=release //benchmarks:dron
+bazel run --config=release //benchmarks:http
+bazel run --config=release //benchmarks:http_client
 bazel run --config=release //benchmarks:regex
 bazel run --config=release //benchmarks:utf8
+bazel run --config=release //benchmarks:worker_pool
 make benchmark CONFIG=release
 ```
 
