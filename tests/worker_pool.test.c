@@ -44,6 +44,33 @@ static void destroy_scoped_fence(ScopedFencePtr f) {
 
 #define SCOPED_FENCE(var) SUMMA_TEST_SCOPED_VALUE(ScopedFencePtr, var, make_scoped_fence(), destroy_scoped_fence)
 
+static ScopedFencePtr make_scoped_pool_fence(SummaWorkerPool* pool) {
+    ScopedFencePtr f = malloc(sizeof(*f));
+    if (f)
+        summa_worker_fence_init_pool(f, pool);
+    return f;
+}
+
+#define SCOPED_POOL_FENCE(var, pool) \
+    SUMMA_TEST_SCOPED_VALUE(ScopedFencePtr, var, make_scoped_pool_fence(pool), destroy_scoped_fence)
+
+typedef SummaWorkerStrand* ScopedStrand;
+
+static void destroy_scoped_strand(ScopedStrand s) {
+    summa_worker_strand_destroy(s);
+}
+
+#define SCOPED_STRAND(var, pool) \
+    SUMMA_TEST_SCOPED_VALUE(ScopedStrand, var, summa_worker_strand_create(pool), destroy_scoped_strand)
+
+typedef int* ScopedIntPtr;
+
+static void free_scoped_int(ScopedIntPtr p) {
+    free(p);
+}
+
+#define SCOPED_INT_PTR(var, init) SUMMA_TEST_SCOPED_VALUE(ScopedIntPtr, var, (init), free_scoped_int)
+
 typedef struct {
     atomic_int* counter;
     int         delta;
@@ -287,11 +314,226 @@ void test_worker_pool_priority_and_cancel_shutdown(void) {
     summa_wp_mu_destroy(&gate_mu);
 }
 
+typedef struct {
+    int        expected_seq;
+    int*       observed;
+    size_t*    count;
+    atomic_int in_flight;
+    atomic_int overlap_detected;
+} StrandState;
+
+typedef struct {
+    StrandState* state;
+    int          seq;
+} StrandJob;
+
+static void strand_fifo_fn(void* userdata, uint32_t worker_id, void* worker_tls) {
+    (void)worker_id;
+    (void)worker_tls;
+    StrandJob*   j = userdata;
+    StrandState* s = j->state;
+    if (atomic_fetch_add(&s->in_flight, 1) != 0)
+        atomic_fetch_add(&s->overlap_detected, 1);
+    /* Non-atomic writes to s->observed / s->count are safe because strand serializes execution. */
+    s->observed[(*s->count)++] = j->seq;
+    atomic_fetch_sub(&s->in_flight, 1);
+}
+
+static void* strand_future_fn(void* userdata, uint32_t worker_id, void* worker_tls) {
+    (void)worker_id;
+    (void)worker_tls;
+    int  x   = *(int*)userdata;
+    int* out = malloc(sizeof(int));
+    if (out)
+        *out = x * 3 + 1;
+    return out;
+}
+
+void test_worker_pool_strand_fifo_and_futures(void) {
+    SummaWorkerPoolConfig cfg = summa_worker_pool_config_default();
+    cfg.thread_count          = 4u;
+
+    SCOPED_POOL(pool, &cfg) {
+        SUMMA_TEST_ASSERT_NOT_NULL(pool);
+        SCOPED_STRAND(strand, pool) {
+            SUMMA_TEST_ASSERT_NOT_NULL(strand);
+            int         observed[64] = {0};
+            size_t      count        = 0u;
+            StrandState state        = {
+                .expected_seq     = 0,
+                .observed         = observed,
+                .count            = &count,
+                .in_flight        = 0,
+                .overlap_detected = 0,
+            };
+            StrandJob jobs[64];
+
+            SCOPED_FENCE(fence) {
+                for (int i = 0; i < 64; ++i) {
+                    jobs[i] = (StrandJob){.state = &state, .seq = i};
+                    SUMMA_TEST_ASSERT(
+                        summa_worker_strand_submit(strand, strand_fifo_fn, &jobs[i], fence, SUMMA_WP_PRIO_NORMAL));
+                }
+                summa_worker_fence_wait(fence);
+            }
+
+            summa_worker_strand_drain(strand);
+            SUMMA_TEST_ASSERT_EQ(0u, summa_worker_strand_pending(strand));
+            SUMMA_TEST_ASSERT_EQ_INT(0, atomic_load(&state.overlap_detected));
+            SUMMA_TEST_ASSERT_EQ(64u, count);
+            for (int i = 0; i < 64; ++i)
+                SUMMA_TEST_ASSERT_EQ_INT(i, observed[i]);
+
+            int v = 13;
+            SCOPED_FUTURE(fut, summa_worker_strand_submit_future(strand, strand_future_fn, &v, SUMMA_WP_PRIO_HIGH)) {
+                SUMMA_TEST_ASSERT_NOT_NULL(fut);
+                SCOPED_INT_PTR(res, summa_worker_future_get(fut)) {
+                    SUMMA_TEST_ASSERT_NOT_NULL(res);
+                    SUMMA_TEST_ASSERT_EQ_INT(40, *res);
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    SummaWorkerCancelToken* tok;
+    uint64_t                gen;
+    atomic_int*             completed;
+    atomic_int*             skipped;
+} CancelJob;
+
+static void cancel_token_fn(void* userdata, uint32_t worker_id, void* worker_tls) {
+    (void)worker_id;
+    (void)worker_tls;
+    CancelJob* j = userdata;
+    if (summa_worker_cancel_token_is_stale(j->tok, j->gen)) {
+        atomic_fetch_add(j->skipped, 1);
+        return;
+    }
+    atomic_fetch_add(j->completed, 1);
+}
+
+void test_worker_pool_cancel_token(void) {
+    SummaWorkerCancelToken tok;
+    summa_worker_cancel_token_init(&tok);
+    uint64_t g1 = summa_worker_cancel_token_generation(&tok);
+    SUMMA_TEST_ASSERT(g1 >= 1u);
+    SUMMA_TEST_ASSERT(!summa_worker_cancel_token_is_cancelled(&tok));
+    SUMMA_TEST_ASSERT(!summa_worker_cancel_token_is_stale(&tok, g1));
+
+    summa_worker_cancel_token_cancel(&tok);
+    SUMMA_TEST_ASSERT(summa_worker_cancel_token_is_cancelled(&tok));
+    SUMMA_TEST_ASSERT(summa_worker_cancel_token_is_stale(&tok, g1));
+
+    summa_worker_cancel_token_reset(&tok);
+    uint64_t g2 = summa_worker_cancel_token_generation(&tok);
+    SUMMA_TEST_ASSERT(!summa_worker_cancel_token_is_cancelled(&tok));
+    SUMMA_TEST_ASSERT(g2 > g1);
+    SUMMA_TEST_ASSERT(summa_worker_cancel_token_is_stale(&tok, g1));
+    SUMMA_TEST_ASSERT(!summa_worker_cancel_token_is_stale(&tok, g2));
+
+    SummaWorkerPoolConfig cfg = summa_worker_pool_config_default();
+    cfg.thread_count          = 2u;
+    SCOPED_POOL(pool, &cfg) {
+        atomic_int completed = 0;
+        atomic_int skipped   = 0;
+        CancelJob  stale_j   = {.tok = &tok, .gen = g1, .completed = &completed, .skipped = &skipped};
+        CancelJob  fresh_j   = {.tok = &tok, .gen = g2, .completed = &completed, .skipped = &skipped};
+
+        SCOPED_FENCE(fence) {
+            SUMMA_TEST_ASSERT(summa_worker_pool_submit(pool, cancel_token_fn, &stale_j, fence, SUMMA_WP_PRIO_NORMAL));
+            SUMMA_TEST_ASSERT(summa_worker_pool_submit(pool, cancel_token_fn, &fresh_j, fence, SUMMA_WP_PRIO_NORMAL));
+            summa_worker_fence_wait(fence);
+        }
+        SUMMA_TEST_ASSERT_EQ_INT(1, atomic_load(&skipped));
+        SUMMA_TEST_ASSERT_EQ_INT(1, atomic_load(&completed));
+    }
+}
+
+typedef struct {
+    SummaWorkerPool* pool;
+    atomic_int*      child_sum;
+} NestedParentJob;
+
+static void nested_parent_fn(void* userdata, uint32_t worker_id, void* worker_tls) {
+    (void)worker_id;
+    (void)worker_tls;
+    NestedParentJob* p = userdata;
+    /* Running on a 1-thread pool: waiting on child fence without work-stealing would deadlock. */
+    SCOPED_POOL_FENCE(child_fence, p->pool) {
+        CountJob children[8];
+        for (int i = 0; i < 8; ++i) {
+            children[i] = (CountJob){.counter = p->child_sum, .delta = i + 1};
+            summa_worker_pool_submit(p->pool, count_job_fn, &children[i], child_fence, SUMMA_WP_PRIO_HIGH);
+        }
+        summa_worker_fence_wait(child_fence);
+    }
+}
+
+void test_worker_pool_fence_work_stealing(void) {
+    /* 1. Single-threaded pool nested fence wait proves work-stealing avoids deadlock. */
+    SummaWorkerPoolConfig cfg = summa_worker_pool_config_default();
+    cfg.thread_count          = 1u;
+    SCOPED_POOL(pool, &cfg) {
+        atomic_int      child_sum = 0;
+        NestedParentJob pj        = {.pool = pool, .child_sum = &child_sum};
+        SCOPED_FENCE(top_fence) {
+            SUMMA_TEST_ASSERT(summa_worker_pool_submit(pool, nested_parent_fn, &pj, top_fence, SUMMA_WP_PRIO_NORMAL));
+            summa_worker_fence_wait_steal(top_fence, pool);
+        }
+        SUMMA_TEST_ASSERT_EQ_INT(36, atomic_load(&child_sum));
+        SummaWorkerPoolStats st = summa_worker_pool_stats(pool);
+        SUMMA_TEST_ASSERT(st.stolen >= 8ULL);
+    }
+
+    /* 2. External caller thread steals queued tasks while waiting on pool-bound fence. */
+    summa_wp_mutex_t gate_mu;
+    summa_wp_cond_t  gate_cv;
+    summa_wp_mu_init(&gate_mu);
+    summa_wp_cv_init(&gate_cv);
+    bool       release = false;
+    atomic_int ran     = 0;
+
+    SCOPED_POOL(pool2, &cfg) {
+        GateJob gj = {.mu = &gate_mu, .cv = &gate_cv, .release = &release, .ran = &ran};
+        SUMMA_TEST_ASSERT(summa_worker_pool_submit(pool2, gated_job_fn, &gj, nullptr, SUMMA_WP_PRIO_HIGH));
+        while (summa_worker_pool_stats(pool2).queue_depth > 0u) {
+        }
+
+        atomic_int total = 0;
+        CountJob   jobs[16];
+        SCOPED_POOL_FENCE(fence, pool2) {
+            for (int i = 0; i < 16; ++i) {
+                jobs[i] = (CountJob){.counter = &total, .delta = 1};
+                SUMMA_TEST_ASSERT(
+                    summa_worker_pool_submit(pool2, count_job_fn, &jobs[i], fence, SUMMA_WP_PRIO_NORMAL));
+            }
+            /* Single worker is blocked in gate, so caller MUST steal all 16 tasks! */
+            summa_worker_fence_wait(fence);
+            SUMMA_TEST_ASSERT_EQ_INT(16, atomic_load(&total));
+        }
+        SUMMA_TEST_ASSERT(summa_worker_pool_stats(pool2).stolen >= 16ULL);
+
+        summa_wp_mu_lock(&gate_mu);
+        release = true;
+        summa_wp_cv_broadcast(&gate_cv);
+        summa_wp_mu_unlock(&gate_mu);
+        summa_worker_pool_drain(pool2);
+    }
+
+    summa_wp_cv_destroy(&gate_cv);
+    summa_wp_mu_destroy(&gate_mu);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("worker_pool", argc, argv);
     SUMMA_TEST_RUN(test_worker_pool_parallel_and_fence);
     SUMMA_TEST_RUN(test_worker_pool_futures_and_tls_hooks);
     SUMMA_TEST_RUN(test_worker_pool_backpressure_try_fail_and_drop_oldest);
     SUMMA_TEST_RUN(test_worker_pool_priority_and_cancel_shutdown);
+    SUMMA_TEST_RUN(test_worker_pool_strand_fifo_and_futures);
+    SUMMA_TEST_RUN(test_worker_pool_cancel_token);
+    SUMMA_TEST_RUN(test_worker_pool_fence_work_stealing);
     return summa_test_end();
 }
