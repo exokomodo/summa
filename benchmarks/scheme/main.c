@@ -1065,6 +1065,7 @@ typedef struct {
     const char* eval_expr;
     int64_t     scale;
     int64_t     repeat;
+    int         jit_override; /* -1 = default/env, 0 = --no-jit, 1 = --jit */
     bool        list;
     bool        json;
 } BenchOptions;
@@ -1085,6 +1086,8 @@ static void bench_print_usage(FILE* const out) {
             "  -r, --repeat N         run each case N times, report the fastest (default 1)\n"
             "      --dump-case NAME   print generated Scheme source for NAME and exit\n"
             "      --json             emit benchmark report as JSON\n"
+            "      --jit              enable Tier 5 baseline native JIT (ARM64 / x86-64)\n"
+            "      --no-jit           disable Tier 5 baseline native JIT (portable bytecode VM)\n"
             "      --eval EXPR        evaluate EXPR once in a fresh global env and print result\n"
             "\n"
             "Compare two evaluators by running this on each and diffing the output: the\n"
@@ -1175,14 +1178,15 @@ static const char* bench_option_value(
 
 static BenchOptions bench_parse_options(const int argc, char** const argv) {
     BenchOptions options = {
-        .suite     = BENCH_SUITE_MICRO,
-        .filter    = nullptr,
-        .dump_case = nullptr,
-        .eval_expr = nullptr,
-        .scale     = 1,
-        .repeat    = 1,
-        .list      = false,
-        .json      = false,
+        .suite        = BENCH_SUITE_MICRO,
+        .filter       = nullptr,
+        .dump_case    = nullptr,
+        .eval_expr    = nullptr,
+        .scale        = 1,
+        .repeat       = 1,
+        .jit_override = -1,
+        .list         = false,
+        .json         = false,
     };
 
     for (int i = 1; i < argc; i++) {
@@ -1215,6 +1219,10 @@ static BenchOptions bench_parse_options(const int argc, char** const argv) {
             options.eval_expr = bench_option_value(argument, value, argc, argv, &i);
         } else if (strcmp(argument, "--json") == 0) {
             options.json = true;
+        } else if (strcmp(argument, "--jit") == 0) {
+            options.jit_override = 1;
+        } else if (strcmp(argument, "--no-jit") == 0) {
+            options.jit_override = 0;
         } else {
             fprintf(stderr,
                     "%s: unknown option '%s'.\n"
@@ -1235,8 +1243,14 @@ static BenchOptions bench_parse_options(const int argc, char** const argv) {
 int main(const int argc, char** const argv) {
     const BenchOptions options = bench_parse_options(argc, argv);
 
+    if (options.jit_override >= 0) {
+        summa_scheme_jit_set_enabled(options.jit_override != 0);
+    }
+
     if (options.eval_expr != nullptr) {
-        return bench_run_eval_cli(options.eval_expr);
+        const int rc = bench_run_eval_cli(options.eval_expr);
+        summa_scheme_jit_shutdown();
+        return rc;
     }
 
     if (options.dump_case != nullptr) {
@@ -1336,11 +1350,13 @@ int main(const int argc, char** const argv) {
                "  \"scale\": %" PRId64 ",\n"
                "  \"repeat\": %" PRId64 ",\n"
                "  \"ndebug\": %s,\n"
+               "  \"jit\": %s,\n"
                "  \"embed_cold_ms\": %.6f,\n"
                "  \"cases\": [\n",
                options.scale,
                options.repeat,
                ndebug ? "true" : "false",
+               summa_scheme_jit_is_enabled() ? "true" : "false",
                best_cold.seconds * 1e3);
     } else {
         printf("scale %" PRId64 ", best of %" PRId64 "\n\n", options.scale, options.repeat);
@@ -1424,6 +1440,7 @@ int main(const int argc, char** const argv) {
     }
 
     free(program);
+    summa_scheme_jit_shutdown();
 
     return leaked ? EXIT_FAILURE : EXIT_SUCCESS;
 }

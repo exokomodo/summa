@@ -191,19 +191,22 @@ def split_top_level_sexprs(src: str) -> list[str]:
 
 
 def run_summa_json(
-    summa_bin: Path, suite: str, scale: int, repeat: int
+    summa_bin: Path, suite: str, scale: int, repeat: int, jit: bool = False
 ) -> dict:
+    cmd = [
+        str(summa_bin),
+        "--suite",
+        suite,
+        "--scale",
+        str(scale),
+        "--json",
+        "-r",
+        str(repeat),
+    ]
+    if jit:
+        cmd.append("--jit")
     proc = subprocess.run(
-        [
-            str(summa_bin),
-            "--suite",
-            suite,
-            "--scale",
-            str(scale),
-            "--json",
-            "-r",
-            str(repeat),
-        ],
+        cmd,
         capture_output=True,
         text=True,
     )
@@ -483,6 +486,11 @@ def parse_args() -> argparse.Namespace:
         help="Number of process invocations for cold-startup benchmark (default: 15)",
     )
     parser.add_argument(
+        "--jit",
+        action="store_true",
+        help="Enable Tier 5 baseline native JIT in summa/scheme (--jit)",
+    )
+    parser.add_argument(
         "--json-out",
         help="Optional path to write full JSON comparison report",
     )
@@ -494,7 +502,9 @@ def main() -> int:
     summa_bin = find_summa_bin(args.summa_bin, args.no_build)
     chez_bin, chez_version = find_chez_bin(args.chez_bin)
 
-    summa_data = run_summa_json(summa_bin, args.suite, args.scale, args.repeat)
+    summa_data = run_summa_json(
+        summa_bin, args.suite, args.scale, args.repeat, jit=args.jit
+    )
 
     compared_cases: list[dict] = []
     for case in summa_data["cases"]:
@@ -552,8 +562,11 @@ def main() -> int:
         cold_script = cold_tmp.name
 
     try:
+        summa_cold_cmd = [str(summa_bin), "--eval", "(+ 1 2)"]
+        if args.jit:
+            summa_cold_cmd.insert(1, "--jit")
         cold_summa_cli = measure_cold_process(
-            [str(summa_bin), "--eval", "(+ 1 2)"], "3", args.cold_runs
+            summa_cold_cmd, "3", args.cold_runs
         )
         cold_chez_o2 = measure_cold_process(
             [chez_bin, "--optimize-level", "2", "--script", cold_script],

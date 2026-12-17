@@ -1,6 +1,13 @@
 #ifndef SUMMA_SCHEME_H
 #define SUMMA_SCHEME_H
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
@@ -630,6 +637,12 @@ void summa_scheme_set_env_vars(const char* const* envp);
 bool summa_scheme_did_exit(int* out_code);
 void summa_scheme_clear_exit(void);
 
+/* ── Optional Tier 5 Baseline Native JIT (ARM64 / x86-64) ────────────────── */
+void summa_scheme_jit_set_enabled(bool enabled);
+bool summa_scheme_jit_is_enabled(void);
+bool summa_scheme_jit_is_supported(void);
+void summa_scheme_jit_shutdown(void);
+
 #define SUMMA_SCHEME_MACRO_MAX_DEPTH 128
 #define SUMMA_SCHEME_MAX_DEPTH 2000
 #define SUMMA_SCHEME_READ_MAX_DEPTH 200
@@ -642,6 +655,71 @@ void summa_scheme_clear_exit(void);
 
 #define SUMMA_BIGINT_IMPLEMENTATION
 #include <summa/bigint/bigint.h>
+
+/* ── Tier 5 Baseline JIT Platform Detection ──────────────────────────────── */
+#if !defined(SUMMA_SCHEME_NO_JIT) && !defined(SUMMA_SCHEME_COPY_PAYLOADS) &&  \
+    ((defined(__APPLE__) && (defined(__aarch64__) || defined(__x86_64__))) || \
+     (defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))))
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#if defined(__aarch64__) && defined(__DARWIN_C_LEVEL) && defined(__DARWIN_C_FULL) && \
+    (__DARWIN_C_LEVEL < __DARWIN_C_FULL)
+void pthread_jit_write_protect_np(int enabled);
+#endif
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(MAP_ANON) && defined(MAP_JIT)
+#define SUMMA_SCHEME_JIT_SUPPORTED 1
+#define SUMMA_SCHEME_JIT_ARCH_ARM64 1
+#define SUMMA_SCHEME_JIT_ARCH_X86_64 0
+#define SUMMA_SCHEME_JIT_MAP_ANON MAP_ANON
+#else
+#define SUMMA_SCHEME_JIT_SUPPORTED 0
+#define SUMMA_SCHEME_JIT_ARCH_ARM64 0
+#define SUMMA_SCHEME_JIT_ARCH_X86_64 0
+#endif
+#elif defined(__APPLE__) && defined(__x86_64__)
+#if defined(MAP_ANON)
+#define SUMMA_SCHEME_JIT_SUPPORTED 1
+#define SUMMA_SCHEME_JIT_ARCH_ARM64 0
+#define SUMMA_SCHEME_JIT_ARCH_X86_64 1
+#define SUMMA_SCHEME_JIT_MAP_ANON MAP_ANON
+#else
+#define SUMMA_SCHEME_JIT_SUPPORTED 0
+#define SUMMA_SCHEME_JIT_ARCH_ARM64 0
+#define SUMMA_SCHEME_JIT_ARCH_X86_64 0
+#endif
+#elif defined(__linux__) && defined(__aarch64__)
+#define SUMMA_SCHEME_JIT_SUPPORTED 1
+#define SUMMA_SCHEME_JIT_ARCH_ARM64 1
+#define SUMMA_SCHEME_JIT_ARCH_X86_64 0
+#if defined(MAP_ANONYMOUS)
+#define SUMMA_SCHEME_JIT_MAP_ANON MAP_ANONYMOUS
+#elif defined(MAP_ANON)
+#define SUMMA_SCHEME_JIT_MAP_ANON MAP_ANON
+#else
+#define SUMMA_SCHEME_JIT_MAP_ANON 0x20
+#endif
+#elif defined(__linux__) && defined(__x86_64__)
+#define SUMMA_SCHEME_JIT_SUPPORTED 1
+#define SUMMA_SCHEME_JIT_ARCH_ARM64 0
+#define SUMMA_SCHEME_JIT_ARCH_X86_64 1
+#if defined(MAP_ANONYMOUS)
+#define SUMMA_SCHEME_JIT_MAP_ANON MAP_ANONYMOUS
+#elif defined(MAP_ANON)
+#define SUMMA_SCHEME_JIT_MAP_ANON MAP_ANON
+#else
+#define SUMMA_SCHEME_JIT_MAP_ANON 0x20
+#endif
+#endif
+#else
+#define SUMMA_SCHEME_JIT_SUPPORTED 0
+#define SUMMA_SCHEME_JIT_ARCH_ARM64 0
+#define SUMMA_SCHEME_JIT_ARCH_X86_64 0
+#endif
 
 #ifdef SUMMA_SCHEME_THREADSAFE
 #define SUMMA_SCHEME_TLS _Thread_local
@@ -22405,6 +22483,13 @@ struct SummaSchemeVmProto_t {
     uint64_t                  compiled_fast_op_epoch;
     uint64_t                  compiled_proc_rebind_epoch;
     uint64_t                  compiled_base_env_id;
+    void*                     jit_code;
+    size_t                    jit_size;
+    uint32_t                  jit_fast_off;
+    uint32_t                  jit_tail_off;
+    const uint32_t*           jit_pc_offsets;
+    uint16_t                  jit_hotness;
+    uint8_t                   jit_state; /* 0 = cold, 1 = compiled, 2 = rejected */
 };
 
 static SummaSchemeVmProto summa_scheme_vm_proto_retain(const SummaSchemeVmProto proto) {
@@ -22422,6 +22507,14 @@ static void summa_scheme_vm_proto_release(SummaSchemeVmProto proto) {
     if (--proto->refcount > 0u) {
         return;
     }
+#if SUMMA_SCHEME_JIT_SUPPORTED
+    if (proto->jit_code != nullptr) {
+        munmap(proto->jit_code, proto->jit_size);
+        proto->jit_code       = nullptr;
+        proto->jit_size       = 0u;
+        proto->jit_pc_offsets = nullptr;
+    }
+#endif
     free(proto->code);
     for (uint32_t i = 0; i < proto->const_count; i++) {
         summa_vm_val_release(proto->consts[i]);
@@ -26242,6 +26335,4528 @@ static SUMMA_SCHEME_NOINLINE SummaSchemeVmExit summa_scheme_vm_handoff_to_cek(Su
     return SUMMA_VM_EXIT_HANDOFF_APPLY;
 }
 
+#pragma region Tier 5 Baseline Native JIT (ARM64 / x86-64)
+
+/* 0 = uninitialized, 1 = disabled (portable VM), 2 = enabled (baseline JIT) */
+static SUMMA_SCHEME_ATOMIC_U64 SUMMA_SCHEME_JIT_MODE = 0u;
+
+inline static uint64_t summa_scheme_jit_mode_load(void) {
+#ifdef SUMMA_SCHEME_THREADSAFE
+    return atomic_load_explicit(&SUMMA_SCHEME_JIT_MODE, memory_order_acquire);
+#else
+    return SUMMA_SCHEME_JIT_MODE;
+#endif
+}
+
+inline static void summa_scheme_jit_mode_store(uint64_t v) {
+#ifdef SUMMA_SCHEME_THREADSAFE
+    atomic_store_explicit(&SUMMA_SCHEME_JIT_MODE, v, memory_order_release);
+#else
+    SUMMA_SCHEME_JIT_MODE = v;
+#endif
+}
+
+bool summa_scheme_jit_is_supported(void) {
+    return SUMMA_SCHEME_JIT_SUPPORTED != 0;
+}
+
+void summa_scheme_jit_set_enabled(bool enabled) {
+    summa_scheme_jit_mode_store(enabled ? 2u : 1u);
+}
+
+bool summa_scheme_jit_is_enabled(void) {
+#if !SUMMA_SCHEME_JIT_SUPPORTED
+    return false;
+#else
+    uint64_t mode = summa_scheme_jit_mode_load();
+    if (mode == 0u) {
+        const char* const env = getenv("SUMMA_SCHEME_JIT");
+        if (env != nullptr && (strcmp(env, "1") == 0 || strcmp(env, "true") == 0)) {
+            mode = 2u;
+        } else if (env != nullptr && (strcmp(env, "0") == 0 || strcmp(env, "false") == 0)) {
+            mode = 1u;
+        } else {
+#ifdef SUMMA_SCHEME_JIT_DEFAULT
+            mode = (SUMMA_SCHEME_JIT_DEFAULT) ? 2u : 1u;
+#else
+            mode = 1u;
+#endif
+        }
+        summa_scheme_jit_mode_store(mode);
+    }
+    return mode == 2u;
+#endif
+}
+
+void summa_scheme_jit_shutdown(void) {
+    /* Per-proto executable pages are automatically unmapped inside
+     * summa_scheme_vm_proto_release; no process-global executable cache leaks. */
+}
+
+#if SUMMA_SCHEME_JIT_SUPPORTED || defined(SUMMA_SCHEME_JIT_TEST_ENCODERS)
+
+#define SUMMA_SCHEME_JIT_THRESHOLD 2u
+
+static_assert(sizeof(SummaSchemeVmFrame) == 32, "JIT assumes SummaSchemeVmFrame == 32 bytes");
+static_assert(offsetof(SummaSchemeVmFrame, bp) == 24 && offsetof(SummaSchemeVmFrame, saved_pc) == 28 &&
+                  offsetof(SummaSchemeVmFrame, dest_reg) == 30 && offsetof(SummaSchemeVmFrame, flags) == 31,
+              "JIT assumes SummaSchemeVmFrame trailing field layout");
+static_assert(sizeof(SummaVmVal) == 8, "JIT assumes SummaVmVal == 8 bytes");
+static_assert(sizeof(SummaSchemeValue) == 16, "JIT assumes SummaSchemeValue == 16 bytes");
+static_assert(sizeof(SummaSchemeValueType) == 4, "JIT assumes SummaSchemeValueType == 4 bytes");
+static_assert(offsetof(SummaSchemeValue, type) == 0, "JIT assumes SummaSchemeValue.type at offset 0");
+static_assert(offsetof(SummaSchemeValue, value) == 8, "JIT assumes SummaSchemeValue.value at offset 8");
+static_assert(sizeof(SummaSchemeSlabSlotHeader) == 16, "JIT assumes SlabSlotHeader == 16 bytes");
+static_assert(offsetof(SummaSchemeSlabSlotHeader, count) == 0, "JIT assumes SlabSlotHeader.count at offset 0");
+static_assert(sizeof(SUMMA_SCHEME_ATOMIC_U64) == 8, "JIT assumes epoch counter is 8 bytes");
+static_assert(sizeof(SummaSchemeBinding) == 32, "JIT assumes SummaSchemeBinding == 32 bytes");
+
+typedef enum {
+    SUMMA_JIT_EXIT_RETURN            = 0,
+    SUMMA_JIT_EXIT_DEOPT             = 1,
+    SUMMA_JIT_EXIT_MAX_DEPTH         = 2,
+    SUMMA_JIT_EXIT_EXPECT_SINGLE_ERR = 3,
+} SummaSchemeJitExit;
+
+typedef struct SummaSchemeJitCtx_t SummaSchemeJitCtx;
+
+struct SummaSchemeJitCtx_t {
+    SummaSchemeVmState*            vm;
+    const SUMMA_SCHEME_ATOMIC_U64* fast_op_epoch_ptr;
+    const SUMMA_SCHEME_ATOMIC_U64* proc_rebind_epoch_ptr;
+    const SUMMA_SCHEME_ATOMIC_U64* ic_epoch_ptr;
+    const SUMMA_SCHEME_ATOMIC_U64* env_struct_epoch_ptr;
+    const SUMMA_SCHEME_ATOMIC_U64* syntax_epoch_ptr;
+    SummaSchemeEnvPool*            env_pool;
+    SummaSchemeEnvironment*        io_cur_env;
+    size_t                         base_depth;
+    uint32_t                       entry_fp;
+    uint32_t                       resume_pc;
+    uint32_t                       entry_offset;
+    uint32_t                       pad0;
+    SummaVmVal                     ret_val;
+    void (*fn_retain_heap)(SummaVmVal);
+    void (*fn_release_heap)(SummaVmVal);
+    void (*fn_destroy_heap)(SummaVmVal);
+    SummaVmVal (*fn_box_copy)(const SummaSchemeValue*);
+    SummaVmVal (*fn_cons_fast)(SummaVmVal, SummaVmVal);
+    SummaVmVal (*fn_list_fast)(const SummaVmVal*, uint32_t);
+    void (*fn_vec_set_slow)(SummaList, size_t, SummaVmVal);
+    void (*fn_make_box)(SummaVmVal*);
+    SummaVmVal (*fn_val_eq)(SummaVmVal, SummaVmVal);
+    void (*fn_grow_for_call)(SummaSchemeVmState*, uint32_t, uint32_t);
+    void (*fn_pop_release_frame)(SummaSchemeJitCtx*, SummaSchemeVmFrame*);
+    void (*fn_tail_update_known)(SummaSchemeJitCtx*, SummaSchemeVmFrame*, const SummaSchemeVmCallSite*);
+    SummaVmVal (*fn_make_closure)(SummaSchemeJitCtx*, SummaSchemeVmFrame*, uint16_t);
+    void* (*fn_try_compile)(SummaSchemeVmProto);
+};
+
+static bool summa_scheme_jit_compile_proto(SummaSchemeVmProto proto);
+
+#if SUMMA_SCHEME_JIT_SUPPORTED
+static void summa_jit_helper_retain_heap(SummaVmVal v) {
+    (void)summa_vm_val_retain(v);
+}
+
+static void summa_jit_helper_release_heap(SummaVmVal v) {
+    summa_vm_val_release(v);
+}
+
+static void summa_jit_helper_destroy_heap(SummaVmVal v) {
+    summa_vm_val_destroy_heap(v);
+}
+
+static SummaVmVal summa_jit_helper_box_copy(const SummaSchemeValue* src) {
+    return summa_vm_box_copy(src);
+}
+
+static SummaVmVal summa_jit_helper_cons_fast(SummaVmVal car, SummaVmVal cdr) {
+    const SummaSchemePair p = summa_scheme_pair_make_raw_fast(summa_vm_unbox_copy(car), summa_vm_unbox_copy(cdr));
+    return summa_vm_from_pair(p);
+}
+
+static SummaVmVal summa_jit_helper_list_fast(const SummaVmVal* ptr, uint32_t count) {
+    SummaSchemeValue head = summa_make_scheme_null();
+    for (uint32_t i = count; i > 0u; i--) {
+        head = summa_make_scheme_pair(summa_scheme_pair_make_raw_fast(summa_vm_unbox_copy(ptr[i - 1u]), head));
+    }
+    return summa_vm_box_move(head);
+}
+
+static void summa_jit_helper_vec_set_slow(SummaList vec, size_t idx, SummaVmVal val) {
+    SummaSchemeValue nv     = summa_vm_unbox_copy(val);
+    SummaSchemeValue old_el = vec->value[idx];
+    vec->value[idx]         = nv;
+    summa_scheme_value_free_fast(&old_el);
+}
+
+static void summa_jit_helper_make_box(SummaVmVal* slot) {
+    const SummaVmVal inner    = *slot;
+    *slot                     = SUMMA_VM_UNSPEC;
+    const SummaSchemeVmBox bx = summa_scheme_vm_box_make(inner);
+    *slot                     = summa_vm_from_vm_box(bx);
+}
+
+static SummaVmVal summa_jit_helper_val_eq(SummaVmVal a, SummaVmVal b) {
+    return summa_vm_from_bool(summa_vm_val_eq(a, b));
+}
+
+static void summa_jit_helper_grow_for_call(SummaSchemeVmState* vm, uint32_t need_stack, uint32_t need_frames) {
+    if (need_stack > vm->stack_cap) {
+        summa_scheme_vm_ensure_stack(vm, need_stack);
+    }
+    if (need_frames > vm->frames_cap) {
+        summa_scheme_vm_ensure_frames(vm, need_frames);
+    }
+}
+
+static void summa_jit_helper_pop_release_frame(SummaSchemeJitCtx* ctx, SummaSchemeVmFrame* fr) {
+    const SummaSchemeVmProto p = fr->proto;
+    if (p && p->jit_code != nullptr) {
+        summa_scheme_vm_proto_retain(p);
+    }
+    if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
+        summa_scheme_procedure_release(fr->proc);
+    } else if (fr->flags & SUMMA_VM_FR_OWNS_PROTO) {
+        summa_scheme_vm_proto_release(fr->proto);
+    }
+    fr->flags &= (uint8_t)~(SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO);
+    if (p && p->jit_code != nullptr) {
+        if (p->refcount == 1u) {
+            summa_scheme_vm_defer_proto(ctx->vm, p);
+        } else {
+            summa_scheme_vm_proto_release(p);
+        }
+    }
+}
+
+static void
+summa_jit_helper_tail_update_known(SummaSchemeJitCtx* ctx, SummaSchemeVmFrame* fr, const SummaSchemeVmCallSite* cs) {
+    const SummaSchemeVmProto old_p = fr->proto;
+    if (old_p && old_p->jit_code != nullptr) {
+        summa_scheme_vm_proto_retain(old_p);
+    }
+    const SummaSchemeProcedure target     = cs->proc;
+    const SummaSchemeVmProto   tp         = cs->proto;
+    const bool                 can_borrow = (cs->owner == *ctx->io_cur_env || cs->owner->parent == nullptr) ||
+                                            (!(fr->flags & SUMMA_VM_FR_OWNS_PROC) && fr->base_env == target->closure);
+    if (can_borrow) {
+        if (fr->flags & (SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO)) {
+            if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
+                summa_scheme_procedure_release(fr->proc);
+            } else {
+                summa_scheme_vm_proto_release(fr->proto);
+            }
+            fr->flags &= (uint8_t)~(SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO);
+        }
+        fr->proc = target;
+    } else {
+        summa_scheme_procedure_retain(target);
+        if (fr->flags & (SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO)) {
+            if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
+                summa_scheme_procedure_release(fr->proc);
+            } else {
+                summa_scheme_vm_proto_release(fr->proto);
+            }
+        }
+        fr->proc  = target;
+        fr->flags = (uint8_t)((fr->flags & ~SUMMA_VM_FR_OWNS_PROTO) | SUMMA_VM_FR_OWNS_PROC);
+    }
+    fr->proto    = tp;
+    fr->base_env = target->closure;
+    fr->saved_pc = 0u;
+    if (old_p && old_p->jit_code != nullptr) {
+        if (old_p->refcount == 1u) {
+            summa_scheme_vm_defer_proto(ctx->vm, old_p);
+        } else {
+            summa_scheme_vm_proto_release(old_p);
+        }
+    }
+}
+
+static SummaVmVal summa_jit_helper_make_closure(SummaSchemeJitCtx* ctx, SummaSchemeVmFrame* fr, uint16_t bx) {
+    const SummaSchemeVmProto   proto = fr->proto;
+    const SummaVmVal* const    base  = ctx->vm->stack + fr->bp;
+    const SummaSchemeVmProto   child = proto->children[bx];
+    const SummaSchemeProcedure cp    = summa_scheme_procedure_alloc();
+    SummaSchemeVmUpval*        uvals = nullptr;
+    if (child->upval_count > 0u) {
+        if (child->upval_count <= SUMMA_SCHEME_PROC_INLINE_UPVALS) {
+            uvals = cp->vm_inline_upvals;
+        } else {
+            uvals = malloc((size_t)child->upval_count * sizeof(SummaSchemeVmUpval));
+            assert(uvals);
+        }
+        for (uint16_t i = 0; i < child->upval_count; i++) {
+            const SummaSchemeVmUpvalDesc ud = child->upvals[i];
+            const SummaVmVal             sv = ud.is_local ? base[ud.index] : fr->proc->vm_upvals[ud.index];
+            uvals[i]                        = summa_vm_val_retain(sv);
+        }
+    }
+    SummaSchemeEnvironment cenv = nullptr;
+    if (child->enclosing_scope.materialize) {
+        const uint32_t cnt = child->enclosing_scope.count;
+        cenv               = summa_scheme_env_acquire_pooled(ctx->env_pool, fr->base_env, cnt);
+        for (uint32_t i = 0; i < cnt; i++) {
+            const uint8_t    slot = child->enclosing_scope.slots[i];
+            const SummaVmVal src =
+                child->enclosing_scope.is_boxed[i] ? summa_vm_as_vm_box(base[slot])->value : base[slot];
+            cenv->bindings.value[i] = (SummaSchemeBinding){
+                .name  = child->enclosing_scope.names[i],
+                .mark  = 0u,
+                .value = summa_vm_unbox_copy(src),
+            };
+        }
+        cenv->bindings.length = cnt;
+        if (cnt >= SUMMA_SCHEME_ENV_HASH_THRESHOLD) {
+            summa_scheme_env_hash_rehash(cenv, cnt);
+        }
+    } else {
+        cenv = summa_scheme_environment_acquire(fr->base_env);
+    }
+    cp->name             = child->name;
+    cp->bindings         = summa_scheme_symbol_list_retain(child->source_bindings);
+    cp->rest_param       = child->rest_param;
+    cp->body             = summa_scheme_list_retain(child->source_body);
+    cp->closure          = cenv;
+    cp->proc_id          = ++SUMMA_SCHEME_PROC_ID_COUNTER;
+    cp->body_counted     = true;
+    cp->params_unique    = true;
+    cp->vm_proto         = summa_scheme_vm_proto_retain(child);
+    cp->vm_upvals        = uvals;
+    cp->vm_upval_count   = child->upval_count;
+    cp->vm_compile_state = 1u;
+    return summa_vm_from_proc(cp);
+}
+
+static void* summa_jit_helper_try_compile(SummaSchemeVmProto proto) {
+    if (!proto || proto->jit_state == 2u) {
+        return nullptr;
+    }
+    if (proto->jit_code != nullptr) {
+        return proto->jit_code;
+    }
+    if (proto->jit_hotness < SUMMA_SCHEME_JIT_THRESHOLD) {
+        proto->jit_hotness++;
+    }
+    if (proto->jit_hotness >= SUMMA_SCHEME_JIT_THRESHOLD) {
+        summa_scheme_jit_compile_proto(proto);
+    }
+    return proto->jit_code;
+}
+#endif /* SUMMA_SCHEME_JIT_SUPPORTED */
+
+typedef struct {
+    uint32_t off;    /* word index (ARM64) or byte offset of rel32 (x86-64) */
+    uint32_t target; /* bytecode pc or stub id */
+    uint8_t  kind;   /* arch-specific patch kind */
+} SummaJitFixup;
+
+typedef struct {
+    SummaJitFixup* items;
+    uint32_t       len;
+    uint32_t       cap;
+} SummaJitFixupList;
+
+static void summa_jit_fixup_push(SummaJitFixupList* l, uint32_t off, uint32_t target, uint8_t kind) {
+    if (l->len == l->cap) {
+        const uint32_t ncap = l->cap ? l->cap * 2u : 32u;
+        SummaJitFixup* ni   = realloc(l->items, (size_t)ncap * sizeof(SummaJitFixup));
+        assert(ni);
+        l->items = ni;
+        l->cap   = ncap;
+    }
+    l->items[l->len++] = (SummaJitFixup){.off = off, .target = target, .kind = kind};
+}
+
+static void summa_jit_fixup_dispose(SummaJitFixupList* l) {
+    free(l->items);
+    l->items = nullptr;
+    l->len   = 0u;
+    l->cap   = 0u;
+}
+
+typedef enum {
+    SUMMA_JIT_STUB_RELEASE = 0,
+    SUMMA_JIT_STUB_RETAIN,
+    SUMMA_JIT_STUB_BAIL,
+    SUMMA_JIT_STUB_MAX_DEPTH,
+    SUMMA_JIT_STUB_EXPECT_SINGLE,
+    SUMMA_JIT_STUB_DEOPT_COMMON,
+    SUMMA_JIT_STUB_FAST_ENTRY,
+    SUMMA_JIT_STUB_TAIL_ENTRY,
+    SUMMA_JIT_STUB_CALL_HELPER,
+    SUMMA_JIT_STUB_COUNT,
+} SummaJitStubId;
+
+/* ── ARM64 (AArch64) Machine-Code Encoder & Baseline JIT Compiler ────────── */
+#if SUMMA_SCHEME_JIT_ARCH_ARM64 || defined(SUMMA_SCHEME_JIT_TEST_ENCODERS)
+
+enum {
+    A64_X0 = 0,
+    A64_X1,
+    A64_X2,
+    A64_X3,
+    A64_X4,
+    A64_X5,
+    A64_X6,
+    A64_X7,
+    A64_X8,
+    A64_X9,
+    A64_X10,
+    A64_X11,
+    A64_X12,
+    A64_X13,
+    A64_X14,
+    A64_X15,
+    A64_X16,
+    A64_X17,
+    A64_X18,
+    A64_X19,
+    A64_X20,
+    A64_X21,
+    A64_X22,
+    A64_X23,
+    A64_X24,
+    A64_X25,
+    A64_X26,
+    A64_X27,
+    A64_X28,
+    A64_FP = 29,
+    A64_LR = 30,
+    A64_SP = 31,
+    A64_ZR = 31,
+};
+
+enum {
+    A64_COND_EQ = 0x0,
+    A64_COND_NE = 0x1,
+    A64_COND_HS = 0x2,
+    A64_COND_LO = 0x3,
+    A64_COND_MI = 0x4,
+    A64_COND_PL = 0x5,
+    A64_COND_VS = 0x6,
+    A64_COND_VC = 0x7,
+    A64_COND_HI = 0x8,
+    A64_COND_LS = 0x9,
+    A64_COND_GE = 0xA,
+    A64_COND_LT = 0xB,
+    A64_COND_GT = 0xC,
+    A64_COND_LE = 0xD,
+};
+
+enum {
+    A64_FIXUP_B26 = 0,
+    A64_FIXUP_BL26,
+    A64_FIXUP_BCOND19,
+    A64_FIXUP_CBZ19,
+    A64_FIXUP_ADR21,
+};
+
+/* Pinned ARM64 callee-saved registers */
+#define A64_CTX A64_X19
+#define A64_VM A64_X20
+#define A64_FR A64_X21
+#define A64_BASE A64_X22
+#define A64_CONSTS A64_X23
+#define A64_HEAP_MIN A64_X24
+#define A64_UNSPEC A64_X25
+#define A64_FALSE A64_X26
+#define A64_NULL A64_X27
+#define A64_SAVE A64_X28
+
+typedef struct {
+    uint32_t* words;
+    uint32_t  len;
+    uint32_t  cap;
+    bool      failed;
+} SummaJitA64Buf;
+
+static void summa_jit_a64_init(SummaJitA64Buf* b) {
+    *b = (SummaJitA64Buf){};
+}
+
+static void summa_jit_a64_dispose(SummaJitA64Buf* b) {
+    free(b->words);
+    *b = (SummaJitA64Buf){};
+}
+
+static uint32_t summa_jit_a64_emit(SummaJitA64Buf* b, uint32_t insn) {
+    if (b->len == b->cap) {
+        const uint32_t ncap = b->cap ? b->cap * 2u : 256u;
+        uint32_t*      nw   = realloc(b->words, (size_t)ncap * sizeof(uint32_t));
+        assert(nw);
+        b->words = nw;
+        b->cap   = ncap;
+    }
+    const uint32_t idx = b->len++;
+    b->words[idx]      = insn;
+    return idx;
+}
+
+static void summa_jit_a64_movz(SummaJitA64Buf* b, uint32_t rd, uint16_t imm16, uint32_t shift16) {
+    summa_jit_a64_emit(b, 0xD2800000u | ((shift16 & 3u) << 21) | ((uint32_t)imm16 << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_movk(SummaJitA64Buf* b, uint32_t rd, uint16_t imm16, uint32_t shift16) {
+    summa_jit_a64_emit(b, 0xF2800000u | ((shift16 & 3u) << 21) | ((uint32_t)imm16 << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_movn(SummaJitA64Buf* b, uint32_t rd, uint16_t imm16, uint32_t shift16) {
+    summa_jit_a64_emit(b, 0x92800000u | ((shift16 & 3u) << 21) | ((uint32_t)imm16 << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_mov_imm64(SummaJitA64Buf* b, uint32_t rd, uint64_t val) {
+    if (val == 0u) {
+        summa_jit_a64_movz(b, rd, 0u, 0u);
+        return;
+    }
+    bool first = true;
+    for (uint32_t hw = 0u; hw < 4u; hw++) {
+        const uint16_t chunk = (uint16_t)((val >> (hw * 16u)) & 0xFFFFu);
+        if (chunk != 0u) {
+            if (first) {
+                summa_jit_a64_movz(b, rd, chunk, hw);
+                first = false;
+            } else {
+                summa_jit_a64_movk(b, rd, chunk, hw);
+            }
+        }
+    }
+}
+
+static void summa_jit_a64_mov_reg(SummaJitA64Buf* b, uint32_t rd, uint32_t rm) {
+    summa_jit_a64_emit(b, 0xAA0003E0u | ((rm & 31u) << 16) | (rd & 31u));
+}
+
+static void summa_jit_a64_add_imm(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t imm12) {
+    summa_jit_a64_emit(b, 0x91000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_sub_imm(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t imm12) {
+    summa_jit_a64_emit(b, 0xD1000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_subs_imm(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t imm12) {
+    summa_jit_a64_emit(b, 0xF1000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_cmp_imm(SummaJitA64Buf* b, uint32_t rn, uint32_t imm12) {
+    summa_jit_a64_subs_imm(b, A64_ZR, rn, imm12);
+}
+
+static void summa_jit_a64_cmn_imm(SummaJitA64Buf* b, uint32_t rn, uint32_t imm12) {
+    summa_jit_a64_emit(b, 0xB1000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | A64_ZR);
+}
+
+static void summa_jit_a64_add_reg(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t lsl_amt) {
+    summa_jit_a64_emit(b, 0x8B000000u | ((rm & 31u) << 16) | ((lsl_amt & 63u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_adds_reg(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t rm) {
+    summa_jit_a64_emit(b, 0xAB000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_subs_reg(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t rm) {
+    summa_jit_a64_emit(b, 0xEB000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_cmp_reg(SummaJitA64Buf* b, uint32_t rn, uint32_t rm) {
+    summa_jit_a64_subs_reg(b, A64_ZR, rn, rm);
+}
+
+static void summa_jit_a64_cmp_reg_asr(SummaJitA64Buf* b, uint32_t rn, uint32_t rm, uint32_t sh) {
+    summa_jit_a64_emit(b, 0xEB80001Fu | ((rm & 31u) << 16) | ((sh & 63u) << 10) | ((rn & 31u) << 5));
+}
+
+static void summa_jit_a64_orr_reg(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t rm) {
+    summa_jit_a64_emit(b, 0xAA000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_orr_imm1(SummaJitA64Buf* b, uint32_t rd, uint32_t rn) {
+    /* ORR Xd, Xn, #1 (N=1, immr=0, imms=0) */
+    summa_jit_a64_emit(b, 0xB2400000u | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_lsl_imm(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t sh) {
+    const uint32_t immr = (64u - sh) & 63u;
+    const uint32_t imms = (63u - sh) & 63u;
+    summa_jit_a64_emit(b, 0xD3400000u | (immr << 16) | (imms << 10) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_lsr_imm(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t sh) {
+    summa_jit_a64_emit(b, 0xD340FC00u | ((sh & 63u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_ubfx(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t lsb, uint32_t width) {
+    summa_jit_a64_emit(
+        b, 0xD3400000u | ((lsb & 63u) << 16) | (((lsb + width - 1u) & 63u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_sbfx(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t lsb, uint32_t width) {
+    summa_jit_a64_emit(
+        b, 0x93400000u | ((lsb & 63u) << 16) | (((lsb + width - 1u) & 63u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_mul(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t rm) {
+    summa_jit_a64_emit(b, 0x9B007C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_smulh(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t rm) {
+    summa_jit_a64_emit(b, 0x9B407C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_sdiv(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t rm) {
+    summa_jit_a64_emit(b, 0x9AC00C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_msub(SummaJitA64Buf* b, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t ra) {
+    summa_jit_a64_emit(b, 0x9B008000u | ((rm & 31u) << 16) | ((ra & 31u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_cset(SummaJitA64Buf* b, uint32_t rd, uint32_t cond) {
+    summa_jit_a64_emit(b, 0x9A9F07E0u | (((cond ^ 1u) & 15u) << 12) | (rd & 31u));
+}
+
+static void summa_jit_a64_ldr_x(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    assert((byte_off & 7u) == 0u && (byte_off >> 3) < 4096u);
+    summa_jit_a64_emit(b, 0xF9400000u | ((byte_off >> 3) << 10) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_str_x(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    assert((byte_off & 7u) == 0u && (byte_off >> 3) < 4096u);
+    summa_jit_a64_emit(b, 0xF9000000u | ((byte_off >> 3) << 10) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_ldr_x_reg_lsl3(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t rm) {
+    summa_jit_a64_emit(b, 0xF8607800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_str_x_reg_lsl3(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t rm) {
+    summa_jit_a64_emit(b, 0xF8207800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_ldr_w(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    assert((byte_off & 3u) == 0u && (byte_off >> 2) < 4096u);
+    summa_jit_a64_emit(b, 0xB9400000u | ((byte_off >> 2) << 10) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_str_w(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    assert((byte_off & 3u) == 0u && (byte_off >> 2) < 4096u);
+    summa_jit_a64_emit(b, 0xB9000000u | ((byte_off >> 2) << 10) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_ldr_h(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    assert((byte_off & 1u) == 0u && (byte_off >> 1) < 4096u);
+    summa_jit_a64_emit(b, 0x79400000u | ((byte_off >> 1) << 10) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_str_h(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    assert((byte_off & 1u) == 0u && (byte_off >> 1) < 4096u);
+    summa_jit_a64_emit(b, 0x79000000u | ((byte_off >> 1) << 10) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_ldr_b(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    assert(byte_off < 4096u);
+    summa_jit_a64_emit(b, 0x39400000u | (byte_off << 10) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_str_b(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    assert(byte_off < 4096u);
+    summa_jit_a64_emit(b, 0x39000000u | (byte_off << 10) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+#ifndef SUMMA_SCHEME_THREADSAFE
+static void summa_jit_a64_ldur_x(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, int32_t simm9) {
+    summa_jit_a64_emit(b, 0xF8400000u | (((uint32_t)simm9 & 0x1FFu) << 12) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static void summa_jit_a64_stur_x(SummaJitA64Buf* b, uint32_t rt, uint32_t rn, int32_t simm9) {
+    summa_jit_a64_emit(b, 0xF8000000u | (((uint32_t)simm9 & 0x1FFu) << 12) | ((rn & 31u) << 5) | (rt & 31u));
+}
+#endif
+
+static void summa_jit_a64_stp_pre(SummaJitA64Buf* b, uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t byte_off) {
+    const uint32_t imm7 = (uint32_t)(byte_off / 8) & 0x7Fu;
+    summa_jit_a64_emit(b, 0xA9800000u | (imm7 << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u));
+}
+
+static void summa_jit_a64_ldp_post(SummaJitA64Buf* b, uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t byte_off) {
+    const uint32_t imm7 = (uint32_t)(byte_off / 8) & 0x7Fu;
+    summa_jit_a64_emit(b, 0xA8C00000u | (imm7 << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u));
+}
+
+static void summa_jit_a64_stp_off(SummaJitA64Buf* b, uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t byte_off) {
+    const uint32_t imm7 = (uint32_t)(byte_off / 8) & 0x7Fu;
+    summa_jit_a64_emit(b, 0xA9000000u | (imm7 << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u));
+}
+
+static void summa_jit_a64_ldp_off(SummaJitA64Buf* b, uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t byte_off) {
+    const uint32_t imm7 = (uint32_t)(byte_off / 8) & 0x7Fu;
+    summa_jit_a64_emit(b, 0xA9400000u | (imm7 << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u));
+}
+
+static uint32_t summa_jit_a64_b(SummaJitA64Buf* b, int32_t disp_words) {
+    return summa_jit_a64_emit(b, 0x14000000u | ((uint32_t)disp_words & 0x03FFFFFFu));
+}
+
+static uint32_t summa_jit_a64_bl(SummaJitA64Buf* b, int32_t disp_words) {
+    return summa_jit_a64_emit(b, 0x94000000u | ((uint32_t)disp_words & 0x03FFFFFFu));
+}
+
+static uint32_t summa_jit_a64_b_cond(SummaJitA64Buf* b, uint32_t cond, int32_t disp_words) {
+    return summa_jit_a64_emit(b, 0x54000000u | (((uint32_t)disp_words & 0x7FFFFu) << 5) | (cond & 15u));
+}
+
+static uint32_t summa_jit_a64_cbz_x(SummaJitA64Buf* b, uint32_t rt, int32_t disp_words) {
+    return summa_jit_a64_emit(b, 0xB4000000u | (((uint32_t)disp_words & 0x7FFFFu) << 5) | (rt & 31u));
+}
+
+static uint32_t summa_jit_a64_cbnz_x(SummaJitA64Buf* b, uint32_t rt, int32_t disp_words) {
+    return summa_jit_a64_emit(b, 0xB5000000u | (((uint32_t)disp_words & 0x7FFFFu) << 5) | (rt & 31u));
+}
+
+static uint32_t summa_jit_a64_cbz_w(SummaJitA64Buf* b, uint32_t rt, int32_t disp_words) {
+    return summa_jit_a64_emit(b, 0x34000000u | (((uint32_t)disp_words & 0x7FFFFu) << 5) | (rt & 31u));
+}
+
+static uint32_t summa_jit_a64_cbnz_w(SummaJitA64Buf* b, uint32_t rt, int32_t disp_words) {
+    return summa_jit_a64_emit(b, 0x35000000u | (((uint32_t)disp_words & 0x7FFFFu) << 5) | (rt & 31u));
+}
+
+static uint32_t summa_jit_a64_adr(SummaJitA64Buf* b, uint32_t rd, int32_t disp_bytes) {
+    const uint32_t u     = (uint32_t)disp_bytes;
+    const uint32_t immlo = u & 3u;
+    const uint32_t immhi = (u >> 2) & 0x7FFFFu;
+    return summa_jit_a64_emit(b, 0x10000000u | (immlo << 29) | (immhi << 5) | (rd & 31u));
+}
+
+static void summa_jit_a64_br(SummaJitA64Buf* b, uint32_t rn) {
+    summa_jit_a64_emit(b, 0xD61F0000u | ((rn & 31u) << 5));
+}
+
+static void summa_jit_a64_blr(SummaJitA64Buf* b, uint32_t rn) {
+    summa_jit_a64_emit(b, 0xD63F0000u | ((rn & 31u) << 5));
+}
+
+static void summa_jit_a64_ret(SummaJitA64Buf* b) {
+    summa_jit_a64_emit(b, 0xD65F03C0u);
+}
+
+static bool summa_jit_a64_patch(SummaJitA64Buf* b, uint32_t at_word, uint32_t target_word, uint8_t kind) {
+    const int64_t diff_words = (int64_t)target_word - (int64_t)at_word;
+    uint32_t      insn       = b->words[at_word];
+    switch (kind) {
+    case A64_FIXUP_B26:
+    case A64_FIXUP_BL26:
+        if (diff_words < -(1 << 25) || diff_words >= (1 << 25)) {
+            b->failed = true;
+            return false;
+        }
+        b->words[at_word] = (insn & 0xFC000000u) | ((uint32_t)diff_words & 0x03FFFFFFu);
+        return true;
+    case A64_FIXUP_BCOND19:
+    case A64_FIXUP_CBZ19:
+        if (diff_words < -(1 << 18) || diff_words >= (1 << 18)) {
+            b->failed = true;
+            return false;
+        }
+        b->words[at_word] = (insn & 0xFF00001Fu) | (((uint32_t)diff_words & 0x7FFFFu) << 5);
+        return true;
+    case A64_FIXUP_ADR21: {
+        const int64_t diff_bytes = diff_words * 4;
+        if (diff_bytes < -(1 << 20) || diff_bytes >= (1 << 20)) {
+            b->failed = true;
+            return false;
+        }
+        const uint32_t u     = (uint32_t)diff_bytes;
+        const uint32_t immlo = u & 3u;
+        const uint32_t immhi = (u >> 2) & 0x7FFFFu;
+        b->words[at_word]    = (insn & 0x9F00001Fu) | (immlo << 29) | (immhi << 5);
+        return true;
+    }
+    default:
+        b->failed = true;
+        return false;
+    }
+}
+
+typedef struct {
+    SummaJitA64Buf    buf;
+    SummaJitFixupList br_fixups;
+    SummaJitFixupList deopt_fixups;
+    SummaJitFixupList stub_fixups;
+    uint32_t          stub_words[SUMMA_JIT_STUB_COUNT];
+} SummaJitA64Ctx;
+
+static void a64_emit_call_ctx_fn(SummaJitA64Ctx* c, uint32_t ctx_off) {
+    summa_jit_a64_ldr_x(&c->buf, A64_X16, A64_CTX, ctx_off);
+    summa_jit_a64_blr(&c->buf, A64_X16);
+}
+
+/* Retain value in `reg` (preserving A64_X0!). */
+static void a64_emit_retain_x0(SummaJitA64Ctx* c) {
+    summa_jit_a64_cmp_reg(&c->buf, A64_X0, A64_HEAP_MIN);
+    summa_jit_a64_b_cond(&c->buf, A64_COND_LO, 2); /* skip BL */
+    const uint32_t w = summa_jit_a64_bl(&c->buf, 0);
+    summa_jit_fixup_push(&c->stub_fixups, w, SUMMA_JIT_STUB_RETAIN, A64_FIXUP_BL26);
+}
+
+/* Store `val_reg` into base[reg_idx] and release old value if heap. Clobbers X9..X11, X16. */
+static void a64_emit_set_reg(SummaJitA64Ctx* c, uint8_t reg_idx, uint32_t val_reg) {
+    const uint32_t off = (uint32_t)reg_idx * 8u;
+    summa_jit_a64_ldr_x(&c->buf, A64_X9, A64_BASE, off);
+    summa_jit_a64_str_x(&c->buf, val_reg, A64_BASE, off);
+    summa_jit_a64_cmp_reg(&c->buf, A64_X9, A64_HEAP_MIN);
+    summa_jit_a64_b_cond(&c->buf, A64_COND_LO, 2); /* skip BL */
+    const uint32_t w = summa_jit_a64_bl(&c->buf, 0);
+    summa_jit_fixup_push(&c->stub_fixups, w, SUMMA_JIT_STUB_RELEASE, A64_FIXUP_BL26);
+}
+
+/* Release value currently in A64_X9 if heap. */
+static void a64_emit_release_x9(SummaJitA64Ctx* c) {
+    summa_jit_a64_cmp_reg(&c->buf, A64_X9, A64_HEAP_MIN);
+    summa_jit_a64_b_cond(&c->buf, A64_COND_LO, 2);
+    const uint32_t w = summa_jit_a64_bl(&c->buf, 0);
+    summa_jit_fixup_push(&c->stub_fixups, w, SUMMA_JIT_STUB_RELEASE, A64_FIXUP_BL26);
+}
+
+static void a64_emit_deopt_bcond(SummaJitA64Ctx* c, uint32_t cond, uint32_t pc) {
+    const uint32_t w = summa_jit_a64_b_cond(&c->buf, cond, 0);
+    summa_jit_fixup_push(&c->deopt_fixups, w, pc, A64_FIXUP_BCOND19);
+}
+
+static void a64_emit_deopt_cbnz_x(SummaJitA64Ctx* c, uint32_t rt, uint32_t pc) {
+    const uint32_t w = summa_jit_a64_cbnz_x(&c->buf, rt, 0);
+    summa_jit_fixup_push(&c->deopt_fixups, w, pc, A64_FIXUP_CBZ19);
+}
+
+static void a64_emit_deopt_cbz_x(SummaJitA64Ctx* c, uint32_t rt, uint32_t pc) {
+    const uint32_t w = summa_jit_a64_cbz_x(&c->buf, rt, 0);
+    summa_jit_fixup_push(&c->deopt_fixups, w, pc, A64_FIXUP_CBZ19);
+}
+
+static void a64_emit_deopt_cbnz_w(SummaJitA64Ctx* c, uint32_t rt, uint32_t pc) {
+    const uint32_t w = summa_jit_a64_cbnz_w(&c->buf, rt, 0);
+    summa_jit_fixup_push(&c->deopt_fixups, w, pc, A64_FIXUP_CBZ19);
+}
+
+static void a64_emit_deopt_always(SummaJitA64Ctx* c, uint32_t pc) {
+    const uint32_t w = summa_jit_a64_b(&c->buf, 0);
+    summa_jit_fixup_push(&c->deopt_fixups, w, pc, A64_FIXUP_B26);
+}
+
+/* Inline fast-box SummaSchemeValue at pointer `ptr_reg` (X0) -> result in X0.
+ * When `prefer_pair` is true (CDR/CDDR), checks Pair -> Null first. */
+static void a64_emit_box_scheme_val_x0(SummaJitA64Ctx* c, bool prefer_pair) {
+    SummaJitA64Buf* b = &c->buf;
+    summa_jit_a64_ldr_w(b, A64_X1, A64_X0, (uint32_t)offsetof(SummaSchemeValue, type));
+    if (prefer_pair) {
+        /* Check Pair (14) first */
+        summa_jit_a64_cmp_imm(b, A64_X1, (uint32_t)SummaSchemePairType);
+        const uint32_t not_pair = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+        summa_jit_a64_ldr_x(b, A64_X2, A64_X0, (uint32_t)offsetof(SummaSchemeValue, value));
+        const uint32_t null_pair = summa_jit_a64_cbz_x(b, A64_X2, 0);
+        summa_jit_a64_orr_reg(b, A64_X0, A64_X2, A64_HEAP_MIN);
+        const uint32_t bl_ret = summa_jit_a64_bl(b, 0);
+        summa_jit_fixup_push(&c->stub_fixups, bl_ret, SUMMA_JIT_STUB_RETAIN, A64_FIXUP_BL26);
+        const uint32_t done1 = summa_jit_a64_b(b, 0);
+
+        /* Check Null (0) second */
+        summa_jit_a64_patch(b, not_pair, b->len, A64_FIXUP_BCOND19);
+        const uint32_t not_null = summa_jit_a64_cbnz_w(b, A64_X1, 0);
+        summa_jit_a64_mov_reg(b, A64_X0, A64_NULL);
+        const uint32_t done2 = summa_jit_a64_b(b, 0);
+
+        /* Fallback: fn_box_copy(X0) */
+        summa_jit_a64_patch(b, null_pair, b->len, A64_FIXUP_CBZ19);
+        summa_jit_a64_patch(b, not_null, b->len, A64_FIXUP_CBZ19);
+        a64_emit_call_ctx_fn(c, (uint32_t)offsetof(SummaSchemeJitCtx, fn_box_copy));
+
+        summa_jit_a64_patch(b, done1, b->len, A64_FIXUP_B26);
+        summa_jit_a64_patch(b, done2, b->len, A64_FIXUP_B26);
+        return;
+    }
+    /* Check Integer (3) */
+    summa_jit_a64_cmp_imm(b, A64_X1, (uint32_t)SummaSchemeIntegerType);
+    const uint32_t not_int = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+    summa_jit_a64_ldr_x(b, A64_X2, A64_X0, (uint32_t)offsetof(SummaSchemeValue, value));
+    summa_jit_a64_sbfx(b, A64_X3, A64_X2, 0u, 48u);
+    summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+    const uint32_t int_ovf = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+    summa_jit_a64_ubfx(b, A64_X0, A64_X2, 0u, 48u);
+    const uint32_t done1 = summa_jit_a64_b(b, 0);
+
+    /* Check Pair (14) */
+    summa_jit_a64_patch(b, not_int, b->len, A64_FIXUP_BCOND19);
+    summa_jit_a64_cmp_imm(b, A64_X1, (uint32_t)SummaSchemePairType);
+    const uint32_t not_pair = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+    summa_jit_a64_ldr_x(b, A64_X2, A64_X0, (uint32_t)offsetof(SummaSchemeValue, value));
+    const uint32_t null_pair = summa_jit_a64_cbz_x(b, A64_X2, 0);
+    summa_jit_a64_orr_reg(b, A64_X0, A64_X2, A64_HEAP_MIN); /* TAG_PAIR == HEAP_MIN (0xFFF8...) */
+    const uint32_t bl_ret = summa_jit_a64_bl(b, 0);
+    summa_jit_fixup_push(&c->stub_fixups, bl_ret, SUMMA_JIT_STUB_RETAIN, A64_FIXUP_BL26);
+    const uint32_t done2 = summa_jit_a64_b(b, 0);
+
+    /* Check Null (0) */
+    summa_jit_a64_patch(b, not_pair, b->len, A64_FIXUP_BCOND19);
+    const uint32_t not_null = summa_jit_a64_cbnz_w(b, A64_X1, 0);
+    summa_jit_a64_mov_reg(b, A64_X0, A64_NULL);
+    const uint32_t done3 = summa_jit_a64_b(b, 0);
+
+    /* Check Boolean (1) */
+    summa_jit_a64_patch(b, not_null, b->len, A64_FIXUP_CBZ19);
+    summa_jit_a64_cmp_imm(b, A64_X1, (uint32_t)SummaSchemeBooleanType);
+    const uint32_t not_bool = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+    summa_jit_a64_ldr_b(b, A64_X2, A64_X0, (uint32_t)offsetof(SummaSchemeValue, value));
+    summa_jit_a64_cmp_imm(b, A64_X2, 0u);
+    summa_jit_a64_cset(b, A64_X2, A64_COND_NE);
+    summa_jit_a64_orr_reg(b, A64_X0, A64_FALSE, A64_X2);
+    const uint32_t done4 = summa_jit_a64_b(b, 0);
+
+    /* Fallback: fn_box_copy(X0) */
+    summa_jit_a64_patch(b, int_ovf, b->len, A64_FIXUP_BCOND19);
+    summa_jit_a64_patch(b, null_pair, b->len, A64_FIXUP_CBZ19);
+    summa_jit_a64_patch(b, not_bool, b->len, A64_FIXUP_BCOND19);
+    a64_emit_call_ctx_fn(c, (uint32_t)offsetof(SummaSchemeJitCtx, fn_box_copy));
+
+    summa_jit_a64_patch(b, done1, b->len, A64_FIXUP_B26);
+    summa_jit_a64_patch(b, done2, b->len, A64_FIXUP_B26);
+    summa_jit_a64_patch(b, done3, b->len, A64_FIXUP_B26);
+    summa_jit_a64_patch(b, done4, b->len, A64_FIXUP_B26);
+}
+
+/* Check callee proto `tp` in `tp_reg` has valid epochs (fast_op, proc_rebind, optional syntax). */
+static void a64_emit_check_tp_epochs(SummaJitA64Ctx* c, uint32_t tp_reg, bool check_syntax, uint32_t pc) {
+    SummaJitA64Buf* b = &c->buf;
+    if (check_syntax) {
+        summa_jit_a64_ldr_b(b, A64_X9, tp_reg, (uint32_t)offsetof(struct SummaSchemeVmProto_t, is_child_proto));
+        const uint32_t skip_syn = summa_jit_a64_cbnz_w(b, A64_X9, 0);
+        summa_jit_a64_ldr_x(b, A64_X9, tp_reg, (uint32_t)offsetof(struct SummaSchemeVmProto_t, compiled_syntax_epoch));
+        summa_jit_a64_ldr_x(b, A64_X10, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, syntax_epoch_ptr));
+        summa_jit_a64_ldr_x(b, A64_X10, A64_X10, 0u);
+        summa_jit_a64_cmp_reg(b, A64_X9, A64_X10);
+        a64_emit_deopt_bcond(c, A64_COND_NE, pc);
+        summa_jit_a64_patch(b, skip_syn, b->len, A64_FIXUP_CBZ19);
+    }
+    summa_jit_a64_ldr_b(b, A64_X9, tp_reg, (uint32_t)offsetof(struct SummaSchemeVmProto_t, uses_fast_ops));
+    const uint32_t skip_fo = summa_jit_a64_cbz_w(b, A64_X9, 0);
+    summa_jit_a64_ldr_x(b, A64_X9, tp_reg, (uint32_t)offsetof(struct SummaSchemeVmProto_t, compiled_fast_op_epoch));
+    summa_jit_a64_ldr_x(b, A64_X10, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, fast_op_epoch_ptr));
+    summa_jit_a64_ldr_x(b, A64_X10, A64_X10, 0u);
+    summa_jit_a64_cmp_reg(b, A64_X9, A64_X10);
+    a64_emit_deopt_bcond(c, A64_COND_NE, pc);
+    summa_jit_a64_patch(b, skip_fo, b->len, A64_FIXUP_CBZ19);
+
+    summa_jit_a64_ldr_b(b, A64_X9, tp_reg, (uint32_t)offsetof(struct SummaSchemeVmProto_t, uses_proc_rebind_epoch));
+    const uint32_t skip_pr = summa_jit_a64_cbz_w(b, A64_X9, 0);
+    summa_jit_a64_ldr_x(
+        b, A64_X9, tp_reg, (uint32_t)offsetof(struct SummaSchemeVmProto_t, compiled_proc_rebind_epoch));
+    summa_jit_a64_ldr_x(b, A64_X10, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, proc_rebind_epoch_ptr));
+    summa_jit_a64_ldr_x(b, A64_X10, A64_X10, 0u);
+    summa_jit_a64_cmp_reg(b, A64_X9, A64_X10);
+    a64_emit_deopt_bcond(c, A64_COND_NE, pc);
+    summa_jit_a64_patch(b, skip_pr, b->len, A64_FIXUP_CBZ19);
+}
+
+static bool summa_scheme_jit_emit_arm64(const SummaSchemeVmProto proto,
+                                        uint32_t**               out_words,
+                                        uint32_t*                out_word_len,
+                                        uint32_t*                out_fast_off,
+                                        uint32_t*                out_tail_off,
+                                        uint32_t**               out_pc_offsets) {
+    if (!proto || proto->code_len == 0u || proto->code_len > SUMMA_SCHEME_VM_MAX_CODE) {
+        return false;
+    }
+    const uint32_t code_len = proto->code_len;
+    uint32_t*      pc_words = calloc((size_t)code_len + 1u, sizeof(uint32_t));
+    assert(pc_words);
+
+    SummaJitA64Ctx ctx = {};
+    summa_jit_a64_init(&ctx.buf);
+    SummaJitA64Buf* b = &ctx.buf;
+
+    /* ── 1. C Entry Prologue (word 0) ──────────────────────────────────── */
+    summa_jit_a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -96);
+    summa_jit_a64_stp_off(b, A64_X19, A64_X20, A64_SP, 16);
+    summa_jit_a64_stp_off(b, A64_X21, A64_X22, A64_SP, 32);
+    summa_jit_a64_stp_off(b, A64_X23, A64_X24, A64_SP, 48);
+    summa_jit_a64_stp_off(b, A64_X25, A64_X26, A64_SP, 64);
+    summa_jit_a64_stp_off(b, A64_X27, A64_X28, A64_SP, 80);
+
+    summa_jit_a64_mov_reg(b, A64_CTX, A64_X0);
+    summa_jit_a64_ldr_x(b, A64_VM, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, vm));
+    summa_jit_a64_ldr_w(b, A64_X9, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+    summa_jit_a64_ldr_x(b, A64_FR, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, frames));
+    summa_jit_a64_add_reg(b, A64_FR, A64_FR, A64_X9, 5u);
+    summa_jit_a64_ldr_w(b, A64_X10, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+    summa_jit_a64_ldr_x(b, A64_BASE, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack));
+    summa_jit_a64_add_reg(b, A64_BASE, A64_BASE, A64_X10, 3u);
+    summa_jit_a64_ldr_x(b, A64_X11, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proto));
+    summa_jit_a64_ldr_x(b, A64_CONSTS, A64_X11, (uint32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+    summa_jit_a64_movz(b, A64_HEAP_MIN, 0xFFF8u, 3u);
+    summa_jit_a64_movz(b, A64_UNSPEC, 0x0002u, 3u);
+    summa_jit_a64_movz(b, A64_FALSE, 0x0006u, 3u);
+    summa_jit_a64_movz(b, A64_NULL, 0x0005u, 3u);
+
+    summa_jit_a64_ldr_w(b, A64_X12, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, entry_offset));
+    const uint32_t adr_tail = summa_jit_a64_adr(b, A64_X16, 0);
+    summa_jit_fixup_push(&ctx.stub_fixups, adr_tail, SUMMA_JIT_STUB_TAIL_ENTRY, A64_FIXUP_ADR21);
+    summa_jit_a64_add_reg(b, A64_X16, A64_X16, A64_X12, 0u);
+    const uint32_t bl_helper = summa_jit_a64_bl(b, 0);
+    summa_jit_fixup_push(&ctx.stub_fixups, bl_helper, SUMMA_JIT_STUB_CALL_HELPER, A64_FIXUP_BL26);
+
+    const uint32_t c_non_ret = summa_jit_a64_cbnz_x(b, A64_X1, 0);
+    summa_jit_a64_str_x(b, A64_X0, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, ret_val));
+    summa_jit_a64_movz(b, A64_X0, 0u, 0u);
+    const uint32_t c_epilogue = summa_jit_a64_b(b, 0);
+    summa_jit_a64_patch(b, c_non_ret, b->len, A64_FIXUP_CBZ19);
+    summa_jit_a64_mov_reg(b, A64_X0, A64_X1);
+    summa_jit_a64_patch(b, c_epilogue, b->len, A64_FIXUP_B26);
+
+    summa_jit_a64_ldp_off(b, A64_X27, A64_X28, A64_SP, 80);
+    summa_jit_a64_ldp_off(b, A64_X25, A64_X26, A64_SP, 64);
+    summa_jit_a64_ldp_off(b, A64_X23, A64_X24, A64_SP, 48);
+    summa_jit_a64_ldp_off(b, A64_X21, A64_X22, A64_SP, 32);
+    summa_jit_a64_ldp_off(b, A64_X19, A64_X20, A64_SP, 16);
+    summa_jit_a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 96);
+    summa_jit_a64_ret(b);
+
+    /* Call helper for OSR/C-entry into jit_tail_entry + entry_offset */
+    ctx.stub_words[SUMMA_JIT_STUB_CALL_HELPER] = b->len;
+    summa_jit_a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -16);
+    summa_jit_a64_br(b, A64_X16);
+
+    /* ── 2. Native-to-Native Fast Entry & Tail Entry ───────────────────── */
+    ctx.stub_words[SUMMA_JIT_STUB_FAST_ENTRY] = b->len;
+    const uint32_t fast_off                   = b->len * 4u;
+    summa_jit_a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -16);
+
+    ctx.stub_words[SUMMA_JIT_STUB_TAIL_ENTRY] = b->len;
+    const uint32_t tail_off                   = b->len * 4u;
+
+    /* ── 3. Single-Pass Bytecode Lowering ──────────────────────────────── */
+    for (uint32_t pc = 0u; pc < code_len; pc++) {
+        pc_words[pc]              = b->len;
+        const uint32_t        ins = proto->code[pc];
+        const SummaSchemeVmOp op  = (SummaSchemeVmOp)summa_vm_op(ins);
+        const uint8_t         a   = summa_vm_a(ins);
+        const uint8_t         rb  = summa_vm_b(ins);
+        const uint8_t         rc  = summa_vm_c(ins);
+
+        switch (op) {
+        case VM_OP_MOVE: {
+            if (a != rb) {
+                summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)rb * 8u);
+                a64_emit_retain_x0(&ctx);
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            }
+        } break;
+        case VM_OP_MOVE_TAKE: {
+            if (a != rb) {
+                summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)rb * 8u);
+                summa_jit_a64_str_x(b, A64_UNSPEC, A64_BASE, (uint32_t)rb * 8u);
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            }
+        } break;
+        case VM_OP_LOAD_K: {
+            const uint16_t   bx = summa_vm_bx(ins);
+            const SummaVmVal kv = proto->consts[bx];
+            if (bx < 4096u) {
+                summa_jit_a64_ldr_x(b, A64_X0, A64_CONSTS, (uint32_t)bx * 8u);
+            } else {
+                summa_jit_a64_movz(b, A64_X10, bx, 0u);
+                summa_jit_a64_ldr_x_reg_lsl3(b, A64_X0, A64_CONSTS, A64_X10);
+            }
+            if (summa_vm_is_heap(kv)) {
+                const uint32_t bl_ret = summa_jit_a64_bl(b, 0);
+                summa_jit_fixup_push(&ctx.stub_fixups, bl_ret, SUMMA_JIT_STUB_RETAIN, A64_FIXUP_BL26);
+            }
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_LOAD_SI: {
+            const int32_t sbx = summa_vm_sbx(ins);
+            if (sbx >= 0) {
+                summa_jit_a64_movz(b, A64_X0, (uint16_t)sbx, 0u);
+            } else {
+                summa_jit_a64_movn(b, A64_X0, (uint16_t)(~(uint16_t)(int16_t)sbx), 0u);
+                summa_jit_a64_ubfx(b, A64_X0, A64_X0, 0u, 48u);
+            }
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_LOAD_BOOL: {
+            if (rb != 0u) {
+                summa_jit_a64_orr_imm1(b, A64_X0, A64_FALSE);
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            } else {
+                a64_emit_set_reg(&ctx, a, A64_FALSE);
+            }
+        } break;
+        case VM_OP_LOAD_NULL: {
+            a64_emit_set_reg(&ctx, a, A64_NULL);
+        } break;
+        case VM_OP_LOAD_UNSPEC: {
+            a64_emit_set_reg(&ctx, a, A64_UNSPEC);
+        } break;
+        case VM_OP_MAKE_BOX: {
+            summa_jit_a64_add_imm(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_make_box));
+        } break;
+        case VM_OP_GET_BOX: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 0u, 48u);
+            summa_jit_a64_ldr_x(b, A64_X0, A64_X1, (uint32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            a64_emit_retain_x0(&ctx);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_SET_BOX: {
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)rb * 8u);
+            a64_emit_retain_x0(&ctx);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)a * 8u);
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 0u, 48u);
+            summa_jit_a64_ldr_x(b, A64_X9, A64_X1, (uint32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            summa_jit_a64_str_x(b, A64_X0, A64_X1, (uint32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            a64_emit_release_x9(&ctx);
+        } break;
+        case VM_OP_GET_UPVAL: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proc));
+            summa_jit_a64_ldr_x(b, A64_X1, A64_X1, (uint32_t)offsetof(struct SummaSchemeProcedure_t, vm_upvals));
+            summa_jit_a64_ldr_x(b, A64_X0, A64_X1, (uint32_t)rb * 8u);
+            if (rc != 0u) {
+                summa_jit_a64_ubfx(b, A64_X0, A64_X0, 0u, 48u);
+                summa_jit_a64_ldr_x(b, A64_X0, A64_X0, (uint32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            }
+            a64_emit_retain_x0(&ctx);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_SET_UPVAL: {
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)rb * 8u);
+            a64_emit_retain_x0(&ctx);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proc));
+            summa_jit_a64_ldr_x(b, A64_X1, A64_X1, (uint32_t)offsetof(struct SummaSchemeProcedure_t, vm_upvals));
+            summa_jit_a64_ldr_x(b, A64_X1, A64_X1, (uint32_t)a * 8u);
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 0u, 48u);
+            summa_jit_a64_ldr_x(b, A64_X9, A64_X1, (uint32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            summa_jit_a64_str_x(b, A64_X0, A64_X1, (uint32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            a64_emit_release_x9(&ctx);
+        } break;
+        case VM_OP_GET_GLOBAL: {
+            const uint16_t bx = summa_vm_bx(ins);
+            summa_jit_a64_mov_imm64(b, A64_X2, (uint64_t)(uintptr_t)&proto->globals[bx]);
+            summa_jit_a64_ldr_x(b, A64_X3, A64_X2, (uint32_t)offsetof(SummaSchemeVmGlobalCache, struct_epoch));
+            summa_jit_a64_ldr_x(b, A64_X4, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, env_struct_epoch_ptr));
+            summa_jit_a64_ldr_x(b, A64_X4, A64_X4, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X3, A64_X4);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ldr_x(b, A64_X3, A64_X2, (uint32_t)offsetof(SummaSchemeVmGlobalCache, base_env_id));
+            summa_jit_a64_ldr_x(b, A64_X4, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_a64_ldr_x(b, A64_X4, A64_X4, (uint32_t)offsetof(struct SummaSchemeEnvironment_t, env_id));
+            summa_jit_a64_cmp_reg(b, A64_X3, A64_X4);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            /* gv = &gc->owner->bindings.value[gc->slot].value */
+            summa_jit_a64_ldr_x(b, A64_X3, A64_X2, (uint32_t)offsetof(SummaSchemeVmGlobalCache, owner));
+            summa_jit_a64_ldr_w(b, A64_X4, A64_X2, (uint32_t)offsetof(SummaSchemeVmGlobalCache, slot));
+            summa_jit_a64_ldr_x(b,
+                                A64_X3,
+                                A64_X3,
+                                (uint32_t)(offsetof(struct SummaSchemeEnvironment_t, bindings) +
+                                           offsetof(SummaSchemeBindingList_t, value)));
+            summa_jit_a64_add_reg(b, A64_X0, A64_X3, A64_X4, 5u); /* sizeof(SummaSchemeBinding) == 32 */
+            summa_jit_a64_add_imm(b, A64_X0, A64_X0, (uint32_t)offsetof(SummaSchemeBinding, value));
+            summa_jit_a64_ldr_w(b, A64_X1, A64_X0, (uint32_t)offsetof(SummaSchemeValue, type));
+            summa_jit_a64_cmp_imm(b, A64_X1, (uint32_t)SummaSchemeSyntaxType);
+            a64_emit_deopt_bcond(&ctx, A64_COND_EQ, pc);
+            a64_emit_box_scheme_val_x0(&ctx, false);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_SET_GLOBAL: {
+            a64_emit_deopt_always(&ctx, pc);
+        } break;
+        case VM_OP_ADD_RR:
+        case VM_OP_SUB_RR: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X2, A64_BASE, (uint32_t)rc * 8u);
+            summa_jit_a64_orr_reg(b, A64_X3, A64_X1, A64_X2);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X3, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc);
+            summa_jit_a64_lsl_imm(b, A64_X1, A64_X1, 16u);
+            summa_jit_a64_lsl_imm(b, A64_X2, A64_X2, 16u);
+            if (op == VM_OP_ADD_RR) {
+                summa_jit_a64_adds_reg(b, A64_X0, A64_X1, A64_X2);
+            } else {
+                summa_jit_a64_subs_reg(b, A64_X0, A64_X1, A64_X2);
+            }
+            a64_emit_deopt_bcond(&ctx, A64_COND_VS, pc);
+            summa_jit_a64_lsr_imm(b, A64_X0, A64_X0, 16u);
+            if (a == rb || a == rc) {
+                summa_jit_a64_str_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            } else {
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            }
+        } break;
+        case VM_OP_ADD_RI:
+        case VM_OP_SUB_RI: {
+            const int32_t imm = summa_vm_sc(ins);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X1, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc);
+            summa_jit_a64_lsl_imm(b, A64_X1, A64_X1, 16u);
+            const int32_t eff = (op == VM_OP_ADD_RI) ? imm : -imm;
+            if (eff >= 0) {
+                summa_jit_a64_movz(b, A64_X2, (uint16_t)eff, 1u); /* eff << 16 */
+                summa_jit_a64_adds_reg(b, A64_X0, A64_X1, A64_X2);
+            } else {
+                summa_jit_a64_movz(b, A64_X2, (uint16_t)(-eff), 1u);
+                summa_jit_a64_subs_reg(b, A64_X0, A64_X1, A64_X2);
+            }
+            a64_emit_deopt_bcond(&ctx, A64_COND_VS, pc);
+            summa_jit_a64_lsr_imm(b, A64_X0, A64_X0, 16u);
+            if (a == rb) {
+                summa_jit_a64_str_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            } else {
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            }
+        } break;
+        case VM_OP_NEG_R: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X1, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc);
+            summa_jit_a64_lsl_imm(b, A64_X1, A64_X1, 16u);
+            summa_jit_a64_subs_reg(b, A64_X0, A64_ZR, A64_X1);
+            a64_emit_deopt_bcond(&ctx, A64_COND_VS, pc);
+            summa_jit_a64_lsr_imm(b, A64_X0, A64_X0, 16u);
+            if (a == rb) {
+                summa_jit_a64_str_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            } else {
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            }
+        } break;
+        case VM_OP_MUL_RR: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X2, A64_BASE, (uint32_t)rc * 8u);
+            summa_jit_a64_orr_reg(b, A64_X3, A64_X1, A64_X2);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X3, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc);
+            summa_jit_a64_sbfx(b, A64_X1, A64_X1, 0u, 48u);
+            summa_jit_a64_sbfx(b, A64_X2, A64_X2, 0u, 48u);
+            summa_jit_a64_mul(b, A64_X0, A64_X1, A64_X2);
+            summa_jit_a64_smulh(b, A64_X3, A64_X1, A64_X2);
+            summa_jit_a64_cmp_reg_asr(b, A64_X3, A64_X0, 63u);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_sbfx(b, A64_X4, A64_X0, 0u, 48u);
+            summa_jit_a64_cmp_reg(b, A64_X4, A64_X0);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ubfx(b, A64_X0, A64_X0, 0u, 48u);
+            if (a == rb || a == rc) {
+                summa_jit_a64_str_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            } else {
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            }
+        } break;
+        case VM_OP_REM_RR: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X2, A64_BASE, (uint32_t)rc * 8u);
+            summa_jit_a64_orr_reg(b, A64_X3, A64_X1, A64_X2);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X3, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc);
+            summa_jit_a64_sbfx(b, A64_X1, A64_X1, 0u, 48u);
+            summa_jit_a64_sbfx(b, A64_X2, A64_X2, 0u, 48u);
+            a64_emit_deopt_cbz_x(&ctx, A64_X2, pc);
+            summa_jit_a64_sdiv(b, A64_X3, A64_X1, A64_X2);
+            summa_jit_a64_msub(b, A64_X0, A64_X3, A64_X2, A64_X1);
+            summa_jit_a64_ubfx(b, A64_X0, A64_X0, 0u, 48u);
+            if (a == rb || a == rc) {
+                summa_jit_a64_str_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            } else {
+                a64_emit_set_reg(&ctx, a, A64_X0);
+            }
+        } break;
+        case VM_OP_NUM_EQ_RR:
+        case VM_OP_LT_RR:
+        case VM_OP_GT_RR:
+        case VM_OP_LE_RR:
+        case VM_OP_GE_RR: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X2, A64_BASE, (uint32_t)rc * 8u);
+            summa_jit_a64_orr_reg(b, A64_X3, A64_X1, A64_X2);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X3, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc);
+            uint32_t cond = A64_COND_EQ;
+            if (op == VM_OP_NUM_EQ_RR) {
+                summa_jit_a64_cmp_reg(b, A64_X1, A64_X2);
+            } else {
+                summa_jit_a64_lsl_imm(b, A64_X1, A64_X1, 16u);
+                summa_jit_a64_lsl_imm(b, A64_X2, A64_X2, 16u);
+                summa_jit_a64_cmp_reg(b, A64_X1, A64_X2);
+                if (op == VM_OP_LT_RR) {
+                    cond = A64_COND_LT;
+                } else if (op == VM_OP_GT_RR) {
+                    cond = A64_COND_GT;
+                } else if (op == VM_OP_LE_RR) {
+                    cond = A64_COND_LE;
+                } else {
+                    cond = A64_COND_GE;
+                }
+            }
+            summa_jit_a64_cset(b, A64_X0, cond);
+            summa_jit_a64_orr_reg(b, A64_X0, A64_FALSE, A64_X0);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_ZERO_P: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X1, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc);
+            summa_jit_a64_cmp_imm(b, A64_X1, 0u);
+            summa_jit_a64_cset(b, A64_X0, A64_COND_EQ);
+            summa_jit_a64_orr_reg(b, A64_X0, A64_FALSE, A64_X0);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_NOT: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_FALSE);
+            summa_jit_a64_cset(b, A64_X0, A64_COND_EQ);
+            summa_jit_a64_orr_reg(b, A64_X0, A64_FALSE, A64_X0);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_EQ_P: {
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rc * 8u);
+            summa_jit_a64_cmp_reg(b, A64_X0, A64_X1);
+            const uint32_t not_eq = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+            summa_jit_a64_orr_imm1(b, A64_X0, A64_FALSE);
+            const uint32_t done_eq = summa_jit_a64_b(b, 0);
+            summa_jit_a64_patch(b, not_eq, b->len, A64_FIXUP_BCOND19);
+            /* If X0 is not BOXED (0xFFFF), PROC (0xFFFC), or SPROC (0x0003), result is #f! */
+            summa_jit_a64_lsr_imm(b, A64_X2, A64_X0, 48u);
+            summa_jit_a64_movz(b, A64_X3, 0xFFFFu, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+            const uint32_t slow1 = summa_jit_a64_b_cond(b, A64_COND_EQ, 0);
+            summa_jit_a64_movz(b, A64_X3, 0xFFFCu, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+            const uint32_t slow2 = summa_jit_a64_b_cond(b, A64_COND_EQ, 0);
+            summa_jit_a64_cmp_imm(b, A64_X2, 0x0003u);
+            const uint32_t slow3 = summa_jit_a64_b_cond(b, A64_COND_EQ, 0);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_FALSE);
+            const uint32_t done_f = summa_jit_a64_b(b, 0);
+            summa_jit_a64_patch(b, slow1, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_patch(b, slow2, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_patch(b, slow3, b->len, A64_FIXUP_BCOND19);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_val_eq));
+            summa_jit_a64_patch(b, done_eq, b->len, A64_FIXUP_B26);
+            summa_jit_a64_patch(b, done_f, b->len, A64_FIXUP_B26);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_NULL_P: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_NULL);
+            summa_jit_a64_cset(b, A64_X0, A64_COND_EQ);
+            summa_jit_a64_orr_reg(b, A64_X0, A64_FALSE, A64_X0);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_PAIR_P: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X1, A64_X1, 48u);
+            summa_jit_a64_movz(b, A64_X2, 0xFFF8u, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_X2);
+            summa_jit_a64_cset(b, A64_X0, A64_COND_EQ);
+            summa_jit_a64_orr_reg(b, A64_X0, A64_FALSE, A64_X0);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_CAR:
+        case VM_OP_CDR: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X2, A64_X1, 48u);
+            summa_jit_a64_movz(b, A64_X3, 0xFFF8u, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 0u, 48u);
+            const uint32_t field_off = (op == VM_OP_CAR) ? (uint32_t)offsetof(struct SummaSchemePair_t, car)
+                                                         : (uint32_t)offsetof(struct SummaSchemePair_t, cdr);
+            summa_jit_a64_add_imm(b, A64_X0, A64_X1, field_off);
+            a64_emit_box_scheme_val_x0(&ctx, op == VM_OP_CDR);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_CADR:
+        case VM_OP_CDDR: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X2, A64_X1, 48u);
+            summa_jit_a64_movz(b, A64_X3, 0xFFF8u, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 0u, 48u);
+            summa_jit_a64_ldr_w(
+                b,
+                A64_X2,
+                A64_X1,
+                (uint32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, type)));
+            summa_jit_a64_cmp_imm(b, A64_X2, (uint32_t)SummaSchemePairType);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ldr_x(
+                b,
+                A64_X1,
+                A64_X1,
+                (uint32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, value)));
+            a64_emit_deopt_cbz_x(&ctx, A64_X1, pc);
+            const uint32_t field_off = (op == VM_OP_CADR) ? (uint32_t)offsetof(struct SummaSchemePair_t, car)
+                                                          : (uint32_t)offsetof(struct SummaSchemePair_t, cdr);
+            summa_jit_a64_add_imm(b, A64_X0, A64_X1, field_off);
+            a64_emit_box_scheme_val_x0(&ctx, op == VM_OP_CDDR);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_CONS: {
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rc * 8u);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_cons_fast));
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_LIST: {
+            summa_jit_a64_add_imm(b, A64_X0, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_movz(b, A64_X1, (uint16_t)rc, 0u);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_list_fast));
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_VEC_REF: {
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_ldr_x(b, A64_X2, A64_BASE, (uint32_t)rc * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X1, 48u);
+            summa_jit_a64_movz(b, A64_X4, 0xFFFBu, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X3, A64_X4);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X2, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc);
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 0u, 48u);
+            summa_jit_a64_sbfx(b, A64_X2, A64_X2, 0u, 48u);
+            summa_jit_a64_ldr_x(b, A64_X3, A64_X1, (uint32_t)offsetof(SummaList_t, length));
+            summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+            a64_emit_deopt_bcond(&ctx, A64_COND_HS, pc); /* unsigned >= catches idx < 0 and idx >= len */
+            summa_jit_a64_ldr_x(b, A64_X4, A64_X1, (uint32_t)offsetof(SummaList_t, value));
+            summa_jit_a64_add_reg(b, A64_X0, A64_X4, A64_X2, 4u); /* sizeof(SummaSchemeValue) == 16 */
+            a64_emit_box_scheme_val_x0(&ctx, false);
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_VEC_SET: {
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X0, 48u);
+            summa_jit_a64_movz(b, A64_X4, 0xFFFBu, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X3, A64_X4);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_lsr_imm(b, A64_X3, A64_X1, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X3, pc);
+            summa_jit_a64_ubfx(b, A64_X0, A64_X0, 0u, 48u); /* vec */
+            summa_jit_a64_sbfx(b, A64_X1, A64_X1, 0u, 48u); /* idx */
+            summa_jit_a64_ldr_x(b, A64_X3, A64_X0, (uint32_t)offsetof(SummaList_t, length));
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_X3);
+            a64_emit_deopt_bcond(&ctx, A64_COND_HS, pc);
+            summa_jit_a64_ldr_x(b, A64_X2, A64_BASE, (uint32_t)rc * 8u); /* val */
+            /* Fast inline path for scalar old element + bool/fixnum new value */
+            summa_jit_a64_ldr_x(b, A64_X4, A64_X0, (uint32_t)offsetof(SummaList_t, value));
+            summa_jit_a64_add_reg(b, A64_X4, A64_X4, A64_X1, 4u); /* &vec->value[idx] */
+            summa_jit_a64_ldr_w(b, A64_X5, A64_X4, (uint32_t)offsetof(SummaSchemeValue, type));
+            summa_jit_a64_cmp_imm(b, A64_X5, (uint32_t)SUMMA_SCHEME_FIRST_HEAP_TYPE);
+            const uint32_t slow_old = summa_jit_a64_b_cond(b, A64_COND_HS, 0);
+            summa_jit_a64_lsr_imm(b, A64_X6, A64_X2, 48u);
+            const uint32_t not_fix = summa_jit_a64_cbnz_x(b, A64_X6, 0);
+            summa_jit_a64_movz(b, A64_X5, (uint16_t)SummaSchemeIntegerType, 0u);
+            summa_jit_a64_str_w(b, A64_X5, A64_X4, (uint32_t)offsetof(SummaSchemeValue, type));
+            summa_jit_a64_sbfx(b, A64_X5, A64_X2, 0u, 48u);
+            summa_jit_a64_str_x(b, A64_X5, A64_X4, (uint32_t)offsetof(SummaSchemeValue, value));
+            const uint32_t done_vs1 = summa_jit_a64_b(b, 0);
+            summa_jit_a64_patch(b, not_fix, b->len, A64_FIXUP_CBZ19);
+            summa_jit_a64_cmp_imm(b, A64_X6, 0x0006u); /* TAG_BOOL */
+            const uint32_t slow_val = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+            summa_jit_a64_movz(b, A64_X5, (uint16_t)SummaSchemeBooleanType, 0u);
+            summa_jit_a64_str_w(b, A64_X5, A64_X4, (uint32_t)offsetof(SummaSchemeValue, type));
+            summa_jit_a64_ubfx(b, A64_X5, A64_X2, 0u, 1u);
+            summa_jit_a64_str_x(b, A64_X5, A64_X4, (uint32_t)offsetof(SummaSchemeValue, value));
+            const uint32_t done_vs2 = summa_jit_a64_b(b, 0);
+            summa_jit_a64_patch(b, slow_old, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_patch(b, slow_val, b->len, A64_FIXUP_BCOND19);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_vec_set_slow));
+            summa_jit_a64_patch(b, done_vs1, b->len, A64_FIXUP_B26);
+            summa_jit_a64_patch(b, done_vs2, b->len, A64_FIXUP_B26);
+        } break;
+
+        /* ── Control Flow & Fused Compare-and-Branches ─────────────────── */
+        case VM_OP_JMP: {
+            const int32_t  tpc = (int32_t)(pc + 1u) + summa_vm_sjx(ins);
+            const uint32_t w   = summa_jit_a64_b(b, 0);
+            summa_jit_fixup_push(&ctx.br_fixups, w, (uint32_t)tpc, A64_FIXUP_B26);
+        } break;
+        case VM_OP_JMP_SELF: {
+            const uint32_t w = summa_jit_a64_b(b, 0);
+            summa_jit_fixup_push(&ctx.stub_fixups, w, SUMMA_JIT_STUB_TAIL_ENTRY, A64_FIXUP_B26);
+        } break;
+        case VM_OP_JMP_NOT_EPOCH: {
+            /* Epoch validated before entering JIT; always falls through. */
+        } break;
+        case VM_OP_JMP_FALSE:
+        case VM_OP_JMP_TRUE: {
+            const uint32_t tpc = (uint32_t)((int32_t)(pc + 1u) + summa_vm_sbx(ins));
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            summa_jit_a64_cmp_reg(b, A64_X0, A64_FALSE);
+            const uint32_t w = summa_jit_a64_b_cond(b, (op == VM_OP_JMP_FALSE) ? A64_COND_EQ : A64_COND_NE, 0);
+            summa_jit_fixup_push(&ctx.br_fixups, w, tpc, A64_FIXUP_BCOND19);
+        } break;
+        case VM_OP_JMP_NULL:
+        case VM_OP_JMP_NOT_NULL: {
+            const uint32_t tpc = (uint32_t)((int32_t)(pc + 1u) + summa_vm_sbx(ins));
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            summa_jit_a64_cmp_reg(b, A64_X0, A64_NULL);
+            const uint32_t w = summa_jit_a64_b_cond(b, (op == VM_OP_JMP_NULL) ? A64_COND_EQ : A64_COND_NE, 0);
+            summa_jit_fixup_push(&ctx.br_fixups, w, tpc, A64_FIXUP_BCOND19);
+        } break;
+        case VM_OP_JMP_PAIR:
+        case VM_OP_JMP_NOT_PAIR: {
+            const uint32_t tpc = (uint32_t)((int32_t)(pc + 1u) + summa_vm_sbx(ins));
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X0, A64_X0, 48u);
+            summa_jit_a64_movz(b, A64_X1, 0xFFF8u, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X0, A64_X1);
+            const uint32_t w = summa_jit_a64_b_cond(b, (op == VM_OP_JMP_PAIR) ? A64_COND_EQ : A64_COND_NE, 0);
+            summa_jit_fixup_push(&ctx.br_fixups, w, tpc, A64_FIXUP_BCOND19);
+        } break;
+        case VM_OP_JMP_ZERO:
+        case VM_OP_JMP_NOT_ZERO: {
+            const uint32_t tpc = (uint32_t)((int32_t)(pc + 1u) + summa_vm_sbx(ins));
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X1, A64_X0, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X1, pc);
+            const uint32_t w =
+                (op == VM_OP_JMP_ZERO) ? summa_jit_a64_cbz_x(b, A64_X0, 0) : summa_jit_a64_cbnz_x(b, A64_X0, 0);
+            summa_jit_fixup_push(&ctx.br_fixups, w, tpc, A64_FIXUP_CBZ19);
+        } break;
+        case VM_OP_JEQ_RI:
+        case VM_OP_JNE_RI:
+        case VM_OP_JLT_RI:
+        case VM_OP_JNOT_LT_RI:
+        case VM_OP_JGT_RI:
+        case VM_OP_JNOT_GT_RI:
+        case VM_OP_JLE_RI:
+        case VM_OP_JNOT_LE_RI:
+        case VM_OP_JGE_RI:
+        case VM_OP_JNOT_GE_RI: {
+            static const uint32_t ri_conds[10] = {
+                A64_COND_EQ,
+                A64_COND_NE,
+                A64_COND_LT,
+                A64_COND_GE,
+                A64_COND_GT,
+                A64_COND_LE,
+                A64_COND_LE,
+                A64_COND_GT,
+                A64_COND_GE,
+                A64_COND_LT,
+            };
+            const int32_t  imm  = summa_vm_sb(ins);
+            const uint32_t tpc  = (pc + 1u) + (uint32_t)rc;
+            const uint32_t cond = ri_conds[op - VM_OP_JEQ_RI];
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X1, A64_X0, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X1, pc);
+            summa_jit_a64_sbfx(b, A64_X0, A64_X0, 0u, 48u);
+            if (imm >= 0) {
+                summa_jit_a64_cmp_imm(b, A64_X0, (uint32_t)imm);
+            } else {
+                summa_jit_a64_cmn_imm(b, A64_X0, (uint32_t)(-imm));
+            }
+            const uint32_t w = summa_jit_a64_b_cond(b, cond, 0);
+            summa_jit_fixup_push(&ctx.br_fixups, w, tpc, A64_FIXUP_BCOND19);
+        } break;
+        case VM_OP_JEQ_RR:
+        case VM_OP_JNE_RR:
+        case VM_OP_JLT_RR:
+        case VM_OP_JNOT_LT_RR:
+        case VM_OP_JGT_RR:
+        case VM_OP_JNOT_GT_RR:
+        case VM_OP_JLE_RR:
+        case VM_OP_JNOT_LE_RR:
+        case VM_OP_JGE_RR:
+        case VM_OP_JNOT_GE_RR: {
+            static const uint32_t rr_conds[10] = {
+                A64_COND_EQ,
+                A64_COND_NE,
+                A64_COND_LT,
+                A64_COND_GE,
+                A64_COND_GT,
+                A64_COND_LE,
+                A64_COND_LE,
+                A64_COND_GT,
+                A64_COND_GE,
+                A64_COND_LT,
+            };
+            const uint32_t tpc  = (pc + 1u) + (uint32_t)rc;
+            const uint32_t cond = rr_conds[op - VM_OP_JEQ_RR];
+            summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)a * 8u);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_BASE, (uint32_t)rb * 8u);
+            summa_jit_a64_orr_reg(b, A64_X2, A64_X0, A64_X1);
+            summa_jit_a64_lsr_imm(b, A64_X2, A64_X2, 48u);
+            a64_emit_deopt_cbnz_x(&ctx, A64_X2, pc);
+            if (op == VM_OP_JEQ_RR || op == VM_OP_JNE_RR) {
+                summa_jit_a64_cmp_reg(b, A64_X0, A64_X1);
+            } else {
+                summa_jit_a64_lsl_imm(b, A64_X0, A64_X0, 16u);
+                summa_jit_a64_lsl_imm(b, A64_X1, A64_X1, 16u);
+                summa_jit_a64_cmp_reg(b, A64_X0, A64_X1);
+            }
+            const uint32_t w = summa_jit_a64_b_cond(b, cond, 0);
+            summa_jit_fixup_push(&ctx.br_fixups, w, tpc, A64_FIXUP_BCOND19);
+        } break;
+
+        /* ── Closures, Calls & Return ──────────────────────────────────── */
+        case VM_OP_MAKE_CLOSURE: {
+            const uint16_t bx = summa_vm_bx(ins);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_CTX);
+            summa_jit_a64_mov_reg(b, A64_X1, A64_FR);
+            summa_jit_a64_movz(b, A64_X2, bx, 0u);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_make_closure));
+            a64_emit_set_reg(&ctx, a, A64_X0);
+        } break;
+        case VM_OP_TAIL_SELF: {
+            if (proto->has_rest) {
+                a64_emit_deopt_always(&ctx, pc);
+            } else {
+                const uint16_t fixed = proto->arity;
+                for (uint16_t i = 0u; i < fixed; i++) {
+                    const uint8_t src_r = (uint8_t)(a + i);
+                    summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, (uint32_t)src_r * 8u);
+                    summa_jit_a64_str_x(b, A64_UNSPEC, A64_BASE, (uint32_t)src_r * 8u);
+                    a64_emit_set_reg(&ctx, (uint8_t)i, A64_X0);
+                }
+                const uint32_t w = summa_jit_a64_b(b, 0);
+                summa_jit_fixup_push(&ctx.stub_fixups, w, SUMMA_JIT_STUB_TAIL_ENTRY, A64_FIXUP_B26);
+            }
+        } break;
+        case VM_OP_CALL_SELF: {
+            if (proto->has_rest) {
+                a64_emit_deopt_always(&ctx, pc);
+            } else {
+                const uint8_t  dest      = a;
+                const uint8_t  arg_start = rb;
+                const bool     multi_ok  = (rc & 0x80u) != 0u;
+                const uint16_t fixed     = proto->arity;
+                const uint32_t max_regs  = proto->max_regs;
+
+                /* Recursion depth check */
+                summa_jit_a64_ldr_w(b, A64_X1, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+                summa_jit_a64_ldr_x(b, A64_X2, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, base_depth));
+                summa_jit_a64_add_reg(b, A64_X2, A64_X2, A64_X1, 0u);
+                summa_jit_a64_cmp_imm(b, A64_X2, (uint32_t)SUMMA_SCHEME_MAX_DEPTH);
+                const uint32_t ovf_d = summa_jit_a64_b_cond(b, A64_COND_HS, 0);
+                summa_jit_fixup_push(&ctx.stub_fixups, ovf_d, SUMMA_JIT_STUB_MAX_DEPTH, A64_FIXUP_BCOND19);
+
+                /* Save caller resume metadata */
+                summa_jit_a64_movz(b, A64_X3, (uint16_t)(pc + 1u), 0u);
+                summa_jit_a64_str_h(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, saved_pc));
+                summa_jit_a64_movz(b, A64_X3, (uint16_t)dest, 0u);
+                summa_jit_a64_str_b(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, dest_reg));
+                summa_jit_a64_ldr_b(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, flags));
+                if (multi_ok) {
+                    /* clear bit 0: flags &= ~1 */
+                    summa_jit_a64_lsr_imm(b, A64_X3, A64_X3, 1u);
+                    summa_jit_a64_lsl_imm(b, A64_X3, A64_X3, 1u);
+                } else {
+                    summa_jit_a64_orr_imm1(b, A64_X3, A64_X3);
+                }
+                summa_jit_a64_str_b(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, flags));
+
+                /* Check stack_cap and frames_cap */
+                summa_jit_a64_ldr_w(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+                summa_jit_a64_add_imm(b, A64_X2, A64_X2, max_regs); /* new_bp */
+                summa_jit_a64_add_imm(b, A64_X3, A64_X2, max_regs); /* need_stack */
+                summa_jit_a64_ldr_w(b, A64_X4, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack_cap));
+                summa_jit_a64_cmp_reg(b, A64_X3, A64_X4);
+                const uint32_t need_g1 = summa_jit_a64_b_cond(b, A64_COND_HI, 0);
+                summa_jit_a64_add_imm(b, A64_X5, A64_X1, 2u); /* need_frames = fp + 2 */
+                summa_jit_a64_ldr_w(b, A64_X6, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, frames_cap));
+                summa_jit_a64_cmp_reg(b, A64_X5, A64_X6);
+                const uint32_t no_grow = summa_jit_a64_b_cond(b, A64_COND_LS, 0);
+                summa_jit_a64_patch(b, need_g1, b->len, A64_FIXUP_BCOND19);
+                summa_jit_a64_mov_reg(b, A64_X0, A64_VM);
+                summa_jit_a64_mov_reg(b, A64_X1, A64_X3);
+                summa_jit_a64_ldr_w(b, A64_X2, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+                summa_jit_a64_add_imm(b, A64_X2, A64_X2, 2u);
+                a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_grow_for_call));
+                /* Reload X1=fp, A64_FR, A64_BASE, X2=new_bp */
+                summa_jit_a64_ldr_w(b, A64_X1, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+                summa_jit_a64_ldr_x(b, A64_FR, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, frames));
+                summa_jit_a64_add_reg(b, A64_FR, A64_FR, A64_X1, 5u);
+                summa_jit_a64_ldr_w(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+                summa_jit_a64_ldr_x(b, A64_BASE, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack));
+                summa_jit_a64_add_reg(b, A64_BASE, A64_BASE, A64_X2, 3u);
+                summa_jit_a64_add_imm(b, A64_X2, A64_X2, max_regs);
+                summa_jit_a64_patch(b, no_grow, b->len, A64_FIXUP_BCOND19);
+
+                /* X4 = cbase = A64_BASE + max_regs * 8 */
+                summa_jit_a64_add_imm(b, A64_X4, A64_BASE, max_regs * 8u);
+                for (uint16_t i = 0u; i < fixed; i++) {
+                    const uint32_t soff = (uint32_t)(arg_start + i) * 8u;
+                    summa_jit_a64_ldr_x(b, A64_X5, A64_BASE, soff);
+                    summa_jit_a64_str_x(b, A64_UNSPEC, A64_BASE, soff);
+                    summa_jit_a64_str_x(b, A64_X5, A64_X4, (uint32_t)i * 8u);
+                }
+                if (max_regs - fixed <= 12u) {
+                    for (uint32_t i = fixed; i < max_regs; i++) {
+                        summa_jit_a64_str_x(b, A64_UNSPEC, A64_X4, i * 8u);
+                    }
+                } else {
+                    summa_jit_a64_movz(b, A64_X5, fixed, 0u);
+                    summa_jit_a64_movz(b, A64_X6, (uint16_t)max_regs, 0u);
+                    const uint32_t cloop = b->len;
+                    summa_jit_a64_str_x_reg_lsl3(b, A64_UNSPEC, A64_X4, A64_X5);
+                    summa_jit_a64_add_imm(b, A64_X5, A64_X5, 1u);
+                    summa_jit_a64_cmp_reg(b, A64_X5, A64_X6);
+                    summa_jit_a64_b_cond(b, A64_COND_LO, (int32_t)cloop - (int32_t)b->len);
+                }
+
+                /* Push callee frame at A64_FR + 32 */
+                summa_jit_a64_ldr_x(b, A64_X5, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proc));
+                summa_jit_a64_ldr_x(b, A64_X6, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proto));
+                summa_jit_a64_ldr_x(b, A64_X7, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, base_env));
+                summa_jit_a64_add_imm(b, A64_X1, A64_X1, 1u);
+                summa_jit_a64_str_w(b, A64_X1, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+                summa_jit_a64_add_imm(b, A64_FR, A64_FR, 32u);
+                summa_jit_a64_str_x(b, A64_X5, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proc));
+                summa_jit_a64_str_x(b, A64_X6, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proto));
+                summa_jit_a64_str_x(b, A64_X7, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, base_env));
+                /* bp (low 32) | saved_pc=0, dest_reg=0, flags=0 (high 32) */
+                summa_jit_a64_str_x(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+                summa_jit_a64_mov_reg(b, A64_BASE, A64_X4);
+
+                /* Direct native self call */
+                const uint32_t bl_self = summa_jit_a64_bl(b, 0);
+                summa_jit_fixup_push(&ctx.stub_fixups, bl_self, SUMMA_JIT_STUB_FAST_ENTRY, A64_FIXUP_BL26);
+
+                /* Check status (X1 != 0 -> bail) */
+                const uint32_t bail_w = summa_jit_a64_cbnz_x(b, A64_X1, 0);
+                summa_jit_fixup_push(&ctx.stub_fixups, bail_w, SUMMA_JIT_STUB_BAIL, A64_FIXUP_CBZ19);
+
+                if (!multi_ok) {
+                    summa_jit_a64_lsr_imm(b, A64_X2, A64_X0, 48u);
+                    summa_jit_a64_movz(b, A64_X3, 0xFFFEu, 0u); /* TAG_VALUES */
+                    summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+                    const uint32_t mv_err = summa_jit_a64_b_cond(b, A64_COND_EQ, 0);
+                    summa_jit_fixup_push(&ctx.stub_fixups, mv_err, SUMMA_JIT_STUB_EXPECT_SINGLE, A64_FIXUP_BCOND19);
+                }
+                a64_emit_set_reg(&ctx, dest, A64_X0);
+            }
+        } break;
+        case VM_OP_CALL_KNOWN: {
+            const uint8_t                      arg_start = a;
+            const uint16_t                     bx        = summa_vm_bx(ins);
+            const SummaSchemeVmCallSite* const cs_const  = &proto->call_sites[bx];
+            const uint8_t                      dest      = cs_const->dest_reg;
+            const uint8_t                      argc      = cs_const->argc;
+            const bool                         multi_ok  = cs_const->multi_ok;
+
+            /* X12 = &proto->call_sites[bx] */
+            summa_jit_a64_mov_imm64(b, A64_X12, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, ic_epoch));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, ic_epoch_ptr));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_X2, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_X2);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, base_env_id));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_X2, (uint32_t)offsetof(struct SummaSchemeEnvironment_t, env_id));
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_X2);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+
+            /* X13 = tp = cs->proto */
+            summa_jit_a64_ldr_x(b, A64_X13, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, proto));
+            a64_emit_deopt_cbz_x(&ctx, A64_X13, pc);
+            summa_jit_a64_ldr_b(b, A64_X1, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, has_rest));
+            a64_emit_deopt_cbnz_w(&ctx, A64_X1, pc);
+            a64_emit_check_tp_epochs(&ctx, A64_X13, false, pc);
+
+            /* Ensure tp->jit_code != nullptr (lazily compile if hot) */
+            summa_jit_a64_ldr_x(b, A64_X14, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            const uint32_t has_jit = summa_jit_a64_cbnz_x(b, A64_X14, 0);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_X13);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_try_compile));
+            summa_jit_a64_mov_reg(b, A64_X14, A64_X0);
+            a64_emit_deopt_cbz_x(&ctx, A64_X14, pc);
+            /* Reload X12=cs, X13=tp after helper call */
+            summa_jit_a64_mov_imm64(b, A64_X12, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_a64_ldr_x(b, A64_X13, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_a64_patch(b, has_jit, b->len, A64_FIXUP_CBZ19);
+
+            /* Recursion depth check */
+            summa_jit_a64_ldr_w(b, A64_X1, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, base_depth));
+            summa_jit_a64_add_reg(b, A64_X2, A64_X2, A64_X1, 0u);
+            summa_jit_a64_cmp_imm(b, A64_X2, (uint32_t)SUMMA_SCHEME_MAX_DEPTH);
+            const uint32_t ovf_d = summa_jit_a64_b_cond(b, A64_COND_HS, 0);
+            summa_jit_fixup_push(&ctx.stub_fixups, ovf_d, SUMMA_JIT_STUB_MAX_DEPTH, A64_FIXUP_BCOND19);
+
+            /* Save caller resume metadata */
+            summa_jit_a64_movz(b, A64_X3, (uint16_t)(pc + 1u), 0u);
+            summa_jit_a64_str_h(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, saved_pc));
+            summa_jit_a64_movz(b, A64_X3, (uint16_t)dest, 0u);
+            summa_jit_a64_str_b(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, dest_reg));
+            summa_jit_a64_ldr_b(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, flags));
+            if (multi_ok) {
+                summa_jit_a64_lsr_imm(b, A64_X3, A64_X3, 1u);
+                summa_jit_a64_lsl_imm(b, A64_X3, A64_X3, 1u);
+            } else {
+                summa_jit_a64_orr_imm1(b, A64_X3, A64_X3);
+            }
+            summa_jit_a64_str_b(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, flags));
+
+            /* Stack & frame capacity check */
+            summa_jit_a64_ldr_w(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_a64_add_imm(b, A64_X2, A64_X2, proto->max_regs); /* new_bp */
+            summa_jit_a64_ldr_h(b, A64_X7, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_a64_add_reg(b, A64_X3, A64_X2, A64_X7, 0u); /* need_stack */
+            summa_jit_a64_ldr_w(b, A64_X4, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack_cap));
+            summa_jit_a64_cmp_reg(b, A64_X3, A64_X4);
+            const uint32_t need_g1 = summa_jit_a64_b_cond(b, A64_COND_HI, 0);
+            summa_jit_a64_add_imm(b, A64_X5, A64_X1, 2u);
+            summa_jit_a64_ldr_w(b, A64_X6, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, frames_cap));
+            summa_jit_a64_cmp_reg(b, A64_X5, A64_X6);
+            const uint32_t no_grow = summa_jit_a64_b_cond(b, A64_COND_LS, 0);
+            summa_jit_a64_patch(b, need_g1, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_VM);
+            summa_jit_a64_mov_reg(b, A64_X1, A64_X3);
+            summa_jit_a64_ldr_w(b, A64_X2, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_add_imm(b, A64_X2, A64_X2, 2u);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_grow_for_call));
+            summa_jit_a64_mov_imm64(b, A64_X12, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_a64_ldr_x(b, A64_X13, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_a64_ldr_x(b, A64_X14, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            summa_jit_a64_ldr_h(b, A64_X7, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_a64_ldr_w(b, A64_X1, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_ldr_x(b, A64_FR, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, frames));
+            summa_jit_a64_add_reg(b, A64_FR, A64_FR, A64_X1, 5u);
+            summa_jit_a64_ldr_w(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_a64_ldr_x(b, A64_BASE, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack));
+            summa_jit_a64_add_reg(b, A64_BASE, A64_BASE, A64_X2, 3u);
+            summa_jit_a64_add_imm(b, A64_X2, A64_X2, proto->max_regs);
+            summa_jit_a64_patch(b, no_grow, b->len, A64_FIXUP_BCOND19);
+
+            /* Copy args into cbase = A64_BASE + proto->max_regs * 8 */
+            summa_jit_a64_add_imm(b, A64_X4, A64_BASE, (uint32_t)proto->max_regs * 8u);
+            for (uint8_t i = 0u; i < argc; i++) {
+                const uint32_t soff = (uint32_t)(arg_start + i) * 8u;
+                summa_jit_a64_ldr_x(b, A64_X5, A64_BASE, soff);
+                summa_jit_a64_str_x(b, A64_UNSPEC, A64_BASE, soff);
+                summa_jit_a64_str_x(b, A64_X5, A64_X4, (uint32_t)i * 8u);
+            }
+            /* Zero cbase[argc .. tp->max_regs - 1] */
+            summa_jit_a64_movz(b, A64_X5, (uint16_t)argc, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X5, A64_X7);
+            const uint32_t skip_z = summa_jit_a64_b_cond(b, A64_COND_HS, 0);
+            const uint32_t zloop  = b->len;
+            summa_jit_a64_str_x_reg_lsl3(b, A64_UNSPEC, A64_X4, A64_X5);
+            summa_jit_a64_add_imm(b, A64_X5, A64_X5, 1u);
+            summa_jit_a64_cmp_reg(b, A64_X5, A64_X7);
+            summa_jit_a64_b_cond(b, A64_COND_LO, (int32_t)zloop - (int32_t)b->len);
+            summa_jit_a64_patch(b, skip_z, b->len, A64_FIXUP_BCOND19);
+
+            /* Push callee frame */
+            summa_jit_a64_ldr_x(b, A64_X5, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, proc));
+            summa_jit_a64_ldr_x(b, A64_X6, A64_X5, (uint32_t)offsetof(struct SummaSchemeProcedure_t, closure));
+            summa_jit_a64_add_imm(b, A64_X1, A64_X1, 1u);
+            summa_jit_a64_str_w(b, A64_X1, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_add_imm(b, A64_FR, A64_FR, 32u);
+            summa_jit_a64_str_x(b, A64_X5, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proc));
+            summa_jit_a64_str_x(b, A64_X13, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proto));
+            summa_jit_a64_str_x(b, A64_X6, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_a64_str_x(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_a64_mov_reg(b, A64_BASE, A64_X4);
+            summa_jit_a64_ldr_x(b, A64_CONSTS, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+
+            summa_jit_a64_ldr_w(b, A64_X15, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, jit_fast_off));
+            summa_jit_a64_add_reg(b, A64_X16, A64_X14, A64_X15, 0u);
+            summa_jit_a64_blr(b, A64_X16);
+
+            const uint32_t bail_w = summa_jit_a64_cbnz_x(b, A64_X1, 0);
+            summa_jit_fixup_push(&ctx.stub_fixups, bail_w, SUMMA_JIT_STUB_BAIL, A64_FIXUP_CBZ19);
+
+            if (!multi_ok) {
+                summa_jit_a64_lsr_imm(b, A64_X2, A64_X0, 48u);
+                summa_jit_a64_movz(b, A64_X3, 0xFFFEu, 0u);
+                summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+                const uint32_t mv_err = summa_jit_a64_b_cond(b, A64_COND_EQ, 0);
+                summa_jit_fixup_push(&ctx.stub_fixups, mv_err, SUMMA_JIT_STUB_EXPECT_SINGLE, A64_FIXUP_BCOND19);
+            }
+            a64_emit_set_reg(&ctx, dest, A64_X0);
+        } break;
+        case VM_OP_TAIL_CALL_KNOWN: {
+            const uint8_t                      arg_start = a;
+            const uint16_t                     bx        = summa_vm_bx(ins);
+            const SummaSchemeVmCallSite* const cs_const  = &proto->call_sites[bx];
+            const uint8_t                      argc      = cs_const->argc;
+            const uint32_t                     old_max   = proto->max_regs;
+
+            summa_jit_a64_mov_imm64(b, A64_X12, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, ic_epoch));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, ic_epoch_ptr));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_X2, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_X2);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ldr_x(b, A64_X1, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, base_env_id));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_X2, (uint32_t)offsetof(struct SummaSchemeEnvironment_t, env_id));
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_X2);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+
+            summa_jit_a64_ldr_x(b, A64_X13, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, proto));
+            a64_emit_deopt_cbz_x(&ctx, A64_X13, pc);
+            summa_jit_a64_ldr_b(b, A64_X1, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, has_rest));
+            a64_emit_deopt_cbnz_w(&ctx, A64_X1, pc);
+            a64_emit_check_tp_epochs(&ctx, A64_X13, false, pc);
+
+            summa_jit_a64_ldr_x(b, A64_X14, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            const uint32_t has_jit = summa_jit_a64_cbnz_x(b, A64_X14, 0);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_X13);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_try_compile));
+            summa_jit_a64_mov_reg(b, A64_X14, A64_X0);
+            a64_emit_deopt_cbz_x(&ctx, A64_X14, pc);
+            summa_jit_a64_mov_imm64(b, A64_X12, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_a64_ldr_x(b, A64_X13, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_a64_patch(b, has_jit, b->len, A64_FIXUP_CBZ19);
+
+            /* Grow stack if new_max > old_max && fr->bp + new_max > vm->stack_cap */
+            summa_jit_a64_ldr_h(b, A64_X7, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_a64_ldr_w(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_a64_add_reg(b, A64_X3, A64_X2, A64_X7, 0u);
+            summa_jit_a64_ldr_w(b, A64_X4, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack_cap));
+            summa_jit_a64_cmp_reg(b, A64_X3, A64_X4);
+            const uint32_t no_grow = summa_jit_a64_b_cond(b, A64_COND_LS, 0);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_VM);
+            summa_jit_a64_mov_reg(b, A64_X1, A64_X3);
+            summa_jit_a64_movz(b, A64_X2, 0u, 0u);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_grow_for_call));
+            summa_jit_a64_ldr_w(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_a64_ldr_x(b, A64_BASE, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack));
+            summa_jit_a64_add_reg(b, A64_BASE, A64_BASE, A64_X2, 3u);
+            summa_jit_a64_patch(b, no_grow, b->len, A64_FIXUP_BCOND19);
+
+            if (arg_start != 0u) {
+                for (uint8_t i = 0u; i < argc; i++) {
+                    const uint32_t soff = (uint32_t)(arg_start + i) * 8u;
+                    summa_jit_a64_ldr_x(b, A64_X0, A64_BASE, soff);
+                    summa_jit_a64_str_x(b, A64_UNSPEC, A64_BASE, soff);
+                    a64_emit_set_reg(&ctx, i, A64_X0);
+                }
+            }
+            /* Release base[argc .. old_max - 1] */
+            for (uint32_t i = argc; i < old_max; i++) {
+                summa_jit_a64_ldr_x(b, A64_X9, A64_BASE, i * 8u);
+                summa_jit_a64_str_x(b, A64_UNSPEC, A64_BASE, i * 8u);
+                a64_emit_release_x9(&ctx);
+            }
+            /* Zero base[old_max .. new_max - 1] */
+            summa_jit_a64_mov_imm64(b, A64_X12, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_a64_ldr_x(b, A64_X13, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_a64_ldr_h(b, A64_X7, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_a64_movz(b, A64_X5, (uint16_t)old_max, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X5, A64_X7);
+            const uint32_t skip_z = summa_jit_a64_b_cond(b, A64_COND_HS, 0);
+            const uint32_t zloop  = b->len;
+            summa_jit_a64_str_x_reg_lsl3(b, A64_UNSPEC, A64_BASE, A64_X5);
+            summa_jit_a64_add_imm(b, A64_X5, A64_X5, 1u);
+            summa_jit_a64_cmp_reg(b, A64_X5, A64_X7);
+            summa_jit_a64_b_cond(b, A64_COND_LO, (int32_t)zloop - (int32_t)b->len);
+            summa_jit_a64_patch(b, skip_z, b->len, A64_FIXUP_BCOND19);
+
+            /* Fast frame update when !(fr->flags & (OWNS_PROC|OWNS_PROTO)) && fr->base_env == target->closure */
+            summa_jit_a64_ldr_b(b, A64_X1, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, flags));
+            summa_jit_a64_ubfx(b, A64_X2, A64_X1, 1u, 2u); /* OWNS_PROC | OWNS_PROTO */
+            const uint32_t slow_upd1 = summa_jit_a64_cbnz_w(b, A64_X2, 0);
+            summa_jit_a64_ldr_x(b, A64_X3, A64_X12, (uint32_t)offsetof(SummaSchemeVmCallSite, proc));
+            summa_jit_a64_ldr_x(b, A64_X4, A64_X3, (uint32_t)offsetof(struct SummaSchemeProcedure_t, closure));
+            summa_jit_a64_ldr_x(b, A64_X5, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_a64_cmp_reg(b, A64_X4, A64_X5);
+            const uint32_t slow_upd2 = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+            summa_jit_a64_str_x(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proc));
+            summa_jit_a64_str_x(b, A64_X13, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proto));
+            summa_jit_a64_str_h(b, A64_ZR, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, saved_pc));
+            const uint32_t done_upd = summa_jit_a64_b(b, 0);
+
+            summa_jit_a64_patch(b, slow_upd1, b->len, A64_FIXUP_CBZ19);
+            summa_jit_a64_patch(b, slow_upd2, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_CTX);
+            summa_jit_a64_mov_reg(b, A64_X1, A64_FR);
+            summa_jit_a64_mov_reg(b, A64_X2, A64_X12);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_tail_update_known));
+            summa_jit_a64_ldr_x(b, A64_X13, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proto));
+            summa_jit_a64_patch(b, done_upd, b->len, A64_FIXUP_B26);
+
+            summa_jit_a64_ldr_x(b, A64_CONSTS, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+            summa_jit_a64_ldr_x(b, A64_X14, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            summa_jit_a64_ldr_w(b, A64_X15, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, jit_tail_off));
+            summa_jit_a64_add_reg(b, A64_X16, A64_X14, A64_X15, 0u);
+            summa_jit_a64_br(b, A64_X16);
+        } break;
+        case VM_OP_CALL: {
+            const uint8_t dest       = a;
+            const uint8_t callee_reg = rb;
+            const uint8_t argc       = (uint8_t)(rc & 0x7Fu);
+            const bool    multi_ok   = (rc & 0x80u) != 0u;
+            const uint8_t arg_start  = (uint8_t)(callee_reg + 1u);
+
+            summa_jit_a64_ldr_x(b, A64_X12, A64_BASE, (uint32_t)callee_reg * 8u);
+            summa_jit_a64_lsr_imm(b, A64_X1, A64_X12, 48u);
+            summa_jit_a64_movz(b, A64_X2, 0xFFFCu, 0u); /* TAG_PROC */
+            summa_jit_a64_cmp_reg(b, A64_X1, A64_X2);
+            const uint32_t is_p1 = summa_jit_a64_b_cond(b, A64_COND_EQ, 0);
+            summa_jit_a64_cmp_imm(b, A64_X1, 0x0003u); /* TAG_SPROC */
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_patch(b, is_p1, b->len, A64_FIXUP_BCOND19);
+
+            /* X12 = target = cv & PAYLOAD_MASK */
+            summa_jit_a64_ubfx(b, A64_X12, A64_X12, 0u, 48u);
+            summa_jit_a64_ldr_w(b, A64_X1, A64_X12, (uint32_t)offsetof(struct SummaSchemeProcedure_t, role));
+            a64_emit_deopt_cbnz_w(&ctx, A64_X1, pc); /* SUMMA_SCHEME_PROC_NORMAL == 0 */
+            summa_jit_a64_ldr_b(
+                b, A64_X1, A64_X12, (uint32_t)offsetof(struct SummaSchemeProcedure_t, vm_compile_state));
+            summa_jit_a64_cmp_imm(b, A64_X1, 1u);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            summa_jit_a64_ldr_x(b, A64_X13, A64_X12, (uint32_t)offsetof(struct SummaSchemeProcedure_t, vm_proto));
+            a64_emit_deopt_cbz_x(&ctx, A64_X13, pc);
+            summa_jit_a64_ldr_b(b, A64_X1, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, has_rest));
+            a64_emit_deopt_cbnz_w(&ctx, A64_X1, pc);
+            summa_jit_a64_ldr_h(b, A64_X1, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, arity));
+            summa_jit_a64_cmp_imm(b, A64_X1, (uint32_t)argc);
+            a64_emit_deopt_bcond(&ctx, A64_COND_NE, pc);
+            a64_emit_check_tp_epochs(&ctx, A64_X13, true, pc);
+
+            summa_jit_a64_ldr_x(b, A64_X14, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            const uint32_t has_jit = summa_jit_a64_cbnz_x(b, A64_X14, 0);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_X13);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_try_compile));
+            summa_jit_a64_mov_reg(b, A64_X14, A64_X0);
+            a64_emit_deopt_cbz_x(&ctx, A64_X14, pc);
+            summa_jit_a64_ldr_x(b, A64_X12, A64_BASE, (uint32_t)callee_reg * 8u);
+            summa_jit_a64_ubfx(b, A64_X12, A64_X12, 0u, 48u);
+            summa_jit_a64_ldr_x(b, A64_X13, A64_X12, (uint32_t)offsetof(struct SummaSchemeProcedure_t, vm_proto));
+            summa_jit_a64_patch(b, has_jit, b->len, A64_FIXUP_CBZ19);
+
+            /* Recursion depth check */
+            summa_jit_a64_ldr_w(b, A64_X1, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_ldr_x(b, A64_X2, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, base_depth));
+            summa_jit_a64_add_reg(b, A64_X2, A64_X2, A64_X1, 0u);
+            summa_jit_a64_cmp_imm(b, A64_X2, (uint32_t)SUMMA_SCHEME_MAX_DEPTH);
+            const uint32_t ovf_d = summa_jit_a64_b_cond(b, A64_COND_HS, 0);
+            summa_jit_fixup_push(&ctx.stub_fixups, ovf_d, SUMMA_JIT_STUB_MAX_DEPTH, A64_FIXUP_BCOND19);
+
+            /* Save caller resume metadata */
+            summa_jit_a64_movz(b, A64_X3, (uint16_t)(pc + 1u), 0u);
+            summa_jit_a64_str_h(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, saved_pc));
+            summa_jit_a64_movz(b, A64_X3, (uint16_t)dest, 0u);
+            summa_jit_a64_str_b(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, dest_reg));
+            summa_jit_a64_ldr_b(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, flags));
+            if (multi_ok) {
+                summa_jit_a64_lsr_imm(b, A64_X3, A64_X3, 1u);
+                summa_jit_a64_lsl_imm(b, A64_X3, A64_X3, 1u);
+            } else {
+                summa_jit_a64_orr_imm1(b, A64_X3, A64_X3);
+            }
+            summa_jit_a64_str_b(b, A64_X3, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, flags));
+
+            /* Stack & frame capacity check */
+            summa_jit_a64_ldr_w(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_a64_add_imm(b, A64_X2, A64_X2, proto->max_regs);
+            summa_jit_a64_ldr_h(b, A64_X7, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_a64_add_reg(b, A64_X3, A64_X2, A64_X7, 0u);
+            summa_jit_a64_ldr_w(b, A64_X4, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack_cap));
+            summa_jit_a64_cmp_reg(b, A64_X3, A64_X4);
+            const uint32_t need_g1 = summa_jit_a64_b_cond(b, A64_COND_HI, 0);
+            summa_jit_a64_add_imm(b, A64_X5, A64_X1, 2u);
+            summa_jit_a64_ldr_w(b, A64_X6, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, frames_cap));
+            summa_jit_a64_cmp_reg(b, A64_X5, A64_X6);
+            const uint32_t no_grow = summa_jit_a64_b_cond(b, A64_COND_LS, 0);
+            summa_jit_a64_patch(b, need_g1, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_VM);
+            summa_jit_a64_mov_reg(b, A64_X1, A64_X3);
+            summa_jit_a64_ldr_w(b, A64_X2, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_add_imm(b, A64_X2, A64_X2, 2u);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_grow_for_call));
+            summa_jit_a64_ldr_w(b, A64_X1, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_ldr_x(b, A64_FR, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, frames));
+            summa_jit_a64_add_reg(b, A64_FR, A64_FR, A64_X1, 5u);
+            summa_jit_a64_ldr_w(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_a64_ldr_x(b, A64_BASE, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack));
+            summa_jit_a64_add_reg(b, A64_BASE, A64_BASE, A64_X2, 3u);
+            summa_jit_a64_add_imm(b, A64_X2, A64_X2, proto->max_regs);
+            summa_jit_a64_ldr_x(b, A64_X12, A64_BASE, (uint32_t)callee_reg * 8u);
+            summa_jit_a64_ubfx(b, A64_X12, A64_X12, 0u, 48u);
+            summa_jit_a64_ldr_x(b, A64_X13, A64_X12, (uint32_t)offsetof(struct SummaSchemeProcedure_t, vm_proto));
+            summa_jit_a64_ldr_x(b, A64_X14, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            summa_jit_a64_ldr_h(b, A64_X7, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_a64_patch(b, no_grow, b->len, A64_FIXUP_BCOND19);
+
+            /* Move args & take ownership of callee_reg */
+            summa_jit_a64_add_imm(b, A64_X4, A64_BASE, (uint32_t)proto->max_regs * 8u);
+            for (uint8_t i = 0u; i < argc; i++) {
+                const uint32_t soff = (uint32_t)(arg_start + i) * 8u;
+                summa_jit_a64_ldr_x(b, A64_X5, A64_BASE, soff);
+                summa_jit_a64_str_x(b, A64_UNSPEC, A64_BASE, soff);
+                summa_jit_a64_str_x(b, A64_X5, A64_X4, (uint32_t)i * 8u);
+            }
+            summa_jit_a64_movz(b, A64_X5, (uint16_t)argc, 0u);
+            summa_jit_a64_cmp_reg(b, A64_X5, A64_X7);
+            const uint32_t skip_z = summa_jit_a64_b_cond(b, A64_COND_HS, 0);
+            const uint32_t zloop  = b->len;
+            summa_jit_a64_str_x_reg_lsl3(b, A64_UNSPEC, A64_X4, A64_X5);
+            summa_jit_a64_add_imm(b, A64_X5, A64_X5, 1u);
+            summa_jit_a64_cmp_reg(b, A64_X5, A64_X7);
+            summa_jit_a64_b_cond(b, A64_COND_LO, (int32_t)zloop - (int32_t)b->len);
+            summa_jit_a64_patch(b, skip_z, b->len, A64_FIXUP_BCOND19);
+
+            summa_jit_a64_str_x(b, A64_UNSPEC, A64_BASE, (uint32_t)callee_reg * 8u);
+
+            summa_jit_a64_ldr_x(b, A64_X6, A64_X12, (uint32_t)offsetof(struct SummaSchemeProcedure_t, closure));
+            summa_jit_a64_ldr_b(b, A64_X8, A64_X12, (uint32_t)offsetof(struct SummaSchemeProcedure_t, is_static));
+            summa_jit_a64_cmp_imm(b, A64_X8, 0u);
+            summa_jit_a64_cset(b, A64_X8, A64_COND_EQ);
+            summa_jit_a64_lsl_imm(b, A64_X8, A64_X8, 1u); /* SUMMA_VM_FR_OWNS_PROC = 1 << 1 */
+
+            summa_jit_a64_add_imm(b, A64_X1, A64_X1, 1u);
+            summa_jit_a64_str_w(b, A64_X1, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_add_imm(b, A64_FR, A64_FR, 32u);
+            summa_jit_a64_str_x(b, A64_X12, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proc));
+            summa_jit_a64_str_x(b, A64_X13, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proto));
+            summa_jit_a64_str_x(b, A64_X6, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_a64_str_x(b, A64_X2, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_a64_str_b(b, A64_X8, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, flags));
+            summa_jit_a64_mov_reg(b, A64_BASE, A64_X4);
+            summa_jit_a64_ldr_x(b, A64_CONSTS, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+
+            summa_jit_a64_ldr_w(b, A64_X15, A64_X13, (uint32_t)offsetof(struct SummaSchemeVmProto_t, jit_fast_off));
+            summa_jit_a64_add_reg(b, A64_X16, A64_X14, A64_X15, 0u);
+            summa_jit_a64_blr(b, A64_X16);
+
+            const uint32_t bail_w = summa_jit_a64_cbnz_x(b, A64_X1, 0);
+            summa_jit_fixup_push(&ctx.stub_fixups, bail_w, SUMMA_JIT_STUB_BAIL, A64_FIXUP_CBZ19);
+
+            if (!multi_ok) {
+                summa_jit_a64_lsr_imm(b, A64_X2, A64_X0, 48u);
+                summa_jit_a64_movz(b, A64_X3, 0xFFFEu, 0u);
+                summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+                const uint32_t mv_err = summa_jit_a64_b_cond(b, A64_COND_EQ, 0);
+                summa_jit_fixup_push(&ctx.stub_fixups, mv_err, SUMMA_JIT_STUB_EXPECT_SINGLE, A64_FIXUP_BCOND19);
+            }
+            a64_emit_set_reg(&ctx, dest, A64_X0);
+        } break;
+        case VM_OP_TAIL_CALL: {
+            a64_emit_deopt_always(&ctx, pc);
+        } break;
+        case VM_OP_RET: {
+            const uint32_t max_regs = proto->max_regs;
+            /* Save return value in callee-saved A64_SAVE (X28) */
+            summa_jit_a64_ldr_x(b, A64_SAVE, A64_BASE, (uint32_t)a * 8u);
+            /* Fast OR-all check when max_regs <= 16: if OR of all other slots < HEAP_MIN, skip all releases! */
+            if (max_regs > 1u && max_regs <= 16u) {
+                bool first = true;
+                for (uint32_t i = 0u; i < max_regs; i++) {
+                    if (i == a) {
+                        continue;
+                    }
+                    if (first) {
+                        summa_jit_a64_ldr_x(b, A64_X9, A64_BASE, i * 8u);
+                        first = false;
+                    } else {
+                        summa_jit_a64_ldr_x(b, A64_X10, A64_BASE, i * 8u);
+                        summa_jit_a64_orr_reg(b, A64_X9, A64_X9, A64_X10);
+                    }
+                }
+                summa_jit_a64_cmp_reg(b, A64_X9, A64_HEAP_MIN);
+                const uint32_t skip_rel = summa_jit_a64_b_cond(b, A64_COND_LO, 0);
+                for (uint32_t i = 0u; i < max_regs; i++) {
+                    if (i == a) {
+                        continue;
+                    }
+                    summa_jit_a64_ldr_x(b, A64_X9, A64_BASE, i * 8u);
+                    a64_emit_release_x9(&ctx);
+                }
+                summa_jit_a64_patch(b, skip_rel, b->len, A64_FIXUP_BCOND19);
+            } else if (max_regs > 16u) {
+                summa_jit_a64_str_x(b, A64_UNSPEC, A64_BASE, (uint32_t)a * 8u);
+                summa_jit_a64_movz(b, A64_X12, 0u, 0u);
+                summa_jit_a64_movz(b, A64_X13, (uint16_t)max_regs, 0u);
+                const uint32_t rloop = b->len;
+                summa_jit_a64_ldr_x_reg_lsl3(b, A64_X9, A64_BASE, A64_X12);
+                summa_jit_a64_cmp_reg(b, A64_X9, A64_HEAP_MIN);
+                const uint32_t rskip = summa_jit_a64_b_cond(b, A64_COND_LO, 0);
+                /* Save X12/X13 across potential destroy_heap C call */
+                summa_jit_a64_stp_pre(b, A64_X12, A64_X13, A64_SP, -16);
+                const uint32_t bl_rel = summa_jit_a64_bl(b, 0);
+                summa_jit_fixup_push(&ctx.stub_fixups, bl_rel, SUMMA_JIT_STUB_RELEASE, A64_FIXUP_BL26);
+                summa_jit_a64_ldp_post(b, A64_X12, A64_X13, A64_SP, 16);
+                summa_jit_a64_patch(b, rskip, b->len, A64_FIXUP_BCOND19);
+                summa_jit_a64_add_imm(b, A64_X12, A64_X12, 1u);
+                summa_jit_a64_cmp_reg(b, A64_X12, A64_X13);
+                summa_jit_a64_b_cond(b, A64_COND_LO, (int32_t)rloop - (int32_t)b->len);
+            }
+
+            /* Release owned proc/proto if flags & (OWNS_PROC | OWNS_PROTO) */
+            summa_jit_a64_ldr_b(b, A64_X1, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, flags));
+            summa_jit_a64_ubfx(b, A64_X1, A64_X1, 1u, 2u);
+            const uint32_t skip_own = summa_jit_a64_cbz_w(b, A64_X1, 0);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_CTX);
+            summa_jit_a64_mov_reg(b, A64_X1, A64_FR);
+            a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_pop_release_frame));
+            summa_jit_a64_patch(b, skip_own, b->len, A64_FIXUP_CBZ19);
+
+            /* Check vm->fp == ctx->entry_fp */
+            summa_jit_a64_ldr_w(b, A64_X2, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_ldr_w(b, A64_X3, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, entry_fp));
+            summa_jit_a64_cmp_reg(b, A64_X2, A64_X3);
+            const uint32_t ret_to_c = summa_jit_a64_b_cond(b, A64_COND_EQ, 0);
+
+            /* Native return to caller frame */
+            summa_jit_a64_sub_imm(b, A64_X2, A64_X2, 1u);
+            summa_jit_a64_str_w(b, A64_X2, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_a64_sub_imm(b, A64_FR, A64_FR, 32u);
+            summa_jit_a64_ldr_w(b, A64_X4, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_a64_ldr_x(b, A64_BASE, A64_VM, (uint32_t)offsetof(SummaSchemeVmState, stack));
+            summa_jit_a64_add_reg(b, A64_BASE, A64_BASE, A64_X4, 3u);
+            summa_jit_a64_ldr_x(b, A64_X5, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, proto));
+            summa_jit_a64_ldr_x(b, A64_CONSTS, A64_X5, (uint32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+
+            summa_jit_a64_patch(b, ret_to_c, b->len, A64_FIXUP_BCOND19);
+            summa_jit_a64_mov_reg(b, A64_X0, A64_SAVE);
+            summa_jit_a64_movz(b, A64_X1, 0u, 0u);
+            summa_jit_a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 16);
+            summa_jit_a64_ret(b);
+        } break;
+        default: {
+            a64_emit_deopt_always(&ctx, pc);
+        } break;
+        }
+    }
+    pc_words[code_len] = b->len;
+
+    /* ── 4. Cold Shared Stubs (out of hot instruction path) ────────────── */
+    /* Retain stub: X0 >= HEAP_MIN (preserves X0!) */
+    ctx.stub_words[SUMMA_JIT_STUB_RETAIN] = b->len;
+#ifdef SUMMA_SCHEME_THREADSAFE
+    summa_jit_a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -32);
+    summa_jit_a64_stp_off(b, A64_X0, A64_X1, A64_SP, 16);
+    a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_retain_heap));
+    summa_jit_a64_ldp_off(b, A64_X0, A64_X1, A64_SP, 16);
+    summa_jit_a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 32);
+    summa_jit_a64_ret(b);
+#else
+    summa_jit_a64_ubfx(b, A64_X10, A64_X0, 0u, 48u);
+    summa_jit_a64_ldur_x(b, A64_X11, A64_X10, -16);
+    summa_jit_a64_add_imm(b, A64_X11, A64_X11, 1u);
+    summa_jit_a64_stur_x(b, A64_X11, A64_X10, -16);
+    summa_jit_a64_ret(b);
+#endif
+
+    /* Release stub: X9 >= HEAP_MIN */
+    ctx.stub_words[SUMMA_JIT_STUB_RELEASE] = b->len;
+#ifdef SUMMA_SCHEME_THREADSAFE
+    summa_jit_a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -16);
+    summa_jit_a64_mov_reg(b, A64_X0, A64_X9);
+    a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_release_heap));
+    summa_jit_a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 16);
+    summa_jit_a64_ret(b);
+#else
+    summa_jit_a64_ubfx(b, A64_X10, A64_X9, 0u, 48u);
+    summa_jit_a64_ldur_x(b, A64_X11, A64_X10, -16);
+    const uint32_t rel_zero = summa_jit_a64_cbz_x(b, A64_X11, 0);
+    summa_jit_a64_subs_imm(b, A64_X11, A64_X11, 1u);
+    summa_jit_a64_stur_x(b, A64_X11, A64_X10, -16);
+    const uint32_t rel_alive = summa_jit_a64_b_cond(b, A64_COND_NE, 0);
+    summa_jit_a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -16);
+    summa_jit_a64_mov_reg(b, A64_X0, A64_X9);
+    a64_emit_call_ctx_fn(&ctx, (uint32_t)offsetof(SummaSchemeJitCtx, fn_destroy_heap));
+    summa_jit_a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 16);
+    summa_jit_a64_patch(b, rel_zero, b->len, A64_FIXUP_CBZ19);
+    summa_jit_a64_patch(b, rel_alive, b->len, A64_FIXUP_BCOND19);
+    summa_jit_a64_ret(b);
+#endif
+
+    /* Bail stub (propagates X1 != 0 up native call chain) */
+    ctx.stub_words[SUMMA_JIT_STUB_BAIL] = b->len;
+    summa_jit_a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 16);
+    summa_jit_a64_ret(b);
+
+    /* Max depth error stub */
+    ctx.stub_words[SUMMA_JIT_STUB_MAX_DEPTH] = b->len;
+    summa_jit_a64_movz(b, A64_X1, (uint16_t)SUMMA_JIT_EXIT_MAX_DEPTH, 0u);
+    summa_jit_a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 16);
+    summa_jit_a64_ret(b);
+
+    /* Expect-single multi-value error stub (X0 = values SummaVmVal) */
+    ctx.stub_words[SUMMA_JIT_STUB_EXPECT_SINGLE] = b->len;
+    summa_jit_a64_str_x(b, A64_X0, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, ret_val));
+    summa_jit_a64_movz(b, A64_X1, (uint16_t)SUMMA_JIT_EXIT_EXPECT_SINGLE_ERR, 0u);
+    summa_jit_a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 16);
+    summa_jit_a64_ret(b);
+
+    /* Common deopt stub: W0 = resume_pc */
+    ctx.stub_words[SUMMA_JIT_STUB_DEOPT_COMMON] = b->len;
+    summa_jit_a64_str_h(b, A64_X0, A64_FR, (uint32_t)offsetof(SummaSchemeVmFrame, saved_pc));
+    summa_jit_a64_str_w(b, A64_X0, A64_CTX, (uint32_t)offsetof(SummaSchemeJitCtx, resume_pc));
+    summa_jit_a64_movz(b, A64_X1, (uint16_t)SUMMA_JIT_EXIT_DEOPT, 0u);
+    summa_jit_a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 16);
+    summa_jit_a64_ret(b);
+
+    /* Per-PC 2-instruction deopt trampolines */
+    uint32_t* deopt_stub_words = calloc((size_t)code_len, sizeof(uint32_t));
+    assert(deopt_stub_words);
+    for (uint32_t i = 0u; i < ctx.deopt_fixups.len; i++) {
+        const SummaJitFixup fx = ctx.deopt_fixups.items[i];
+        assert(fx.target < code_len);
+        if (deopt_stub_words[fx.target] == 0u) {
+            deopt_stub_words[fx.target] = b->len;
+            summa_jit_a64_movz(b, A64_X0, (uint16_t)fx.target, 0u);
+            const uint32_t bw = summa_jit_a64_b(b, 0);
+            summa_jit_a64_patch(b, bw, ctx.stub_words[SUMMA_JIT_STUB_DEOPT_COMMON], A64_FIXUP_B26);
+        }
+        summa_jit_a64_patch(b, fx.off, deopt_stub_words[fx.target], fx.kind);
+    }
+    free(deopt_stub_words);
+
+    /* Patch bytecode branch fixups */
+    for (uint32_t i = 0u; i < ctx.br_fixups.len; i++) {
+        const SummaJitFixup fx = ctx.br_fixups.items[i];
+        if (fx.target > code_len) {
+            b->failed = true;
+            break;
+        }
+        summa_jit_a64_patch(b, fx.off, pc_words[fx.target], fx.kind);
+    }
+
+    /* Patch shared stub fixups */
+    for (uint32_t i = 0u; i < ctx.stub_fixups.len; i++) {
+        const SummaJitFixup fx = ctx.stub_fixups.items[i];
+        summa_jit_a64_patch(b, fx.off, ctx.stub_words[fx.target], fx.kind);
+    }
+
+    summa_jit_fixup_dispose(&ctx.br_fixups);
+    summa_jit_fixup_dispose(&ctx.deopt_fixups);
+    summa_jit_fixup_dispose(&ctx.stub_fixups);
+
+    if (b->failed) {
+        free(pc_words);
+        summa_jit_a64_dispose(&ctx.buf);
+        return false;
+    }
+
+    /* Convert pc_words to byte offsets relative to tail_off */
+    const uint32_t tail_word = ctx.stub_words[SUMMA_JIT_STUB_TAIL_ENTRY];
+    for (uint32_t pc = 0u; pc < code_len; pc++) {
+        pc_words[pc] = (pc_words[pc] - tail_word) * 4u;
+    }
+
+    *out_words      = ctx.buf.words;
+    *out_word_len   = ctx.buf.len;
+    *out_fast_off   = fast_off;
+    *out_tail_off   = tail_off;
+    *out_pc_offsets = pc_words;
+    return true;
+}
+
+#endif /* SUMMA_SCHEME_JIT_ARCH_ARM64 || defined(SUMMA_SCHEME_JIT_TEST_ENCODERS) */
+
+/* ── x86-64 (System V AMD64) Machine-Code Encoder & Baseline JIT Compiler ── */
+#if SUMMA_SCHEME_JIT_ARCH_X86_64 || defined(SUMMA_SCHEME_JIT_TEST_ENCODERS)
+
+enum {
+    X64_RAX = 0,
+    X64_RCX = 1,
+    X64_RDX = 2,
+    X64_RBX = 3,
+    X64_RSP = 4,
+    X64_RBP = 5,
+    X64_RSI = 6,
+    X64_RDI = 7,
+    X64_R8  = 8,
+    X64_R9  = 9,
+    X64_R10 = 10,
+    X64_R11 = 11,
+    X64_R12 = 12,
+    X64_R13 = 13,
+    X64_R14 = 14,
+    X64_R15 = 15,
+};
+
+enum {
+    X64_CC_O  = 0x0,
+    X64_CC_NO = 0x1,
+    X64_CC_B  = 0x2,
+    X64_CC_AE = 0x3,
+    X64_CC_E  = 0x4,
+    X64_CC_NE = 0x5,
+    X64_CC_BE = 0x6,
+    X64_CC_A  = 0x7,
+    X64_CC_L  = 0xC,
+    X64_CC_GE = 0xD,
+    X64_CC_LE = 0xE,
+    X64_CC_G  = 0xF,
+};
+
+enum {
+    X64_FIXUP_REL32 = 0,
+};
+
+/* Pinned System V AMD64 callee-saved registers */
+#define X64_CTX X64_R12
+#define X64_VM X64_R13
+#define X64_FR X64_R14
+#define X64_BASE X64_RBX
+#define X64_CONSTS X64_RBP
+#define X64_HEAP_MIN X64_R15
+
+typedef struct {
+    uint8_t* bytes;
+    uint32_t len;
+    uint32_t cap;
+    bool     failed;
+} SummaJitX64Buf;
+
+static void summa_jit_x64_init(SummaJitX64Buf* b) {
+    *b = (SummaJitX64Buf){};
+}
+
+static void summa_jit_x64_dispose(SummaJitX64Buf* b) {
+    free(b->bytes);
+    *b = (SummaJitX64Buf){};
+}
+
+static void summa_jit_x64_reserve(SummaJitX64Buf* b, uint32_t extra) {
+    if (b->len + extra > b->cap) {
+        uint32_t ncap = b->cap ? b->cap * 2u : 512u;
+        while (ncap < b->len + extra) {
+            ncap *= 2u;
+        }
+        uint8_t* nb = realloc(b->bytes, (size_t)ncap);
+        assert(nb);
+        b->bytes = nb;
+        b->cap   = ncap;
+    }
+}
+
+static void summa_jit_x64_u8(SummaJitX64Buf* b, uint8_t v) {
+    summa_jit_x64_reserve(b, 1u);
+    b->bytes[b->len++] = v;
+}
+
+static void summa_jit_x64_u16(SummaJitX64Buf* b, uint16_t v) {
+    summa_jit_x64_reserve(b, 2u);
+    b->bytes[b->len++] = (uint8_t)(v & 0xFFu);
+    b->bytes[b->len++] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static uint32_t summa_jit_x64_u32(SummaJitX64Buf* b, uint32_t v) {
+    summa_jit_x64_reserve(b, 4u);
+    const uint32_t off = b->len;
+    b->bytes[b->len++] = (uint8_t)(v & 0xFFu);
+    b->bytes[b->len++] = (uint8_t)((v >> 8) & 0xFFu);
+    b->bytes[b->len++] = (uint8_t)((v >> 16) & 0xFFu);
+    b->bytes[b->len++] = (uint8_t)((v >> 24) & 0xFFu);
+    return off;
+}
+
+static void summa_jit_x64_u64(SummaJitX64Buf* b, uint64_t v) {
+    summa_jit_x64_u32(b, (uint32_t)(v & 0xFFFFFFFFu));
+    summa_jit_x64_u32(b, (uint32_t)(v >> 32));
+}
+
+static void summa_jit_x64_rex(SummaJitX64Buf* b, bool w, uint32_t r, uint32_t x, uint32_t base) {
+    const uint8_t rex =
+        (uint8_t)(0x40u | (w ? 8u : 0u) | (((r >> 3) & 1u) << 2) | (((x >> 3) & 1u) << 1) | ((base >> 3) & 1u));
+    if (rex != 0x40u) {
+        summa_jit_x64_u8(b, rex);
+    }
+}
+
+static void summa_jit_x64_modrm_reg(SummaJitX64Buf* b, uint32_t reg, uint32_t rm) {
+    summa_jit_x64_u8(b, (uint8_t)(0xC0u | ((reg & 7u) << 3) | (rm & 7u)));
+}
+
+static void summa_jit_x64_modrm_disp(SummaJitX64Buf* b, uint32_t reg, uint32_t base, int32_t disp) {
+    const uint32_t b3 = base & 7u;
+    uint8_t        mod;
+    if (disp == 0 && b3 != 5u) {
+        mod = 0u;
+    } else if (disp >= -128 && disp <= 127) {
+        mod = 1u;
+    } else {
+        mod = 2u;
+    }
+    summa_jit_x64_u8(b, (uint8_t)((mod << 6) | ((reg & 7u) << 3) | b3));
+    if (b3 == 4u) {
+        summa_jit_x64_u8(b, 0x24u); /* SIB: scale=0, index=none(4), base=4 */
+    }
+    if (mod == 1u) {
+        summa_jit_x64_u8(b, (uint8_t)(int8_t)disp);
+    } else if (mod == 2u) {
+        summa_jit_x64_u32(b, (uint32_t)disp);
+    }
+}
+
+/* [base + idx*scale] where scale_log2 in 0..3 and idx != RSP(4) */
+static void
+summa_jit_x64_modrm_sib0(SummaJitX64Buf* b, uint32_t reg, uint32_t base, uint32_t idx, uint8_t scale_log2) {
+    const uint32_t b3  = base & 7u;
+    const uint8_t  mod = (b3 == 5u) ? 1u : 0u;
+    summa_jit_x64_u8(b, (uint8_t)((mod << 6) | ((reg & 7u) << 3) | 4u));
+    summa_jit_x64_u8(b, (uint8_t)(((scale_log2 & 3u) << 6) | ((idx & 7u) << 3) | b3));
+    if (mod == 1u) {
+        summa_jit_x64_u8(b, 0u);
+    }
+}
+
+static void summa_jit_x64_push(SummaJitX64Buf* b, uint32_t r) {
+    if (r >= 8u) {
+        summa_jit_x64_u8(b, 0x41u);
+    }
+    summa_jit_x64_u8(b, (uint8_t)(0x50u + (r & 7u)));
+}
+
+static void summa_jit_x64_pop(SummaJitX64Buf* b, uint32_t r) {
+    if (r >= 8u) {
+        summa_jit_x64_u8(b, 0x41u);
+    }
+    summa_jit_x64_u8(b, (uint8_t)(0x58u + (r & 7u)));
+}
+
+static void summa_jit_x64_ret(SummaJitX64Buf* b) {
+    summa_jit_x64_u8(b, 0xC3u);
+}
+
+static void summa_jit_x64_mov_rr(SummaJitX64Buf* b, uint32_t dst, uint32_t src) {
+    summa_jit_x64_rex(b, true, src, 0u, dst);
+    summa_jit_x64_u8(b, 0x89u);
+    summa_jit_x64_modrm_reg(b, src, dst);
+}
+
+static void summa_jit_x64_mov_r64_imm64(SummaJitX64Buf* b, uint32_t dst, uint64_t imm) {
+    summa_jit_x64_rex(b, true, 0u, 0u, dst);
+    summa_jit_x64_u8(b, (uint8_t)(0xB8u + (dst & 7u)));
+    summa_jit_x64_u64(b, imm);
+}
+
+static void summa_jit_x64_mov_r32_imm32(SummaJitX64Buf* b, uint32_t dst, uint32_t imm) {
+    if (imm == 0u) {
+        summa_jit_x64_rex(b, false, dst, 0u, dst);
+        summa_jit_x64_u8(b, 0x31u);
+        summa_jit_x64_modrm_reg(b, dst, dst);
+        return;
+    }
+    summa_jit_x64_rex(b, false, 0u, 0u, dst);
+    summa_jit_x64_u8(b, (uint8_t)(0xB8u + (dst & 7u)));
+    summa_jit_x64_u32(b, imm);
+}
+
+static void summa_jit_x64_mov_rm64(SummaJitX64Buf* b, uint32_t dst, uint32_t base, int32_t disp) {
+    summa_jit_x64_rex(b, true, dst, 0u, base);
+    summa_jit_x64_u8(b, 0x8Bu);
+    summa_jit_x64_modrm_disp(b, dst, base, disp);
+}
+
+static void summa_jit_x64_mov_mr64(SummaJitX64Buf* b, uint32_t base, int32_t disp, uint32_t src) {
+    summa_jit_x64_rex(b, true, src, 0u, base);
+    summa_jit_x64_u8(b, 0x89u);
+    summa_jit_x64_modrm_disp(b, src, base, disp);
+}
+
+static void summa_jit_x64_mov_rm64_sib(SummaJitX64Buf* b, uint32_t dst, uint32_t base, uint32_t idx, uint8_t scale) {
+    summa_jit_x64_rex(b, true, dst, idx, base);
+    summa_jit_x64_u8(b, 0x8Bu);
+    summa_jit_x64_modrm_sib0(b, dst, base, idx, scale);
+}
+
+static void summa_jit_x64_mov_mr64_sib(SummaJitX64Buf* b, uint32_t base, uint32_t idx, uint8_t scale, uint32_t src) {
+    summa_jit_x64_rex(b, true, src, idx, base);
+    summa_jit_x64_u8(b, 0x89u);
+    summa_jit_x64_modrm_sib0(b, src, base, idx, scale);
+}
+
+static void summa_jit_x64_mov_rm32(SummaJitX64Buf* b, uint32_t dst, uint32_t base, int32_t disp) {
+    summa_jit_x64_rex(b, false, dst, 0u, base);
+    summa_jit_x64_u8(b, 0x8Bu);
+    summa_jit_x64_modrm_disp(b, dst, base, disp);
+}
+
+static void summa_jit_x64_mov_mr32(SummaJitX64Buf* b, uint32_t base, int32_t disp, uint32_t src) {
+    summa_jit_x64_rex(b, false, src, 0u, base);
+    summa_jit_x64_u8(b, 0x89u);
+    summa_jit_x64_modrm_disp(b, src, base, disp);
+}
+
+static void summa_jit_x64_movzx_rm16(SummaJitX64Buf* b, uint32_t dst, uint32_t base, int32_t disp) {
+    summa_jit_x64_rex(b, false, dst, 0u, base);
+    summa_jit_x64_u8(b, 0x0Fu);
+    summa_jit_x64_u8(b, 0xB7u);
+    summa_jit_x64_modrm_disp(b, dst, base, disp);
+}
+
+static void summa_jit_x64_mov_mr16(SummaJitX64Buf* b, uint32_t base, int32_t disp, uint32_t src) {
+    summa_jit_x64_u8(b, 0x66u);
+    summa_jit_x64_rex(b, false, src, 0u, base);
+    summa_jit_x64_u8(b, 0x89u);
+    summa_jit_x64_modrm_disp(b, src, base, disp);
+}
+
+static void summa_jit_x64_mov_mi16(SummaJitX64Buf* b, uint32_t base, int32_t disp, uint16_t imm) {
+    summa_jit_x64_u8(b, 0x66u);
+    summa_jit_x64_rex(b, false, 0u, 0u, base);
+    summa_jit_x64_u8(b, 0xC7u);
+    summa_jit_x64_modrm_disp(b, 0u, base, disp);
+    summa_jit_x64_u16(b, imm);
+}
+
+static void summa_jit_x64_movzx_rm8(SummaJitX64Buf* b, uint32_t dst, uint32_t base, int32_t disp) {
+    summa_jit_x64_rex(b, false, dst, 0u, base);
+    summa_jit_x64_u8(b, 0x0Fu);
+    summa_jit_x64_u8(b, 0xB6u);
+    summa_jit_x64_modrm_disp(b, dst, base, disp);
+}
+
+static void summa_jit_x64_mov_mr8(SummaJitX64Buf* b, uint32_t base, int32_t disp, uint32_t src) {
+    if (src >= 4u || base >= 8u) {
+        summa_jit_x64_u8(b, (uint8_t)(0x40u | (((src >> 3) & 1u) << 2) | ((base >> 3) & 1u)));
+    }
+    summa_jit_x64_u8(b, 0x88u);
+    summa_jit_x64_modrm_disp(b, src, base, disp);
+}
+
+static void summa_jit_x64_mov_mi8(SummaJitX64Buf* b, uint32_t base, int32_t disp, uint8_t imm) {
+    summa_jit_x64_rex(b, false, 0u, 0u, base);
+    summa_jit_x64_u8(b, 0xC6u);
+    summa_jit_x64_modrm_disp(b, 0u, base, disp);
+    summa_jit_x64_u8(b, imm);
+}
+
+static void summa_jit_x64_lea_disp(SummaJitX64Buf* b, uint32_t dst, uint32_t base, int32_t disp) {
+    summa_jit_x64_rex(b, true, dst, 0u, base);
+    summa_jit_x64_u8(b, 0x8Du);
+    summa_jit_x64_modrm_disp(b, dst, base, disp);
+}
+
+static uint32_t summa_jit_x64_lea_rip(SummaJitX64Buf* b, uint32_t dst) {
+    summa_jit_x64_rex(b, true, dst, 0u, 0u);
+    summa_jit_x64_u8(b, 0x8Du);
+    summa_jit_x64_u8(b, (uint8_t)(((dst & 7u) << 3) | 5u));
+    return summa_jit_x64_u32(b, 0u);
+}
+
+static void summa_jit_x64_alu_rr(SummaJitX64Buf* b, uint8_t op, uint32_t dst, uint32_t src) {
+    summa_jit_x64_rex(b, true, src, 0u, dst);
+    summa_jit_x64_u8(b, op);
+    summa_jit_x64_modrm_reg(b, src, dst);
+}
+
+static void summa_jit_x64_add_rr(SummaJitX64Buf* b, uint32_t dst, uint32_t src) {
+    summa_jit_x64_alu_rr(b, 0x01u, dst, src);
+}
+
+static void summa_jit_x64_sub_rr(SummaJitX64Buf* b, uint32_t dst, uint32_t src) {
+    summa_jit_x64_alu_rr(b, 0x29u, dst, src);
+}
+
+static void summa_jit_x64_or_rr(SummaJitX64Buf* b, uint32_t dst, uint32_t src) {
+    summa_jit_x64_alu_rr(b, 0x09u, dst, src);
+}
+
+static void summa_jit_x64_and_rr(SummaJitX64Buf* b, uint32_t dst, uint32_t src) {
+    summa_jit_x64_alu_rr(b, 0x21u, dst, src);
+}
+
+static void summa_jit_x64_cmp_rr(SummaJitX64Buf* b, uint32_t lhs, uint32_t rhs) {
+    summa_jit_x64_alu_rr(b, 0x39u, lhs, rhs);
+}
+
+static void summa_jit_x64_test_rr(SummaJitX64Buf* b, uint32_t a, uint32_t r) {
+    summa_jit_x64_alu_rr(b, 0x85u, a, r);
+}
+
+static void summa_jit_x64_alu_ri(SummaJitX64Buf* b, uint8_t subop, uint32_t dst, int32_t imm) {
+    summa_jit_x64_rex(b, true, 0u, 0u, dst);
+    if (imm >= -128 && imm <= 127) {
+        summa_jit_x64_u8(b, 0x83u);
+        summa_jit_x64_modrm_reg(b, subop, dst);
+        summa_jit_x64_u8(b, (uint8_t)(int8_t)imm);
+    } else {
+        summa_jit_x64_u8(b, 0x81u);
+        summa_jit_x64_modrm_reg(b, subop, dst);
+        summa_jit_x64_u32(b, (uint32_t)imm);
+    }
+}
+
+static void summa_jit_x64_add_ri(SummaJitX64Buf* b, uint32_t dst, int32_t imm) {
+    summa_jit_x64_alu_ri(b, 0u, dst, imm);
+}
+
+static void summa_jit_x64_or_ri(SummaJitX64Buf* b, uint32_t dst, int32_t imm) {
+    summa_jit_x64_alu_ri(b, 1u, dst, imm);
+}
+
+static void summa_jit_x64_and_ri(SummaJitX64Buf* b, uint32_t dst, int32_t imm) {
+    summa_jit_x64_alu_ri(b, 4u, dst, imm);
+}
+
+static void summa_jit_x64_sub_ri(SummaJitX64Buf* b, uint32_t dst, int32_t imm) {
+    summa_jit_x64_alu_ri(b, 5u, dst, imm);
+}
+
+static void summa_jit_x64_cmp_ri(SummaJitX64Buf* b, uint32_t dst, int32_t imm) {
+    summa_jit_x64_alu_ri(b, 7u, dst, imm);
+}
+
+static void summa_jit_x64_shift_ri(SummaJitX64Buf* b, uint8_t subop, uint32_t dst, uint8_t imm8) {
+    summa_jit_x64_rex(b, true, 0u, 0u, dst);
+    summa_jit_x64_u8(b, 0xC1u);
+    summa_jit_x64_modrm_reg(b, subop, dst);
+    summa_jit_x64_u8(b, imm8);
+}
+
+static void summa_jit_x64_shl_ri(SummaJitX64Buf* b, uint32_t dst, uint8_t imm8) {
+    summa_jit_x64_shift_ri(b, 4u, dst, imm8);
+}
+
+static void summa_jit_x64_shr_ri(SummaJitX64Buf* b, uint32_t dst, uint8_t imm8) {
+    summa_jit_x64_shift_ri(b, 5u, dst, imm8);
+}
+
+static void summa_jit_x64_sar_ri(SummaJitX64Buf* b, uint32_t dst, uint8_t imm8) {
+    summa_jit_x64_shift_ri(b, 7u, dst, imm8);
+}
+
+static void summa_jit_x64_neg(SummaJitX64Buf* b, uint32_t dst) {
+    summa_jit_x64_rex(b, true, 0u, 0u, dst);
+    summa_jit_x64_u8(b, 0xF7u);
+    summa_jit_x64_modrm_reg(b, 3u, dst);
+}
+
+static void summa_jit_x64_imul_rr(SummaJitX64Buf* b, uint32_t dst, uint32_t src) {
+    summa_jit_x64_rex(b, true, dst, 0u, src);
+    summa_jit_x64_u8(b, 0x0Fu);
+    summa_jit_x64_u8(b, 0xAFu);
+    summa_jit_x64_modrm_reg(b, dst, src);
+}
+
+static void summa_jit_x64_cqo(SummaJitX64Buf* b) {
+    summa_jit_x64_u8(b, 0x48u);
+    summa_jit_x64_u8(b, 0x99u);
+}
+
+static void summa_jit_x64_idiv(SummaJitX64Buf* b, uint32_t src) {
+    summa_jit_x64_rex(b, true, 0u, 0u, src);
+    summa_jit_x64_u8(b, 0xF7u);
+    summa_jit_x64_modrm_reg(b, 7u, src);
+}
+
+static void summa_jit_x64_setcc_al(SummaJitX64Buf* b, uint8_t cc) {
+    summa_jit_x64_u8(b, 0x0Fu);
+    summa_jit_x64_u8(b, (uint8_t)(0x90u + (cc & 15u)));
+    summa_jit_x64_u8(b, 0xC0u); /* al */
+}
+
+static uint32_t summa_jit_x64_jmp_rel32(SummaJitX64Buf* b) {
+    summa_jit_x64_u8(b, 0xE9u);
+    return summa_jit_x64_u32(b, 0u);
+}
+
+static uint32_t summa_jit_x64_call_rel32(SummaJitX64Buf* b) {
+    summa_jit_x64_u8(b, 0xE8u);
+    return summa_jit_x64_u32(b, 0u);
+}
+
+static uint32_t summa_jit_x64_jcc_rel32(SummaJitX64Buf* b, uint8_t cc) {
+    summa_jit_x64_u8(b, 0x0Fu);
+    summa_jit_x64_u8(b, (uint8_t)(0x80u + (cc & 15u)));
+    return summa_jit_x64_u32(b, 0u);
+}
+
+static void summa_jit_x64_call_mem(SummaJitX64Buf* b, uint32_t base, int32_t disp) {
+    summa_jit_x64_rex(b, false, 0u, 0u, base);
+    summa_jit_x64_u8(b, 0xFFu);
+    summa_jit_x64_modrm_disp(b, 2u, base, disp);
+}
+
+static void summa_jit_x64_call_reg(SummaJitX64Buf* b, uint32_t reg) {
+    summa_jit_x64_rex(b, false, 0u, 0u, reg);
+    summa_jit_x64_u8(b, 0xFFu);
+    summa_jit_x64_modrm_reg(b, 2u, reg);
+}
+
+static void summa_jit_x64_jmp_reg(SummaJitX64Buf* b, uint32_t reg) {
+    summa_jit_x64_rex(b, false, 0u, 0u, reg);
+    summa_jit_x64_u8(b, 0xFFu);
+    summa_jit_x64_modrm_reg(b, 4u, reg);
+}
+
+static bool summa_jit_x64_patch_rel32(SummaJitX64Buf* b, uint32_t patch_off, uint32_t target_off) {
+    const int64_t diff = (int64_t)target_off - (int64_t)(patch_off + 4u);
+    if (diff < INT32_MIN || diff > INT32_MAX) {
+        b->failed = true;
+        return false;
+    }
+    const uint32_t u        = (uint32_t)(int32_t)diff;
+    b->bytes[patch_off]     = (uint8_t)(u & 0xFFu);
+    b->bytes[patch_off + 1] = (uint8_t)((u >> 8) & 0xFFu);
+    b->bytes[patch_off + 2] = (uint8_t)((u >> 16) & 0xFFu);
+    b->bytes[patch_off + 3] = (uint8_t)((u >> 24) & 0xFFu);
+    return true;
+}
+
+typedef struct {
+    SummaJitX64Buf    buf;
+    SummaJitFixupList br_fixups;
+    SummaJitFixupList deopt_fixups;
+    SummaJitFixupList stub_fixups;
+    uint32_t          stub_offs[SUMMA_JIT_STUB_COUNT];
+} SummaJitX64Ctx;
+
+static void x64_emit_retain_rax(SummaJitX64Ctx* c) {
+    summa_jit_x64_cmp_rr(&c->buf, X64_RAX, X64_HEAP_MIN);
+    const uint32_t skip = summa_jit_x64_jcc_rel32(&c->buf, X64_CC_B);
+    const uint32_t cl   = summa_jit_x64_call_rel32(&c->buf);
+    summa_jit_fixup_push(&c->stub_fixups, cl, SUMMA_JIT_STUB_RETAIN, X64_FIXUP_REL32);
+    summa_jit_x64_patch_rel32(&c->buf, skip, c->buf.len);
+}
+
+static void x64_emit_release_rsi(SummaJitX64Ctx* c) {
+    summa_jit_x64_cmp_rr(&c->buf, X64_RSI, X64_HEAP_MIN);
+    const uint32_t skip = summa_jit_x64_jcc_rel32(&c->buf, X64_CC_B);
+    const uint32_t cl   = summa_jit_x64_call_rel32(&c->buf);
+    summa_jit_fixup_push(&c->stub_fixups, cl, SUMMA_JIT_STUB_RELEASE, X64_FIXUP_REL32);
+    summa_jit_x64_patch_rel32(&c->buf, skip, c->buf.len);
+}
+
+static void x64_emit_set_reg(SummaJitX64Ctx* c, uint8_t reg_idx, uint32_t val_reg) {
+    const int32_t off = (int32_t)((uint32_t)reg_idx * 8u);
+    summa_jit_x64_mov_rm64(&c->buf, X64_RSI, X64_BASE, off);
+    summa_jit_x64_mov_mr64(&c->buf, X64_BASE, off, val_reg);
+    x64_emit_release_rsi(c);
+}
+
+static void x64_emit_deopt_jcc(SummaJitX64Ctx* c, uint8_t cc, uint32_t pc) {
+    const uint32_t p = summa_jit_x64_jcc_rel32(&c->buf, cc);
+    summa_jit_fixup_push(&c->deopt_fixups, p, pc, X64_FIXUP_REL32);
+}
+
+static void x64_emit_deopt_always(SummaJitX64Ctx* c, uint32_t pc) {
+    const uint32_t p = summa_jit_x64_jmp_rel32(&c->buf);
+    summa_jit_fixup_push(&c->deopt_fixups, p, pc, X64_FIXUP_REL32);
+}
+
+static void x64_emit_bool_from_cc(SummaJitX64Ctx* c, uint8_t cc) {
+    summa_jit_x64_setcc_al(&c->buf, cc);
+    summa_jit_x64_u8(&c->buf, 0x0Fu);
+    summa_jit_x64_u8(&c->buf, 0xB6u);
+    summa_jit_x64_u8(&c->buf, 0xC0u); /* movzx eax, al */
+    summa_jit_x64_mov_r64_imm64(&c->buf, X64_RCX, SUMMA_VM_FALSE);
+    summa_jit_x64_or_rr(&c->buf, X64_RAX, X64_RCX);
+}
+
+/* Inline fast-box SummaSchemeValue* in RDI -> SummaVmVal in RAX */
+static void x64_emit_box_scheme_val_rdi(SummaJitX64Ctx* c, bool prefer_pair) {
+    SummaJitX64Buf* b = &c->buf;
+    summa_jit_x64_mov_rm32(b, X64_RCX, X64_RDI, (int32_t)offsetof(SummaSchemeValue, type));
+    if (prefer_pair) {
+        summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SummaSchemePairType);
+        const uint32_t not_pair = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+        summa_jit_x64_mov_rm64(b, X64_RAX, X64_RDI, (int32_t)offsetof(SummaSchemeValue, value));
+        summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+        const uint32_t null_pair = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+        summa_jit_x64_or_rr(b, X64_RAX, X64_HEAP_MIN);
+        const uint32_t cl_ret = summa_jit_x64_call_rel32(b);
+        summa_jit_fixup_push(&c->stub_fixups, cl_ret, SUMMA_JIT_STUB_RETAIN, X64_FIXUP_REL32);
+        const uint32_t done1 = summa_jit_x64_jmp_rel32(b);
+
+        summa_jit_x64_patch_rel32(b, not_pair, b->len);
+        summa_jit_x64_test_rr(b, X64_RCX, X64_RCX);
+        const uint32_t not_null = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+        summa_jit_x64_mov_r64_imm64(b, X64_RAX, SUMMA_VM_NULL);
+        const uint32_t done2 = summa_jit_x64_jmp_rel32(b);
+
+        summa_jit_x64_patch_rel32(b, null_pair, b->len);
+        summa_jit_x64_patch_rel32(b, not_null, b->len);
+        summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_box_copy));
+
+        summa_jit_x64_patch_rel32(b, done1, b->len);
+        summa_jit_x64_patch_rel32(b, done2, b->len);
+        return;
+    }
+    /* Integer */
+    summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SummaSchemeIntegerType);
+    const uint32_t not_int = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+    summa_jit_x64_mov_rm64(b, X64_RAX, X64_RDI, (int32_t)offsetof(SummaSchemeValue, value));
+    summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+    summa_jit_x64_shl_ri(b, X64_RDX, 16u);
+    summa_jit_x64_sar_ri(b, X64_RDX, 16u);
+    summa_jit_x64_cmp_rr(b, X64_RDX, X64_RAX);
+    const uint32_t int_ovf = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+    summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+    summa_jit_x64_shr_ri(b, X64_RAX, 16u);
+    const uint32_t done1 = summa_jit_x64_jmp_rel32(b);
+
+    /* Pair */
+    summa_jit_x64_patch_rel32(b, not_int, b->len);
+    summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SummaSchemePairType);
+    const uint32_t not_pair = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+    summa_jit_x64_mov_rm64(b, X64_RAX, X64_RDI, (int32_t)offsetof(SummaSchemeValue, value));
+    summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+    const uint32_t null_pair = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+    summa_jit_x64_or_rr(b, X64_RAX, X64_HEAP_MIN);
+    const uint32_t cl_ret = summa_jit_x64_call_rel32(b);
+    summa_jit_fixup_push(&c->stub_fixups, cl_ret, SUMMA_JIT_STUB_RETAIN, X64_FIXUP_REL32);
+    const uint32_t done2 = summa_jit_x64_jmp_rel32(b);
+
+    /* Null */
+    summa_jit_x64_patch_rel32(b, not_pair, b->len);
+    summa_jit_x64_test_rr(b, X64_RCX, X64_RCX);
+    const uint32_t not_null = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+    summa_jit_x64_mov_r64_imm64(b, X64_RAX, SUMMA_VM_NULL);
+    const uint32_t done3 = summa_jit_x64_jmp_rel32(b);
+
+    /* Boolean */
+    summa_jit_x64_patch_rel32(b, not_null, b->len);
+    summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SummaSchemeBooleanType);
+    const uint32_t not_bool = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+    summa_jit_x64_movzx_rm8(b, X64_RCX, X64_RDI, (int32_t)offsetof(SummaSchemeValue, value));
+    summa_jit_x64_test_rr(b, X64_RCX, X64_RCX);
+    x64_emit_bool_from_cc(c, X64_CC_NE);
+    const uint32_t done4 = summa_jit_x64_jmp_rel32(b);
+
+    /* Fallback: fn_box_copy(RDI) */
+    summa_jit_x64_patch_rel32(b, int_ovf, b->len);
+    summa_jit_x64_patch_rel32(b, null_pair, b->len);
+    summa_jit_x64_patch_rel32(b, not_bool, b->len);
+    summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_box_copy));
+
+    summa_jit_x64_patch_rel32(b, done1, b->len);
+    summa_jit_x64_patch_rel32(b, done2, b->len);
+    summa_jit_x64_patch_rel32(b, done3, b->len);
+    summa_jit_x64_patch_rel32(b, done4, b->len);
+}
+
+static void x64_emit_check_tp_epochs(SummaJitX64Ctx* c, uint32_t tp_reg, bool check_syntax, uint32_t pc) {
+    SummaJitX64Buf* b = &c->buf;
+    if (check_syntax) {
+        summa_jit_x64_movzx_rm8(b, X64_RAX, tp_reg, (int32_t)offsetof(struct SummaSchemeVmProto_t, is_child_proto));
+        summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+        const uint32_t skip_syn = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+        summa_jit_x64_mov_rm64(
+            b, X64_RAX, tp_reg, (int32_t)offsetof(struct SummaSchemeVmProto_t, compiled_syntax_epoch));
+        summa_jit_x64_mov_rm64(b, X64_RCX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, syntax_epoch_ptr));
+        summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, 0);
+        summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+        x64_emit_deopt_jcc(c, X64_CC_NE, pc);
+        summa_jit_x64_patch_rel32(b, skip_syn, b->len);
+    }
+    summa_jit_x64_movzx_rm8(b, X64_RAX, tp_reg, (int32_t)offsetof(struct SummaSchemeVmProto_t, uses_fast_ops));
+    summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+    const uint32_t skip_fo = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+    summa_jit_x64_mov_rm64(b, X64_RAX, tp_reg, (int32_t)offsetof(struct SummaSchemeVmProto_t, compiled_fast_op_epoch));
+    summa_jit_x64_mov_rm64(b, X64_RCX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fast_op_epoch_ptr));
+    summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, 0);
+    summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+    x64_emit_deopt_jcc(c, X64_CC_NE, pc);
+    summa_jit_x64_patch_rel32(b, skip_fo, b->len);
+
+    summa_jit_x64_movzx_rm8(
+        b, X64_RAX, tp_reg, (int32_t)offsetof(struct SummaSchemeVmProto_t, uses_proc_rebind_epoch));
+    summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+    const uint32_t skip_pr = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+    summa_jit_x64_mov_rm64(
+        b, X64_RAX, tp_reg, (int32_t)offsetof(struct SummaSchemeVmProto_t, compiled_proc_rebind_epoch));
+    summa_jit_x64_mov_rm64(b, X64_RCX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, proc_rebind_epoch_ptr));
+    summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, 0);
+    summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+    x64_emit_deopt_jcc(c, X64_CC_NE, pc);
+    summa_jit_x64_patch_rel32(b, skip_pr, b->len);
+}
+
+static bool summa_scheme_jit_emit_x64(const SummaSchemeVmProto proto,
+                                      uint8_t**                out_bytes,
+                                      uint32_t*                out_byte_len,
+                                      uint32_t*                out_fast_off,
+                                      uint32_t*                out_tail_off,
+                                      uint32_t**               out_pc_offsets) {
+    if (!proto || proto->code_len == 0u || proto->code_len > SUMMA_SCHEME_VM_MAX_CODE) {
+        return false;
+    }
+    const uint32_t code_len = proto->code_len;
+    uint32_t*      pc_offs  = calloc((size_t)code_len + 1u, sizeof(uint32_t));
+    assert(pc_offs);
+
+    SummaJitX64Ctx ctx = {};
+    summa_jit_x64_init(&ctx.buf);
+    SummaJitX64Buf* b = &ctx.buf;
+
+    /* ── 1. C Entry Prologue (offset 0) ────────────────────────────────── */
+    summa_jit_x64_push(b, X64_RBP);
+    summa_jit_x64_push(b, X64_RBX);
+    summa_jit_x64_push(b, X64_R12);
+    summa_jit_x64_push(b, X64_R13);
+    summa_jit_x64_push(b, X64_R14);
+    summa_jit_x64_push(b, X64_R15);
+    summa_jit_x64_sub_ri(b, X64_RSP, 8); /* 16-byte aligned! */
+
+    summa_jit_x64_mov_rr(b, X64_CTX, X64_RDI);
+    summa_jit_x64_mov_rm64(b, X64_VM, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, vm));
+    summa_jit_x64_mov_rm32(b, X64_RAX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp));
+    summa_jit_x64_shl_ri(b, X64_RAX, 5u);
+    summa_jit_x64_mov_rm64(b, X64_FR, X64_VM, (int32_t)offsetof(SummaSchemeVmState, frames));
+    summa_jit_x64_add_rr(b, X64_FR, X64_RAX);
+    summa_jit_x64_mov_rm32(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+    summa_jit_x64_shl_ri(b, X64_RAX, 3u);
+    summa_jit_x64_mov_rm64(b, X64_BASE, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack));
+    summa_jit_x64_add_rr(b, X64_BASE, X64_RAX);
+    summa_jit_x64_mov_rm64(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proto));
+    summa_jit_x64_mov_rm64(b, X64_CONSTS, X64_RAX, (int32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+    summa_jit_x64_mov_r64_imm64(b, X64_HEAP_MIN, SUMMA_VM_HEAP_MIN);
+
+    summa_jit_x64_mov_rm32(b, X64_RAX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, entry_offset));
+    const uint32_t lea_tail = summa_jit_x64_lea_rip(b, X64_RCX);
+    summa_jit_fixup_push(&ctx.stub_fixups, lea_tail, SUMMA_JIT_STUB_TAIL_ENTRY, X64_FIXUP_REL32);
+    summa_jit_x64_add_rr(b, X64_RAX, X64_RCX);
+    const uint32_t cl_helper = summa_jit_x64_call_rel32(b);
+    summa_jit_fixup_push(&ctx.stub_fixups, cl_helper, SUMMA_JIT_STUB_CALL_HELPER, X64_FIXUP_REL32);
+
+    summa_jit_x64_test_rr(b, X64_RDX, X64_RDX);
+    const uint32_t c_non_ret = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+    summa_jit_x64_mov_mr64(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, ret_val), X64_RAX);
+    summa_jit_x64_mov_r32_imm32(b, X64_RAX, 0u);
+    const uint32_t c_epi = summa_jit_x64_jmp_rel32(b);
+    summa_jit_x64_patch_rel32(b, c_non_ret, b->len);
+    summa_jit_x64_mov_rr(b, X64_RAX, X64_RDX);
+    summa_jit_x64_patch_rel32(b, c_epi, b->len);
+
+    summa_jit_x64_add_ri(b, X64_RSP, 8);
+    summa_jit_x64_pop(b, X64_R15);
+    summa_jit_x64_pop(b, X64_R14);
+    summa_jit_x64_pop(b, X64_R13);
+    summa_jit_x64_pop(b, X64_R12);
+    summa_jit_x64_pop(b, X64_RBX);
+    summa_jit_x64_pop(b, X64_RBP);
+    summa_jit_x64_ret(b);
+
+    /* Call helper: aligns rsp and jumps to target in RAX */
+    ctx.stub_offs[SUMMA_JIT_STUB_CALL_HELPER] = b->len;
+    summa_jit_x64_sub_ri(b, X64_RSP, 8);
+    summa_jit_x64_jmp_reg(b, X64_RAX);
+
+    /* ── 2. Native-to-Native Fast Entry & Tail Entry ───────────────────── */
+    ctx.stub_offs[SUMMA_JIT_STUB_FAST_ENTRY] = b->len;
+    const uint32_t fast_off                  = b->len;
+    summa_jit_x64_sub_ri(b, X64_RSP, 8);
+
+    ctx.stub_offs[SUMMA_JIT_STUB_TAIL_ENTRY] = b->len;
+    const uint32_t tail_off                  = b->len;
+
+    /* ── 3. Single-Pass Bytecode Lowering ──────────────────────────────── */
+    for (uint32_t pc = 0u; pc < code_len; pc++) {
+        pc_offs[pc]               = b->len;
+        const uint32_t        ins = proto->code[pc];
+        const SummaSchemeVmOp op  = (SummaSchemeVmOp)summa_vm_op(ins);
+        const uint8_t         a   = summa_vm_a(ins);
+        const uint8_t         rb  = summa_vm_b(ins);
+        const uint8_t         rc  = summa_vm_c(ins);
+
+        switch (op) {
+        case VM_OP_MOVE: {
+            if (a != rb) {
+                summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+                x64_emit_retain_rax(&ctx);
+                x64_emit_set_reg(&ctx, a, X64_RAX);
+            }
+        } break;
+        case VM_OP_MOVE_TAKE: {
+            if (a != rb) {
+                summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+                summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_UNSPEC);
+                summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)rb * 8u), X64_RCX);
+                x64_emit_set_reg(&ctx, a, X64_RAX);
+            }
+        } break;
+        case VM_OP_LOAD_K: {
+            const uint16_t   bx = summa_vm_bx(ins);
+            const SummaVmVal kv = proto->consts[bx];
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_CONSTS, (int32_t)((uint32_t)bx * 8u));
+            if (summa_vm_is_heap(kv)) {
+                const uint32_t cl = summa_jit_x64_call_rel32(b);
+                summa_jit_fixup_push(&ctx.stub_fixups, cl, SUMMA_JIT_STUB_RETAIN, X64_FIXUP_REL32);
+            }
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_LOAD_SI: {
+            const int32_t    sbx = summa_vm_sbx(ins);
+            const SummaVmVal fv  = summa_vm_from_fixnum((int64_t)sbx);
+            if (sbx >= 0) {
+                summa_jit_x64_mov_r32_imm32(b, X64_RAX, (uint32_t)sbx);
+            } else {
+                summa_jit_x64_mov_r64_imm64(b, X64_RAX, fv);
+            }
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_LOAD_BOOL: {
+            summa_jit_x64_mov_r64_imm64(b, X64_RAX, rb != 0u ? SUMMA_VM_TRUE : SUMMA_VM_FALSE);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_LOAD_NULL: {
+            summa_jit_x64_mov_r64_imm64(b, X64_RAX, SUMMA_VM_NULL);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_LOAD_UNSPEC: {
+            summa_jit_x64_mov_r64_imm64(b, X64_RAX, SUMMA_VM_UNSPEC);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_MAKE_BOX: {
+            summa_jit_x64_lea_disp(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_make_box));
+        } break;
+        case VM_OP_GET_BOX: {
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RCX, X64_RDX);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_RCX, (int32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            x64_emit_retain_rax(&ctx);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_SET_BOX: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            x64_emit_retain_rax(&ctx);
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RCX, X64_RDX);
+            summa_jit_x64_mov_rm64(b, X64_RSI, X64_RCX, (int32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            summa_jit_x64_mov_mr64(b, X64_RCX, (int32_t)offsetof(struct SummaSchemeVmBox_t, value), X64_RAX);
+            x64_emit_release_rsi(&ctx);
+        } break;
+        case VM_OP_GET_UPVAL: {
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proc));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, (int32_t)offsetof(struct SummaSchemeProcedure_t, vm_upvals));
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_RCX, (int32_t)((uint32_t)rb * 8u));
+            if (rc != 0u) {
+                summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+                summa_jit_x64_and_rr(b, X64_RAX, X64_RDX);
+                summa_jit_x64_mov_rm64(b, X64_RAX, X64_RAX, (int32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            }
+            x64_emit_retain_rax(&ctx);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_SET_UPVAL: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            x64_emit_retain_rax(&ctx);
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proc));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, (int32_t)offsetof(struct SummaSchemeProcedure_t, vm_upvals));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RCX, X64_RDX);
+            summa_jit_x64_mov_rm64(b, X64_RSI, X64_RCX, (int32_t)offsetof(struct SummaSchemeVmBox_t, value));
+            summa_jit_x64_mov_mr64(b, X64_RCX, (int32_t)offsetof(struct SummaSchemeVmBox_t, value), X64_RAX);
+            x64_emit_release_rsi(&ctx);
+        } break;
+        case VM_OP_GET_GLOBAL: {
+            const uint16_t bx = summa_vm_bx(ins);
+            summa_jit_x64_mov_r64_imm64(b, X64_R8, (uint64_t)(uintptr_t)&proto->globals[bx]);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_R8, (int32_t)offsetof(SummaSchemeVmGlobalCache, struct_epoch));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, env_struct_epoch_ptr));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, 0);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_R8, (int32_t)offsetof(SummaSchemeVmGlobalCache, base_env_id));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, (int32_t)offsetof(struct SummaSchemeEnvironment_t, env_id));
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_R8, (int32_t)offsetof(SummaSchemeVmGlobalCache, owner));
+            summa_jit_x64_mov_rm32(b, X64_RCX, X64_R8, (int32_t)offsetof(SummaSchemeVmGlobalCache, slot));
+            summa_jit_x64_shl_ri(b, X64_RCX, 5u); /* sizeof(SummaSchemeBinding) == 32 */
+            summa_jit_x64_mov_rm64(b,
+                                   X64_RDI,
+                                   X64_RAX,
+                                   (int32_t)(offsetof(struct SummaSchemeEnvironment_t, bindings) +
+                                             offsetof(SummaSchemeBindingList_t, value)));
+            summa_jit_x64_add_rr(b, X64_RDI, X64_RCX);
+            summa_jit_x64_add_ri(b, X64_RDI, (int32_t)offsetof(SummaSchemeBinding, value));
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_RDI, (int32_t)offsetof(SummaSchemeValue, type));
+            summa_jit_x64_cmp_ri(b, X64_RAX, (int32_t)SummaSchemeSyntaxType);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            x64_emit_box_scheme_val_rdi(&ctx, false);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_SET_GLOBAL: {
+            x64_emit_deopt_always(&ctx, pc);
+        } break;
+        case VM_OP_ADD_RR:
+        case VM_OP_SUB_RR: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_or_rr(b, X64_RDX, X64_RCX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_shl_ri(b, X64_RCX, 16u);
+            if (op == VM_OP_ADD_RR) {
+                summa_jit_x64_add_rr(b, X64_RAX, X64_RCX);
+            } else {
+                summa_jit_x64_sub_rr(b, X64_RAX, X64_RCX);
+            }
+            x64_emit_deopt_jcc(&ctx, X64_CC_O, pc);
+            summa_jit_x64_shr_ri(b, X64_RAX, 16u);
+            if (a == rb || a == rc) {
+                summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)a * 8u), X64_RAX);
+            } else {
+                x64_emit_set_reg(&ctx, a, X64_RAX);
+            }
+        } break;
+        case VM_OP_ADD_RI:
+        case VM_OP_SUB_RI: {
+            const int32_t imm = summa_vm_sc(ins);
+            const int64_t eff = (op == VM_OP_ADD_RI) ? (int64_t)imm : -(int64_t)imm;
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_mov_r64_imm64(b, X64_RCX, (uint64_t)eff << 16);
+            summa_jit_x64_add_rr(b, X64_RAX, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_O, pc);
+            summa_jit_x64_shr_ri(b, X64_RAX, 16u);
+            if (a == rb) {
+                summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)a * 8u), X64_RAX);
+            } else {
+                x64_emit_set_reg(&ctx, a, X64_RAX);
+            }
+        } break;
+        case VM_OP_NEG_R: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_neg(b, X64_RAX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_O, pc);
+            summa_jit_x64_shr_ri(b, X64_RAX, 16u);
+            if (a == rb) {
+                summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)a * 8u), X64_RAX);
+            } else {
+                x64_emit_set_reg(&ctx, a, X64_RAX);
+            }
+        } break;
+        case VM_OP_MUL_RR: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_or_rr(b, X64_RDX, X64_RCX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_sar_ri(b, X64_RAX, 16u);
+            summa_jit_x64_shl_ri(b, X64_RCX, 16u);
+            summa_jit_x64_sar_ri(b, X64_RCX, 16u);
+            summa_jit_x64_imul_rr(b, X64_RAX, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_O, pc);
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_shl_ri(b, X64_RDX, 16u);
+            summa_jit_x64_sar_ri(b, X64_RDX, 16u);
+            summa_jit_x64_cmp_rr(b, X64_RDX, X64_RAX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_shr_ri(b, X64_RAX, 16u);
+            if (a == rb || a == rc) {
+                summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)a * 8u), X64_RAX);
+            } else {
+                x64_emit_set_reg(&ctx, a, X64_RAX);
+            }
+        } break;
+        case VM_OP_REM_RR: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_or_rr(b, X64_RDX, X64_RCX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_sar_ri(b, X64_RAX, 16u);
+            summa_jit_x64_shl_ri(b, X64_RCX, 16u);
+            summa_jit_x64_sar_ri(b, X64_RCX, 16u);
+            summa_jit_x64_test_rr(b, X64_RCX, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            summa_jit_x64_cqo(b);
+            summa_jit_x64_idiv(b, X64_RCX);
+            summa_jit_x64_mov_rr(b, X64_RAX, X64_RDX);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_shr_ri(b, X64_RAX, 16u);
+            if (a == rb || a == rc) {
+                summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)a * 8u), X64_RAX);
+            } else {
+                x64_emit_set_reg(&ctx, a, X64_RAX);
+            }
+        } break;
+        case VM_OP_NUM_EQ_RR:
+        case VM_OP_LT_RR:
+        case VM_OP_GT_RR:
+        case VM_OP_LE_RR:
+        case VM_OP_GE_RR: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_or_rr(b, X64_RDX, X64_RCX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            uint8_t cc = X64_CC_E;
+            if (op == VM_OP_NUM_EQ_RR) {
+                summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            } else {
+                summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+                summa_jit_x64_shl_ri(b, X64_RCX, 16u);
+                summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+                if (op == VM_OP_LT_RR) {
+                    cc = X64_CC_L;
+                } else if (op == VM_OP_GT_RR) {
+                    cc = X64_CC_G;
+                } else if (op == VM_OP_LE_RR) {
+                    cc = X64_CC_LE;
+                } else {
+                    cc = X64_CC_GE;
+                }
+            }
+            x64_emit_bool_from_cc(&ctx, cc);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_ZERO_P: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+            x64_emit_bool_from_cc(&ctx, X64_CC_E);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_NOT: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_FALSE);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            x64_emit_bool_from_cc(&ctx, X64_CC_E);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_EQ_P: {
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RSI, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_cmp_rr(b, X64_RDI, X64_RSI);
+            const uint32_t not_eq = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_mov_r64_imm64(b, X64_RAX, SUMMA_VM_TRUE);
+            const uint32_t done_eq = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, not_eq, b->len);
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RDI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFFF);
+            const uint32_t slow1 = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFFC);
+            const uint32_t slow2 = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0x0003);
+            const uint32_t slow3 = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+            summa_jit_x64_mov_r64_imm64(b, X64_RAX, SUMMA_VM_FALSE);
+            const uint32_t done_f = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, slow1, b->len);
+            summa_jit_x64_patch_rel32(b, slow2, b->len);
+            summa_jit_x64_patch_rel32(b, slow3, b->len);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_val_eq));
+            summa_jit_x64_patch_rel32(b, done_eq, b->len);
+            summa_jit_x64_patch_rel32(b, done_f, b->len);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_NULL_P: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_NULL);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            x64_emit_bool_from_cc(&ctx, X64_CC_E);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_PAIR_P: {
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_shr_ri(b, X64_RAX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RAX, 0xFFF8);
+            x64_emit_bool_from_cc(&ctx, X64_CC_E);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_CAR:
+        case VM_OP_CDR: {
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RDI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFF8);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RDI, X64_RDX);
+            const int32_t foff = (op == VM_OP_CAR) ? (int32_t)offsetof(struct SummaSchemePair_t, car)
+                                                   : (int32_t)offsetof(struct SummaSchemePair_t, cdr);
+            summa_jit_x64_add_ri(b, X64_RDI, foff);
+            x64_emit_box_scheme_val_rdi(&ctx, op == VM_OP_CDR);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_CADR:
+        case VM_OP_CDDR: {
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RDI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFF8);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RDI, X64_RDX);
+            summa_jit_x64_mov_rm32(
+                b,
+                X64_RCX,
+                X64_RDI,
+                (int32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, type)));
+            summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SummaSchemePairType);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rm64(
+                b,
+                X64_RDI,
+                X64_RDI,
+                (int32_t)(offsetof(struct SummaSchemePair_t, cdr) + offsetof(SummaSchemeValue, value)));
+            summa_jit_x64_test_rr(b, X64_RDI, X64_RDI);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            const int32_t foff = (op == VM_OP_CADR) ? (int32_t)offsetof(struct SummaSchemePair_t, car)
+                                                    : (int32_t)offsetof(struct SummaSchemePair_t, cdr);
+            summa_jit_x64_add_ri(b, X64_RDI, foff);
+            x64_emit_box_scheme_val_rdi(&ctx, op == VM_OP_CDDR);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_CONS: {
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RSI, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_cons_fast));
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_LIST: {
+            summa_jit_x64_lea_disp(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_r32_imm32(b, X64_RSI, (uint32_t)rc);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_list_fast));
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_VEC_REF: {
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RSI, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RDI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFFB);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RSI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RDI, X64_RDX);
+            summa_jit_x64_shl_ri(b, X64_RSI, 16u);
+            summa_jit_x64_sar_ri(b, X64_RSI, 16u);
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RDI, (int32_t)offsetof(SummaList_t, length));
+            summa_jit_x64_cmp_rr(b, X64_RSI, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_AE, pc);
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_RDI, (int32_t)offsetof(SummaList_t, value));
+            summa_jit_x64_shl_ri(b, X64_RSI, 4u);
+            summa_jit_x64_add_rr(b, X64_RDI, X64_RSI);
+            x64_emit_box_scheme_val_rdi(&ctx, false);
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_VEC_SET: {
+            summa_jit_x64_mov_rm64(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RSI, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RDI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFFB);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rr(b, X64_RCX, X64_RSI);
+            summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_RDI, X64_RDX);
+            summa_jit_x64_shl_ri(b, X64_RSI, 16u);
+            summa_jit_x64_sar_ri(b, X64_RSI, 16u);
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RDI, (int32_t)offsetof(SummaList_t, length));
+            summa_jit_x64_cmp_rr(b, X64_RSI, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_AE, pc);
+            summa_jit_x64_mov_rm64(b, X64_RDX, X64_BASE, (int32_t)((uint32_t)rc * 8u));
+            /* Fast inline path for scalar old element + fixnum/bool new value */
+            summa_jit_x64_mov_rm64(b, X64_R8, X64_RDI, (int32_t)offsetof(SummaList_t, value));
+            summa_jit_x64_mov_rr(b, X64_R9, X64_RSI);
+            summa_jit_x64_shl_ri(b, X64_R9, 4u);
+            summa_jit_x64_add_rr(b, X64_R8, X64_R9);
+            summa_jit_x64_mov_rm32(b, X64_RCX, X64_R8, (int32_t)offsetof(SummaSchemeValue, type));
+            summa_jit_x64_cmp_ri(b, X64_RCX, (int32_t)SUMMA_SCHEME_FIRST_HEAP_TYPE);
+            const uint32_t slow_old = summa_jit_x64_jcc_rel32(b, X64_CC_AE);
+            summa_jit_x64_mov_rr(b, X64_R10, X64_RDX);
+            summa_jit_x64_shr_ri(b, X64_R10, 48u);
+            const uint32_t not_fix = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_mov_r32_imm32(b, X64_RCX, (uint32_t)SummaSchemeIntegerType);
+            summa_jit_x64_mov_mr32(b, X64_R8, (int32_t)offsetof(SummaSchemeValue, type), X64_RCX);
+            summa_jit_x64_mov_rr(b, X64_RAX, X64_RDX);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_sar_ri(b, X64_RAX, 16u);
+            summa_jit_x64_mov_mr64(b, X64_R8, (int32_t)offsetof(SummaSchemeValue, value), X64_RAX);
+            const uint32_t done_vs1 = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, not_fix, b->len);
+            summa_jit_x64_cmp_ri(b, X64_R10, 0x0006);
+            const uint32_t slow_val = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_mov_r32_imm32(b, X64_RCX, (uint32_t)SummaSchemeBooleanType);
+            summa_jit_x64_mov_mr32(b, X64_R8, (int32_t)offsetof(SummaSchemeValue, type), X64_RCX);
+            summa_jit_x64_mov_rr(b, X64_RAX, X64_RDX);
+            summa_jit_x64_and_ri(b, X64_RAX, 1);
+            summa_jit_x64_mov_mr64(b, X64_R8, (int32_t)offsetof(SummaSchemeValue, value), X64_RAX);
+            const uint32_t done_vs2 = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, slow_old, b->len);
+            summa_jit_x64_patch_rel32(b, slow_val, b->len);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_vec_set_slow));
+            summa_jit_x64_patch_rel32(b, done_vs1, b->len);
+            summa_jit_x64_patch_rel32(b, done_vs2, b->len);
+        } break;
+
+        /* ── Control Flow & Fused Compare-and-Branches ─────────────────── */
+        case VM_OP_JMP: {
+            const uint32_t tpc = (uint32_t)((int32_t)(pc + 1u) + summa_vm_sjx(ins));
+            const uint32_t p   = summa_jit_x64_jmp_rel32(b);
+            summa_jit_fixup_push(&ctx.br_fixups, p, tpc, X64_FIXUP_REL32);
+        } break;
+        case VM_OP_JMP_SELF: {
+            const uint32_t p = summa_jit_x64_jmp_rel32(b);
+            summa_jit_fixup_push(&ctx.stub_fixups, p, SUMMA_JIT_STUB_TAIL_ENTRY, X64_FIXUP_REL32);
+        } break;
+        case VM_OP_JMP_NOT_EPOCH: {
+        } break;
+        case VM_OP_JMP_FALSE:
+        case VM_OP_JMP_TRUE: {
+            const uint32_t tpc = (uint32_t)((int32_t)(pc + 1u) + summa_vm_sbx(ins));
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_FALSE);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            const uint32_t p = summa_jit_x64_jcc_rel32(b, (op == VM_OP_JMP_FALSE) ? X64_CC_E : X64_CC_NE);
+            summa_jit_fixup_push(&ctx.br_fixups, p, tpc, X64_FIXUP_REL32);
+        } break;
+        case VM_OP_JMP_NULL:
+        case VM_OP_JMP_NOT_NULL: {
+            const uint32_t tpc = (uint32_t)((int32_t)(pc + 1u) + summa_vm_sbx(ins));
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_NULL);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            const uint32_t p = summa_jit_x64_jcc_rel32(b, (op == VM_OP_JMP_NULL) ? X64_CC_E : X64_CC_NE);
+            summa_jit_fixup_push(&ctx.br_fixups, p, tpc, X64_FIXUP_REL32);
+        } break;
+        case VM_OP_JMP_PAIR:
+        case VM_OP_JMP_NOT_PAIR: {
+            const uint32_t tpc = (uint32_t)((int32_t)(pc + 1u) + summa_vm_sbx(ins));
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_shr_ri(b, X64_RAX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RAX, 0xFFF8);
+            const uint32_t p = summa_jit_x64_jcc_rel32(b, (op == VM_OP_JMP_PAIR) ? X64_CC_E : X64_CC_NE);
+            summa_jit_fixup_push(&ctx.br_fixups, p, tpc, X64_FIXUP_REL32);
+        } break;
+        case VM_OP_JMP_ZERO:
+        case VM_OP_JMP_NOT_ZERO: {
+            const uint32_t tpc = (uint32_t)((int32_t)(pc + 1u) + summa_vm_sbx(ins));
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+            const uint32_t p = summa_jit_x64_jcc_rel32(b, (op == VM_OP_JMP_ZERO) ? X64_CC_E : X64_CC_NE);
+            summa_jit_fixup_push(&ctx.br_fixups, p, tpc, X64_FIXUP_REL32);
+        } break;
+        case VM_OP_JEQ_RI:
+        case VM_OP_JNE_RI:
+        case VM_OP_JLT_RI:
+        case VM_OP_JNOT_LT_RI:
+        case VM_OP_JGT_RI:
+        case VM_OP_JNOT_GT_RI:
+        case VM_OP_JLE_RI:
+        case VM_OP_JNOT_LE_RI:
+        case VM_OP_JGE_RI:
+        case VM_OP_JNOT_GE_RI: {
+            static const uint8_t ri_ccs[10] = {
+                X64_CC_E,
+                X64_CC_NE,
+                X64_CC_L,
+                X64_CC_GE,
+                X64_CC_G,
+                X64_CC_LE,
+                X64_CC_LE,
+                X64_CC_G,
+                X64_CC_GE,
+                X64_CC_L,
+            };
+            const int32_t  imm = summa_vm_sb(ins);
+            const uint32_t tpc = (pc + 1u) + (uint32_t)rc;
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+            summa_jit_x64_sar_ri(b, X64_RAX, 16u);
+            summa_jit_x64_cmp_ri(b, X64_RAX, imm);
+            const uint32_t p = summa_jit_x64_jcc_rel32(b, ri_ccs[op - VM_OP_JEQ_RI]);
+            summa_jit_fixup_push(&ctx.br_fixups, p, tpc, X64_FIXUP_REL32);
+        } break;
+        case VM_OP_JEQ_RR:
+        case VM_OP_JNE_RR:
+        case VM_OP_JLT_RR:
+        case VM_OP_JNOT_LT_RR:
+        case VM_OP_JGT_RR:
+        case VM_OP_JNOT_GT_RR:
+        case VM_OP_JLE_RR:
+        case VM_OP_JNOT_LE_RR:
+        case VM_OP_JGE_RR:
+        case VM_OP_JNOT_GE_RR: {
+            static const uint8_t rr_ccs[10] = {
+                X64_CC_E,
+                X64_CC_NE,
+                X64_CC_L,
+                X64_CC_GE,
+                X64_CC_G,
+                X64_CC_LE,
+                X64_CC_LE,
+                X64_CC_G,
+                X64_CC_GE,
+                X64_CC_L,
+            };
+            const uint32_t tpc = (pc + 1u) + (uint32_t)rc;
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)((uint32_t)rb * 8u));
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+            summa_jit_x64_or_rr(b, X64_RDX, X64_RCX);
+            summa_jit_x64_shr_ri(b, X64_RDX, 48u);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            if (op == VM_OP_JEQ_RR || op == VM_OP_JNE_RR) {
+                summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            } else {
+                summa_jit_x64_shl_ri(b, X64_RAX, 16u);
+                summa_jit_x64_shl_ri(b, X64_RCX, 16u);
+                summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            }
+            const uint32_t p = summa_jit_x64_jcc_rel32(b, rr_ccs[op - VM_OP_JEQ_RR]);
+            summa_jit_fixup_push(&ctx.br_fixups, p, tpc, X64_FIXUP_REL32);
+        } break;
+
+        /* ── Closures, Calls & Return ──────────────────────────────────── */
+        case VM_OP_MAKE_CLOSURE: {
+            const uint16_t bx = summa_vm_bx(ins);
+            summa_jit_x64_mov_rr(b, X64_RDI, X64_CTX);
+            summa_jit_x64_mov_rr(b, X64_RSI, X64_FR);
+            summa_jit_x64_mov_r32_imm32(b, X64_RDX, (uint32_t)bx);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_make_closure));
+            x64_emit_set_reg(&ctx, a, X64_RAX);
+        } break;
+        case VM_OP_TAIL_SELF: {
+            if (proto->has_rest) {
+                x64_emit_deopt_always(&ctx, pc);
+            } else {
+                const uint16_t fixed = proto->arity;
+                for (uint16_t i = 0u; i < fixed; i++) {
+                    const int32_t soff = (int32_t)((uint32_t)(a + i) * 8u);
+                    summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, soff);
+                    summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_UNSPEC);
+                    summa_jit_x64_mov_mr64(b, X64_BASE, soff, X64_RCX);
+                    x64_emit_set_reg(&ctx, (uint8_t)i, X64_RAX);
+                }
+                const uint32_t p = summa_jit_x64_jmp_rel32(b);
+                summa_jit_fixup_push(&ctx.stub_fixups, p, SUMMA_JIT_STUB_TAIL_ENTRY, X64_FIXUP_REL32);
+            }
+        } break;
+        case VM_OP_CALL_SELF: {
+            if (proto->has_rest) {
+                x64_emit_deopt_always(&ctx, pc);
+            } else {
+                const uint8_t  dest      = a;
+                const uint8_t  arg_start = rb;
+                const bool     multi_ok  = (rc & 0x80u) != 0u;
+                const uint16_t fixed     = proto->arity;
+                const uint32_t max_regs  = proto->max_regs;
+
+                /* Recursion depth check */
+                summa_jit_x64_mov_rm32(b, X64_RCX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp));
+                summa_jit_x64_mov_rm64(b, X64_RAX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, base_depth));
+                summa_jit_x64_add_rr(b, X64_RAX, X64_RCX);
+                summa_jit_x64_cmp_ri(b, X64_RAX, (int32_t)SUMMA_SCHEME_MAX_DEPTH);
+                const uint32_t ovf = summa_jit_x64_jcc_rel32(b, X64_CC_AE);
+                summa_jit_fixup_push(&ctx.stub_fixups, ovf, SUMMA_JIT_STUB_MAX_DEPTH, X64_FIXUP_REL32);
+
+                /* Save caller resume metadata */
+                summa_jit_x64_mov_mi16(
+                    b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, saved_pc), (uint16_t)(pc + 1u));
+                summa_jit_x64_mov_mi8(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, dest_reg), dest);
+                summa_jit_x64_movzx_rm8(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, flags));
+                if (multi_ok) {
+                    summa_jit_x64_and_ri(b, X64_RAX, ~(int32_t)SUMMA_VM_FR_EXPECT_SINGLE);
+                } else {
+                    summa_jit_x64_or_ri(b, X64_RAX, (int32_t)SUMMA_VM_FR_EXPECT_SINGLE);
+                }
+                summa_jit_x64_mov_mr8(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, flags), X64_RAX);
+
+                /* Check stack_cap and frames_cap */
+                summa_jit_x64_mov_rm32(b, X64_RDX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+                summa_jit_x64_add_ri(b, X64_RDX, (int32_t)max_regs);            /* new_bp */
+                summa_jit_x64_lea_disp(b, X64_RSI, X64_RDX, (int32_t)max_regs); /* need_stack */
+                summa_jit_x64_mov_rm32(b, X64_RAX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack_cap));
+                summa_jit_x64_cmp_rr(b, X64_RSI, X64_RAX);
+                const uint32_t need_g1 = summa_jit_x64_jcc_rel32(b, X64_CC_A);
+                summa_jit_x64_lea_disp(b, X64_R8, X64_RCX, 2);
+                summa_jit_x64_mov_rm32(b, X64_RAX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, frames_cap));
+                summa_jit_x64_cmp_rr(b, X64_R8, X64_RAX);
+                const uint32_t no_grow = summa_jit_x64_jcc_rel32(b, X64_CC_BE);
+                summa_jit_x64_patch_rel32(b, need_g1, b->len);
+                summa_jit_x64_mov_rr(b, X64_RDI, X64_VM);
+                summa_jit_x64_lea_disp(b, X64_RDX, X64_RCX, 2);
+                summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_grow_for_call));
+                summa_jit_x64_mov_rm32(b, X64_RCX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp));
+                summa_jit_x64_mov_rr(b, X64_RAX, X64_RCX);
+                summa_jit_x64_shl_ri(b, X64_RAX, 5u);
+                summa_jit_x64_mov_rm64(b, X64_FR, X64_VM, (int32_t)offsetof(SummaSchemeVmState, frames));
+                summa_jit_x64_add_rr(b, X64_FR, X64_RAX);
+                summa_jit_x64_mov_rm32(b, X64_RDX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+                summa_jit_x64_mov_rr(b, X64_RAX, X64_RDX);
+                summa_jit_x64_shl_ri(b, X64_RAX, 3u);
+                summa_jit_x64_mov_rm64(b, X64_BASE, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack));
+                summa_jit_x64_add_rr(b, X64_BASE, X64_RAX);
+                summa_jit_x64_add_ri(b, X64_RDX, (int32_t)max_regs);
+                summa_jit_x64_patch_rel32(b, no_grow, b->len);
+
+                /* R8 = cbase = BASE + max_regs*8, R9 = UNSPEC */
+                summa_jit_x64_lea_disp(b, X64_R8, X64_BASE, (int32_t)(max_regs * 8u));
+                summa_jit_x64_mov_r64_imm64(b, X64_R9, SUMMA_VM_UNSPEC);
+                for (uint16_t i = 0u; i < fixed; i++) {
+                    const int32_t soff = (int32_t)((uint32_t)(arg_start + i) * 8u);
+                    summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, soff);
+                    summa_jit_x64_mov_mr64(b, X64_BASE, soff, X64_R9);
+                    summa_jit_x64_mov_mr64(b, X64_R8, (int32_t)((uint32_t)i * 8u), X64_RAX);
+                }
+                if (max_regs - fixed <= 12u) {
+                    for (uint32_t i = fixed; i < max_regs; i++) {
+                        summa_jit_x64_mov_mr64(b, X64_R8, (int32_t)(i * 8u), X64_R9);
+                    }
+                } else {
+                    summa_jit_x64_mov_r32_imm32(b, X64_RAX, (uint32_t)fixed);
+                    const uint32_t cloop = b->len;
+                    summa_jit_x64_mov_mr64_sib(b, X64_R8, X64_RAX, 3u, X64_R9);
+                    summa_jit_x64_add_ri(b, X64_RAX, 1);
+                    summa_jit_x64_cmp_ri(b, X64_RAX, (int32_t)max_regs);
+                    const uint32_t jback = summa_jit_x64_jcc_rel32(b, X64_CC_B);
+                    summa_jit_x64_patch_rel32(b, jback, cloop);
+                }
+
+                /* Push callee frame */
+                summa_jit_x64_mov_rm64(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proc));
+                summa_jit_x64_mov_rm64(b, X64_RSI, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proto));
+                summa_jit_x64_mov_rm64(b, X64_RDI, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, base_env));
+                summa_jit_x64_add_ri(b, X64_RCX, 1);
+                summa_jit_x64_mov_mr32(b, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp), X64_RCX);
+                summa_jit_x64_add_ri(b, X64_FR, 32);
+                summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proc), X64_RAX);
+                summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proto), X64_RSI);
+                summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, base_env), X64_RDI);
+                summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp), X64_RDX);
+                summa_jit_x64_mov_rr(b, X64_BASE, X64_R8);
+
+                const uint32_t cl_self = summa_jit_x64_call_rel32(b);
+                summa_jit_fixup_push(&ctx.stub_fixups, cl_self, SUMMA_JIT_STUB_FAST_ENTRY, X64_FIXUP_REL32);
+
+                summa_jit_x64_test_rr(b, X64_RDX, X64_RDX);
+                const uint32_t bail_p = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+                summa_jit_fixup_push(&ctx.stub_fixups, bail_p, SUMMA_JIT_STUB_BAIL, X64_FIXUP_REL32);
+
+                if (!multi_ok) {
+                    summa_jit_x64_mov_rr(b, X64_RCX, X64_RAX);
+                    summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+                    summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFFE);
+                    const uint32_t mv_p = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+                    summa_jit_fixup_push(&ctx.stub_fixups, mv_p, SUMMA_JIT_STUB_EXPECT_SINGLE, X64_FIXUP_REL32);
+                }
+                x64_emit_set_reg(&ctx, dest, X64_RAX);
+            }
+        } break;
+        case VM_OP_CALL_KNOWN: {
+            const uint8_t                      arg_start = a;
+            const uint16_t                     bx        = summa_vm_bx(ins);
+            const SummaSchemeVmCallSite* const cs_const  = &proto->call_sites[bx];
+            const uint8_t                      dest      = cs_const->dest_reg;
+            const uint8_t                      argc      = cs_const->argc;
+            const bool                         multi_ok  = cs_const->multi_ok;
+
+            summa_jit_x64_mov_r64_imm64(b, X64_R8, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, ic_epoch));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, ic_epoch_ptr));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, 0);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, base_env_id));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, (int32_t)offsetof(struct SummaSchemeEnvironment_t, env_id));
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_x64_test_rr(b, X64_R9, X64_R9);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            summa_jit_x64_movzx_rm8(b, X64_RAX, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, has_rest));
+            summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            x64_emit_check_tp_epochs(&ctx, X64_R9, false, pc);
+
+            summa_jit_x64_mov_rm64(b, X64_R10, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            summa_jit_x64_test_rr(b, X64_R10, X64_R10);
+            const uint32_t has_jit = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_mov_rr(b, X64_RDI, X64_R9);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_try_compile));
+            summa_jit_x64_mov_rr(b, X64_R10, X64_RAX);
+            summa_jit_x64_test_rr(b, X64_R10, X64_R10);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            summa_jit_x64_mov_r64_imm64(b, X64_R8, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_x64_patch_rel32(b, has_jit, b->len);
+
+            /* Recursion depth check */
+            summa_jit_x64_mov_rm32(b, X64_RCX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, base_depth));
+            summa_jit_x64_add_rr(b, X64_RAX, X64_RCX);
+            summa_jit_x64_cmp_ri(b, X64_RAX, (int32_t)SUMMA_SCHEME_MAX_DEPTH);
+            const uint32_t ovf = summa_jit_x64_jcc_rel32(b, X64_CC_AE);
+            summa_jit_fixup_push(&ctx.stub_fixups, ovf, SUMMA_JIT_STUB_MAX_DEPTH, X64_FIXUP_REL32);
+
+            summa_jit_x64_mov_mi16(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, saved_pc), (uint16_t)(pc + 1u));
+            summa_jit_x64_mov_mi8(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, dest_reg), dest);
+            summa_jit_x64_movzx_rm8(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, flags));
+            if (multi_ok) {
+                summa_jit_x64_and_ri(b, X64_RAX, ~(int32_t)SUMMA_VM_FR_EXPECT_SINGLE);
+            } else {
+                summa_jit_x64_or_ri(b, X64_RAX, (int32_t)SUMMA_VM_FR_EXPECT_SINGLE);
+            }
+            summa_jit_x64_mov_mr8(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, flags), X64_RAX);
+
+            summa_jit_x64_mov_rm32(b, X64_RDX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_x64_add_ri(b, X64_RDX, (int32_t)proto->max_regs);
+            summa_jit_x64_movzx_rm16(b, X64_R11, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_x64_mov_rr(b, X64_RSI, X64_RDX);
+            summa_jit_x64_add_rr(b, X64_RSI, X64_R11);
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack_cap));
+            summa_jit_x64_cmp_rr(b, X64_RSI, X64_RAX);
+            const uint32_t need_g1 = summa_jit_x64_jcc_rel32(b, X64_CC_A);
+            summa_jit_x64_lea_disp(b, X64_RAX, X64_RCX, 2);
+            summa_jit_x64_mov_rm32(b, X64_RDI, X64_VM, (int32_t)offsetof(SummaSchemeVmState, frames_cap));
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RDI);
+            const uint32_t no_grow = summa_jit_x64_jcc_rel32(b, X64_CC_BE);
+            summa_jit_x64_patch_rel32(b, need_g1, b->len);
+            summa_jit_x64_mov_rr(b, X64_RDI, X64_VM);
+            summa_jit_x64_lea_disp(b, X64_RDX, X64_RCX, 2);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_grow_for_call));
+            summa_jit_x64_mov_r64_imm64(b, X64_R8, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_x64_mov_rm64(b, X64_R10, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            summa_jit_x64_movzx_rm16(b, X64_R11, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_x64_mov_rm32(b, X64_RCX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_x64_mov_rr(b, X64_RAX, X64_RCX);
+            summa_jit_x64_shl_ri(b, X64_RAX, 5u);
+            summa_jit_x64_mov_rm64(b, X64_FR, X64_VM, (int32_t)offsetof(SummaSchemeVmState, frames));
+            summa_jit_x64_add_rr(b, X64_FR, X64_RAX);
+            summa_jit_x64_mov_rm32(b, X64_RDX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_x64_mov_rr(b, X64_RAX, X64_RDX);
+            summa_jit_x64_shl_ri(b, X64_RAX, 3u);
+            summa_jit_x64_mov_rm64(b, X64_BASE, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack));
+            summa_jit_x64_add_rr(b, X64_BASE, X64_RAX);
+            summa_jit_x64_add_ri(b, X64_RDX, (int32_t)proto->max_regs);
+            summa_jit_x64_patch_rel32(b, no_grow, b->len);
+
+            /* Copy args into cbase (RDI) */
+            summa_jit_x64_lea_disp(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)proto->max_regs * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RSI, SUMMA_VM_UNSPEC);
+            for (uint8_t i = 0u; i < argc; i++) {
+                const int32_t soff = (int32_t)((uint32_t)(arg_start + i) * 8u);
+                summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, soff);
+                summa_jit_x64_mov_mr64(b, X64_BASE, soff, X64_RSI);
+                summa_jit_x64_mov_mr64(b, X64_RDI, (int32_t)((uint32_t)i * 8u), X64_RAX);
+            }
+            summa_jit_x64_mov_r32_imm32(b, X64_RAX, (uint32_t)argc);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_R11);
+            const uint32_t skip_z = summa_jit_x64_jcc_rel32(b, X64_CC_AE);
+            const uint32_t zloop  = b->len;
+            summa_jit_x64_mov_mr64_sib(b, X64_RDI, X64_RAX, 3u, X64_RSI);
+            summa_jit_x64_add_ri(b, X64_RAX, 1);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_R11);
+            const uint32_t zback = summa_jit_x64_jcc_rel32(b, X64_CC_B);
+            summa_jit_x64_patch_rel32(b, zback, zloop);
+            summa_jit_x64_patch_rel32(b, skip_z, b->len);
+
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, proc));
+            summa_jit_x64_mov_rm64(b, X64_RSI, X64_RAX, (int32_t)offsetof(struct SummaSchemeProcedure_t, closure));
+            summa_jit_x64_add_ri(b, X64_RCX, 1);
+            summa_jit_x64_mov_mr32(b, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp), X64_RCX);
+            summa_jit_x64_add_ri(b, X64_FR, 32);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proc), X64_RAX);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proto), X64_R9);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, base_env), X64_RSI);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp), X64_RDX);
+            summa_jit_x64_mov_rr(b, X64_BASE, X64_RDI);
+            summa_jit_x64_mov_rm64(b, X64_CONSTS, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, jit_fast_off));
+            summa_jit_x64_add_rr(b, X64_RAX, X64_R10);
+            summa_jit_x64_call_reg(b, X64_RAX);
+
+            summa_jit_x64_test_rr(b, X64_RDX, X64_RDX);
+            const uint32_t bail_p = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_fixup_push(&ctx.stub_fixups, bail_p, SUMMA_JIT_STUB_BAIL, X64_FIXUP_REL32);
+
+            if (!multi_ok) {
+                summa_jit_x64_mov_rr(b, X64_RCX, X64_RAX);
+                summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+                summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFFE);
+                const uint32_t mv_p = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+                summa_jit_fixup_push(&ctx.stub_fixups, mv_p, SUMMA_JIT_STUB_EXPECT_SINGLE, X64_FIXUP_REL32);
+            }
+            x64_emit_set_reg(&ctx, dest, X64_RAX);
+        } break;
+        case VM_OP_TAIL_CALL_KNOWN: {
+            const uint8_t                      arg_start = a;
+            const uint16_t                     bx        = summa_vm_bx(ins);
+            const SummaSchemeVmCallSite* const cs_const  = &proto->call_sites[bx];
+            const uint8_t                      argc      = cs_const->argc;
+            const uint32_t                     old_max   = proto->max_regs;
+
+            summa_jit_x64_mov_r64_imm64(b, X64_R8, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, ic_epoch));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, ic_epoch_ptr));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, 0);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, base_env_id));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RCX, (int32_t)offsetof(struct SummaSchemeEnvironment_t, env_id));
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RCX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_x64_test_rr(b, X64_R9, X64_R9);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            summa_jit_x64_movzx_rm8(b, X64_RAX, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, has_rest));
+            summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            x64_emit_check_tp_epochs(&ctx, X64_R9, false, pc);
+
+            summa_jit_x64_mov_rm64(b, X64_R10, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            summa_jit_x64_test_rr(b, X64_R10, X64_R10);
+            const uint32_t has_jit = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_mov_rr(b, X64_RDI, X64_R9);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_try_compile));
+            summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            summa_jit_x64_mov_r64_imm64(b, X64_R8, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_x64_patch_rel32(b, has_jit, b->len);
+
+            summa_jit_x64_movzx_rm16(b, X64_R11, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_x64_mov_rm32(b, X64_RSI, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_x64_add_rr(b, X64_RSI, X64_R11);
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack_cap));
+            summa_jit_x64_cmp_rr(b, X64_RSI, X64_RAX);
+            const uint32_t no_grow = summa_jit_x64_jcc_rel32(b, X64_CC_BE);
+            summa_jit_x64_mov_rr(b, X64_RDI, X64_VM);
+            summa_jit_x64_mov_r32_imm32(b, X64_RDX, 0u);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_grow_for_call));
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_x64_shl_ri(b, X64_RAX, 3u);
+            summa_jit_x64_mov_rm64(b, X64_BASE, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack));
+            summa_jit_x64_add_rr(b, X64_BASE, X64_RAX);
+            summa_jit_x64_patch_rel32(b, no_grow, b->len);
+
+            if (arg_start != 0u) {
+                for (uint8_t i = 0u; i < argc; i++) {
+                    const int32_t soff = (int32_t)((uint32_t)(arg_start + i) * 8u);
+                    summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, soff);
+                    summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_UNSPEC);
+                    summa_jit_x64_mov_mr64(b, X64_BASE, soff, X64_RCX);
+                    x64_emit_set_reg(&ctx, i, X64_RAX);
+                }
+            }
+            for (uint32_t i = argc; i < old_max; i++) {
+                const int32_t ioff = (int32_t)(i * 8u);
+                summa_jit_x64_mov_rm64(b, X64_RSI, X64_BASE, ioff);
+                summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_UNSPEC);
+                summa_jit_x64_mov_mr64(b, X64_BASE, ioff, X64_RCX);
+                x64_emit_release_rsi(&ctx);
+            }
+            summa_jit_x64_mov_r64_imm64(b, X64_R8, (uint64_t)(uintptr_t)cs_const);
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, proto));
+            summa_jit_x64_movzx_rm16(b, X64_R11, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_x64_mov_r32_imm32(b, X64_RAX, old_max);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_R11);
+            const uint32_t skip_z = summa_jit_x64_jcc_rel32(b, X64_CC_AE);
+            summa_jit_x64_mov_r64_imm64(b, X64_RSI, SUMMA_VM_UNSPEC);
+            const uint32_t zloop = b->len;
+            summa_jit_x64_mov_mr64_sib(b, X64_BASE, X64_RAX, 3u, X64_RSI);
+            summa_jit_x64_add_ri(b, X64_RAX, 1);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_R11);
+            const uint32_t zback = summa_jit_x64_jcc_rel32(b, X64_CC_B);
+            summa_jit_x64_patch_rel32(b, zback, zloop);
+            summa_jit_x64_patch_rel32(b, skip_z, b->len);
+
+            summa_jit_x64_movzx_rm8(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, flags));
+            summa_jit_x64_and_ri(b, X64_RAX, (int32_t)(SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO));
+            const uint32_t slow_upd1 = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_R8, (int32_t)offsetof(SummaSchemeVmCallSite, proc));
+            summa_jit_x64_mov_rm64(b, X64_RCX, X64_RAX, (int32_t)offsetof(struct SummaSchemeProcedure_t, closure));
+            summa_jit_x64_mov_rm64(b, X64_RDX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, base_env));
+            summa_jit_x64_cmp_rr(b, X64_RCX, X64_RDX);
+            const uint32_t slow_upd2 = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proc), X64_RAX);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proto), X64_R9);
+            summa_jit_x64_mov_mi16(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, saved_pc), 0u);
+            const uint32_t done_upd = summa_jit_x64_jmp_rel32(b);
+
+            summa_jit_x64_patch_rel32(b, slow_upd1, b->len);
+            summa_jit_x64_patch_rel32(b, slow_upd2, b->len);
+            summa_jit_x64_mov_rr(b, X64_RDI, X64_CTX);
+            summa_jit_x64_mov_rr(b, X64_RSI, X64_FR);
+            summa_jit_x64_mov_rr(b, X64_RDX, X64_R8);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_tail_update_known));
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proto));
+            summa_jit_x64_patch_rel32(b, done_upd, b->len);
+
+            summa_jit_x64_mov_rm64(b, X64_CONSTS, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+            summa_jit_x64_mov_rm64(b, X64_R10, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, jit_tail_off));
+            summa_jit_x64_add_rr(b, X64_RAX, X64_R10);
+            summa_jit_x64_jmp_reg(b, X64_RAX);
+        } break;
+        case VM_OP_CALL: {
+            const uint8_t dest       = a;
+            const uint8_t callee_reg = rb;
+            const uint8_t argc       = (uint8_t)(rc & 0x7Fu);
+            const bool    multi_ok   = (rc & 0x80u) != 0u;
+            const uint8_t arg_start  = (uint8_t)(callee_reg + 1u);
+
+            summa_jit_x64_mov_rm64(b, X64_R8, X64_BASE, (int32_t)((uint32_t)callee_reg * 8u));
+            summa_jit_x64_mov_rr(b, X64_RAX, X64_R8);
+            summa_jit_x64_shr_ri(b, X64_RAX, 48u);
+            summa_jit_x64_cmp_ri(b, X64_RAX, 0xFFFC);
+            const uint32_t is_p1 = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+            summa_jit_x64_cmp_ri(b, X64_RAX, 0x0003);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_patch_rel32(b, is_p1, b->len);
+
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_R8, X64_RDX);
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_R8, (int32_t)offsetof(struct SummaSchemeProcedure_t, role));
+            summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_movzx_rm8(
+                b, X64_RAX, X64_R8, (int32_t)offsetof(struct SummaSchemeProcedure_t, vm_compile_state));
+            summa_jit_x64_cmp_ri(b, X64_RAX, 1);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_R8, (int32_t)offsetof(struct SummaSchemeProcedure_t, vm_proto));
+            summa_jit_x64_test_rr(b, X64_R9, X64_R9);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            summa_jit_x64_movzx_rm8(b, X64_RAX, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, has_rest));
+            summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            summa_jit_x64_movzx_rm16(b, X64_RAX, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, arity));
+            summa_jit_x64_cmp_ri(b, X64_RAX, (int32_t)argc);
+            x64_emit_deopt_jcc(&ctx, X64_CC_NE, pc);
+            x64_emit_check_tp_epochs(&ctx, X64_R9, true, pc);
+
+            summa_jit_x64_mov_rm64(b, X64_R10, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            summa_jit_x64_test_rr(b, X64_R10, X64_R10);
+            const uint32_t has_jit = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_x64_mov_rr(b, X64_RDI, X64_R9);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_try_compile));
+            summa_jit_x64_mov_rr(b, X64_R10, X64_RAX);
+            summa_jit_x64_test_rr(b, X64_R10, X64_R10);
+            x64_emit_deopt_jcc(&ctx, X64_CC_E, pc);
+            summa_jit_x64_mov_rm64(b, X64_R8, X64_BASE, (int32_t)((uint32_t)callee_reg * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RDX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_R8, X64_RDX);
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_R8, (int32_t)offsetof(struct SummaSchemeProcedure_t, vm_proto));
+            summa_jit_x64_patch_rel32(b, has_jit, b->len);
+
+            /* Depth check */
+            summa_jit_x64_mov_rm32(b, X64_RCX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, base_depth));
+            summa_jit_x64_add_rr(b, X64_RAX, X64_RCX);
+            summa_jit_x64_cmp_ri(b, X64_RAX, (int32_t)SUMMA_SCHEME_MAX_DEPTH);
+            const uint32_t ovf = summa_jit_x64_jcc_rel32(b, X64_CC_AE);
+            summa_jit_fixup_push(&ctx.stub_fixups, ovf, SUMMA_JIT_STUB_MAX_DEPTH, X64_FIXUP_REL32);
+
+            summa_jit_x64_mov_mi16(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, saved_pc), (uint16_t)(pc + 1u));
+            summa_jit_x64_mov_mi8(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, dest_reg), dest);
+            summa_jit_x64_movzx_rm8(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, flags));
+            if (multi_ok) {
+                summa_jit_x64_and_ri(b, X64_RAX, ~(int32_t)SUMMA_VM_FR_EXPECT_SINGLE);
+            } else {
+                summa_jit_x64_or_ri(b, X64_RAX, (int32_t)SUMMA_VM_FR_EXPECT_SINGLE);
+            }
+            summa_jit_x64_mov_mr8(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, flags), X64_RAX);
+
+            summa_jit_x64_mov_rm32(b, X64_RDX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_x64_add_ri(b, X64_RDX, (int32_t)proto->max_regs);
+            summa_jit_x64_movzx_rm16(b, X64_R11, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_x64_mov_rr(b, X64_RSI, X64_RDX);
+            summa_jit_x64_add_rr(b, X64_RSI, X64_R11);
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack_cap));
+            summa_jit_x64_cmp_rr(b, X64_RSI, X64_RAX);
+            const uint32_t need_g1 = summa_jit_x64_jcc_rel32(b, X64_CC_A);
+            summa_jit_x64_lea_disp(b, X64_RAX, X64_RCX, 2);
+            summa_jit_x64_mov_rm32(b, X64_RDI, X64_VM, (int32_t)offsetof(SummaSchemeVmState, frames_cap));
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_RDI);
+            const uint32_t no_grow = summa_jit_x64_jcc_rel32(b, X64_CC_BE);
+            summa_jit_x64_patch_rel32(b, need_g1, b->len);
+            summa_jit_x64_mov_rr(b, X64_RDI, X64_VM);
+            summa_jit_x64_lea_disp(b, X64_RDX, X64_RCX, 2);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_grow_for_call));
+            summa_jit_x64_mov_rm32(b, X64_RCX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_x64_mov_rr(b, X64_RAX, X64_RCX);
+            summa_jit_x64_shl_ri(b, X64_RAX, 5u);
+            summa_jit_x64_mov_rm64(b, X64_FR, X64_VM, (int32_t)offsetof(SummaSchemeVmState, frames));
+            summa_jit_x64_add_rr(b, X64_FR, X64_RAX);
+            summa_jit_x64_mov_rm32(b, X64_RDX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_x64_mov_rr(b, X64_RAX, X64_RDX);
+            summa_jit_x64_shl_ri(b, X64_RAX, 3u);
+            summa_jit_x64_mov_rm64(b, X64_BASE, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack));
+            summa_jit_x64_add_rr(b, X64_BASE, X64_RAX);
+            summa_jit_x64_add_ri(b, X64_RDX, (int32_t)proto->max_regs);
+            summa_jit_x64_mov_rm64(b, X64_R8, X64_BASE, (int32_t)((uint32_t)callee_reg * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RAX, SUMMA_VM_PAYLOAD_MASK);
+            summa_jit_x64_and_rr(b, X64_R8, X64_RAX);
+            summa_jit_x64_mov_rm64(b, X64_R9, X64_R8, (int32_t)offsetof(struct SummaSchemeProcedure_t, vm_proto));
+            summa_jit_x64_mov_rm64(b, X64_R10, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, jit_code));
+            summa_jit_x64_movzx_rm16(b, X64_R11, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, max_regs));
+            summa_jit_x64_patch_rel32(b, no_grow, b->len);
+
+            summa_jit_x64_lea_disp(b, X64_RDI, X64_BASE, (int32_t)((uint32_t)proto->max_regs * 8u));
+            summa_jit_x64_mov_r64_imm64(b, X64_RSI, SUMMA_VM_UNSPEC);
+            for (uint8_t i = 0u; i < argc; i++) {
+                const int32_t soff = (int32_t)((uint32_t)(arg_start + i) * 8u);
+                summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, soff);
+                summa_jit_x64_mov_mr64(b, X64_BASE, soff, X64_RSI);
+                summa_jit_x64_mov_mr64(b, X64_RDI, (int32_t)((uint32_t)i * 8u), X64_RAX);
+            }
+            summa_jit_x64_mov_r32_imm32(b, X64_RAX, (uint32_t)argc);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_R11);
+            const uint32_t skip_z = summa_jit_x64_jcc_rel32(b, X64_CC_AE);
+            const uint32_t zloop  = b->len;
+            summa_jit_x64_mov_mr64_sib(b, X64_RDI, X64_RAX, 3u, X64_RSI);
+            summa_jit_x64_add_ri(b, X64_RAX, 1);
+            summa_jit_x64_cmp_rr(b, X64_RAX, X64_R11);
+            const uint32_t zback = summa_jit_x64_jcc_rel32(b, X64_CC_B);
+            summa_jit_x64_patch_rel32(b, zback, zloop);
+            summa_jit_x64_patch_rel32(b, skip_z, b->len);
+
+            summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)callee_reg * 8u), X64_RSI);
+            summa_jit_x64_mov_rm64(b, X64_RSI, X64_R8, (int32_t)offsetof(struct SummaSchemeProcedure_t, closure));
+            summa_jit_x64_movzx_rm8(b, X64_RAX, X64_R8, (int32_t)offsetof(struct SummaSchemeProcedure_t, is_static));
+            summa_jit_x64_test_rr(b, X64_RAX, X64_RAX);
+            summa_jit_x64_mov_r32_imm32(b, X64_RAX, 0u);
+            summa_jit_x64_setcc_al(b, X64_CC_E);
+            summa_jit_x64_shl_ri(b, X64_RAX, 1u);
+
+            summa_jit_x64_add_ri(b, X64_RCX, 1);
+            summa_jit_x64_mov_mr32(b, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp), X64_RCX);
+            summa_jit_x64_add_ri(b, X64_FR, 32);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proc), X64_R8);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proto), X64_R9);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, base_env), X64_RSI);
+            summa_jit_x64_mov_mr64(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp), X64_RDX);
+            summa_jit_x64_mov_mr8(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, flags), X64_RAX);
+            summa_jit_x64_mov_rr(b, X64_BASE, X64_RDI);
+            summa_jit_x64_mov_rm64(b, X64_CONSTS, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_R9, (int32_t)offsetof(struct SummaSchemeVmProto_t, jit_fast_off));
+            summa_jit_x64_add_rr(b, X64_RAX, X64_R10);
+            summa_jit_x64_call_reg(b, X64_RAX);
+
+            summa_jit_x64_test_rr(b, X64_RDX, X64_RDX);
+            const uint32_t bail_p = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+            summa_jit_fixup_push(&ctx.stub_fixups, bail_p, SUMMA_JIT_STUB_BAIL, X64_FIXUP_REL32);
+
+            if (!multi_ok) {
+                summa_jit_x64_mov_rr(b, X64_RCX, X64_RAX);
+                summa_jit_x64_shr_ri(b, X64_RCX, 48u);
+                summa_jit_x64_cmp_ri(b, X64_RCX, 0xFFFE);
+                const uint32_t mv_p = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+                summa_jit_fixup_push(&ctx.stub_fixups, mv_p, SUMMA_JIT_STUB_EXPECT_SINGLE, X64_FIXUP_REL32);
+            }
+            x64_emit_set_reg(&ctx, dest, X64_RAX);
+        } break;
+        case VM_OP_TAIL_CALL: {
+            x64_emit_deopt_always(&ctx, pc);
+        } break;
+        case VM_OP_RET: {
+            const uint32_t max_regs = proto->max_regs;
+            /* Save return value on 16-byte aligned stack slot */
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_BASE, (int32_t)((uint32_t)a * 8u));
+            summa_jit_x64_sub_ri(b, X64_RSP, 16);
+            summa_jit_x64_mov_mr64(b, X64_RSP, 0, X64_RAX);
+
+            if (max_regs > 1u && max_regs <= 16u) {
+                bool first = true;
+                for (uint32_t i = 0u; i < max_regs; i++) {
+                    if (i == a) {
+                        continue;
+                    }
+                    if (first) {
+                        summa_jit_x64_mov_rm64(b, X64_RSI, X64_BASE, (int32_t)(i * 8u));
+                        first = false;
+                    } else {
+                        summa_jit_x64_mov_rm64(b, X64_RCX, X64_BASE, (int32_t)(i * 8u));
+                        summa_jit_x64_or_rr(b, X64_RSI, X64_RCX);
+                    }
+                }
+                summa_jit_x64_cmp_rr(b, X64_RSI, X64_HEAP_MIN);
+                const uint32_t skip_rel = summa_jit_x64_jcc_rel32(b, X64_CC_B);
+                for (uint32_t i = 0u; i < max_regs; i++) {
+                    if (i == a) {
+                        continue;
+                    }
+                    summa_jit_x64_mov_rm64(b, X64_RSI, X64_BASE, (int32_t)(i * 8u));
+                    x64_emit_release_rsi(&ctx);
+                }
+                summa_jit_x64_patch_rel32(b, skip_rel, b->len);
+            } else if (max_regs > 16u) {
+                summa_jit_x64_mov_r64_imm64(b, X64_RCX, SUMMA_VM_UNSPEC);
+                summa_jit_x64_mov_mr64(b, X64_BASE, (int32_t)((uint32_t)a * 8u), X64_RCX);
+                summa_jit_x64_mov_r32_imm32(b, X64_RAX, 0u);
+                summa_jit_x64_mov_mr64(b, X64_RSP, 8, X64_RAX);
+                const uint32_t rloop = b->len;
+                summa_jit_x64_mov_rm64(b, X64_RAX, X64_RSP, 8);
+                summa_jit_x64_mov_rm64_sib(b, X64_RSI, X64_BASE, X64_RAX, 3u);
+                x64_emit_release_rsi(&ctx);
+                summa_jit_x64_mov_rm64(b, X64_RAX, X64_RSP, 8);
+                summa_jit_x64_add_ri(b, X64_RAX, 1);
+                summa_jit_x64_mov_mr64(b, X64_RSP, 8, X64_RAX);
+                summa_jit_x64_cmp_ri(b, X64_RAX, (int32_t)max_regs);
+                const uint32_t rback = summa_jit_x64_jcc_rel32(b, X64_CC_B);
+                summa_jit_x64_patch_rel32(b, rback, rloop);
+            }
+
+            summa_jit_x64_movzx_rm8(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, flags));
+            summa_jit_x64_and_ri(b, X64_RAX, (int32_t)(SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO));
+            const uint32_t skip_own = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+            summa_jit_x64_mov_rr(b, X64_RDI, X64_CTX);
+            summa_jit_x64_mov_rr(b, X64_RSI, X64_FR);
+            summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_pop_release_frame));
+            summa_jit_x64_patch_rel32(b, skip_own, b->len);
+
+            summa_jit_x64_mov_rm32(b, X64_RCX, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp));
+            summa_jit_x64_mov_rm32(b, X64_RDX, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, entry_fp));
+            summa_jit_x64_cmp_rr(b, X64_RCX, X64_RDX);
+            const uint32_t ret_to_c = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+
+            summa_jit_x64_sub_ri(b, X64_RCX, 1);
+            summa_jit_x64_mov_mr32(b, X64_VM, (int32_t)offsetof(SummaSchemeVmState, fp), X64_RCX);
+            summa_jit_x64_sub_ri(b, X64_FR, 32);
+            summa_jit_x64_mov_rm32(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, bp));
+            summa_jit_x64_shl_ri(b, X64_RAX, 3u);
+            summa_jit_x64_mov_rm64(b, X64_BASE, X64_VM, (int32_t)offsetof(SummaSchemeVmState, stack));
+            summa_jit_x64_add_rr(b, X64_BASE, X64_RAX);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, proto));
+            summa_jit_x64_mov_rm64(b, X64_CONSTS, X64_RAX, (int32_t)offsetof(struct SummaSchemeVmProto_t, consts));
+
+            summa_jit_x64_patch_rel32(b, ret_to_c, b->len);
+            summa_jit_x64_mov_rm64(b, X64_RAX, X64_RSP, 0);
+            summa_jit_x64_add_ri(b, X64_RSP, 24); /* 16 save slot + 8 frame align */
+            summa_jit_x64_mov_r32_imm32(b, X64_RDX, 0u);
+            summa_jit_x64_ret(b);
+        } break;
+        default: {
+            x64_emit_deopt_always(&ctx, pc);
+        } break;
+        }
+    }
+    pc_offs[code_len] = b->len;
+
+    /* ── 4. Cold Shared Stubs ──────────────────────────────────────────── */
+    /* Retain stub: RAX >= HEAP_MIN (preserves RAX!) */
+    ctx.stub_offs[SUMMA_JIT_STUB_RETAIN] = b->len;
+#ifdef SUMMA_SCHEME_THREADSAFE
+    summa_jit_x64_push(b, X64_RAX); /* 8+8 = 16-byte aligned! */
+    summa_jit_x64_mov_rr(b, X64_RDI, X64_RAX);
+    summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_retain_heap));
+    summa_jit_x64_pop(b, X64_RAX);
+    summa_jit_x64_ret(b);
+#else
+    summa_jit_x64_mov_rr(b, X64_RDX, X64_RAX);
+    summa_jit_x64_mov_r64_imm64(b, X64_R8, SUMMA_VM_PAYLOAD_MASK);
+    summa_jit_x64_and_rr(b, X64_RDX, X64_R8);
+    summa_jit_x64_mov_rm64(b, X64_RCX, X64_RDX, -16);
+    summa_jit_x64_add_ri(b, X64_RCX, 1);
+    summa_jit_x64_mov_mr64(b, X64_RDX, -16, X64_RCX);
+    summa_jit_x64_ret(b);
+#endif
+
+    /* Release stub: RSI >= HEAP_MIN */
+    ctx.stub_offs[SUMMA_JIT_STUB_RELEASE] = b->len;
+#ifdef SUMMA_SCHEME_THREADSAFE
+    summa_jit_x64_sub_ri(b, X64_RSP, 8);
+    summa_jit_x64_mov_rr(b, X64_RDI, X64_RSI);
+    summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_release_heap));
+    summa_jit_x64_add_ri(b, X64_RSP, 8);
+    summa_jit_x64_ret(b);
+#else
+    summa_jit_x64_mov_rr(b, X64_RDX, X64_RSI);
+    summa_jit_x64_mov_r64_imm64(b, X64_R8, SUMMA_VM_PAYLOAD_MASK);
+    summa_jit_x64_and_rr(b, X64_RDX, X64_R8);
+    summa_jit_x64_mov_rm64(b, X64_RCX, X64_RDX, -16);
+    summa_jit_x64_test_rr(b, X64_RCX, X64_RCX);
+    const uint32_t rel_z = summa_jit_x64_jcc_rel32(b, X64_CC_E);
+    summa_jit_x64_sub_ri(b, X64_RCX, 1);
+    summa_jit_x64_mov_mr64(b, X64_RDX, -16, X64_RCX);
+    const uint32_t rel_nz = summa_jit_x64_jcc_rel32(b, X64_CC_NE);
+    summa_jit_x64_sub_ri(b, X64_RSP, 8);
+    summa_jit_x64_mov_rr(b, X64_RDI, X64_RSI);
+    summa_jit_x64_call_mem(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, fn_destroy_heap));
+    summa_jit_x64_add_ri(b, X64_RSP, 8);
+    summa_jit_x64_patch_rel32(b, rel_z, b->len);
+    summa_jit_x64_patch_rel32(b, rel_nz, b->len);
+    summa_jit_x64_ret(b);
+#endif
+
+    /* Bail stub */
+    ctx.stub_offs[SUMMA_JIT_STUB_BAIL] = b->len;
+    summa_jit_x64_add_ri(b, X64_RSP, 8);
+    summa_jit_x64_ret(b);
+
+    /* Max depth stub */
+    ctx.stub_offs[SUMMA_JIT_STUB_MAX_DEPTH] = b->len;
+    summa_jit_x64_mov_r32_imm32(b, X64_RDX, (uint32_t)SUMMA_JIT_EXIT_MAX_DEPTH);
+    summa_jit_x64_add_ri(b, X64_RSP, 8);
+    summa_jit_x64_ret(b);
+
+    /* Expect-single stub (RAX = values SummaVmVal) */
+    ctx.stub_offs[SUMMA_JIT_STUB_EXPECT_SINGLE] = b->len;
+    summa_jit_x64_mov_mr64(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, ret_val), X64_RAX);
+    summa_jit_x64_mov_r32_imm32(b, X64_RDX, (uint32_t)SUMMA_JIT_EXIT_EXPECT_SINGLE_ERR);
+    summa_jit_x64_add_ri(b, X64_RSP, 8);
+    summa_jit_x64_ret(b);
+
+    /* Common deopt stub (EAX = resume_pc) */
+    ctx.stub_offs[SUMMA_JIT_STUB_DEOPT_COMMON] = b->len;
+    summa_jit_x64_mov_mr16(b, X64_FR, (int32_t)offsetof(SummaSchemeVmFrame, saved_pc), X64_RAX);
+    summa_jit_x64_mov_mr32(b, X64_CTX, (int32_t)offsetof(SummaSchemeJitCtx, resume_pc), X64_RAX);
+    summa_jit_x64_mov_r32_imm32(b, X64_RDX, (uint32_t)SUMMA_JIT_EXIT_DEOPT);
+    summa_jit_x64_add_ri(b, X64_RSP, 8);
+    summa_jit_x64_ret(b);
+
+    /* Per-PC deopt trampolines */
+    uint32_t* deopt_offs = calloc((size_t)code_len, sizeof(uint32_t));
+    assert(deopt_offs);
+    for (uint32_t i = 0u; i < ctx.deopt_fixups.len; i++) {
+        const SummaJitFixup fx = ctx.deopt_fixups.items[i];
+        assert(fx.target < code_len);
+        if (deopt_offs[fx.target] == 0u) {
+            deopt_offs[fx.target] = b->len;
+            summa_jit_x64_mov_r32_imm32(b, X64_RAX, fx.target);
+            const uint32_t jp = summa_jit_x64_jmp_rel32(b);
+            summa_jit_x64_patch_rel32(b, jp, ctx.stub_offs[SUMMA_JIT_STUB_DEOPT_COMMON]);
+        }
+        summa_jit_x64_patch_rel32(b, fx.off, deopt_offs[fx.target]);
+    }
+    free(deopt_offs);
+
+    for (uint32_t i = 0u; i < ctx.br_fixups.len; i++) {
+        const SummaJitFixup fx = ctx.br_fixups.items[i];
+        if (fx.target > code_len) {
+            b->failed = true;
+            break;
+        }
+        summa_jit_x64_patch_rel32(b, fx.off, pc_offs[fx.target]);
+    }
+
+    for (uint32_t i = 0u; i < ctx.stub_fixups.len; i++) {
+        const SummaJitFixup fx = ctx.stub_fixups.items[i];
+        summa_jit_x64_patch_rel32(b, fx.off, ctx.stub_offs[fx.target]);
+    }
+
+    summa_jit_fixup_dispose(&ctx.br_fixups);
+    summa_jit_fixup_dispose(&ctx.deopt_fixups);
+    summa_jit_fixup_dispose(&ctx.stub_fixups);
+
+    if (b->failed) {
+        free(pc_offs);
+        summa_jit_x64_dispose(&ctx.buf);
+        return false;
+    }
+
+    for (uint32_t pc = 0u; pc < code_len; pc++) {
+        pc_offs[pc] -= tail_off;
+    }
+
+    *out_bytes      = ctx.buf.bytes;
+    *out_byte_len   = ctx.buf.len;
+    *out_fast_off   = fast_off;
+    *out_tail_off   = tail_off;
+    *out_pc_offsets = pc_offs;
+    return true;
+}
+
+#endif /* SUMMA_SCHEME_JIT_ARCH_X86_64 || defined(SUMMA_SCHEME_JIT_TEST_ENCODERS) */
+
+/* ── JIT Executable Publisher & Runtime Dispatch ─────────────────────────── */
+#if SUMMA_SCHEME_JIT_SUPPORTED
+
+typedef int64_t (*SummaSchemeJitEntryFn)(SummaSchemeJitCtx* ctx);
+
+inline static bool summa_scheme_jit_epochs_ok(const SummaSchemeVmProto proto) {
+    if (proto->uses_fast_ops && proto->compiled_fast_op_epoch != SUMMA_SCHEME_FAST_OP_EPOCH) {
+        return false;
+    }
+    if (proto->uses_proc_rebind_epoch && proto->compiled_proc_rebind_epoch != SUMMA_SCHEME_PROC_REBIND_EPOCH) {
+        return false;
+    }
+    if (!proto->is_child_proto && proto->compiled_syntax_epoch != SUMMA_SCHEME_SYNTAX_EPOCH) {
+        return false;
+    }
+    return true;
+}
+
+static size_t summa_scheme_jit_page_size(void) {
+    const long ps = sysconf(_SC_PAGESIZE);
+    return (ps > 0) ? (size_t)ps : 16384u;
+}
+
+static bool summa_scheme_jit_compile_proto(SummaSchemeVmProto proto) {
+    if (!proto || proto->jit_state == 2u) {
+        return false;
+    }
+    if (proto->jit_code != nullptr) {
+        return true;
+    }
+    uint8_t*  raw_bytes  = nullptr;
+    uint32_t  code_bytes = 0u;
+    uint32_t  fast_off   = 0u;
+    uint32_t  tail_off   = 0u;
+    uint32_t* pc_offsets = nullptr;
+    bool      ok         = false;
+
+#if SUMMA_SCHEME_JIT_ARCH_ARM64
+    uint32_t* words    = nullptr;
+    uint32_t  word_len = 0u;
+    ok                 = summa_scheme_jit_emit_arm64(proto, &words, &word_len, &fast_off, &tail_off, &pc_offsets);
+    raw_bytes          = (uint8_t*)words;
+    code_bytes         = word_len * 4u;
+#elif SUMMA_SCHEME_JIT_ARCH_X86_64
+    ok = summa_scheme_jit_emit_x64(proto, &raw_bytes, &code_bytes, &fast_off, &tail_off, &pc_offsets);
+#endif
+
+    if (!ok || raw_bytes == nullptr || code_bytes == 0u || pc_offsets == nullptr) {
+        free(raw_bytes);
+        free(pc_offsets);
+        proto->jit_state = 2u;
+        return false;
+    }
+
+    const size_t pc_table_off   = ((size_t)code_bytes + 3u) & ~(size_t)3u;
+    const size_t pc_table_bytes = (size_t)proto->code_len * sizeof(uint32_t);
+    const size_t total_bytes    = pc_table_off + pc_table_bytes;
+    const size_t page_size      = summa_scheme_jit_page_size();
+    const size_t map_size       = (total_bytes + page_size - 1u) & ~(page_size - 1u);
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    void* const mem = mmap(nullptr,
+                           map_size,
+                           PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_PRIVATE | SUMMA_SCHEME_JIT_MAP_ANON | MAP_JIT,
+                           -1,
+                           0);
+    if (mem == MAP_FAILED) {
+        free(raw_bytes);
+        free(pc_offsets);
+        proto->jit_state = 2u;
+        return false;
+    }
+    pthread_jit_write_protect_np(0);
+    memcpy(mem, raw_bytes, code_bytes);
+    memcpy((uint8_t*)mem + pc_table_off, pc_offsets, pc_table_bytes);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(mem, code_bytes);
+#else
+    /* Strict W^X: map RW first, copy, then transition to RX (never simultaneous W+X). */
+    void* const mem = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | SUMMA_SCHEME_JIT_MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED) {
+        free(raw_bytes);
+        free(pc_offsets);
+        proto->jit_state = 2u;
+        return false;
+    }
+    memcpy(mem, raw_bytes, code_bytes);
+    memcpy((uint8_t*)mem + pc_table_off, pc_offsets, pc_table_bytes);
+    if (mprotect(mem, map_size, PROT_READ | PROT_EXEC) != 0) {
+        munmap(mem, map_size);
+        free(raw_bytes);
+        free(pc_offsets);
+        proto->jit_state = 2u;
+        return false;
+    }
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    __builtin___clear_cache((char*)mem, (char*)mem + code_bytes);
+#endif
+#endif
+
+    free(raw_bytes);
+    free(pc_offsets);
+
+    proto->jit_code       = mem;
+    proto->jit_size       = map_size;
+    proto->jit_fast_off   = fast_off;
+    proto->jit_tail_off   = tail_off;
+    proto->jit_pc_offsets = (const uint32_t*)(const void*)((const uint8_t*)mem + pc_table_off);
+    proto->jit_state      = 1u;
+    return true;
+}
+
+static SummaSchemeJitExit summa_scheme_jit_exec(SummaSchemeVmProto      proto,
+                                                uint32_t                start_pc,
+                                                SummaSchemeVmState*     vm,
+                                                SummaSchemeEnvPool*     env_pool,
+                                                SummaSchemeEnvironment* io_cur_env,
+                                                size_t                  base_depth,
+                                                SummaSchemeJitCtx*      out_ctx) {
+    SummaSchemeJitCtx ctx = {
+        .vm                    = vm,
+        .fast_op_epoch_ptr     = &SUMMA_SCHEME_FAST_OP_EPOCH,
+        .proc_rebind_epoch_ptr = &SUMMA_SCHEME_PROC_REBIND_EPOCH,
+        .ic_epoch_ptr          = &SUMMA_SCHEME_IC_EPOCH,
+        .env_struct_epoch_ptr  = &SUMMA_SCHEME_ENV_STRUCT_EPOCH,
+        .syntax_epoch_ptr      = &SUMMA_SCHEME_SYNTAX_EPOCH,
+        .env_pool              = env_pool,
+        .io_cur_env            = io_cur_env,
+        .base_depth            = base_depth,
+        .entry_fp              = vm->fp,
+        .resume_pc             = start_pc,
+        .entry_offset          = proto->jit_pc_offsets[start_pc],
+        .ret_val               = SUMMA_VM_UNSPEC,
+        .fn_retain_heap        = summa_jit_helper_retain_heap,
+        .fn_release_heap       = summa_jit_helper_release_heap,
+        .fn_destroy_heap       = summa_jit_helper_destroy_heap,
+        .fn_box_copy           = summa_jit_helper_box_copy,
+        .fn_cons_fast          = summa_jit_helper_cons_fast,
+        .fn_list_fast          = summa_jit_helper_list_fast,
+        .fn_vec_set_slow       = summa_jit_helper_vec_set_slow,
+        .fn_make_box           = summa_jit_helper_make_box,
+        .fn_val_eq             = summa_jit_helper_val_eq,
+        .fn_grow_for_call      = summa_jit_helper_grow_for_call,
+        .fn_pop_release_frame  = summa_jit_helper_pop_release_frame,
+        .fn_tail_update_known  = summa_jit_helper_tail_update_known,
+        .fn_make_closure       = summa_jit_helper_make_closure,
+        .fn_try_compile        = summa_jit_helper_try_compile,
+    };
+    SummaSchemeJitEntryFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(proto->jit_code), "Function and object pointers must match size");
+    memcpy(&fn, &proto->jit_code, sizeof(fn));
+    const SummaSchemeJitExit ex = (SummaSchemeJitExit)fn(&ctx);
+    *out_ctx                    = ctx;
+    return ex;
+}
+#else
+static bool summa_scheme_jit_compile_proto(SummaSchemeVmProto proto) {
+    (void)proto;
+    return false;
+}
+#endif /* SUMMA_SCHEME_JIT_SUPPORTED */
+
+#endif /* SUMMA_SCHEME_JIT_SUPPORTED || defined(SUMMA_SCHEME_JIT_TEST_ENCODERS) */
+
+#pragma endregion Tier 5 Baseline Native JIT(ARM64 / x86 - 64)
+
 static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                                              SummaSchemeEnvPool*       env_pool,
                                              SummaSchemeContFramePool* frame_pool,
@@ -26282,6 +30897,18 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
     bool                    br_is_not   = false;
     int32_t                 br_off      = 0;
     uint32_t                ins         = 0u;
+#if SUMMA_SCHEME_JIT_SUPPORTED
+    const bool jit_enabled   = summa_scheme_jit_is_enabled();
+    bool       jit_try_entry = jit_enabled;
+#define VM_MAYBE_ENTER_JIT()                         \
+    do {                                             \
+        if (jit_enabled && proto->jit_state != 2u) { \
+            goto vm_try_enter_jit;                   \
+        }                                            \
+    } while (0)
+#else
+#define VM_MAYBE_ENTER_JIT() ((void)0)
+#endif
 
 #if SUMMA_SCHEME_VM_THREADED
     __extension__ static const void* const vm_dispatch_table[] = {
@@ -26373,12 +31000,28 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
         __extension__({ goto* vm_dispatch_table[summa_vm_op(ins)]; }); \
     } while (0)
 #define VM_TARGET(name_) L_##name_:
+#if SUMMA_SCHEME_JIT_SUPPORTED
+    if (jit_try_entry) {
+        jit_try_entry = false;
+        if (proto->jit_state != 2u) {
+            goto vm_try_enter_jit;
+        }
+    }
+#endif
     VM_NEXT();
     {
 #else
 #define VM_NEXT() continue
 #define VM_TARGET(name_) case name_:
     for (;;) {
+#if SUMMA_SCHEME_JIT_SUPPORTED
+        if (jit_try_entry) {
+            jit_try_entry = false;
+            if (proto->jit_state != 2u) {
+                goto vm_try_enter_jit;
+            }
+        }
+#endif
         ins = *pc++;
         switch ((SummaSchemeVmOp)summa_vm_op(ins)) {
 #endif
@@ -26868,12 +31511,17 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
 
         /* ── Control Flow & Fused Compare-and-Jumps ────────────────────── */
         VM_TARGET(VM_OP_JMP) {
-            pc += summa_vm_sjx(ins);
+            const int32_t sjx = summa_vm_sjx(ins);
+            pc += sjx;
+            if (sjx < 0) {
+                VM_MAYBE_ENTER_JIT();
+            }
             VM_NEXT();
         }
         VM_TARGET(VM_OP_JMP_SELF) {
             if (self_ok) {
                 pc = code;
+                VM_MAYBE_ENTER_JIT();
                 VM_NEXT();
             }
             goto vm_slow_jmp_self;
@@ -27251,6 +31899,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                     }
                 }
                 pc = code;
+                VM_MAYBE_ENTER_JIT();
                 VM_NEXT();
             }
         }
@@ -27323,6 +31972,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                 };
                 pc   = code;
                 base = cbase;
+                VM_MAYBE_ENTER_JIT();
                 VM_NEXT();
             }
         }
@@ -27399,6 +32049,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                        VM_MAYBE_ENTER_JIT();
                         VM_NEXT();
                     }
                 }
@@ -27530,6 +32181,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                        VM_MAYBE_ENTER_JIT();
                         VM_NEXT();
                     }
                 }
@@ -27694,6 +32346,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                        VM_MAYBE_ENTER_JIT();
                         VM_NEXT();
                     }
                 } else if (summa_scheme_vm_is_direct_c_proc(target)) {
@@ -27850,6 +32503,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                         VM_REFRESH_FAST_OPS();
                         self_ok = (!proto->uses_proc_rebind_epoch ||
                                    proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+                        VM_MAYBE_ENTER_JIT();
                         VM_NEXT();
                     }
                 } else if (summa_scheme_vm_is_direct_c_proc(target)) {
@@ -27965,6 +32619,7 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                 goto vm_error_label;
             }
             summa_vm_set_reg(&base[fr->dest_reg], ret);
+            VM_MAYBE_ENTER_JIT();
             VM_NEXT();
         }
 #if !SUMMA_SCHEME_VM_THREADED
@@ -28751,6 +33406,97 @@ vm_slow_call_self:
                                               out_err);
     }
 
+#if SUMMA_SCHEME_JIT_SUPPORTED
+vm_try_enter_jit:
+    if (true) {
+        if (!summa_scheme_jit_epochs_ok(proto)) {
+            VM_NEXT();
+        }
+        const uint32_t start_pc = (uint32_t)(pc - code);
+        if (start_pc >= proto->code_len) {
+            VM_NEXT();
+        }
+        if (proto->jit_code == nullptr) {
+            if (++proto->jit_hotness < SUMMA_SCHEME_JIT_THRESHOLD) {
+                VM_NEXT();
+            }
+            if (!summa_scheme_jit_compile_proto(proto)) {
+                VM_NEXT();
+            }
+        }
+        SummaSchemeJitCtx        jctx = {};
+        const SummaSchemeJitExit jexit =
+            summa_scheme_jit_exec(proto, start_pc, vm, env_pool, io_cur_env, base_depth, &jctx);
+        switch (jexit) {
+        case SUMMA_JIT_EXIT_RETURN: {
+            fr  = &vm->frames[vm->fp];
+            *fr = (SummaSchemeVmFrame){};
+            if (vm->fp == 0u) {
+                summa_scheme_vm_flush_deferred_protos(vm);
+                summa_scheme_value_free_fast(io_cur_val);
+                *io_cur_val = summa_vm_unbox_move(jctx.ret_val);
+                return SUMMA_VM_EXIT_RETURN;
+            }
+            vm->fp--;
+            fr    = &vm->frames[vm->fp];
+            proto = fr->proto;
+            code  = proto->code;
+            pc    = code + fr->saved_pc;
+            base  = vm->stack + fr->bp;
+            VM_REFRESH_FAST_OPS();
+            self_ok = (!proto->uses_proc_rebind_epoch ||
+                       proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+            if ((fr->flags & SUMMA_VM_FR_EXPECT_SINGLE) && summa_vm_is_values(jctx.ret_val)) {
+                const SummaList vl    = summa_vm_as_values(jctx.ret_val);
+                const size_t    nvals = vl ? vl->length : 0u;
+                summa_vm_val_release(jctx.ret_val);
+                snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
+                err = summa_make_error(ERROR_MESSAGE);
+                goto vm_error_label;
+            }
+            summa_vm_set_reg(&base[fr->dest_reg], jctx.ret_val);
+            if (proto->jit_code != nullptr && summa_scheme_jit_epochs_ok(proto)) {
+                goto vm_try_enter_jit;
+            }
+            VM_NEXT();
+        }
+        case SUMMA_JIT_EXIT_DEOPT: {
+            fr    = &vm->frames[vm->fp];
+            proto = fr->proto;
+            code  = proto->code;
+            pc    = code + fr->saved_pc;
+            base  = vm->stack + fr->bp;
+            VM_REFRESH_FAST_OPS();
+            self_ok = (!proto->uses_proc_rebind_epoch ||
+                       proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+            VM_NEXT();
+        }
+        case SUMMA_JIT_EXIT_MAX_DEPTH: {
+            summa_scheme_vm_clear_all(vm);
+            *out_err = summa_make_error(
+                "summa_scheme_evaluate - recursion limit exceeded (non-tail recursion needs a C frame per level)");
+            return SUMMA_VM_EXIT_HARD_ERROR;
+        }
+        case SUMMA_JIT_EXIT_EXPECT_SINGLE_ERR: {
+            fr    = &vm->frames[vm->fp];
+            proto = fr->proto;
+            code  = proto->code;
+            pc    = code + fr->saved_pc;
+            base  = vm->stack + fr->bp;
+            VM_REFRESH_FAST_OPS();
+            self_ok               = (!proto->uses_proc_rebind_epoch ||
+                                     proto->compiled_proc_rebind_epoch == SUMMA_SCHEME_PROC_REBIND_EPOCH);
+            const SummaList vl    = summa_vm_as_values(jctx.ret_val);
+            const size_t    nvals = vl ? vl->length : 0u;
+            summa_vm_val_release(jctx.ret_val);
+            snprintf(ERROR_MESSAGE, ERROR_MESSAGE_LENGTH, "expected 1 value, got %zu", nvals);
+            err = summa_make_error(ERROR_MESSAGE);
+            goto vm_error_label;
+        }
+        }
+    }
+#endif
+
 vm_error_label:
     if (handlers != nullptr) {
         const SummaSchemeEnvironment err_env = summa_scheme_environment_acquire(fr->base_env);
@@ -28770,6 +33516,7 @@ vm_error_label:
 #undef VM_TARGET
 #undef VM_FAST_OPS_OK
 #undef VM_REFRESH_FAST_OPS
+#undef VM_MAYBE_ENTER_JIT
 }
 
 static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry_env,
