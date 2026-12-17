@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <summa/worker_pool/worker_pool.h>
 
 enum {
     KM_JOB_MAX_WORKERS = 8,
@@ -31,7 +32,7 @@ typedef struct {
 } KmJobFence;
 
 typedef struct {
-    atomic_uint_fast64_t gen;
+    SummaWorkerCancelToken inner;
 } KmCancelToken;
 
 typedef struct KmAudioRing {

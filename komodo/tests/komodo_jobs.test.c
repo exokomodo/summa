@@ -215,9 +215,149 @@ static void test_surface_sentinel_patching_and_mcp_router(void) {
     SUMMA_TEST_ASSERT(strstr(out, "pong:sfx:agent") != nullptr);
 }
 
+typedef KmJobSystem* ScopedKmJobs;
+typedef KmStrand*    ScopedKmStrand;
+
+static void destroy_scoped_km_jobs(ScopedKmJobs s) {
+    km_job_system_destroy(s);
+}
+
+static void destroy_scoped_km_strand(ScopedKmStrand s) {
+    km_strand_destroy(s);
+}
+
+#define SCOPED_KM_JOBS(var, n) \
+    SUMMA_TEST_SCOPED_VALUE(ScopedKmJobs, var, km_job_system_create(n), destroy_scoped_km_jobs)
+#define SCOPED_KM_STRAND(var, sys) \
+    SUMMA_TEST_SCOPED_VALUE(ScopedKmStrand, var, km_strand_create(sys), destroy_scoped_km_strand)
+
+typedef struct {
+    atomic_int* count;
+    atomic_int* last_worker;
+} KmSyncArg;
+
+static void km_record_worker_fn(void* ud, int worker_id) {
+    KmSyncArg* a = ud;
+    atomic_fetch_add(a->count, 1);
+    atomic_store(a->last_worker, worker_id);
+}
+
+typedef struct {
+    pthread_mutex_t* mu;
+    pthread_cond_t*  cv;
+    atomic_bool*     entered;
+    bool*            release;
+} KmGateArg;
+
+static void km_gate_fn(void* ud, int worker_id) {
+    (void)worker_id;
+    KmGateArg* g = ud;
+    pthread_mutex_lock(g->mu);
+    atomic_store(g->entered, true);
+    while (!*g->release)
+        pthread_cond_wait(g->cv, g->mu);
+    pthread_mutex_unlock(g->mu);
+}
+
+static void test_job_system_sync_mode_priority_stealing_and_telemetry(void) {
+    /* 1. Zero-worker synchronous mode */
+    SCOPED_KM_JOBS(sync_sys, 0u) {
+        SUMMA_TEST_ASSERT_NOT_NULL(sync_sys);
+        SUMMA_TEST_ASSERT_EQ(0u, km_job_system_worker_count(sync_sys));
+        SCOPED_KM_STRAND(sync_strand, sync_sys) {
+            SUMMA_TEST_ASSERT_NOT_NULL(sync_strand);
+            atomic_int frame_cnt = 0;
+            atomic_int frame_wid = -1;
+            atomic_int async_cnt = 0;
+            atomic_int async_wid = -1;
+            KmSyncArg  farg      = {.count = &frame_cnt, .last_worker = &frame_wid};
+            KmSyncArg  aarg      = {.count = &async_cnt, .last_worker = &async_wid};
+
+            KmJobFence fence = {0};
+            km_job_fence_init(&fence, sync_sys);
+            SUMMA_TEST_ASSERT(km_job_submit(sync_sys, KM_JOB_PRIO_FRAME, km_record_worker_fn, &farg, &fence));
+            SUMMA_TEST_ASSERT(km_strand_submit(sync_strand, KM_JOB_PRIO_ASYNC, km_record_worker_fn, &aarg, &fence));
+            km_job_fence_wait(&fence);
+
+            SUMMA_TEST_ASSERT_EQ(1, atomic_load(&frame_cnt));
+            SUMMA_TEST_ASSERT_EQ(0, atomic_load(&frame_wid));
+            SUMMA_TEST_ASSERT_EQ(1, atomic_load(&async_cnt));
+            SUMMA_TEST_ASSERT_EQ(0, atomic_load(&async_wid));
+
+            KmJobTelemetry tel = {0};
+            km_job_system_telemetry(sync_sys, &tel);
+            SUMMA_TEST_ASSERT_EQ(0u, tel.worker_count);
+            SUMMA_TEST_ASSERT_EQ(1ULL, tel.frame_jobs_ran);
+            SUMMA_TEST_ASSERT_EQ(1ULL, tel.async_jobs_completed);
+
+            km_job_system_reset_telemetry(sync_sys);
+            km_job_system_telemetry(sync_sys, &tel);
+            SUMMA_TEST_ASSERT_EQ(0ULL, tel.frame_jobs_ran);
+            SUMMA_TEST_ASSERT_EQ(0ULL, tel.async_jobs_completed);
+        }
+    }
+
+    /* 2. Priority-bounded work-stealing during km_job_fence_wait (FRAME stolen, ASYNC untouched) */
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    pthread_mutex_init(&mu, nullptr);
+    pthread_cond_init(&cv, nullptr);
+    atomic_bool entered = false;
+    bool        release = false;
+
+    SCOPED_KM_JOBS(sys, 1u) {
+        SUMMA_TEST_ASSERT_NOT_NULL(sys);
+        KmGateArg gate = {.mu = &mu, .cv = &cv, .entered = &entered, .release = &release};
+        SUMMA_TEST_ASSERT(km_job_submit(sys, KM_JOB_PRIO_ASYNC, km_gate_fn, &gate, nullptr));
+        while (!atomic_load(&entered)) {
+        }
+
+        atomic_int queued_async_cnt = 0;
+        atomic_int queued_async_wid = -1;
+        KmSyncArg  qasync           = {.count = &queued_async_cnt, .last_worker = &queued_async_wid};
+        KmJobFence async_fence      = {0};
+        km_job_fence_init(&async_fence, sys);
+        SUMMA_TEST_ASSERT(km_job_submit(sys, KM_JOB_PRIO_ASYNC, km_record_worker_fn, &qasync, &async_fence));
+
+        atomic_int frame_cnt = 0;
+        atomic_int frame_wid = -1;
+        KmSyncArg  fargs[4];
+        KmJobFence frame_fence = {0};
+        km_job_fence_init(&frame_fence, sys);
+        for (int i = 0; i < 4; ++i) {
+            fargs[i] = (KmSyncArg){.count = &frame_cnt, .last_worker = &frame_wid};
+            SUMMA_TEST_ASSERT(km_job_submit(sys, KM_JOB_PRIO_FRAME, km_record_worker_fn, &fargs[i], &frame_fence));
+        }
+
+        km_job_fence_wait(&frame_fence);
+        SUMMA_TEST_ASSERT_EQ(4, atomic_load(&frame_cnt));
+        SUMMA_TEST_ASSERT_EQ(0, atomic_load(&frame_wid));
+        SUMMA_TEST_ASSERT_EQ(0, atomic_load(&queued_async_cnt));
+
+        pthread_mutex_lock(&mu);
+        release = true;
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+
+        km_job_fence_wait(&async_fence);
+        SUMMA_TEST_ASSERT_EQ(1, atomic_load(&queued_async_cnt));
+        SUMMA_TEST_ASSERT_EQ(1, atomic_load(&queued_async_wid));
+
+        KmJobTelemetry tel = {0};
+        km_job_system_telemetry(sys, &tel);
+        SUMMA_TEST_ASSERT_EQ(1u, tel.worker_count);
+        SUMMA_TEST_ASSERT_EQ(4ULL, tel.frame_jobs_ran);
+        SUMMA_TEST_ASSERT_EQ(2ULL, tel.async_jobs_completed);
+    }
+
+    pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mu);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_jobs", argc, argv);
     SUMMA_TEST_RUN(test_job_system_strand_cancellation_and_audio_ring);
     SUMMA_TEST_RUN(test_surface_sentinel_patching_and_mcp_router);
+    SUMMA_TEST_RUN(test_job_system_sync_mode_priority_stealing_and_telemetry);
     return summa_test_end();
 }

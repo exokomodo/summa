@@ -443,13 +443,19 @@ void test_worker_pool_cancel_token(void) {
     SUMMA_TEST_ASSERT(summa_worker_cancel_token_is_stale(&tok, g1));
     SUMMA_TEST_ASSERT(!summa_worker_cancel_token_is_stale(&tok, g2));
 
+    uint64_t g3 = summa_worker_cancel_token_bump(&tok);
+    SUMMA_TEST_ASSERT(g3 > g2);
+    SUMMA_TEST_ASSERT(!summa_worker_cancel_token_is_cancelled(&tok));
+    SUMMA_TEST_ASSERT(summa_worker_cancel_token_is_stale(&tok, g2));
+    SUMMA_TEST_ASSERT(!summa_worker_cancel_token_is_stale(&tok, g3));
+
     SummaWorkerPoolConfig cfg = summa_worker_pool_config_default();
     cfg.thread_count          = 2u;
     SCOPED_POOL(pool, &cfg) {
         atomic_int completed = 0;
         atomic_int skipped   = 0;
         CancelJob  stale_j   = {.tok = &tok, .gen = g1, .completed = &completed, .skipped = &skipped};
-        CancelJob  fresh_j   = {.tok = &tok, .gen = g2, .completed = &completed, .skipped = &skipped};
+        CancelJob  fresh_j   = {.tok = &tok, .gen = g3, .completed = &completed, .skipped = &skipped};
 
         SCOPED_FENCE(fence) {
             SUMMA_TEST_ASSERT(summa_worker_pool_submit(pool, cancel_token_fn, &stale_j, fence, SUMMA_WP_PRIO_NORMAL));
@@ -536,6 +542,77 @@ void test_worker_pool_fence_work_stealing(void) {
     summa_wp_mu_destroy(&gate_mu);
 }
 
+typedef struct {
+    summa_wp_mutex_t* mu;
+    summa_wp_cond_t*  cv;
+    atomic_bool*      entered;
+    bool*             release;
+} EnteredGateJob;
+
+static void entered_gate_fn(void* userdata, uint32_t worker_id, void* worker_tls) {
+    (void)worker_id;
+    (void)worker_tls;
+    EnteredGateJob* g = userdata;
+    summa_wp_mu_lock(g->mu);
+    atomic_store(g->entered, true);
+    while (!*g->release)
+        summa_wp_cv_wait(g->cv, g->mu);
+    summa_wp_mu_unlock(g->mu);
+}
+
+void test_worker_pool_try_steal_prio(void) {
+    summa_wp_mutex_t gate_mu;
+    summa_wp_cond_t  gate_cv;
+    summa_wp_mu_init(&gate_mu);
+    summa_wp_cv_init(&gate_cv);
+
+    atomic_bool           entered = false;
+    bool                  release = false;
+    SummaWorkerPoolConfig cfg     = summa_worker_pool_config_default();
+    cfg.thread_count              = 1u;
+
+    SCOPED_POOL(pool, &cfg) {
+        EnteredGateJob gate = {.mu = &gate_mu, .cv = &gate_cv, .entered = &entered, .release = &release};
+        SUMMA_TEST_ASSERT(summa_worker_pool_submit(pool, entered_gate_fn, &gate, nullptr, SUMMA_WP_PRIO_LOW));
+        while (!atomic_load(&entered)) {
+        }
+
+        atomic_int low_sum  = 0;
+        atomic_int high_sum = 0;
+        CountJob   low_jobs[4];
+        CountJob   high_jobs[4];
+        for (int i = 0; i < 4; ++i) {
+            low_jobs[i]  = (CountJob){.counter = &low_sum, .delta = 1};
+            high_jobs[i] = (CountJob){.counter = &high_sum, .delta = 1};
+            SUMMA_TEST_ASSERT(summa_worker_pool_submit(pool, count_job_fn, &low_jobs[i], nullptr, SUMMA_WP_PRIO_LOW));
+            SUMMA_TEST_ASSERT(
+                summa_worker_pool_submit(pool, count_job_fn, &high_jobs[i], nullptr, SUMMA_WP_PRIO_HIGH));
+        }
+
+        int stolen_high = 0;
+        while (summa_worker_pool_try_steal_prio(pool, SUMMA_WP_PRIO_HIGH))
+            stolen_high++;
+        SUMMA_TEST_ASSERT_EQ_INT(4, stolen_high);
+        SUMMA_TEST_ASSERT_EQ_INT(4, atomic_load(&high_sum));
+        SUMMA_TEST_ASSERT_EQ_INT(0, atomic_load(&low_sum));
+
+        int stolen_low = 0;
+        while (summa_worker_pool_try_steal_prio(pool, SUMMA_WP_PRIO_LOW))
+            stolen_low++;
+        SUMMA_TEST_ASSERT_EQ_INT(4, stolen_low);
+        SUMMA_TEST_ASSERT_EQ_INT(4, atomic_load(&low_sum));
+
+        summa_wp_mu_lock(&gate_mu);
+        release = true;
+        summa_wp_cv_broadcast(&gate_cv);
+        summa_wp_mu_unlock(&gate_mu);
+        summa_worker_pool_drain(pool);
+    }
+
+    summa_wp_cv_destroy(&gate_cv);
+    summa_wp_mu_destroy(&gate_mu);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("worker_pool", argc, argv);
     SUMMA_TEST_RUN(test_worker_pool_parallel_and_fence);
@@ -545,5 +622,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_worker_pool_strand_fifo_and_futures);
     SUMMA_TEST_RUN(test_worker_pool_cancel_token);
     SUMMA_TEST_RUN(test_worker_pool_fence_work_stealing);
+    SUMMA_TEST_RUN(test_worker_pool_try_steal_prio);
     return summa_test_end();
 }
