@@ -111,3 +111,21 @@ cc_test(
         "//:summa",
     ],
 )
+
+cc_test(
+    name = "ic_test",
+    srcs = ["tests/ic.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lib/**/*.sld",
+        "cartridges/**/*.scm",
+    ]),
+    deps = [
+        ":kernel",
+        ":simplogic_canvas",
+        ":simplogic_waveform",
+        "//komodo:core",
+        "//komodo:scheme",
+        "//:summa",
+    ],
+)

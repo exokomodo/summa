@@ -1751,7 +1751,7 @@ static void test_canvas_renderer_hit_test_and_topology_cache(void) {
             SUMMA_TEST_ASSERT(false);
         } else {
             SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
-            SUMMA_TEST_ASSERT_EQ(295, (int64_t)hc->eng.draw.count);
+            SUMMA_TEST_ASSERT_EQ(319, (int64_t)hc->eng.draw.count);
 
             /* Verify C hit-test matches node, output pin, wire, handle, and combined mode 4 */
             SUMMA_TEST_ASSERT(km_cartridge_eval(hc->cart,
@@ -1838,14 +1838,14 @@ static void test_canvas_renderer_hit_test_and_topology_cache(void) {
             eval_expect(hc->cart, "(begin (load-preset-by-name! \"decoder24\") #t)", "#t");
             SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
 
-            /* 16-bit computer parity (3690 cmds on tick 0, 4372 cmds at frame 60 / tick 4) + RAM BIN/OCT/HEX */
+            /* 16-bit computer parity (3714 cmds on tick 0, 4396 cmds at frame 60 / tick 4) + RAM BIN/OCT/HEX */
             eval_expect(hc->cart, "(begin (load-preset-by-name! \"16bit-computer\") #t)", "#t");
             SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, true, err, sizeof(err)));
-            SUMMA_TEST_ASSERT_EQ(3690, (int64_t)hc->eng.draw.count);
+            SUMMA_TEST_ASSERT_EQ(3714, (int64_t)hc->eng.draw.count);
             for (int f = 1; f < 60; ++f) {
                 SUMMA_TEST_ASSERT(km_cartridge_step(hc->cart, 1.0f / 60.0f, false, err, sizeof(err)));
             }
-            SUMMA_TEST_ASSERT_EQ(4372, (int64_t)hc->eng.draw.count);
+            SUMMA_TEST_ASSERT_EQ(4396, (int64_t)hc->eng.draw.count);
 
             eval_expect(hc->cart,
                         "(begin (set! cam-zoom 1.0)\n"

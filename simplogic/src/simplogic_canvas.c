@@ -22,7 +22,9 @@ typedef enum {
     SL_KIND_DEC2   = 14,
     SL_KIND_DEC3   = 15,
     SL_KIND_RAM    = 16,
-    SL_KIND_COUNT  = 17,
+    SL_KIND_DFF    = 17,
+    SL_KIND_IC     = 18,
+    SL_KIND_COUNT  = 19,
 } SimplogicNodeKind;
 
 typedef enum {
@@ -59,6 +61,10 @@ typedef struct {
     double   h;
     size_t   label_off;
     size_t   label_len;
+    size_t   ic_def_off;
+    size_t   ic_def_len;
+    size_t   ic_in_names_off;
+    size_t   ic_out_names_off;
     size_t   in_off;
     size_t   out_off;
     size_t   pipe_off;
@@ -122,6 +128,9 @@ struct SimplogicCanvasContext {
     char*                  label_buf;
     size_t                 label_len;
     size_t                 label_cap;
+    size_t*                pin_name_offs;
+    size_t                 pin_name_count;
+    size_t                 pin_name_cap;
     int32_t*               node_lut;
     size_t                 node_lut_len;
     size_t                 node_lut_cap;
@@ -192,6 +201,28 @@ static bool host_val_to_bool(const KmHostValue* v) {
     return v->kind != KM_HOST_NIL;
 }
 
+double simplogic_canvas_ic_height(uint8_t in_count, uint8_t out_count) {
+    uint8_t rows = in_count > out_count ? in_count : out_count;
+    if (rows < 1u)
+        rows = 1u;
+    return 40.0 + (double)rows * 20.0;
+}
+
+size_t simplogic_canvas_node_count(const SimplogicCanvasContext* ctx) {
+    return ctx ? ctx->node_count : 0u;
+}
+
+size_t simplogic_canvas_ic_node_count(const SimplogicCanvasContext* ctx) {
+    if (!ctx)
+        return 0u;
+    size_t cnt = 0u;
+    for (size_t i = 0u; i < ctx->node_count; ++i) {
+        if (ctx->nodes[i].kind == SL_KIND_IC)
+            cnt++;
+    }
+    return cnt;
+}
+
 static void node_kind_dims(uint8_t kind, double* out_w, double* out_h) {
     switch (kind) {
     case SL_KIND_INPUT:
@@ -209,6 +240,7 @@ static void node_kind_dims(uint8_t kind, double* out_w, double* out_h) {
     case SL_KIND_NOR:
     case SL_KIND_XOR:
     case SL_KIND_XNOR:
+    case SL_KIND_DFF:
         *out_w = 80.0;
         *out_h = 80.0;
         return;
@@ -232,6 +264,10 @@ static void node_kind_dims(uint8_t kind, double* out_w, double* out_h) {
         *out_w = 180.0;
         *out_h = 560.0;
         return;
+    case SL_KIND_IC:
+        *out_w = SIMPLOGIC_IC_NODE_WIDTH;
+        *out_h = 80.0;
+        return;
     default:
         *out_w = 80.0;
         *out_h = 60.0;
@@ -243,6 +279,7 @@ static uint8_t node_kind_in_count(uint8_t kind) {
     switch (kind) {
     case SL_KIND_INPUT:
     case SL_KIND_CLOCK:
+    case SL_KIND_IC:
         return 0;
     case SL_KIND_OUTPUT:
     case SL_KIND_DELAY:
@@ -255,6 +292,7 @@ static uint8_t node_kind_in_count(uint8_t kind) {
     case SL_KIND_NOR:
     case SL_KIND_XOR:
     case SL_KIND_XNOR:
+    case SL_KIND_DFF:
         return 2;
     case SL_KIND_MUX2:
     case SL_KIND_DEC2:
@@ -273,7 +311,10 @@ static uint8_t node_kind_in_count(uint8_t kind) {
 static uint8_t node_kind_out_count(uint8_t kind) {
     switch (kind) {
     case SL_KIND_OUTPUT:
+    case SL_KIND_IC:
         return 0;
+    case SL_KIND_DFF:
+        return 2;
     case SL_KIND_DEC2:
         return 4;
     case SL_KIND_DEC3:
@@ -300,6 +341,7 @@ static void node_in_pin_local(uint8_t kind, int32_t idx, double* ox, double* oy)
     case SL_KIND_NOR:
     case SL_KIND_XOR:
     case SL_KIND_XNOR:
+    case SL_KIND_DFF:
         *oy = (idx == 0) ? 20.0 : 60.0;
         return;
     case SL_KIND_MUX2:
@@ -313,6 +355,7 @@ static void node_in_pin_local(uint8_t kind, int32_t idx, double* ox, double* oy)
         *oy = (idx < 3) ? ((double)(idx + 1) * 20.0) : 140.0;
         return;
     case SL_KIND_RAM:
+    case SL_KIND_IC:
         *oy = 40.0 + (double)idx * 20.0;
         return;
     default:
@@ -340,6 +383,9 @@ static void node_out_pin_local(uint8_t kind, double node_w, int32_t idx, double*
     case SL_KIND_MUX2:
         *oy = 40.0;
         return;
+    case SL_KIND_DFF:
+        *oy = (idx == 0) ? 20.0 : 60.0;
+        return;
     case SL_KIND_MUX4:
         *oy = 80.0;
         return;
@@ -348,6 +394,7 @@ static void node_out_pin_local(uint8_t kind, double node_w, int32_t idx, double*
         *oy = (double)(idx + 1) * 20.0;
         return;
     case SL_KIND_RAM:
+    case SL_KIND_IC:
         *oy = 40.0 + (double)idx * 20.0;
         return;
     default:
@@ -356,7 +403,8 @@ static void node_out_pin_local(uint8_t kind, double node_w, int32_t idx, double*
     }
 }
 
-static const char* node_in_pin_name(uint8_t kind, int32_t idx) {
+static const char* node_in_pin_name(const SimplogicCanvasContext* ctx, const SimplogicNodeSnap* sn, int32_t idx) {
+    static const char* const DFF_NAMES[2]  = {"D", "CLK"};
     static const char* const MUX2_NAMES[3] = {"D0", "D1", "S"};
     static const char* const MUX4_NAMES[6] = {"D0", "D1", "D2", "D3", "S0", "S1"};
     static const char* const DEC2_NAMES[3] = {"A0", "A1", "EN"};
@@ -365,9 +413,11 @@ static const char* node_in_pin_name(uint8_t kind, int32_t idx) {
         "A0",  "A1",  "A2",  "A3",   "A4",   "A5",   "A6",   "A7",   "DI0",  "DI1", "DI2", "DI3", "DI4", "DI5", "DI6",
         "DI7", "DI8", "DI9", "DI10", "DI11", "DI12", "DI13", "DI14", "DI15", "WE",  "A8",  "A9",  "A10", "A11",
     };
-    if (idx < 0)
+    if (!sn || idx < 0)
         return "";
-    switch (kind) {
+    switch (sn->kind) {
+    case SL_KIND_DFF:
+        return idx < 2 ? DFF_NAMES[idx] : "";
     case SL_KIND_MUX2:
         return idx < 3 ? MUX2_NAMES[idx] : "";
     case SL_KIND_MUX4:
@@ -378,12 +428,20 @@ static const char* node_in_pin_name(uint8_t kind, int32_t idx) {
         return idx < 4 ? DEC3_NAMES[idx] : "";
     case SL_KIND_RAM:
         return idx < 29 ? RAM_NAMES[idx] : "";
+    case SL_KIND_IC:
+        if (ctx && (uint32_t)idx < sn->in_count && sn->ic_in_names_off + (size_t)idx < ctx->pin_name_count) {
+            size_t off = ctx->pin_name_offs[sn->ic_in_names_off + (size_t)idx];
+            if (off < ctx->label_len)
+                return ctx->label_buf + off;
+        }
+        return "";
     default:
         return "";
     }
 }
 
-static const char* node_out_pin_name(uint8_t kind, int32_t idx) {
+static const char* node_out_pin_name(const SimplogicCanvasContext* ctx, const SimplogicNodeSnap* sn, int32_t idx) {
+    static const char* const DFF_NAMES[2]  = {"Q", "Q~"};
     static const char* const DEC_NAMES[8]  = {"Y0", "Y1", "Y2", "Y3", "Y4", "Y5", "Y6", "Y7"};
     static const char* const RAM_NAMES[16] = {
         "DO0",
@@ -403,15 +461,24 @@ static const char* node_out_pin_name(uint8_t kind, int32_t idx) {
         "DO14",
         "DO15",
     };
-    if (idx < 0)
+    if (!sn || idx < 0)
         return "";
-    switch (kind) {
+    switch (sn->kind) {
+    case SL_KIND_DFF:
+        return idx < 2 ? DFF_NAMES[idx] : "";
     case SL_KIND_DEC2:
         return idx < 4 ? DEC_NAMES[idx] : "";
     case SL_KIND_DEC3:
         return idx < 8 ? DEC_NAMES[idx] : "";
     case SL_KIND_RAM:
         return idx < 16 ? RAM_NAMES[idx] : "";
+    case SL_KIND_IC:
+        if (ctx && (uint32_t)idx < sn->out_count && sn->ic_out_names_off + (size_t)idx < ctx->pin_name_count) {
+            size_t off = ctx->pin_name_offs[sn->ic_out_names_off + (size_t)idx];
+            if (off < ctx->label_len)
+                return ctx->label_buf + off;
+        }
+        return "";
     default:
         return "";
     }
@@ -630,14 +697,15 @@ static bool wire_hit_handle_pts(const SimplogicCanvasContext* ctx,
 static bool host_sync_topology(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
     SimplogicCanvasContext* ctx = userdata;
-    if (!ctx || argc != 3 || argv[0].kind != KM_HOST_LIST || argv[1].kind != KM_HOST_LIST ||
-        argv[2].kind != KM_HOST_LIST) {
-        snprintf(err_buf, err_cap, "simplogic/sync-topology! expects (node-flat wire-meta wire-pts)");
+    if (!ctx || (argc != 3 && argc != 4) || argv[0].kind != KM_HOST_LIST || argv[1].kind != KM_HOST_LIST ||
+        argv[2].kind != KM_HOST_LIST || (argc == 4 && argv[3].kind != KM_HOST_LIST)) {
+        snprintf(err_buf, err_cap, "simplogic/sync-topology! expects (node-flat wire-meta wire-pts [ic-meta])");
         return false;
     }
-    const KmHostValue* nflat = &argv[0];
-    const KmHostValue* wmeta = &argv[1];
-    const KmHostValue* wpts  = &argv[2];
+    const KmHostValue* nflat   = &argv[0];
+    const KmHostValue* wmeta   = &argv[1];
+    const KmHostValue* wpts    = &argv[2];
+    const KmHostValue* ic_meta = (argc == 4) ? &argv[3] : nullptr;
 
     if (nflat->as.list.count % 9u != 0u || wmeta->as.list.count % 7u != 0u || wpts->as.list.count % 2u != 0u) {
         snprintf(err_buf, err_cap, "simplogic/sync-topology! invalid stride");
@@ -670,6 +738,7 @@ static bool host_sync_topology(
     ctx->wire_count     = wcnt;
     ctx->pt_count       = pt_tot;
     ctx->label_len      = 0;
+    ctx->pin_name_count = 0;
     ctx->junction_count = 0;
 
     for (size_t i = 0; i < ncnt; ++i) {
@@ -721,18 +790,99 @@ static bool host_sync_topology(
         sn->ram_radix    = (uint8_t)(rad_val >= 0 && rad_val <= 2 ? rad_val : 0);
         sn->in_count     = inc;
         sn->out_count    = outc;
-        sn->in_off       = in_tot;
-        sn->out_off      = out_tot;
-        sn->pipe_off     = np_tot;
         sn->pipe_len     = plen;
 
         if (sn->id > max_id && sn->id <= 65536)
             max_id = sn->id;
 
         lbl_tot += llen + 1u;
-        in_tot += inc;
-        out_tot += outc;
-        np_tot += (size_t)plen;
+    }
+
+    if (ic_meta) {
+        for (size_t i = 0u; i < ic_meta->as.list.count; ++i) {
+            const KmHostValue* entry = &ic_meta->as.list.items[i];
+            if (entry->kind != KM_HOST_LIST || entry->as.list.count < 4u)
+                continue;
+            int64_t nidx = -1;
+            if (!host_val_to_int(&entry->as.list.items[0], &nidx) || nidx < 0 || (size_t)nidx >= ncnt)
+                continue;
+            SimplogicNodeSnap* sn = &ctx->nodes[nidx];
+            if (sn->kind != SL_KIND_IC)
+                continue;
+            const char* def_name =
+                (entry->as.list.items[1].kind == KM_HOST_STRING && entry->as.list.items[1].as.string)
+                    ? entry->as.list.items[1].as.string
+                    : "IC";
+            size_t dlen = strlen(def_name);
+            if (!ensure_buf((void**)&ctx->label_buf, &ctx->label_cap, lbl_tot + dlen + 1u, sizeof(char))) {
+                snprintf(err_buf, err_cap, "simplogic/sync-topology! ic def name OOM");
+                return false;
+            }
+            memcpy(ctx->label_buf + lbl_tot, def_name, dlen + 1u);
+            sn->ic_def_off = lbl_tot;
+            sn->ic_def_len = dlen;
+            lbl_tot += dlen + 1u;
+
+            const KmHostValue* in_list  = &entry->as.list.items[2];
+            const KmHostValue* out_list = &entry->as.list.items[3];
+            size_t             ic_inc   = (in_list->kind == KM_HOST_LIST) ? in_list->as.list.count : 0u;
+            size_t             ic_outc  = (out_list->kind == KM_HOST_LIST) ? out_list->as.list.count : 0u;
+            if (ic_inc > 255u)
+                ic_inc = 255u;
+            if (ic_outc > 255u)
+                ic_outc = 255u;
+
+            if (!ensure_buf((void**)&ctx->pin_name_offs,
+                            &ctx->pin_name_cap,
+                            ctx->pin_name_count + ic_inc + ic_outc,
+                            sizeof(size_t))) {
+                snprintf(err_buf, err_cap, "simplogic/sync-topology! pin name OOM");
+                return false;
+            }
+
+            sn->ic_in_names_off = ctx->pin_name_count;
+            for (size_t p = 0u; p < ic_inc; ++p) {
+                const KmHostValue* pv   = &in_list->as.list.items[p];
+                const char*        pstr = (pv->kind == KM_HOST_STRING && pv->as.string) ? pv->as.string : "";
+                size_t             plen = strlen(pstr);
+                if (!ensure_buf((void**)&ctx->label_buf, &ctx->label_cap, lbl_tot + plen + 1u, sizeof(char))) {
+                    snprintf(err_buf, err_cap, "simplogic/sync-topology! pin str OOM");
+                    return false;
+                }
+                memcpy(ctx->label_buf + lbl_tot, pstr, plen + 1u);
+                ctx->pin_name_offs[ctx->pin_name_count++] = lbl_tot;
+                lbl_tot += plen + 1u;
+            }
+
+            sn->ic_out_names_off = ctx->pin_name_count;
+            for (size_t p = 0u; p < ic_outc; ++p) {
+                const KmHostValue* pv   = &out_list->as.list.items[p];
+                const char*        pstr = (pv->kind == KM_HOST_STRING && pv->as.string) ? pv->as.string : "";
+                size_t             plen = strlen(pstr);
+                if (!ensure_buf((void**)&ctx->label_buf, &ctx->label_cap, lbl_tot + plen + 1u, sizeof(char))) {
+                    snprintf(err_buf, err_cap, "simplogic/sync-topology! pin str OOM");
+                    return false;
+                }
+                memcpy(ctx->label_buf + lbl_tot, pstr, plen + 1u);
+                ctx->pin_name_offs[ctx->pin_name_count++] = lbl_tot;
+                lbl_tot += plen + 1u;
+            }
+
+            sn->in_count  = (uint8_t)ic_inc;
+            sn->out_count = (uint8_t)ic_outc;
+            sn->w         = SIMPLOGIC_IC_NODE_WIDTH;
+            sn->h         = simplogic_canvas_ic_height(sn->in_count, sn->out_count);
+        }
+    }
+
+    for (size_t i = 0u; i < ncnt; ++i) {
+        SimplogicNodeSnap* sn = &ctx->nodes[i];
+        sn->in_off            = in_tot;
+        sn->out_off           = out_tot;
+        sn->pipe_off          = np_tot;
+        in_tot += sn->in_count;
+        out_tot += sn->out_count;
+        np_tot += (size_t)sn->pipe_len;
     }
     ctx->label_len = lbl_tot;
 
@@ -1231,11 +1381,20 @@ static bool host_draw_canvas(
         bool  ram    = (n->kind == SL_KIND_RAM);
         bool  ram_ro = ram && n->ram_ro;
         bool  ram_we = ram && !ram_ro && n->in_count > 24 && ctx->node_in_sigs[n->in_off + 24u];
+        bool  is_ic  = (n->kind == SL_KIND_IC);
+        bool  is_dff = (n->kind == SL_KIND_DFF);
         bool  high   = false;
         if (n->kind == SL_KIND_OUTPUT) {
             high = (n->in_count > 0) && ctx->node_in_sigs[n->in_off];
         } else if (ram) {
             high = ram_we || (n->ram_words[0] > 0);
+        } else if (is_ic) {
+            for (uint8_t p = 0u; p < n->out_count; ++p) {
+                if (ctx->node_out_sigs[n->out_off + p]) {
+                    high = true;
+                    break;
+                }
+            }
         } else if (n->out_count > 0) {
             high = ctx->node_out_sigs[n->out_off];
         }
@@ -1243,6 +1402,10 @@ static bool host_draw_canvas(
         KmColor fill = km_color_rgba(30, 36, 50, 245);
         if (n->kind == SL_KIND_DELAY)
             fill = km_color_rgba(42, 34, 40, 245);
+        else if (is_dff)
+            fill = km_color_rgba(26, 36, 56, 245);
+        else if (is_ic)
+            fill = km_color_rgba(20, 26, 40, 250);
         else if (ram_ro)
             fill = km_color_rgba(44, 30, 56, 245);
         else if (ram)
@@ -1252,6 +1415,8 @@ static bool host_draw_canvas(
         KmColor border = km_color_rgba(84, 96, 124, 255);
         if (sel) {
             border = km_color_rgba(255, 209, 102, 255);
+        } else if (is_ic) {
+            border = high ? km_color_rgba(56, 232, 184, 255) : km_color_rgba(82, 178, 248, 255);
         } else if (ram_ro) {
             border = high ? km_color_rgba(235, 170, 78, 255) : km_color_rgba(150, 105, 210, 255);
         } else if (ram) {
@@ -1264,7 +1429,7 @@ static bool host_draw_canvas(
         } else if (high) {
             border = km_color_rgba(46, 215, 160, 255);
         }
-        km_draw_rect_lines(dl, (KmRect){sx, sy, sw, sh}, sel ? 2.2f : (ram ? 1.6f : 1.2f), border);
+        km_draw_rect_lines(dl, (KmRect){sx, sy, sw, sh}, sel ? 2.2f : ((ram || is_ic) ? 1.7f : 1.2f), border);
 
         switch (n->kind) {
         case SL_KIND_INPUT: {
@@ -1384,12 +1549,68 @@ static bool host_draw_canvas(
             }
             break;
         }
+        case SL_KIND_DFF: {
+            float   cy_clk = sy + 60.0f * zf;
+            KmColor cc     = km_color_rgba(120, 195, 255, 235);
+            km_draw_line(dl, sx + 1.0f, cy_clk - 5.0f * zf, sx + 8.0f * zf, cy_clk, 1.3f, cc);
+            km_draw_line(dl, sx + 8.0f * zf, cy_clk, sx + 1.0f, cy_clk + 5.0f * zf, 1.3f, cc);
+            break;
+        }
+        case SL_KIND_IC: {
+            float hdr_h = 26.0f * zf;
+            /* Distinct IC package header bar */
+            km_draw_rect(dl,
+                         (KmRect){sx + 1.0f, sy + 1.0f, fmaxf(1.0f, sw - 2.0f), fmaxf(1.0f, hdr_h - 1.0f)},
+                         km_color_rgba(30, 52, 86, 255));
+            km_draw_line(dl, sx + 1.0f, sy + hdr_h, sx + sw - 1.0f, sy + hdr_h, 1.2f, border);
+            /* Subtle inner package frame */
+            if (sw > 12.0f && sh > hdr_h + 10.0f) {
+                km_draw_rect_lines(dl,
+                                   (KmRect){sx + 3.0f * zf,
+                                            sy + hdr_h + 3.0f * zf,
+                                            fmaxf(1.0f, sw - 6.0f * zf),
+                                            fmaxf(1.0f, sh - hdr_h - 6.0f * zf)},
+                                   1.0f,
+                                   km_color_rgba(52, 74, 108, 175));
+            }
+            /* Classic DIP IC orientation notch at top center */
+            km_draw_push_clip(dl, (KmRect){sx, sy, sw, hdr_h});
+            float notch_r = fmaxf(3.0f, 6.5f * zf);
+            float notch_x = sx + 0.5f * sw;
+            km_draw_circle(dl, notch_x, sy + 1.0f, notch_r, km_color_rgba(20, 24, 34, 255));
+            km_draw_circle_lines(dl, notch_x, sy + 1.0f, notch_r, 1.2f, border);
+            km_draw_pop_clip(dl);
+            /* Pin-1 dot indicator */
+            km_draw_circle(
+                dl, sx + 8.0f * zf, sy + hdr_h + 7.0f * zf, fmaxf(1.5f, 2.2f * zf), km_color_rgba(92, 200, 255, 220));
+            /* Subtle IC badge at bottom center */
+            if (cam_zoom >= 0.65 && n->ic_def_len > 0u) {
+                const char* raw_lbl = ctx->label_buf + n->label_off;
+                const char* def_lbl = ctx->label_buf + n->ic_def_off;
+                char        sub_buf[64];
+                if (strcmp(raw_lbl, def_lbl) != 0) {
+                    snprintf(sub_buf, sizeof(sub_buf), "[%.48s]", def_lbl);
+                } else {
+                    snprintf(sub_buf, sizeof(sub_buf), "IC");
+                }
+                KmVec2 ssz = km_measure_text(sub_buf, 1.0f);
+                if (ssz.x < sw - 12.0f) {
+                    km_draw_text(dl,
+                                 sub_buf,
+                                 sx + 0.5f * (sw - ssz.x),
+                                 sy + sh - 12.0f * zf,
+                                 1.0f,
+                                 km_color_rgba(128, 176, 224, 210));
+                }
+            }
+            break;
+        }
         default:
             break;
         }
 
         if (cam_zoom >= 0.35) {
-            float       tscale = fmaxf(1.0f, fminf(2.0f, 1.35f * zf));
+            float       tscale = is_ic ? fmaxf(1.0f, fminf(1.5f, 1.15f * zf)) : fmaxf(1.0f, fminf(2.0f, 1.35f * zf));
             const char* raw    = ctx->label_buf + n->label_off;
             char        lbuf[128];
             const char* lbl = raw;
@@ -1403,7 +1624,13 @@ static bool host_draw_canvas(
                 snprintf(lbuf, sizeof(lbuf), "%.96s [RO]", raw);
                 lbl = lbuf;
             }
-            km_draw_text(dl, lbl, sx + 10.0f * zf, sy + 6.0f * zf, tscale, km_color_rgba(232, 238, 248, 255));
+            if (is_ic) {
+                km_draw_push_clip(dl, (KmRect){sx + 4.0f, sy + 2.0f, fmaxf(1.0f, sw - 8.0f), 23.0f * zf});
+                km_draw_text(dl, lbl, sx + 8.0f * zf, sy + 9.0f * zf, tscale, km_color_rgba(235, 245, 255, 255));
+                km_draw_pop_clip(dl);
+            } else {
+                km_draw_text(dl, lbl, sx + 10.0f * zf, sy + 6.0f * zf, tscale, km_color_rgba(232, 238, 248, 255));
+            }
         }
 
         if (n->delay > 0 && cam_zoom >= 0.5) {
@@ -1420,9 +1647,10 @@ static bool host_draw_canvas(
             }
         }
 
-        bool show_in_names = (n->kind == SL_KIND_MUX2 || n->kind == SL_KIND_MUX4 || n->kind == SL_KIND_DEC2 ||
-                              n->kind == SL_KIND_DEC3 || n->kind == SL_KIND_RAM) &&
-                             cam_zoom >= 0.7;
+        bool show_in_names = (is_ic && cam_zoom >= 0.55) ||
+                             ((n->kind == SL_KIND_DFF || n->kind == SL_KIND_MUX2 || n->kind == SL_KIND_MUX4 ||
+                               n->kind == SL_KIND_DEC2 || n->kind == SL_KIND_DEC3 || n->kind == SL_KIND_RAM) &&
+                              cam_zoom >= 0.7);
         for (int32_t p = 0; p < (int32_t)n->in_count; ++p) {
             double lx = 0.0, ly = 0.0;
             node_in_pin_local(n->kind, p, &lx, &ly);
@@ -1431,19 +1659,30 @@ static bool host_draw_canvas(
             bool  sig = ctx->node_in_sigs[n->in_off + (size_t)p];
             bool  hov = (hover_pin_node == n->id && hover_pin_dir == 0 && hover_pin_idx == p);
             float rad = fmaxf(3.0f, (hov ? 6.2f : 4.6f) * zf);
+            if (is_ic) {
+                km_draw_line(dl, px, py, px + 6.0f * zf, py, fmaxf(1.5f, 2.0f * zf), sig_color(sig));
+            }
             km_draw_circle(dl, px, py, rad, sig_color(sig));
             if (hov || cam_zoom >= 0.45) {
                 km_draw_circle_lines(
                     dl, px, py, rad, 1.1f, hov ? km_color_rgba(255, 230, 100, 255) : km_color_rgba(18, 22, 32, 255));
             }
             if (show_in_names) {
-                km_draw_text(
-                    dl, node_in_pin_name(n->kind, p), px + 6.0f, py - 4.0f, 1.0f, km_color_rgba(175, 190, 218, 220));
+                const char* pname = node_in_pin_name(ctx, n, p);
+                if (pname[0] != '\0') {
+                    km_draw_text(dl,
+                                 pname,
+                                 px + (is_ic ? 9.0f : 6.0f),
+                                 py - 4.0f,
+                                 1.0f,
+                                 is_ic ? km_color_rgba(195, 218, 245, 235) : km_color_rgba(175, 190, 218, 220));
+                }
             }
         }
 
-        bool show_out_names =
-            (n->kind == SL_KIND_DEC2 || n->kind == SL_KIND_DEC3 || n->kind == SL_KIND_RAM) && cam_zoom >= 0.7;
+        bool show_out_names = (is_ic && cam_zoom >= 0.55) || ((n->kind == SL_KIND_DFF || n->kind == SL_KIND_DEC2 ||
+                                                               n->kind == SL_KIND_DEC3 || n->kind == SL_KIND_RAM) &&
+                                                              cam_zoom >= 0.7);
         for (int32_t p = 0; p < (int32_t)n->out_count; ++p) {
             double lx = 0.0, ly = 0.0;
             node_out_pin_local(n->kind, n->w, p, &lx, &ly);
@@ -1452,16 +1691,26 @@ static bool host_draw_canvas(
             bool  sig = ctx->node_out_sigs[n->out_off + (size_t)p];
             bool  hov = (hover_pin_node == n->id && hover_pin_dir == 1 && hover_pin_idx == p);
             float rad = fmaxf(3.0f, (hov ? 6.2f : 4.6f) * zf);
+            if (is_ic) {
+                km_draw_line(dl, px - 6.0f * zf, py, px, py, fmaxf(1.5f, 2.0f * zf), sig_color(sig));
+            }
             km_draw_circle(dl, px, py, rad, sig_color(sig));
             if (hov || cam_zoom >= 0.45) {
                 km_draw_circle_lines(
                     dl, px, py, rad, 1.1f, hov ? km_color_rgba(255, 230, 100, 255) : km_color_rgba(18, 22, 32, 255));
             }
             if (show_out_names) {
-                const char* oname = node_out_pin_name(n->kind, p);
-                size_t      nlen  = strlen(oname);
-                float       xoff  = nlen >= 4u ? 30.0f : (nlen >= 3u ? 24.0f : 18.0f);
-                km_draw_text(dl, oname, px - xoff, py - 4.0f, 1.0f, km_color_rgba(175, 190, 218, 220));
+                const char* oname = node_out_pin_name(ctx, n, p);
+                if (oname[0] != '\0') {
+                    KmVec2 tsz  = km_measure_text(oname, 1.0f);
+                    float  xoff = tsz.x + (is_ic ? 10.0f : 7.0f);
+                    km_draw_text(dl,
+                                 oname,
+                                 px - xoff,
+                                 py - 4.0f,
+                                 1.0f,
+                                 is_ic ? km_color_rgba(195, 218, 245, 235) : km_color_rgba(175, 190, 218, 220));
+                }
             }
         }
     }
@@ -1516,8 +1765,11 @@ static bool host_draw_canvas(
 static bool host_draw_overlay(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
     SimplogicCanvasContext* ctx = userdata;
-    if (!ctx || !ctx->engine || argc != 9 || argv[2].kind != KM_HOST_STRING || argv[8].kind != KM_HOST_STRING) {
-        snprintf(err_buf, err_cap, "simplogic/draw-overlay! expects (cx zoom preset ghost? gx gy gw gh ghost-label)");
+    if (!ctx || !ctx->engine || (argc != 9 && argc != 10) || argv[2].kind != KM_HOST_STRING ||
+        argv[8].kind != KM_HOST_STRING || (argc == 10 && argv[9].kind != KM_HOST_STRING)) {
+        snprintf(err_buf,
+                 err_cap,
+                 "simplogic/draw-overlay! expects (cx zoom preset ghost? gx gy gw gh ghost-label [breadcrumb])");
         return false;
     }
     double cx = 0.0, zoom = 1.0, gx = 0.0, gy = 0.0, gw = 0.0, gh = 0.0;
@@ -1540,10 +1792,16 @@ static bool host_draw_overlay(
                      1.0f,
                      km_color_rgba(235, 245, 255, 240));
     }
-    char hdr[128];
+    const char* breadcrumb =
+        (argc == 10 && argv[9].as.string && argv[9].as.string[0] != '\0') ? argv[9].as.string : nullptr;
+    char hdr[192];
     int  pct = (int)llround(zoom * 100.0);
-    snprintf(hdr, sizeof(hdr), "SIMPLOGIC | %.64s | Zoom %d%%", argv[2].as.string ? argv[2].as.string : "", pct);
-    km_draw_text(dl, hdr, (float)(cx + 10.0), 15.0f, 1.5f, km_color_rgba(190, 208, 235, 220));
+    if (breadcrumb) {
+        snprintf(hdr, sizeof(hdr), "SIMPLOGIC | %.96s | Zoom %d%%", breadcrumb, pct);
+    } else {
+        snprintf(hdr, sizeof(hdr), "SIMPLOGIC | %.64s | Zoom %d%%", argv[2].as.string ? argv[2].as.string : "", pct);
+    }
+    km_draw_text(dl, hdr, (float)(cx + (breadcrumb ? 78.0 : 10.0)), 15.0f, 1.5f, km_color_rgba(190, 208, 235, 220));
     *out = km_host_bool(true);
     return true;
 }
@@ -2856,6 +3114,7 @@ void simplogic_canvas_destroy(SimplogicCanvasContext* ctx) {
     free(ctx->wire_pipe_sigs);
     free(ctx->junctions);
     free(ctx->label_buf);
+    free(ctx->pin_name_offs);
     free(ctx->node_lut);
     free(ctx->wire_lut);
     free(ctx->pin_fan_counts);
