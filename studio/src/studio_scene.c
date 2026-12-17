@@ -189,8 +189,10 @@ int32_t studio_scene_add_entity(StudioSceneState* st,
     size_t             idx = st->entity_count++;
     StudioSceneEntity* e   = &st->entities[idx];
     memset(e, 0, sizeof(*e));
-    e->active = true;
-    e->id     = st->next_id++;
+    e->active    = true;
+    e->id        = st->next_id++;
+    e->parent_id = 0u;
+    e->expanded  = true;
     snprintf(e->name, sizeof(e->name), "%.63s", (name && *name) ? name : "Entity");
     snprintf(e->kind, sizeof(e->kind), "%.23s", (kind && *kind) ? kind : "box");
     e->x            = x;
@@ -232,6 +234,131 @@ bool studio_scene_set_transform(
         }
     }
     return false;
+}
+
+int32_t studio_scene_find_index_by_id(const StudioSceneState* st, uint32_t id) {
+    if (!st || id == 0u)
+        return -1;
+    for (size_t i = 0u; i < st->entity_count; ++i) {
+        if (st->entities[i].active && st->entities[i].id == id)
+            return (int32_t)i;
+    }
+    return -1;
+}
+
+bool studio_scene_is_ancestor(const StudioSceneState* st, uint32_t ancestor_id, uint32_t node_id) {
+    if (!st || ancestor_id == 0u || node_id == 0u)
+        return false;
+    uint32_t cur = node_id;
+    for (size_t depth = 0u; depth < STUDIO_SCENE_MAX_ENTITIES && cur != 0u; ++depth) {
+        if (cur == ancestor_id)
+            return true;
+        int32_t idx = studio_scene_find_index_by_id(st, cur);
+        if (idx < 0)
+            break;
+        cur = st->entities[idx].parent_id;
+    }
+    return false;
+}
+
+bool studio_scene_reparent_entity(StudioSceneState* st, uint32_t entity_id, uint32_t new_parent_id) {
+    if (!st || entity_id == 0u || entity_id == new_parent_id)
+        return false;
+    int32_t idx = studio_scene_find_index_by_id(st, entity_id);
+    if (idx < 0)
+        return false;
+    if (new_parent_id != 0u) {
+        int32_t p_idx = studio_scene_find_index_by_id(st, new_parent_id);
+        if (p_idx < 0)
+            return false;
+        if (studio_scene_is_ancestor(st, entity_id, new_parent_id))
+            return false;
+    }
+    st->entities[idx].parent_id = new_parent_id;
+    if (new_parent_id != 0u) {
+        int32_t p_idx = studio_scene_find_index_by_id(st, new_parent_id);
+        if (p_idx >= 0)
+            st->entities[p_idx].expanded = true;
+    }
+    return true;
+}
+
+bool studio_scene_reorder_entity(StudioSceneState* st, size_t from_idx, size_t to_idx) {
+    if (!st || from_idx >= st->entity_count || to_idx >= st->entity_count)
+        return false;
+    if (from_idx == to_idx)
+        return true;
+
+    uint32_t sel_id = 0u;
+    if (st->selected_idx >= 0 && (size_t)st->selected_idx < st->entity_count)
+        sel_id = st->entities[st->selected_idx].id;
+
+    StudioSceneEntity tmp = st->entities[from_idx];
+    if (from_idx < to_idx) {
+        for (size_t i = from_idx; i < to_idx; ++i)
+            st->entities[i] = st->entities[i + 1u];
+    } else {
+        for (size_t i = from_idx; i > to_idx; --i)
+            st->entities[i] = st->entities[i - 1u];
+    }
+    st->entities[to_idx] = tmp;
+
+    if (sel_id != 0u)
+        st->selected_idx = studio_scene_find_index_by_id(st, sel_id);
+    return true;
+}
+
+static void scene_translate_descendants(
+    StudioSceneState* st, uint32_t parent_id, float dx, float dy, uint8_t* visited, size_t depth) {
+    if (depth >= STUDIO_SCENE_MAX_ENTITIES)
+        return;
+    for (size_t i = 0u; i < st->entity_count; ++i) {
+        if (visited[i] || !st->entities[i].active)
+            continue;
+        if (st->entities[i].parent_id == parent_id) {
+            visited[i] = 1u;
+            st->entities[i].x += dx;
+            st->entities[i].y += dy;
+            scene_translate_descendants(st, st->entities[i].id, dx, dy, visited, depth + 1u);
+        }
+    }
+}
+
+void studio_scene_translate_subtree(StudioSceneState* st, size_t root_idx, float dx, float dy) {
+    if (!st || root_idx >= st->entity_count || !st->entities[root_idx].active)
+        return;
+    uint8_t visited[STUDIO_SCENE_MAX_ENTITIES] = {0};
+    visited[root_idx]                          = 1u;
+    st->entities[root_idx].x += dx;
+    st->entities[root_idx].y += dy;
+    scene_translate_descendants(st, st->entities[root_idx].id, dx, dy, visited, 1u);
+}
+
+bool studio_scene_screen_to_stage(const StudioSceneState* st, float sx, float sy, float* out_x, float* out_y) {
+    if (!st || st->last_stage_rect.w <= 1.0f || st->last_stage_rect.h <= 1.0f)
+        return false;
+    if (!km_rect_contains(st->last_stage_rect, sx, sy))
+        return false;
+    float x_scale = st->last_stage_rect.w / (float)STUDIO_STAGE_W;
+    float y_scale = st->last_stage_rect.h / (float)STUDIO_STAGE_H;
+    if (out_x)
+        *out_x = (sx - st->last_stage_rect.x) / x_scale;
+    if (out_y)
+        *out_y = (sy - st->last_stage_rect.y) / y_scale;
+    return true;
+}
+
+int32_t studio_scene_hit_test_stage(const StudioSceneState* st, float stg_x, float stg_y) {
+    if (!st)
+        return -1;
+    for (int32_t i = (int32_t)st->entity_count - 1; i >= 0; --i) {
+        const StudioSceneEntity* e = &st->entities[i];
+        if (!e->active)
+            continue;
+        if (fabsf(stg_x - e->x) <= e->sx * 0.5f && fabsf(stg_y - e->y) <= e->sy * 0.5f)
+            return i;
+    }
+    return -1;
 }
 
 bool studio_scene_eval_scheme(
@@ -613,6 +740,8 @@ static bool scene_serialize(const void* ptr, char** out_text, size_t* out_len) {
             continue;
         SummaDron em = summa_dron_make_map();
         summa_dron_map_set(&em, summa_dron_make_keyword("id"), summa_dron_make_int((int64_t)e->id));
+        summa_dron_map_set(&em, summa_dron_make_keyword("parent-id"), summa_dron_make_int((int64_t)e->parent_id));
+        summa_dron_map_set(&em, summa_dron_make_keyword("expanded"), summa_dron_make_bool(e->expanded));
         summa_dron_map_set(&em, summa_dron_make_keyword("name"), summa_dron_make_string(e->name));
         summa_dron_map_set(&em, summa_dron_make_keyword("kind"), summa_dron_make_string(e->kind));
         summa_dron_map_set(&em, summa_dron_make_keyword("x"), summa_dron_make_float(e->x));
@@ -717,22 +846,34 @@ static bool scene_deserialize(void* ptr, const char* text, char* err_buf, size_t
                 memcpy(as, av->as.slice.data, n);
                 as[n] = '\0';
             }
-            bool dyn = (dv && dv->type == SummaDronBool) ? dv->as.boolean : false;
-            studio_scene_add_entity(st,
-                                    nm,
-                                    kd,
-                                    dron_float_or(em, "x", 400.0f),
-                                    dron_float_or(em, "y", 300.0f),
-                                    dron_float_or(em, "z", 0.0f),
-                                    dron_float_or(em, "sx", 48.0f),
-                                    dron_float_or(em, "sy", 48.0f),
-                                    dron_float_or(em, "sz", 1.0f),
-                                    (uint8_t)dron_int_or(em, "r", 120),
-                                    (uint8_t)dron_int_or(em, "g", 180),
-                                    (uint8_t)dron_int_or(em, "b", 240),
-                                    (uint8_t)dron_int_or(em, "a", 255),
-                                    dyn,
-                                    as);
+            bool    dyn   = (dv && dv->type == SummaDronBool) ? dv->as.boolean : false;
+            int32_t added = studio_scene_add_entity(st,
+                                                    nm,
+                                                    kd,
+                                                    dron_float_or(em, "x", 400.0f),
+                                                    dron_float_or(em, "y", 300.0f),
+                                                    dron_float_or(em, "z", 0.0f),
+                                                    dron_float_or(em, "sx", 48.0f),
+                                                    dron_float_or(em, "sy", 48.0f),
+                                                    dron_float_or(em, "sz", 1.0f),
+                                                    (uint8_t)dron_int_or(em, "r", 120),
+                                                    (uint8_t)dron_int_or(em, "g", 180),
+                                                    (uint8_t)dron_int_or(em, "b", 240),
+                                                    (uint8_t)dron_int_or(em, "a", 255),
+                                                    dyn,
+                                                    as);
+            if (added >= 0) {
+                int64_t eid = dron_int_or(em, "id", 0);
+                int64_t pid = dron_int_or(em, "parent-id", 0);
+                if (eid > 0) {
+                    st->entities[added].id = (uint32_t)eid;
+                    if (st->next_id <= (uint32_t)eid)
+                        st->next_id = (uint32_t)eid + 1u;
+                }
+                st->entities[added].parent_id = (pid > 0) ? (uint32_t)pid : 0u;
+                const SummaDron* exv          = summa_dron_map_get_keyword(em, "expanded");
+                st->entities[added].expanded  = (exv && exv->type == SummaDronBool) ? exv->as.boolean : true;
+            }
         }
     }
     if (st->entity_count == 0u)
@@ -876,10 +1017,16 @@ scene_draw_label_text(const KmPaneSurface* surf, const char* text, float x, floa
         km_draw_text(dl, text, x, y, scale, col);
 }
 
-static void scene_delete_selected(StudioSceneState* st) {
+void studio_scene_delete_selected(StudioSceneState* st) {
     if (!st || st->selected_idx < 0 || (size_t)st->selected_idx >= st->entity_count)
         return;
-    size_t idx = (size_t)st->selected_idx;
+    size_t   idx     = (size_t)st->selected_idx;
+    uint32_t del_id  = st->entities[idx].id;
+    uint32_t del_par = st->entities[idx].parent_id;
+    for (size_t i = 0u; i < st->entity_count; ++i) {
+        if (i != idx && st->entities[i].active && st->entities[i].parent_id == del_id)
+            st->entities[i].parent_id = del_par;
+    }
     for (size_t i = idx; i + 1u < st->entity_count; ++i)
         st->entities[i] = st->entities[i + 1u];
     if (st->entity_count > 0u) {
@@ -892,21 +1039,38 @@ static void scene_delete_selected(StudioSceneState* st) {
         st->selected_idx = (int32_t)st->entity_count - 1;
 }
 
-static void scene_duplicate_selected(StudioSceneState* st) {
+void studio_scene_duplicate_selected(StudioSceneState* st) {
     if (!st || st->selected_idx < 0 || (size_t)st->selected_idx >= st->entity_count ||
         st->entity_count >= STUDIO_SCENE_MAX_ENTITIES)
         return;
-    const StudioSceneEntity* s = &st->entities[st->selected_idx];
-    char                     nm[64];
-    snprintf(nm, sizeof(nm), "%.48s_%u", s->name, (unsigned)st->next_id);
-    float nx = s->x + 28.0f;
-    float ny = s->y - 24.0f;
+    StudioSceneEntity src = st->entities[st->selected_idx];
+    char              nm[64];
+    snprintf(nm, sizeof(nm), "%.48s_%u", src.name, (unsigned)st->next_id);
+    float nx = src.x + 28.0f;
+    float ny = src.y - 24.0f;
     if (nx > (float)STUDIO_STAGE_W - 20.0f)
-        nx = s->x - 28.0f;
+        nx = src.x - 28.0f;
     if (ny < 20.0f)
-        ny = s->y + 24.0f;
-    st->selected_idx = studio_scene_add_entity(
-        st, nm, s->kind, nx, ny, s->z, s->sx, s->sy, s->sz, s->r, s->g, s->b, s->a, s->dynamic_body, s->asset_ref);
+        ny = src.y + 24.0f;
+    int32_t new_idx = studio_scene_add_entity(st,
+                                              nm,
+                                              src.kind,
+                                              nx,
+                                              ny,
+                                              src.z,
+                                              src.sx,
+                                              src.sy,
+                                              src.sz,
+                                              src.r,
+                                              src.g,
+                                              src.b,
+                                              src.a,
+                                              src.dynamic_body,
+                                              src.asset_ref);
+    if (new_idx >= 0) {
+        st->entities[new_idx].parent_id = src.parent_id;
+        st->selected_idx                = new_idx;
+    }
 }
 
 static void scene_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const KmCancelToken* cancel) {
@@ -918,45 +1082,50 @@ static void scene_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const 
     KmRect vp = surf->viewport;
     km_draw_rect(&surf->dl, vp, km_color_rgb(16, 19, 25));
 
-    float left_w = vp.w * 0.34f;
-    if (left_w < 216.0f)
-        left_w = 216.0f;
-    if (left_w > vp.w * 0.46f)
-        left_w = vp.w * 0.46f;
-    KmRect side_r       = {vp.x + 6.0f, vp.y + 6.0f, left_w - 8.0f, vp.h - 12.0f};
-    KmRect view_r       = {vp.x + left_w + 2.0f, vp.y + 6.0f, vp.w - left_w - 8.0f, vp.h - 12.0f};
+    float  bar_h  = 32.0f;
+    KmRect bar_r  = {vp.x + 4.0f, vp.y + 4.0f, vp.w - 8.0f, bar_h};
+    KmRect view_r = {vp.x + 4.0f, vp.y + bar_h + 6.0f, vp.w - 8.0f, vp.h - bar_h - 10.0f};
+    if (view_r.h < 64.0f)
+        view_r.h = 64.0f;
     KmRect stage_r      = scene_fit_stage_rect(view_r);
     st->last_stage_rect = stage_r;
 
     bool live_mode = st->playing || st->has_play_frame;
 
-    /* ── Left Inspector & Stage Controls ── */
-    const char* panel_title =
-        st->playing ? "Scene [LIVE PLAY]" : (st->has_play_frame ? "Scene [PAUSED]" : "Scene [EDIT STAGE]");
-    km_ui_begin_panel(&surf->ui, panel_title, side_r);
-    km_ui_row(&surf->ui, 22.0f, 2);
+    /* ── Compact Top Stage Toolbar Strip (Inspector & Hierarchy live in Hierarchy panel) ── */
+    km_draw_rect(&surf->dl, bar_r, km_color_rgb(24, 28, 37));
+    km_draw_rect_lines(&surf->dl, bar_r, 1.0f, km_color_rgb(50, 58, 76));
+
+    float saved_pad        = surf->ui.theme.padding;
+    float saved_sp         = surf->ui.theme.spacing;
+    surf->ui.theme.padding = 4.0f;
+    surf->ui.theme.spacing = 4.0f;
+    surf->ui.panel_rect    = bar_r;
+    surf->ui.in_panel      = false;
+    surf->ui.cursor_x      = bar_r.x + 4.0f;
+    surf->ui.cursor_y      = bar_r.y + 4.0f;
+    surf->ui.row_height    = 24.0f;
+    surf->ui.row_cols      = 8;
+    surf->ui.row_col_idx   = 0;
+
     if (km_ui_button(&surf->ui, "sc_play", st->playing ? "Stop" : (st->has_play_frame ? "Resume" : "Play"))) {
         st->play_toggle_requested = true;
     }
     if (km_ui_button(&surf->ui, "sc_step", "Step")) {
         st->step_once_requested = true;
     }
-
-    km_ui_row(&surf->ui, 22.0f, 2);
-    if (km_ui_button(&surf->ui, "sc_sync", "-> Bred")) {
-        st->sync_to_bred_requested = true;
-    }
     if (live_mode) {
-        if (km_ui_button(&surf->ui, "sc_stop_edit", "Edit Stage")) {
+        if (km_ui_button(&surf->ui, "sc_stop_edit", "Edit")) {
             studio_scene_stop_play(st);
         }
     } else {
-        if (km_ui_button(&surf->ui, "sc_snap", st->snap_grid ? "Snap: 20px" : "Snap: OFF")) {
+        if (km_ui_button(&surf->ui, "sc_snap", st->snap_grid ? "Snap:20" : "Snap:Off")) {
             st->snap_grid = !st->snap_grid;
         }
     }
-
-    km_ui_row(&surf->ui, 22.0f, 2);
+    if (km_ui_button(&surf->ui, "sc_sync", "-> Bred")) {
+        st->sync_to_bred_requested = true;
+    }
     if (km_ui_button_disabled(&surf->ui, "sc_addb", "+Box", live_mode)) {
         char nm[32];
         snprintf(nm, sizeof(nm), "Box%u", (unsigned)st->next_id);
@@ -969,81 +1138,18 @@ static void scene_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const 
         st->selected_idx = studio_scene_add_entity(
             st, nm, "sphere", 400.0f, 200.0f, 0.0f, 36.0f, 36.0f, 1.0f, 255, 190, 90, 255, true, "");
     }
-
-    bool can_mod_sel = !live_mode && st->selected_idx >= 0 && (size_t)st->selected_idx < st->entity_count;
-    km_ui_row(&surf->ui, 22.0f, 2);
-    if (km_ui_button_disabled(&surf->ui, "sc_dup", "Duplicate", !can_mod_sel)) {
-        scene_duplicate_selected(st);
+    if (km_ui_button(&surf->ui, "sc_insp", "Hierarchy")) {
+        st->open_inspector_requested = true;
     }
-    if (km_ui_button_disabled(&surf->ui, "sc_del", "Delete", !can_mod_sel)) {
-        scene_delete_selected(st);
-    }
+    const char* mode_lbl =
+        st->runtime_err[0] ? "ERROR" : (st->playing ? "PLAYING" : (st->has_play_frame ? "PAUSED" : "EDIT STAGE"));
+    km_ui_label(&surf->ui, mode_lbl);
 
-    /* Selected entity properties */
-    bool has_sel_props = can_mod_sel && st->entities[st->selected_idx].active;
-    if (has_sel_props) {
-        StudioSceneEntity* sel = &st->entities[st->selected_idx];
-        km_ui_row(&surf->ui, 18.0f, 2);
-        km_ui_slider(&surf->ui, "e_x", "X", &sel->x, 0.0f, (float)STUDIO_STAGE_W);
-        km_ui_slider(&surf->ui, "e_y", "Y", &sel->y, 0.0f, (float)STUDIO_STAGE_H);
-        km_ui_slider(&surf->ui, "e_w", "W", &sel->sx, 8.0f, (float)STUDIO_STAGE_W);
-        km_ui_slider(&surf->ui, "e_h", "H", &sel->sy, 8.0f, (float)STUDIO_STAGE_H);
-        km_ui_row(&surf->ui, 18.0f, 1);
-        km_ui_checkbox(&surf->ui, "e_dyn", "Dynamic Body", &sel->dynamic_body);
-    }
+    surf->ui.in_panel      = false;
+    surf->ui.theme.padding = saved_pad;
+    surf->ui.theme.spacing = saved_sp;
 
-    km_ui_row(&surf->ui, 20.0f, 1);
-    bool repl_had_focus = (surf->ui.focus_id != 0u && surf->ui.text_edit_id == surf->ui.focus_id);
-    km_ui_text_input(&surf->ui, "sc_repl", st->eval_expr, sizeof(st->eval_expr));
-    bool enter_submit = repl_had_focus && surf->input.keys_pressed[KM_KEY_ENTER];
-    km_ui_row(&surf->ui, 20.0f, 1);
-    if (km_ui_button(&surf->ui, "sc_eval", "Eval Scheme") || enter_submit) {
-        char o[512] = {0}, e[256] = {0};
-        studio_scene_eval_scheme(st, st->eval_expr, o, sizeof(o), e, sizeof(e));
-    }
-
-    if (st->eval_error[0]) {
-        char err_lbl[256];
-        snprintf(err_lbl, sizeof(err_lbl), "ERR: %.240s", st->eval_error);
-        km_ui_label(&surf->ui, err_lbl);
-    } else if (st->eval_output[0]) {
-        char out_lbl[256];
-        snprintf(out_lbl, sizeof(out_lbl), "=> %.240s", st->eval_output);
-        km_ui_label(&surf->ui, out_lbl);
-    }
-
-    float used_h = (surf->ui.cursor_y - side_r.y) + 28.0f;
-    float scr_h  = side_r.h - used_h;
-    if (scr_h < 42.0f)
-        scr_h = 42.0f;
-    km_ui_begin_scroll(&surf->ui, "sc_list", scr_h, &st->scroll_y);
-    km_ui_row(&surf->ui, 19.0f, 1);
-    for (size_t i = 0; i < st->entity_count; ++i) {
-        const StudioSceneEntity* e = &st->entities[i];
-        if (!e->active)
-            continue;
-        char lbl[96];
-        snprintf(lbl, sizeof(lbl), "%s%s [%s]", ((int32_t)i == st->selected_idx) ? "> " : "", e->name, e->kind);
-        char bid[24];
-        snprintf(bid, sizeof(bid), "ent%zu", i);
-        if (km_ui_button(&surf->ui, bid, lbl))
-            st->selected_idx = (int32_t)i;
-    }
-    km_ui_end_scroll(&surf->ui);
-
-    char stat_buf[160];
-    snprintf(stat_buf,
-             sizeof(stat_buf),
-             "Assets M:%llu T:%llu S:%llu A:%llu",
-             (unsigned long long)st->hot_mesh_ver,
-             (unsigned long long)st->hot_tex_ver,
-             (unsigned long long)st->hot_sprite_ver,
-             (unsigned long long)st->hot_sfx_ver);
-    km_ui_row(&surf->ui, 16.0f, 1);
-    km_ui_label(&surf->ui, stat_buf);
-    km_ui_end_panel(&surf->ui);
-
-    /* ── Right Viewport: Live Cartridge Playback OR Interactive 800x600 2D Stage Editor ── */
+    /* ── Full Center Stage Viewport: Live Cartridge Playback OR Interactive 800x600 2D Stage Editor ── */
     km_draw_rect(&surf->dl, view_r, km_color_rgb(18, 21, 29));
     KmColor border_col =
         st->runtime_err[0]
@@ -1175,8 +1281,7 @@ static void scene_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const 
                     ny = 0.0f;
                 if (ny > (float)STUDIO_STAGE_H)
                     ny = (float)STUDIO_STAGE_H;
-                e->x = nx;
-                e->y = ny;
+                studio_scene_translate_subtree(st, (size_t)st->selected_idx, nx - e->x, ny - e->y);
             }
         }
 

@@ -15,9 +15,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <studio/studio_assets.h>
+#include <studio/studio_browser.h>
 #include <studio/studio_dock.h>
+#include <studio/studio_hierarchy.h>
 #include <studio/studio_project.h>
 #include <studio/studio_scene.h>
+#include <studio/studio_settings.h>
 
 typedef struct StudioMcpBridge StudioMcpBridge;
 
@@ -50,6 +53,22 @@ typedef struct StudioApp {
     uint64_t         total_frames;
     double           last_frame_ms;
     bool             tools_menu_open;
+    bool             tools_drag_pending;
+    int              tools_drag_ws;
+    float            tools_drag_x;
+    float            tools_drag_y;
+
+    struct {
+        bool            active;
+        StudioAssetItem item;
+        float           cur_x;
+        float           cur_y;
+    } asset_drag;
+
+    StudioUserSettings settings;
+    char               settings_path[1024];
+    bool               settings_auto_save;
+    bool               settings_dirty;
 } StudioApp;
 
 bool studio_app_init(StudioApp*  app,
@@ -65,6 +84,9 @@ void studio_app_destroy(StudioApp* app);
 void studio_app_step(StudioApp* app, float dt, bool rasterize);
 bool studio_app_save_all(StudioApp* app, const char* dir_or_null, char* err_buf, size_t err_cap);
 bool studio_app_open_file(StudioApp* app, const char* kind_or_null, const char* path, char* err_buf, size_t err_cap);
+bool studio_app_save_settings(StudioApp* app, const char* path_or_null, char* err_buf, size_t err_cap);
+bool studio_app_load_settings(StudioApp* app, const char* path_or_null, char* err_buf, size_t err_cap);
+bool studio_app_drop_asset_at(StudioApp* app, const StudioAssetItem* item, float x, float y);
 
 /* Live Scene <-> Bred script & playback bridge */
 char* studio_app_copy_live_script(const StudioApp* app);

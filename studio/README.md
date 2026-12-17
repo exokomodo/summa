@@ -23,11 +23,13 @@ R7RS Scheme runtime, tagged `.dron` serialization, and PKZIP `.zip` cartridge bu
    DRON (`^StudioProject`, `^StudioScene`, `^SpriteAsset`, `^TextureGraph`, `^MeshAsset`, `^SfxPatch`, `^DawSong`,
    `^PhysicsWorld`, `^TerminalSession`) and packages into portable PKZIP STORE `.zip` bundles (`project.dron` +
    `scene.dron` + `main.scm` + `assets/*.dron`) via zero-dependency `km_bundle.h`.
-4. **Clean Stage/Code Workflow & Drag-and-Drop Docking**: Studio opens uncluttered (`starter` layout: interactive
-   800x600 **Scene Stage** alongside **Bred** editing `main.scm`). Open any workspace on demand via `+ Tools`, close
-   tabs via `x` or middle-click, drag tabs onto pane headers to reorder/merge or onto outer 25% pane edges to split
-   left/right/top/bottom, and hit **Play** to run Bred's live `main.scm` right inside Scene (and restore your edited
-   stage cleanly on **Stop**).
+4. **Classic Game-Engine Layout, Universal Drag-and-Drop & User Settings**: Studio opens in its classic `engine`
+   layout: centered 800x600 **Scene Stage** (and **Bred** `main.scm`) in the middle viewing panel, **Assets** Browser +
+   **Terminal** docked along the bottom, and **Hierarchy** (Scene Graph + Inspector + Scene REPL) docked on the right.
+   Drag any tab onto headers, the 5-way Docking Compass, or outer root edges (or drag new panels directly out of
+   `+ Tools`), drag entities in **Hierarchy** to reparent/reorder, drag assets onto **Scene** or **Hierarchy** to spawn
+   or bind them, and persist custom layouts & preferences automatically to `~/.config/exokomodo/studio/settings.dron`
+   (`^StudioSettings`).
 
 ## Threading & Synchronization Architecture
 
@@ -45,17 +47,19 @@ Studio runs 2, 3, or 4 visible panes side-by-side (`starter`, `quad`, `code+term
 
 ### Kernel Thread Policies
 
-| Workspace  | Policy                       | Execution Thread  | Isolation Mechanism                                        |
-| ---------- | ---------------------------- | ----------------- | ---------------------------------------------------------- |
-| `Scene`    | `KM_KERNEL_THREAD_MAIN_ONLY` | `T_MAIN`          | Owns `800x600` stage editor + live `KmCartridge` runtime   |
-| `Bred`     | `KM_KERNEL_THREAD_MAIN_ONLY` | `T_MAIN`          | Owns `summa/scheme` REPL + embedded `*terminal*` PTY view  |
-| `Terminal` | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Non-blocking PTY read/VT parse + staged GPU cell draw list |
-| `Modeler`  | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Software 3D rasterizer + modifier eval -> staged RGBA tex  |
-| `Texture`  | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | 23-node procedural PBR graph + cooperative `KmCancelToken` |
-| `PixelArt` | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Layer compositing & sprite preview staged to RGBA texture  |
-| `SFX`      | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Real-time FM/subtractive synth DSP + staged one-shot PCM   |
-| `DAW`      | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Multi-track sequencer + `KmAudioRing` lock-free producer   |
-| `Spitball` | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Dedicated 3D/2D rigid-body world + projection draw list    |
+| Workspace   | Policy                       | Execution Thread  | Isolation Mechanism                                        |
+| ----------- | ---------------------------- | ----------------- | ---------------------------------------------------------- |
+| `Scene`     | `KM_KERNEL_THREAD_MAIN_ONLY` | `T_MAIN`          | Owns `800x600` stage editor + live `KmCartridge` runtime   |
+| `Hierarchy` | `KM_KERNEL_THREAD_MAIN_ONLY` | `T_MAIN`          | Scene Graph hierarchy tree, entity Inspector & REPL        |
+| `Assets`    | `KM_KERNEL_THREAD_MAIN_ONLY` | `T_MAIN`          | Project file/DRON asset browser & drag-and-drop source     |
+| `Bred`      | `KM_KERNEL_THREAD_MAIN_ONLY` | `T_MAIN`          | Owns `summa/scheme` REPL + embedded `*terminal*` PTY view  |
+| `Terminal`  | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Non-blocking PTY read/VT parse + staged GPU cell draw list |
+| `Modeler`   | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Software 3D rasterizer + modifier eval -> staged RGBA tex  |
+| `Texture`   | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | 23-node procedural PBR graph + cooperative `KmCancelToken` |
+| `PixelArt`  | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Layer compositing & sprite preview staged to RGBA texture  |
+| `SFX`       | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Real-time FM/subtractive synth DSP + staged one-shot PCM   |
+| `DAW`       | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Multi-track sequencer + `KmAudioRing` lock-free producer   |
+| `Spitball`  | `KM_KERNEL_THREAD_PARALLEL`  | `KmStrand` (`W#`) | Dedicated 3D/2D rigid-body world + projection draw list    |
 
 ### Strict 5-Phase Deterministic Frame Loop
 
@@ -121,8 +125,11 @@ sequenceDiagram
 ## Building & Running
 
 ```sh
-# Launch clean default starter Studio (Scene | Bred main.scm)
+# Launch classic game-engine Studio layout (`engine`: Scene/Bred center, Assets/Terminal bottom, Hierarchy right)
 bazel run --config=release //studio:studio
+
+# Launch minimal 2-pane Starter Studio (Scene | Bred main.scm)
+bazel run --config=release //studio:studio -- --layout starter
 
 # Launch 4-pane Studio (Scene | Bred / Modeler | Texture)
 bazel run --config=release //studio:studio -- --layout quad

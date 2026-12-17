@@ -12,16 +12,18 @@
 #include <stddef.h>
 
 typedef enum {
-    STUDIO_WS_SCENE    = 0,
-    STUDIO_WS_BRED     = 1,
-    STUDIO_WS_TERMINAL = 2,
-    STUDIO_WS_MODELER  = 3,
-    STUDIO_WS_TEXTURE  = 4,
-    STUDIO_WS_PIXELART = 5,
-    STUDIO_WS_SFX      = 6,
-    STUDIO_WS_DAW      = 7,
-    STUDIO_WS_SPITBALL = 8,
-    STUDIO_WS_COUNT    = 9,
+    STUDIO_WS_SCENE     = 0,
+    STUDIO_WS_BRED      = 1,
+    STUDIO_WS_TERMINAL  = 2,
+    STUDIO_WS_MODELER   = 3,
+    STUDIO_WS_TEXTURE   = 4,
+    STUDIO_WS_PIXELART  = 5,
+    STUDIO_WS_SFX       = 6,
+    STUDIO_WS_DAW       = 7,
+    STUDIO_WS_SPITBALL  = 8,
+    STUDIO_WS_HIERARCHY = 9,
+    STUDIO_WS_ASSETS    = 10,
+    STUDIO_WS_COUNT     = 11,
 } StudioWorkspaceId;
 
 typedef enum {
@@ -32,17 +34,21 @@ typedef enum {
 } StudioDockNodeKind;
 
 typedef enum {
-    STUDIO_DROP_NONE   = 0,
-    STUDIO_DROP_CENTER = 1,
-    STUDIO_DROP_LEFT   = 2,
-    STUDIO_DROP_RIGHT  = 3,
-    STUDIO_DROP_TOP    = 4,
-    STUDIO_DROP_BOTTOM = 5,
+    STUDIO_DROP_NONE        = 0,
+    STUDIO_DROP_CENTER      = 1,
+    STUDIO_DROP_LEFT        = 2,
+    STUDIO_DROP_RIGHT       = 3,
+    STUDIO_DROP_TOP         = 4,
+    STUDIO_DROP_BOTTOM      = 5,
+    STUDIO_DROP_ROOT_LEFT   = 6,
+    STUDIO_DROP_ROOT_RIGHT  = 7,
+    STUDIO_DROP_ROOT_TOP    = 8,
+    STUDIO_DROP_ROOT_BOTTOM = 9,
 } StudioDockDropZone;
 
 enum {
-    STUDIO_DOCK_MAX_NODES    = 32,
-    STUDIO_DOCK_MAX_TABS     = 12,
+    STUDIO_DOCK_MAX_NODES    = 48,
+    STUDIO_DOCK_MAX_TABS     = 16,
     STUDIO_TOOLBAR_H         = 40,
     STUDIO_STATUS_BAR_H      = 24,
     STUDIO_PANE_HEADER_H     = 28,
@@ -75,6 +81,7 @@ typedef struct {
 
     bool               tab_drag_pending;
     bool               tab_dragging;
+    bool               drag_external;
     int                drag_src_leaf;
     size_t             drag_src_tab;
     int                drag_ws_id;
@@ -87,6 +94,7 @@ typedef struct {
     size_t             drop_insert_idx;
     KmRect             drop_preview_rect;
 
+    bool   layout_dirty;
     char   current_layout[64];
     KmRect work_area;
 } StudioDockTree;
@@ -103,6 +111,8 @@ int studio_dock_split_leaf(
     StudioDockTree* tree, int leaf_idx, StudioDockNodeKind split_dir, int new_ws_id, float ratio);
 int studio_dock_split_leaf_side(
     StudioDockTree* tree, int leaf_idx, StudioDockNodeKind split_dir, bool new_first, int new_ws_id, float ratio);
+int studio_dock_split_root_side(
+    StudioDockTree* tree, StudioDockNodeKind split_dir, bool new_first, int new_ws_id, float ratio);
 bool studio_dock_close_leaf(StudioDockTree* tree, int leaf_idx);
 bool studio_dock_close_tab(StudioDockTree* tree, int leaf_idx, size_t tab_idx);
 bool studio_dock_can_close_tab(const StudioDockTree* tree, int leaf_idx);
@@ -111,8 +121,15 @@ void studio_dock_toggle_maximize(StudioDockTree* tree, int leaf_idx);
 
 bool studio_dock_move_tab(
     StudioDockTree* tree, int src_leaf, size_t src_tab, int dst_leaf, StudioDockDropZone zone, size_t insert_idx);
+bool studio_dock_begin_external_drag(StudioDockTree* tree, int ws_id, float start_x, float start_y);
+bool studio_dock_dock_workspace(
+    StudioDockTree* tree, int ws_id, int dst_leaf, StudioDockDropZone zone, size_t insert_idx);
 int  studio_dock_find_unopened_ws(const StudioDockTree* tree, int preferred_start);
 bool studio_dock_detach_ws_tab(StudioDockTree* tree, int ws_id);
+bool studio_dock_find_ws_location(const StudioDockTree* tree, int ws_id, int* out_leaf, size_t* out_tab);
+bool studio_dock_consume_dirty(StudioDockTree* tree);
+void studio_dock_compass_rects(
+    KmRect body_rect, KmRect* out_center, KmRect* out_left, KmRect* out_right, KmRect* out_top, KmRect* out_bottom);
 void studio_dock_header_buttons(
     const StudioDockTree* tree, int leaf_idx, KmRect* out_split, KmRect* out_max, KmRect* out_close);
 void studio_dock_cancel_tab_drag(StudioDockTree* tree);
