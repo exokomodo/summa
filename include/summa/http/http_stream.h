@@ -70,11 +70,11 @@ typedef struct SummaHttpBodyWriter {
     uint64_t       bytes_written;
 } SummaHttpBodyWriter;
 
-typedef enum SummaHttpRangeStatus {
-    SUMMA_HTTP_RANGE_NONE = 0,
-    SUMMA_HTTP_RANGE_OK,
-    SUMMA_HTTP_RANGE_INVALID,
-} SummaHttpRangeStatus;
+typedef enum SummaHttpStreamRangeStatus {
+    SUMMA_HTTP_STREAM_RANGE_NONE = 0,
+    SUMMA_HTTP_STREAM_RANGE_OK,
+    SUMMA_HTTP_STREAM_RANGE_INVALID,
+} SummaHttpStreamRangeStatus;
 
 /* ── API ──────────────────────────────────────────────────────────────────── */
 
@@ -104,7 +104,7 @@ bool summa_http_body_writer_stream_callback(SummaHttpBodyWriter*   w,
                                             SummaHttpBodySourceFn  src,
                                             void*                  ctx);
 
-SummaHttpRangeStatus
+SummaHttpStreamRangeStatus
 summa_http_stream_parse_range(const char* range_hdr, uint64_t file_size, uint64_t* out_start, uint64_t* out_end);
 
 bool summa_http_stream_send_file(SummaHttpConn*         conn,
@@ -968,14 +968,14 @@ static bool summa_http_stream_parse_u64_slice(const char* p, const char* end, ui
     return true;
 }
 
-SummaHttpRangeStatus
+SummaHttpStreamRangeStatus
 summa_http_stream_parse_range(const char* range_hdr, uint64_t file_size, uint64_t* out_start, uint64_t* out_end) {
     if (out_start)
         *out_start = 0u;
     if (out_end)
         *out_end = 0u;
     if (!range_hdr || !*range_hdr)
-        return SUMMA_HTTP_RANGE_NONE;
+        return SUMMA_HTTP_STREAM_RANGE_NONE;
 
     const char* p   = range_hdr;
     const char* end = range_hdr + strlen(range_hdr);
@@ -984,24 +984,24 @@ summa_http_stream_parse_range(const char* range_hdr, uint64_t file_size, uint64_
     while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
         --end;
     if (p == end)
-        return SUMMA_HTTP_RANGE_NONE;
+        return SUMMA_HTTP_STREAM_RANGE_NONE;
 
     if ((size_t)(end - p) < 6u)
-        return SUMMA_HTTP_RANGE_INVALID;
+        return SUMMA_HTTP_STREAM_RANGE_INVALID;
     static const char PREFIX[] = "bytes=";
     for (size_t i = 0u; i < 6u; ++i) {
         if (tolower((unsigned char)p[i]) != PREFIX[i])
-            return SUMMA_HTTP_RANGE_INVALID;
+            return SUMMA_HTTP_STREAM_RANGE_INVALID;
     }
     p += 6u;
     while (p < end && (*p == ' ' || *p == '\t'))
         ++p;
     if (p >= end || memchr(p, ',', (size_t)(end - p)) != nullptr)
-        return SUMMA_HTTP_RANGE_INVALID;
+        return SUMMA_HTTP_STREAM_RANGE_INVALID;
 
     const char* dash = memchr(p, '-', (size_t)(end - p));
     if (!dash)
-        return SUMMA_HTTP_RANGE_INVALID;
+        return SUMMA_HTTP_STREAM_RANGE_INVALID;
 
     const char* left_end    = dash;
     const char* right_start = dash + 1;
@@ -1013,7 +1013,7 @@ summa_http_stream_parse_range(const char* range_hdr, uint64_t file_size, uint64_
     bool has_left  = (left_end > p);
     bool has_right = (end > right_start);
     if (!has_left && !has_right)
-        return SUMMA_HTTP_RANGE_INVALID;
+        return SUMMA_HTTP_STREAM_RANGE_INVALID;
 
     uint64_t start = 0u;
     uint64_t last  = 0u;
@@ -1022,26 +1022,26 @@ summa_http_stream_parse_range(const char* range_hdr, uint64_t file_size, uint64_
         /* Suffix range: "-N" */
         uint64_t suffix = 0u;
         if (!summa_http_stream_parse_u64_slice(right_start, end, &suffix))
-            return SUMMA_HTTP_RANGE_INVALID;
+            return SUMMA_HTTP_STREAM_RANGE_INVALID;
         if (suffix == 0u || file_size == 0u)
-            return SUMMA_HTTP_RANGE_INVALID;
+            return SUMMA_HTTP_STREAM_RANGE_INVALID;
         start = (suffix >= file_size) ? 0u : (file_size - suffix);
         last  = file_size - 1u;
     } else if (!has_right) {
         /* Open-ended range: "N-" */
         if (!summa_http_stream_parse_u64_slice(p, left_end, &start))
-            return SUMMA_HTTP_RANGE_INVALID;
+            return SUMMA_HTTP_STREAM_RANGE_INVALID;
         if (file_size == 0u || start >= file_size)
-            return SUMMA_HTTP_RANGE_INVALID;
+            return SUMMA_HTTP_STREAM_RANGE_INVALID;
         last = file_size - 1u;
     } else {
         /* Explicit range: "start-end" */
         if (!summa_http_stream_parse_u64_slice(p, left_end, &start) ||
             !summa_http_stream_parse_u64_slice(right_start, end, &last)) {
-            return SUMMA_HTTP_RANGE_INVALID;
+            return SUMMA_HTTP_STREAM_RANGE_INVALID;
         }
         if (file_size == 0u || start >= file_size || start > last)
-            return SUMMA_HTTP_RANGE_INVALID;
+            return SUMMA_HTTP_STREAM_RANGE_INVALID;
         if (last >= file_size)
             last = file_size - 1u;
     }
@@ -1050,7 +1050,7 @@ summa_http_stream_parse_range(const char* range_hdr, uint64_t file_size, uint64_
         *out_start = start;
     if (out_end)
         *out_end = last;
-    return SUMMA_HTTP_RANGE_OK;
+    return SUMMA_HTTP_STREAM_RANGE_OK;
 }
 
 bool summa_http_stream_send_file(SummaHttpConn*         conn,
@@ -1062,15 +1062,15 @@ bool summa_http_stream_send_file(SummaHttpConn*         conn,
     if (!conn || conn->client_fd < 0 || !conn->req || !f)
         return false;
 
-    const char*          range_hdr = summa_http_request_header(conn->req, "range");
-    uint64_t             r_start   = 0u;
-    uint64_t             r_end     = 0u;
-    SummaHttpRangeStatus r_status  = summa_http_stream_parse_range(range_hdr, file_size, &r_start, &r_end);
+    const char*                range_hdr = summa_http_request_header(conn->req, "range");
+    uint64_t                   r_start   = 0u;
+    uint64_t                   r_end     = 0u;
+    SummaHttpStreamRangeStatus r_status  = summa_http_stream_parse_range(range_hdr, file_size, &r_start, &r_end);
 
     SummaHttpBodyWriter w;
     summa_http_body_writer_init(&w, conn);
 
-    if (r_status == SUMMA_HTTP_RANGE_INVALID) {
+    if (r_status == SUMMA_HTTP_STREAM_RANGE_INVALID) {
         char cr_buf[96];
         snprintf(cr_buf, sizeof(cr_buf), "bytes */%" PRIu64, file_size);
         char            ar_name[] = "Accept-Ranges";
@@ -1085,9 +1085,9 @@ bool summa_http_stream_send_file(SummaHttpConn*         conn,
         return summa_http_body_writer_end_response(&w);
     }
 
-    int      status   = (r_status == SUMMA_HTTP_RANGE_OK) ? 206 : 200;
-    uint64_t offset   = (r_status == SUMMA_HTTP_RANGE_OK) ? r_start : 0u;
-    uint64_t send_len = (r_status == SUMMA_HTTP_RANGE_OK) ? ((r_end - r_start) + 1u) : file_size;
+    int      status   = (r_status == SUMMA_HTTP_STREAM_RANGE_OK) ? 206 : 200;
+    uint64_t offset   = (r_status == SUMMA_HTTP_STREAM_RANGE_OK) ? r_start : 0u;
+    uint64_t send_len = (r_status == SUMMA_HTTP_STREAM_RANGE_OK) ? ((r_end - r_start) + 1u) : file_size;
 
     bool extra_has_ct = false;
     bool extra_has_ar = false;
