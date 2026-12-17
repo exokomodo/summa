@@ -14,6 +14,7 @@ typedef enum {
     SIM_GATE_XOR   = 5,
     SIM_GATE_NAND  = 6,
     SIM_GATE_LED   = 7,
+    SIM_GATE_DFF   = 8,
 } SimGateKind;
 
 enum {
@@ -28,6 +29,7 @@ typedef struct {
     int32_t     in[2];
     bool        value;
     bool        next_value;
+    bool        prev_clk;
 } SimGate;
 
 struct SimplogicKernelState {
@@ -59,6 +61,8 @@ static const char* sim_gate_kind_name(SimGateKind k) {
         return "NAND";
     case SIM_GATE_LED:
         return "LED";
+    case SIM_GATE_DFF:
+        return "DFF";
     }
     return "GATE";
 }
@@ -82,6 +86,8 @@ static bool sim_parse_kind(const char* name, SimGateKind* out) {
         *out = SIM_GATE_NAND;
     else if (strcmp(name, "LED") == 0 || strcmp(name, "led") == 0)
         *out = SIM_GATE_LED;
+    else if (strcmp(name, "DFF") == 0 || strcmp(name, "dff") == 0)
+        *out = SIM_GATE_DFF;
     else
         return false;
     return true;
@@ -247,6 +253,14 @@ void simplogic_kernel_step(SimplogicKernelState* st) {
                 break;
             case SIM_GATE_LED:
                 g->next_value = a;
+                break;
+            case SIM_GATE_DFF:
+                if (pass == 0) {
+                    g->next_value = (b && !g->prev_clk) ? a : g->value;
+                    g->prev_clk   = b;
+                } else {
+                    g->next_value = g->value;
+                }
                 break;
             }
         }
@@ -438,7 +452,7 @@ static void sim_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
     km_draw_rect(&surf->dl, board, km_color_rgb(12, 14, 20));
     km_draw_rect_lines(&surf->dl, board, 1.0f, km_color_rgb(56, 68, 88));
 
-    /* Draw wires */
+    /* Draw strictly 90-degree orthogonal Manhattan wires */
     for (size_t i = 0; i < st->gate_count; ++i) {
         const SimGate* g = &st->gates[i];
         for (int s = 0; s < 2; ++s) {
@@ -448,13 +462,22 @@ static void sim_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const Km
                 float          y0  = board.y + src->y + 18.0f;
                 float          x1  = board.x + g->x;
                 float          y1  = board.y + g->y + (s == 0 ? 11.0f : 25.0f);
-                km_draw_line(&surf->dl,
-                             x0,
-                             y0,
-                             x1,
-                             y1,
-                             2.0f,
-                             src->value ? km_color_rgb(80, 235, 130) : km_color_rgb(76, 86, 102));
+                KmColor        col = src->value ? km_color_rgb(80, 235, 130) : km_color_rgb(76, 86, 102);
+                if (x1 >= x0) {
+                    float mx = 0.5f * (x0 + x1);
+                    km_draw_line(&surf->dl, x0, y0, mx, y0, 2.0f, col);
+                    km_draw_line(&surf->dl, mx, y0, mx, y1, 2.0f, col);
+                    km_draw_line(&surf->dl, mx, y1, x1, y1, 2.0f, col);
+                } else {
+                    float rx = x0 + 16.0f;
+                    float lx = x1 - 16.0f;
+                    float my = (y0 < y1 ? y0 : y1) - 24.0f;
+                    km_draw_line(&surf->dl, x0, y0, rx, y0, 2.0f, col);
+                    km_draw_line(&surf->dl, rx, y0, rx, my, 2.0f, col);
+                    km_draw_line(&surf->dl, rx, my, lx, my, 2.0f, col);
+                    km_draw_line(&surf->dl, lx, my, lx, y1, 2.0f, col);
+                    km_draw_line(&surf->dl, lx, y1, x1, y1, 2.0f, col);
+                }
             }
         }
     }

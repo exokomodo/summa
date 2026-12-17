@@ -28,9 +28,15 @@ typedef struct {
     SimplogicWaveRadix radix;
 } SimplogicWaveViewParams;
 
+#define SIMPLOGIC_IC_NODE_WIDTH 160.0
+
 SimplogicCanvasContext* simplogic_canvas_create(KmEngine* engine);
 void                    simplogic_canvas_destroy(SimplogicCanvasContext* ctx);
 bool                    simplogic_canvas_register(KmCartridge* cart, SimplogicCanvasContext* ctx);
+
+double simplogic_canvas_ic_height(uint8_t in_count, uint8_t out_count);
+size_t simplogic_canvas_node_count(const SimplogicCanvasContext* ctx);
+size_t simplogic_canvas_ic_node_count(const SimplogicCanvasContext* ctx);
 
 SimplogicWaveform* simplogic_canvas_waveform(SimplogicCanvasContext* ctx);
 bool               simplogic_canvas_sample_waveform_tick(SimplogicCanvasContext* ctx, uint64_t tick);

@@ -9,7 +9,12 @@
     wire-drag-handle
     wire-hit-test
     wire-hit-handle
-    wire-point-at-fraction)
+    wire-point-at-fraction
+    ic-node-width
+    ic-node-height
+    ic-node-dims
+    ic-in-pin-local
+    ic-out-pin-local)
 
   (import (scheme base))
 
@@ -346,4 +351,19 @@
                                   (let ((u (if (<= l 1e-6) 0.0 (max 0.0 (min 1.0 (/ (- target walked) l))))))
                                     (cons (+ (car a) (* u (- (car b) (car a))))
                                           (+ (cdr a) (* u (- (cdr b) (cdr a))))))
-                                  (loop (cdr cur) (+ walked l))))))))))))))
+                                  (loop (cdr cur) (+ walked l))))))))))))
+
+    (define (ic-node-width) 160.0)
+
+    (define (ic-node-height in-count out-count)
+      (let ((rows (max 1 (max in-count out-count))))
+        (inexact (+ 40.0 (* rows 20.0)))))
+
+    (define (ic-node-dims in-count out-count)
+      (cons (ic-node-width) (ic-node-height in-count out-count)))
+
+    (define (ic-in-pin-local idx)
+      (cons 0.0 (inexact (+ 40.0 (* idx 20.0)))))
+
+    (define (ic-out-pin-local idx)
+      (cons (ic-node-width) (inexact (+ 40.0 (* idx 20.0)))))))

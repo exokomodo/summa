@@ -14,6 +14,7 @@ typedef struct {
     const char* default_preset;
     const char* default_save_path;
     const char* default_part_path;
+    const char* default_ic_path;
     const char* default_rom_path;
     const char* default_mano_asm_path;
     bool        default_waveform_open;
@@ -29,13 +30,14 @@ static void print_usage(void) {
     printf("  --height H         Viewport height (default: 760)\n");
     printf("  --dt F             Fixed timestep in seconds (default: 0.016667)\n");
     printf("  --capture FILE     Write final rasterized frame to PNG\n");
-    printf("  --preset NAME      Initial preset (half-adder, mux4, decoder24, sr-latch, repeater-oscillator,\n");
-    printf("                     16bit-computer, mano-computer)\n");
+    printf("  --preset NAME      Initial preset (half-adder, full-adder-ic, mux4, decoder24, sr-latch,\n");
+    printf("                     repeater-oscillator, 16bit-computer, mano-computer)\n");
     printf("  --mano-asm FILE    Assemble and load Mano assembly source into Mano 16-bit Basic Computer\n");
     printf("  --waveform         Open docked bottom waveform / logic-analyzer trace panel on startup\n");
     printf("  --cartridge FILE   Override path to cartridge main.scm\n");
     printf("  --save-path FILE   Default DRON sheet save/load path (default: sheet.dron)\n");
     printf("  --part-path FILE   Default reusable DRON part path (default: part.dron)\n");
+    printf("  --ic-path FILE     Default DRON sheet path for Import IC from DRON (default: part.dron)\n");
     printf("  --rom-path FILE    Default binary memory image path (default: program.bin)\n");
     printf("  --lib-path DIR     Add an R7RS .sld library search directory (repeatable)\n");
     printf("  --dump-dron        Print final DRON state snapshot to stdout\n");
@@ -345,6 +347,20 @@ static bool host_default_part_path(
     return true;
 }
 
+static bool host_default_ic_path(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
+    (void)argc;
+    (void)argv;
+    (void)err_buf;
+    (void)err_cap;
+    const SimplogicHostConfig* cfg = userdata;
+    const char*                p   = (cfg && cfg->default_ic_path && *cfg->default_ic_path)
+                                         ? cfg->default_ic_path
+                                         : (cfg && cfg->default_part_path ? cfg->default_part_path : "part.dron");
+    *out                           = km_host_string_dup(p);
+    return true;
+}
+
 static bool host_default_rom_path(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata) {
     (void)argc;
@@ -393,6 +409,7 @@ int main(int argc, char** argv) {
     const char* preset_name     = "half-adder";
     const char* save_path       = "sheet.dron";
     const char* part_path       = "part.dron";
+    const char* ic_path         = "";
     const char* rom_path        = "program.bin";
     const char* mano_asm_path   = "";
     const char* lib_paths[16]   = {};
@@ -431,6 +448,8 @@ int main(int argc, char** argv) {
             save_path = argv[++i];
         } else if (strcmp(argv[i], "--part-path") == 0 && i + 1 < argc) {
             part_path = argv[++i];
+        } else if (strcmp(argv[i], "--ic-path") == 0 && i + 1 < argc) {
+            ic_path = argv[++i];
         } else if (strcmp(argv[i], "--rom-path") == 0 && i + 1 < argc) {
             rom_path = argv[++i];
         } else if (strcmp(argv[i], "--lib-path") == 0 && i + 1 < argc) {
@@ -507,6 +526,7 @@ int main(int argc, char** argv) {
         .default_preset        = preset_name,
         .default_save_path     = save_path,
         .default_part_path     = part_path,
+        .default_ic_path       = ic_path,
         .default_rom_path      = rom_path,
         .default_mano_asm_path = mano_asm_path,
         .default_waveform_open = waveform_open,
@@ -520,6 +540,7 @@ int main(int argc, char** argv) {
     km_cartridge_define_native(cart, "simplogic/default-preset", host_default_preset, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-save-path", host_default_save_path, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-part-path", host_default_part_path, &cfg);
+    km_cartridge_define_native(cart, "simplogic/default-ic-path", host_default_ic_path, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-rom-path", host_default_rom_path, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-mano-asm-path", host_default_mano_asm_path, &cfg);
     km_cartridge_define_native(cart, "simplogic/default-waveform-open", host_default_waveform_open, &cfg);
