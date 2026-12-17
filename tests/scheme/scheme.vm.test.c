@@ -414,6 +414,26 @@ void test_vm_limits_tail_flatness_and_large_branch(void) {
 }
 
 static SummaSchemeError
+test_native_closure_lookup(SummaSchemeEnvironment env, const SummaList args, void* userdata, SummaSchemeValue* out) {
+    (void)env;
+    (void)userdata;
+    if (args->length != 2u || args->value[0].type != SummaSchemeProcedureType ||
+        args->value[1].type != SummaSchemeSymbolType) {
+        return summa_make_error("inspect-closure expects (proc sym)");
+    }
+    const SummaSchemeProcedure p = args->value[0].value.procedure;
+    SummaSchemeBinding         b = {};
+    if (!p->closure) {
+        return summa_make_error("inspect-closure missing closure env");
+    }
+    const SummaSchemeError err = summa_scheme_environment_get(p->closure, args->value[1].value.symbol, &b);
+    if (err.had) {
+        return err;
+    }
+    return summa_scheme_value_copy(out, &b.value);
+}
+
+static SummaSchemeError
 test_native_rebind_caller(SummaSchemeEnvironment env, const SummaList args, void* userdata, SummaSchemeValue* out) {
     (void)userdata;
     if (args->length != 1u || args->value[0].type != SummaSchemeSymbolType) {
@@ -558,6 +578,14 @@ void test_vm_tier4a_non_escaping_closures_and_borrowed_frames(void) {
 
     /* Native C proc mutating global binding of its borrowed VM caller (tests pin_borrowed_frames). */
     SCOPED_GLOBAL_ENV(env) {
+        summa_scheme_environment_set(
+            env,
+            summa_scheme_binding_make(summa_scheme_symbol_intern("inspect-closure"),
+                                      summa_make_scheme_native(summa_scheme_symbol_intern("inspect-closure"),
+                                                               test_native_closure_lookup,
+                                                               nullptr)));
+        assert_eval_prints(env, "(let ((bias 5)) (inspect-closure (lambda (x) (+ x bias)) 'bias))", "5");
+        assert_eval_prints(env, "(let ((bias 5)) ((lambda (x) (+ x bias)) 4))", "9");
         summa_scheme_environment_set(
             env,
             summa_scheme_binding_make(summa_scheme_symbol_intern("rebind-target!"),

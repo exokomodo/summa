@@ -22959,6 +22959,7 @@ static bool vm_is_imm8_int(const SummaSchemeValue* v, int8_t* out) {
 static SummaSchemeVmProto vm_fc_build_proto(SummaVmFuncCompiler*       fc,
                                             const SummaVmFuncCompiler* parent,
                                             bool                       materialize_enclosing,
+                                            bool                       materialize_if_captures,
                                             SummaSchemeSymbolList      source_bindings,
                                             SummaSchemeSymbolName      rest_param,
                                             SummaList                  source_body) {
@@ -22995,7 +22996,8 @@ static SummaSchemeVmProto vm_fc_build_proto(SummaVmFuncCompiler*       fc,
     p->compiled_proc_rebind_epoch = SUMMA_SCHEME_PROC_REBIND_EPOCH;
     p->compiled_base_env_id       = fc->root->base_env->env_id;
 
-    if (materialize_enclosing && parent && parent->scope_len > 0u) {
+    if ((materialize_enclosing || (materialize_if_captures && fc->upval_len > 0u)) && parent &&
+        parent->scope_len > 0u) {
         const SummaVmScope* sc = &parent->scopes[parent->scope_len - 1u];
         if (sc->materialize) {
             p->enclosing_scope.materialize = true;
@@ -23220,6 +23222,7 @@ static uint32_t vm_compile_lambda_node(SummaVmFuncCompiler*           parent,
                                        SummaSchemeSymbolName          name,
                                        SummaSchemeSymbolName          self_letrec_sym,
                                        bool                           materialize_enclosing,
+                                       bool                           materialize_if_captures,
                                        const SummaVmFormals*          formals,
                                        const SummaSchemeValue* const* body_exprs,
                                        size_t                         body_count,
@@ -23288,8 +23291,13 @@ static uint32_t vm_compile_lambda_node(SummaVmFuncCompiler*           parent,
         summa_list_push(body_list, &cp);
     }
 
-    SummaSchemeVmProto cproto = vm_fc_build_proto(
-        &child, parent, materialize_enclosing, sb, formals->has_rest ? formals->rest.name : nullptr, body_list);
+    SummaSchemeVmProto cproto = vm_fc_build_proto(&child,
+                                                  parent,
+                                                  materialize_enclosing,
+                                                  materialize_if_captures,
+                                                  sb,
+                                                  formals->has_rest ? formals->rest.name : nullptr,
+                                                  body_list);
     if (parent->child_len >= 65535u) {
         summa_scheme_vm_proto_release(cproto);
         parent->root->failed = true;
@@ -23353,8 +23361,15 @@ static void vm_compile_letrec_init(SummaVmFuncCompiler*    fc,
             vm_is_static_syntax(fc, ilist.items[0]->value.symbol.value, SUMMA_SYNTAX_LAMBDA)) {
             SummaVmFormals formals;
             if (vm_parse_lambda_formals(ilist.items[1], &formals)) {
-                const uint32_t cidx = vm_compile_lambda_node(
-                    fc, var_name, var_name, sv->used_as_value, &formals, ilist.items + 2u, ilist.len - 2u, nullptr);
+                const uint32_t cidx = vm_compile_lambda_node(fc,
+                                                             var_name,
+                                                             var_name,
+                                                             sv->used_as_value,
+                                                             false,
+                                                             &formals,
+                                                             ilist.items + 2u,
+                                                             ilist.len - 2u,
+                                                             nullptr);
                 vm_formals_dispose(&formals);
                 vm_emit(fc, summa_vm_ins_abx(VM_OP_MAKE_CLOSURE, dst, (uint16_t)cidx));
                 vm_expr_list_dispose(&ilist);
@@ -23462,6 +23477,7 @@ static void vm_compile_body(
                                                                     defs[i].name,
                                                                     pure_rec ? defs[i].name : nullptr,
                                                                     mat_env,
+                                                                    false,
                                                                     &formals,
                                                                     defs[i].rhs_or_body,
                                                                     defs[i].rhs_count,
@@ -24421,6 +24437,7 @@ static void vm_compile_expr(SummaVmFuncCompiler* fc, const SummaSchemeValue* exp
                                                                          SUMMA_SCHEME_SYMBOL_LAMBDA,
                                                                          nullptr,
                                                                          ctx == VM_CTX_TAIL,
+                                                                         true,
                                                                          &formals,
                                                                          list.items + 2u,
                                                                          list.len - 2u,
@@ -24482,6 +24499,7 @@ static void vm_compile_expr(SummaVmFuncCompiler* fc, const SummaSchemeValue* exp
                         const uint32_t cidx = vm_compile_lambda_node(fc,
                                                                      lsym,
                                                                      !lbox ? lsym : nullptr,
+                                                                     (sv != nullptr && sv->used_as_value),
                                                                      false,
                                                                      &formals,
                                                                      list.items + body_idx,
@@ -24850,7 +24868,7 @@ static bool summa_scheme_vm_compile_proc(SummaSchemeProcedure proc, SummaSchemeE
         vm_pop_scope(&fc);
         vm_fc_emit_inline_stubs(&fc);
         if (!root.failed) {
-            proto = vm_fc_build_proto(&fc, nullptr, false, nullptr, nullptr, nullptr);
+            proto = vm_fc_build_proto(&fc, nullptr, false, false, nullptr, nullptr, nullptr);
             break;
         }
         vm_fc_dispose_buffers(&fc, true);
@@ -24898,7 +24916,7 @@ static SummaSchemeVmProto summa_scheme_vm_compile_expr(const SummaSchemeValue* e
         vm_pop_scope(&fc);
         vm_fc_emit_inline_stubs(&fc);
         if (!root.failed) {
-            proto = vm_fc_build_proto(&fc, nullptr, false, nullptr, nullptr, nullptr);
+            proto = vm_fc_build_proto(&fc, nullptr, false, false, nullptr, nullptr, nullptr);
             break;
         }
         vm_fc_dispose_buffers(&fc, true);
