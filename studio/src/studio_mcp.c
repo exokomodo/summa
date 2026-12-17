@@ -21,6 +21,12 @@ struct StudioMcpBridge {
     char            resp_line[65536];
 };
 
+static KmRect studio_mcp_work_area(const StudioApp* app) {
+    float ch = (float)(STUDIO_TOOLBAR_H + STUDIO_STATUS_BAR_H);
+    float wh = ((float)app->engine.height > ch + 40.0f) ? ((float)app->engine.height - ch) : 100.0f;
+    return (KmRect){0.0f, (float)STUDIO_TOOLBAR_H, (float)app->engine.width, wh};
+}
+
 static bool studio_mcp_project_info(
     const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
     (void)args;
@@ -54,9 +60,7 @@ static bool studio_mcp_project_new(
     }
     if (layout && *layout) {
         studio_dock_apply_preset(&app->dock, layout);
-        KmRect wa = {
-            0.0f, (float)STUDIO_TOOLBAR_H, (float)app->engine.width, (float)(app->engine.height - STUDIO_TOOLBAR_H)};
-        studio_dock_layout(&app->dock, wa);
+        studio_dock_layout(&app->dock, studio_mcp_work_area(app));
     }
     *out_is_error = false;
     snprintf(
@@ -74,10 +78,8 @@ static bool studio_mcp_open_workspace(
         snprintf(out_text, out_cap, "unknown workspace '%s'", ws ? ws : "");
         return true;
     }
-    int    lf = studio_dock_focus_workspace(&app->dock, id);
-    KmRect wa = {
-        0.0f, (float)STUDIO_TOOLBAR_H, (float)app->engine.width, (float)(app->engine.height - STUDIO_TOOLBAR_H)};
-    studio_dock_layout(&app->dock, wa);
+    int lf = studio_dock_focus_workspace(&app->dock, id);
+    studio_dock_layout(&app->dock, studio_mcp_work_area(app));
     *out_is_error = false;
     snprintf(out_text, out_cap, "{\"ok\":true,\"workspace\":\"%s\",\"leaf\":%d}", studio_workspace_short_name(id), lf);
     return true;
@@ -87,12 +89,162 @@ static bool
 studio_mcp_set_layout(const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
     StudioApp*  app    = userdata;
     const char* layout = km_mcp_arg_str(args, "layout");
-    bool        ok     = studio_dock_apply_preset(&app->dock, layout ? layout : "starter");
-    KmRect      wa     = {
-        0.0f, (float)STUDIO_TOOLBAR_H, (float)app->engine.width, (float)(app->engine.height - STUDIO_TOOLBAR_H)};
-    studio_dock_layout(&app->dock, wa);
+    bool        ok     = studio_dock_apply_preset(&app->dock, layout ? layout : "engine");
+    studio_dock_layout(&app->dock, studio_mcp_work_area(app));
     *out_is_error = !ok;
     snprintf(out_text, out_cap, "{\"ok\":%s,\"layout\":\"%s\"}", ok ? "true" : "false", app->dock.current_layout);
+    return true;
+}
+
+static StudioDockDropZone studio_mcp_parse_zone(const char* s) {
+    if (!s || !*s || strcmp(s, "center") == 0)
+        return STUDIO_DROP_CENTER;
+    if (strcmp(s, "left") == 0)
+        return STUDIO_DROP_LEFT;
+    if (strcmp(s, "right") == 0)
+        return STUDIO_DROP_RIGHT;
+    if (strcmp(s, "top") == 0)
+        return STUDIO_DROP_TOP;
+    if (strcmp(s, "bottom") == 0)
+        return STUDIO_DROP_BOTTOM;
+    if (strcmp(s, "root-left") == 0)
+        return STUDIO_DROP_ROOT_LEFT;
+    if (strcmp(s, "root-right") == 0)
+        return STUDIO_DROP_ROOT_RIGHT;
+    if (strcmp(s, "root-top") == 0)
+        return STUDIO_DROP_ROOT_TOP;
+    if (strcmp(s, "root-bottom") == 0)
+        return STUDIO_DROP_ROOT_BOTTOM;
+    return STUDIO_DROP_NONE;
+}
+
+static bool
+studio_mcp_move_tab(const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
+    StudioApp*  app    = userdata;
+    const char* ws_str = km_mcp_arg_str(args, "workspace");
+    const char* tgt_ws = km_mcp_arg_str(args, "target_workspace");
+    const char* z_str  = km_mcp_arg_str(args, "zone");
+    int64_t     tgt_lf = -1;
+    km_mcp_arg_i64(args, "target_leaf", &tgt_lf);
+    int                ws_id = studio_workspace_from_name(ws_str);
+    StudioDockDropZone zone  = studio_mcp_parse_zone(z_str);
+    if (ws_id < 0 || zone == STUDIO_DROP_NONE) {
+        *out_is_error = true;
+        snprintf(out_text, out_cap, "invalid workspace or zone");
+        return true;
+    }
+    int dst_leaf = (int)tgt_lf;
+    if (tgt_ws && *tgt_ws) {
+        int tw = studio_workspace_from_name(tgt_ws);
+        if (tw >= 0)
+            studio_dock_find_ws_location(&app->dock, tw, &dst_leaf, nullptr);
+    }
+    if (dst_leaf < 0)
+        dst_leaf = app->dock.focused_leaf;
+    bool ok = studio_dock_dock_workspace(&app->dock, ws_id, dst_leaf, zone, STUDIO_DOCK_MAX_TABS);
+    studio_dock_layout(&app->dock, studio_mcp_work_area(app));
+    *out_is_error = !ok;
+    snprintf(out_text,
+             out_cap,
+             "{\"ok\":%s,\"workspace\":\"%s\",\"focused_leaf\":%d}",
+             ok ? "true" : "false",
+             studio_workspace_key_name(ws_id),
+             app->dock.focused_leaf);
+    return true;
+}
+
+static bool studio_mcp_get_dock_tree(
+    const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
+    (void)args;
+    StudioApp* app = userdata;
+    int        leaves[STUDIO_DOCK_MAX_NODES];
+    int        n = studio_dock_visible_leaves(&app->dock, leaves, STUDIO_DOCK_MAX_NODES);
+    size_t     w = 0u;
+    w += (size_t)snprintf(out_text,
+                          out_cap,
+                          "{\"layout\":\"%s\",\"focused_leaf\":%d,\"leaves\":[",
+                          app->dock.current_layout,
+                          app->dock.focused_leaf);
+    for (int i = 0; i < n && w + 128u < out_cap; ++i) {
+        const StudioDockNode* lf = &app->dock.nodes[leaves[i]];
+        w += (size_t)snprintf(out_text + w,
+                              out_cap - w,
+                              "%s{\"id\":%d,\"active\":\"%s\",\"tabs\":[",
+                              i > 0 ? "," : "",
+                              leaves[i],
+                              studio_workspace_key_name(studio_dock_leaf_active_ws(&app->dock, leaves[i])));
+        for (size_t t = 0u; t < lf->tab_count && w + 32u < out_cap; ++t) {
+            w += (size_t)snprintf(
+                out_text + w, out_cap - w, "%s\"%s\"", t > 0u ? "," : "", studio_workspace_key_name(lf->tabs[t]));
+        }
+        w += (size_t)snprintf(out_text + w, out_cap - w, "]}");
+    }
+    snprintf(out_text + w, out_cap - w, "]}");
+    *out_is_error = false;
+    return true;
+}
+
+static bool studio_mcp_scene_reparent(
+    const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
+    StudioApp*        app = userdata;
+    StudioSceneState* sc  = app->workspaces[STUDIO_WS_SCENE].kernel.state;
+    const char*       en  = km_mcp_arg_str(args, "entity");
+    const char*       par = km_mcp_arg_str(args, "parent");
+    if (!sc || !en || !*en) {
+        *out_is_error = true;
+        snprintf(out_text, out_cap, "entity required");
+        return true;
+    }
+    uint32_t eid = 0u, pid = 0u;
+    uint32_t en_num = (uint32_t)strtoul(en, nullptr, 10);
+    for (size_t i = 0u; i < sc->entity_count; ++i) {
+        if (sc->entities[i].active &&
+            (strcmp(sc->entities[i].name, en) == 0 || (en_num > 0u && sc->entities[i].id == en_num))) {
+            eid = sc->entities[i].id;
+            break;
+        }
+    }
+    if (par && *par && strcmp(par, "root") != 0 && strcmp(par, "0") != 0) {
+        uint32_t par_num = (uint32_t)strtoul(par, nullptr, 10);
+        for (size_t i = 0u; i < sc->entity_count; ++i) {
+            if (sc->entities[i].active &&
+                (strcmp(sc->entities[i].name, par) == 0 || (par_num > 0u && sc->entities[i].id == par_num))) {
+                pid = sc->entities[i].id;
+                break;
+            }
+        }
+        if (pid == 0u) {
+            *out_is_error = true;
+            snprintf(out_text, out_cap, "parent '%s' not found", par);
+            return true;
+        }
+    }
+    bool ok       = studio_scene_reparent_entity(sc, eid, pid);
+    *out_is_error = !ok;
+    snprintf(out_text, out_cap, "{\"ok\":%s,\"entity_id\":%u,\"parent_id\":%u}", ok ? "true" : "false", eid, pid);
+    return true;
+}
+
+static bool studio_mcp_save_settings(
+    const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
+    StudioApp*  app      = userdata;
+    const char* path     = km_mcp_arg_str(args, "path");
+    char        err[256] = {0};
+    bool        ok       = studio_app_save_settings(app, path, err, sizeof(err));
+    *out_is_error        = !ok;
+    snprintf(
+        out_text, out_cap, ok ? "{\"saved\":\"%s\"}" : "%s", ok ? ((path && *path) ? path : app->settings_path) : err);
+    return true;
+}
+
+static bool studio_mcp_load_settings(
+    const SummaJsonValue* args, char* out_text, size_t out_cap, bool* out_is_error, void* userdata) {
+    StudioApp*  app      = userdata;
+    const char* path     = km_mcp_arg_str(args, "path");
+    char        err[256] = {0};
+    bool        ok       = studio_app_load_settings(app, path, err, sizeof(err));
+    *out_is_error        = !ok;
+    snprintf(out_text, out_cap, ok ? "{\"loaded\":true}" : "%s", err[0] ? err : "failed loading settings");
     return true;
 }
 
@@ -400,14 +552,24 @@ void studio_app_init_mcp(StudioApp* app, const char* namespace_filter_or_null) {
          studio_mcp_project_new},
         {"studio/open_workspace",
          "Focus or switch tab to a Studio workspace "
-         "(scene/bred/terminal/modeler/texture/pixelart/sfx/daw/spitball).",
+         "(scene/bred/terminal/modeler/texture/pixelart/sfx/daw/spitball/hierarchy/assets).",
          "{\"type\":\"object\",\"properties\":{\"workspace\":{\"type\":\"string\"}},\"required\":[\"workspace\"]}",
          studio_mcp_open_workspace},
         {"studio/set_layout",
-         "Switch docking layout preset (starter, quad, scene+code, code+term, modeler+texture, pixelart+scene, "
-         "daw+sfx).",
+         "Switch docking layout preset (engine, starter, quad, scene+code, code+term, modeler+texture, "
+         "pixelart+scene, daw+sfx).",
          "{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\"}},\"required\":[\"layout\"]}",
          studio_mcp_set_layout},
+        {"studio/move_tab",
+         "Move/dock a workspace tab onto another workspace/leaf or outer root edge.",
+         "{\"type\":\"object\",\"properties\":{\"workspace\":{\"type\":\"string\"},"
+         "\"target_workspace\":{\"type\":\"string\"},\"target_leaf\":{\"type\":\"integer\"},"
+         "\"zone\":{\"type\":\"string\"}},\"required\":[\"workspace\"]}",
+         studio_mcp_move_tab},
+        {"studio/get_dock_tree",
+         "Inspect current Studio dock tree leaves, tabs, and focused pane.",
+         "{\"type\":\"object\"}",
+         studio_mcp_get_dock_tree},
         {"studio/scene_info",
          "Inspect scene playback state, entities, and AssetBus hot-reload versions.",
          "{\"type\":\"object\"}",
@@ -426,6 +588,11 @@ void studio_app_init_mcp(StudioApp* app, const char* namespace_filter_or_null) {
          "\"type\":\"number\"},\"z\":{\"type\":\"number\"},\"sx\":{\"type\":\"number\"},\"sy\":{\"type\":\"number\"},"
          "\"sz\":{\"type\":\"number\"}}}",
          studio_mcp_scene_set_transform},
+        {"studio/scene_reparent",
+         "Reparent a scene graph entity under another entity or root (\"root\"/\"0\").",
+         "{\"type\":\"object\",\"properties\":{\"entity\":{\"type\":\"string\"},\"parent\":{\"type\":\"string\"}},"
+         "\"required\":[\"entity\"]}",
+         studio_mcp_scene_reparent},
         {"studio/sync_scene_to_bred",
          "Surgically patch Bred's main.scm to reflect current Stage entity transforms, additions, and deletions.",
          "{\"type\":\"object\"}",
@@ -466,6 +633,14 @@ void studio_app_init_mcp(StudioApp* app, const char* namespace_filter_or_null) {
          "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"workspace\":{\"type\":\"string\"}},"
          "\"required\":[\"path\"]}",
          studio_mcp_load_dron},
+        {"studio/save_settings",
+         "Save user preferences & dock layout tree to settings.dron.",
+         "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+         studio_mcp_save_settings},
+        {"studio/load_settings",
+         "Load user preferences & dock layout tree from settings.dron.",
+         "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+         studio_mcp_load_settings},
     };
     for (size_t i = 0; i < sizeof(TOOLS) / sizeof(TOOLS[0]); ++i) {
         km_mcp_register_tool(&app->mcp, TOOLS[i].name, TOOLS[i].desc, TOOLS[i].schema, TOOLS[i].fn, app);

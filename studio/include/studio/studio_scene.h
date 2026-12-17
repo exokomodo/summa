@@ -23,8 +23,10 @@ enum {
 typedef struct {
     bool     active;
     uint32_t id;
+    uint32_t parent_id; /* 0 = scene root */
+    bool     expanded;  /* true when children shown in Scene Graph */
     char     name[64];
-    char     kind[24]; /* "box" | "sphere" | "sprite" | "mesh" */
+    char     kind[24]; /* "box" | "sphere" | "sprite" | "mesh" | "empty" */
     float    x, y, z;  /* Stage center X (0..800), Y (0..600) */
     float    rx, ry, rz;
     float    sx, sy, sz; /* Width, Height in stage pixels */
@@ -51,6 +53,7 @@ typedef struct StudioSceneState {
     bool     play_toggle_requested;
     bool     step_once_requested;
     bool     sync_to_bred_requested;
+    bool     open_inspector_requested;
     bool     snap_grid;
     uint64_t step_count;
     float    sim_time;
@@ -109,6 +112,16 @@ int32_t studio_scene_add_entity(StudioSceneState* st,
 
 bool studio_scene_set_transform(
     StudioSceneState* st, const char* name_or_id, float x, float y, float z, float sx, float sy, float sz);
+
+int32_t studio_scene_find_index_by_id(const StudioSceneState* st, uint32_t id);
+bool    studio_scene_is_ancestor(const StudioSceneState* st, uint32_t ancestor_id, uint32_t node_id);
+bool    studio_scene_reparent_entity(StudioSceneState* st, uint32_t entity_id, uint32_t new_parent_id);
+bool    studio_scene_reorder_entity(StudioSceneState* st, size_t from_idx, size_t to_idx);
+void    studio_scene_delete_selected(StudioSceneState* st);
+void    studio_scene_duplicate_selected(StudioSceneState* st);
+void    studio_scene_translate_subtree(StudioSceneState* st, size_t root_idx, float dx, float dy);
+bool    studio_scene_screen_to_stage(const StudioSceneState* st, float sx, float sy, float* out_x, float* out_y);
+int32_t studio_scene_hit_test_stage(const StudioSceneState* st, float stg_x, float stg_y);
 
 bool studio_scene_eval_scheme(
     StudioSceneState* st, const char* expr, char* out_buf, size_t out_cap, char* err_buf, size_t err_cap);

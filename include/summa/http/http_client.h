@@ -3803,6 +3803,7 @@ static void summa_http_cli__worker_task(void* userdata, uint32_t worker_id, void
         atomic_fetch_add(&client->completed, 1u);
     else
         atomic_fetch_add(&client->failed, 1u);
+    atomic_fetch_sub(&client->active, 1u);
 
     summa_http_cli__mu_lock(&h->mu);
     h->resp = resp;
@@ -3810,7 +3811,6 @@ static void summa_http_cli__worker_task(void* userdata, uint32_t worker_id, void
     summa_http_cli__cv_broadcast(&h->cv);
     summa_http_cli__mu_unlock(&h->mu);
 
-    atomic_fetch_sub(&client->active, 1u);
     summa_http_cli__handle_release(h);
 }
 

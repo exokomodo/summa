@@ -10,7 +10,21 @@
 #include <string.h>
 #include <studio/studio_app.h>
 #include <studio/studio_export.h>
+#include <studio/studio_settings.h>
 #include <unistd.h>
+
+static const char* test_settings_file(void) {
+    static char buf[256] = {0};
+    if (!buf[0])
+        snprintf(buf, sizeof(buf), "/tmp/summa_studio_test_settings_%ld.dron", (long)getpid());
+    return buf;
+}
+
+static void reset_test_settings(void) {
+    remove(test_settings_file());
+    setenv("SUMMA_STUDIO_SETTINGS_PATH", test_settings_file(), 1);
+    unsetenv("SUMMA_STUDIO_NO_SETTINGS");
+}
 
 static StudioApp* make_studio(uint32_t workers, const char* layout) {
     StudioApp* app = calloc(1u, sizeof(*app));
@@ -131,18 +145,31 @@ void test_studio_quad_parallel_threading(void) {
 }
 
 void test_studio_dock_tab_drag_drop_and_close(void) {
+    reset_test_settings();
     SCOPED_STUDIO(app, 0u, nullptr) {
         SUMMA_TEST_ASSERT(app != nullptr);
-        SUMMA_TEST_ASSERT_EQ_STR("starter", app->dock.current_layout);
+        SUMMA_TEST_ASSERT_EQ_STR("engine", app->dock.current_layout);
 
-        /* Clean uncluttered starter layout: 2 leaves (Scene | Bred), 1 tab each, no hidden tabs */
+        /* Clean classic game-engine default layout: middle [Scene, Bred], bottom [Assets, Terminal], right [Hierarchy]
+         */
         int leaves[STUDIO_DOCK_MAX_NODES];
         int n = studio_dock_visible_leaves(&app->dock, leaves, STUDIO_DOCK_MAX_NODES);
-        SUMMA_TEST_ASSERT(n == 2);
-        SUMMA_TEST_ASSERT(app->dock.nodes[leaves[0]].tab_count == 1u);
-        SUMMA_TEST_ASSERT(app->dock.nodes[leaves[1]].tab_count == 1u);
-        SUMMA_TEST_ASSERT(studio_dock_leaf_active_ws(&app->dock, leaves[0]) == STUDIO_WS_SCENE);
-        SUMMA_TEST_ASSERT(studio_dock_leaf_active_ws(&app->dock, leaves[1]) == STUDIO_WS_BRED);
+        SUMMA_TEST_ASSERT(n == 3);
+        int mid_leaf   = leaves[0];
+        int bot_leaf   = leaves[1];
+        int right_leaf = leaves[2];
+        SUMMA_TEST_ASSERT(app->dock.nodes[mid_leaf].tab_count == 2u);
+        SUMMA_TEST_ASSERT(app->dock.nodes[mid_leaf].tabs[0] == STUDIO_WS_SCENE);
+        SUMMA_TEST_ASSERT(app->dock.nodes[mid_leaf].tabs[1] == STUDIO_WS_BRED);
+        SUMMA_TEST_ASSERT(studio_dock_leaf_active_ws(&app->dock, mid_leaf) == STUDIO_WS_SCENE);
+
+        SUMMA_TEST_ASSERT(app->dock.nodes[bot_leaf].tab_count == 2u);
+        SUMMA_TEST_ASSERT(app->dock.nodes[bot_leaf].tabs[0] == STUDIO_WS_ASSETS);
+        SUMMA_TEST_ASSERT(app->dock.nodes[bot_leaf].tabs[1] == STUDIO_WS_TERMINAL);
+        SUMMA_TEST_ASSERT(studio_dock_leaf_active_ws(&app->dock, bot_leaf) == STUDIO_WS_ASSETS);
+
+        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tab_count == 1u);
+        SUMMA_TEST_ASSERT(studio_dock_leaf_active_ws(&app->dock, right_leaf) == STUDIO_WS_HIERARCHY);
         SUMMA_TEST_ASSERT(!studio_dock_is_ws_open(&app->dock, STUDIO_WS_TEXTURE));
 
         /* Bred starts with main.scm scene script active (NOT factorial *scratch*) */
@@ -155,33 +182,34 @@ void test_studio_dock_tab_drag_drop_and_close(void) {
         SUMMA_TEST_ASSERT(btxt != nullptr && strstr(btxt, "km-draw") != nullptr && strstr(btxt, "(fact ") == nullptr);
         free(btxt);
 
-        /* Open Terminal as a 2nd tab in right pane, reorder tabs, then edge-split BOTTOM */
-        int right_leaf         = leaves[1];
-        app->dock.focused_leaf = right_leaf;
-        int term_leaf          = studio_dock_focus_workspace(&app->dock, STUDIO_WS_TERMINAL);
-        SUMMA_TEST_ASSERT(term_leaf == right_leaf);
+        /* Reorder tabs in bottom leaf, drag Terminal across to right Hierarchy leaf, then split root left */
+        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app->dock, bot_leaf, 1u, bot_leaf, STUDIO_DROP_CENTER, 0u));
+        SUMMA_TEST_ASSERT(app->dock.nodes[bot_leaf].tabs[0] == STUDIO_WS_TERMINAL);
+        SUMMA_TEST_ASSERT(app->dock.nodes[bot_leaf].tabs[1] == STUDIO_WS_ASSETS);
+
+        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app->dock, bot_leaf, 0u, right_leaf, STUDIO_DROP_CENTER, 1u));
         SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tab_count == 2u);
-        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tabs[0] == STUDIO_WS_BRED);
-        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tabs[1] == STUDIO_WS_TERMINAL);
+        SUMMA_TEST_ASSERT(app->dock.nodes[bot_leaf].tab_count == 1u);
 
-        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app->dock, right_leaf, 1u, right_leaf, STUDIO_DROP_CENTER, 0u));
-        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tabs[0] == STUDIO_WS_TERMINAL);
-        SUMMA_TEST_ASSERT(app->dock.nodes[right_leaf].tabs[1] == STUDIO_WS_BRED);
-
-        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app->dock, right_leaf, 0u, right_leaf, STUDIO_DROP_BOTTOM, 0u));
+        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app->dock, right_leaf, 1u, -1, STUDIO_DROP_ROOT_LEFT, 0u));
         n = studio_dock_visible_leaves(&app->dock, leaves, STUDIO_DOCK_MAX_NODES);
-        SUMMA_TEST_ASSERT(n == 3);
+        SUMMA_TEST_ASSERT(n == 4);
+        int root_left_term = app->dock.focused_leaf;
+        SUMMA_TEST_ASSERT(studio_dock_leaf_active_ws(&app->dock, root_left_term) == STUDIO_WS_TERMINAL);
 
-        /* Drag a tab across panes into Scene leaf header, then close it back */
-        int bot_term_leaf = app->dock.focused_leaf;
-        int left_scene    = leaves[0];
-        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app->dock, bot_term_leaf, 0u, left_scene, STUDIO_DROP_CENTER, 1u));
-        n = studio_dock_visible_leaves(&app->dock, leaves, STUDIO_DOCK_MAX_NODES);
-        SUMMA_TEST_ASSERT(n == 2); /* bot_term_leaf collapsed automatically! */
-        SUMMA_TEST_ASSERT(app->dock.nodes[left_scene].tab_count == 2u);
-        SUMMA_TEST_ASSERT(studio_dock_close_tab(&app->dock, left_scene, 1u));
-        SUMMA_TEST_ASSERT(app->dock.nodes[left_scene].tab_count == 1u);
+        /* Drag unopened Texture workspace from + Tools into Scene leaf as a tab, then close both */
+        SUMMA_TEST_ASSERT(studio_dock_dock_workspace(&app->dock, STUDIO_WS_TEXTURE, mid_leaf, STUDIO_DROP_CENTER, 2u));
+        SUMMA_TEST_ASSERT(app->dock.nodes[mid_leaf].tab_count == 3u);
+        SUMMA_TEST_ASSERT(studio_dock_close_tab(&app->dock, mid_leaf, 2u));
+        SUMMA_TEST_ASSERT(studio_dock_close_leaf(&app->dock, root_left_term));
+        SUMMA_TEST_ASSERT(studio_dock_visible_leaves(&app->dock, leaves, STUDIO_DOCK_MAX_NODES) == 3);
+
+        /* Starter preset still available */
+        SUMMA_TEST_ASSERT(studio_dock_apply_preset(&app->dock, "starter"));
+        SUMMA_TEST_ASSERT_EQ_STR("starter", app->dock.current_layout);
+        SUMMA_TEST_ASSERT(studio_dock_visible_leaves(&app->dock, leaves, STUDIO_DOCK_MAX_NODES) == 2);
     }
+    reset_test_settings();
 }
 
 void test_studio_scene_play_live_cartridge_and_stop_restore(void) {
@@ -678,7 +706,176 @@ void test_studio_scene_surgical_script_sync(void) {
     }
 }
 
+void test_studio_settings_dron_persistence(void) {
+    char spath[256];
+    snprintf(spath, sizeof(spath), "/tmp/summa_studio_persist_%ld.dron", (long)getpid());
+    remove(spath);
+    setenv("SUMMA_STUDIO_SETTINGS_PATH", spath, 1);
+    unsetenv("SUMMA_STUDIO_NO_SETTINGS");
+
+    SCOPED_STUDIO(app1, 0u, nullptr) {
+        SUMMA_TEST_ASSERT(app1 != nullptr);
+        SUMMA_TEST_ASSERT_EQ_STR("engine", app1->dock.current_layout);
+
+        /* Customize layout: dock Hierarchy on root left, dock Modeler at bottom edge, adjust root ratio, flip prefs */
+        int hg_leaf = -1;
+        SUMMA_TEST_ASSERT(studio_dock_find_ws_location(&app1->dock, STUDIO_WS_HIERARCHY, &hg_leaf, nullptr));
+        SUMMA_TEST_ASSERT(studio_dock_move_tab(&app1->dock, hg_leaf, 0u, -1, STUDIO_DROP_ROOT_LEFT, 0u));
+        SUMMA_TEST_ASSERT(studio_dock_dock_workspace(&app1->dock, STUDIO_WS_MODELER, -1, STUDIO_DROP_ROOT_BOTTOM, 0u));
+        SUMMA_TEST_ASSERT(studio_dock_focus_workspace(&app1->dock, STUDIO_WS_TERMINAL) >= 0);
+
+        app1->dock.nodes[app1->dock.root_node].ratio = 0.68f;
+        app1->dock.layout_dirty                      = true;
+        app1->show_perf_hud                          = true;
+        StudioSceneState* sc1                        = app1->workspaces[STUDIO_WS_SCENE].kernel.state;
+        sc1->snap_grid                               = true;
+        app1->settings_dirty                         = true;
+
+        studio_app_step(app1, 1.0f / 60.0f, false);
+        SUMMA_TEST_ASSERT(!app1->settings_dirty);
+    }
+
+    FILE* f = fopen(spath, "rb");
+    SUMMA_TEST_ASSERT(f != nullptr);
+    if (f) {
+        char   fbuf[8192];
+        size_t n = fread(fbuf, 1u, sizeof(fbuf) - 1u, f);
+        fbuf[n]  = '\0';
+        fclose(f);
+        SUMMA_TEST_ASSERT(strstr(fbuf, "^StudioSettings") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(fbuf, "^DockSplit") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(fbuf, "^DockLeaf") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(fbuf, ":show-perf-hud #t") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(fbuf, ":snap-grid #t") != nullptr);
+    }
+
+    /* Second fresh Studio session must restore the exact saved custom dock tree and prefs */
+    SCOPED_STUDIO(app2, 0u, nullptr) {
+        SUMMA_TEST_ASSERT(app2 != nullptr);
+        SUMMA_TEST_ASSERT(app2->show_perf_hud);
+        StudioSceneState* sc2 = app2->workspaces[STUDIO_WS_SCENE].kernel.state;
+        SUMMA_TEST_ASSERT(sc2 != nullptr && sc2->snap_grid);
+        SUMMA_TEST_ASSERT(app2->dock.nodes[app2->dock.root_node].ratio > 0.65f);
+        SUMMA_TEST_ASSERT(studio_dock_is_ws_open(&app2->dock, STUDIO_WS_MODELER));
+        SUMMA_TEST_ASSERT(studio_dock_leaf_active_ws(&app2->dock, app2->dock.focused_leaf) == STUDIO_WS_TERMINAL);
+
+        /* Resilience: malformed DRON must not corrupt active dock tree */
+        StudioUserSettings tmp_s = app2->settings;
+        StudioDockTree     bak   = app2->dock;
+        SUMMA_TEST_ASSERT(
+            !studio_settings_deserialize_dron("^StudioSettings {invalid!", &tmp_s, &app2->dock, nullptr, 0u));
+        SUMMA_TEST_ASSERT(app2->dock.root_node == bak.root_node);
+    }
+
+    remove(spath);
+    reset_test_settings();
+}
+
+void test_studio_hierarchy_scene_graph_and_asset_dnd(void) {
+    reset_test_settings();
+    SCOPED_STUDIO(app, 0u, "engine") {
+        SUMMA_TEST_ASSERT(app != nullptr);
+        StudioSceneState*     sc = app->workspaces[STUDIO_WS_SCENE].kernel.state;
+        StudioHierarchyState* hg = app->workspaces[STUDIO_WS_HIERARCHY].kernel.state;
+        StudioBrowserState*   br = app->workspaces[STUDIO_WS_ASSETS].kernel.state;
+        SUMMA_TEST_ASSERT(sc != nullptr && hg != nullptr && br != nullptr);
+
+        studio_app_step(app, 1.0f / 60.0f, false);
+        SUMMA_TEST_ASSERT(hg->row_count >= 5u);
+        SUMMA_TEST_ASSERT(br->item_count >= 8u);
+        SUMMA_TEST_ASSERT(sc->last_stage_rect.w > 10.0f);
+
+        /* Reparent Coin under PlatformB + cycle check */
+        int32_t  pb_idx   = 2;
+        int32_t  coin_idx = 4;
+        uint32_t pb_id    = sc->entities[pb_idx].id;
+        uint32_t coin_id  = sc->entities[coin_idx].id;
+        SUMMA_TEST_ASSERT(studio_scene_reparent_entity(sc, coin_id, pb_id));
+        SUMMA_TEST_ASSERT(sc->entities[coin_idx].parent_id == pb_id);
+        SUMMA_TEST_ASSERT(!studio_scene_reparent_entity(sc, pb_id, coin_id)); /* Cycle blocked! */
+
+        /* Parent drag translates child subtree together */
+        float pb_x0   = sc->entities[pb_idx].x;
+        float coin_x0 = sc->entities[coin_idx].x;
+        studio_scene_translate_subtree(sc, (size_t)pb_idx, 35.0f, -15.0f);
+        SUMMA_TEST_ASSERT(sc->entities[pb_idx].x == pb_x0 + 35.0f);
+        SUMMA_TEST_ASSERT(sc->entities[coin_idx].x == coin_x0 + 35.0f);
+
+        /* Scene DRON round-trip preserves parent_id and expanded */
+        sc->entities[pb_idx].expanded = false;
+        char*  dron_txt               = nullptr;
+        size_t dron_len               = 0u;
+        SUMMA_TEST_ASSERT(app->workspaces[STUDIO_WS_SCENE].kernel.vt->serialize_dron(sc, &dron_txt, &dron_len));
+        SCOPED_CSTR(owned_dron, dron_txt) {
+            SUMMA_TEST_ASSERT(strstr(owned_dron, ":parent-id") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(owned_dron, ":expanded") != nullptr);
+            SUMMA_TEST_ASSERT(
+                app->workspaces[STUDIO_WS_SCENE].kernel.vt->deserialize_dron(sc, owned_dron, nullptr, 0u));
+            int32_t new_pb_i   = studio_scene_find_index_by_id(sc, pb_id);
+            int32_t new_coin_i = studio_scene_find_index_by_id(sc, coin_id);
+            SUMMA_TEST_ASSERT(new_pb_i >= 0 && new_coin_i >= 0);
+            SUMMA_TEST_ASSERT(!sc->entities[new_pb_i].expanded);
+            SUMMA_TEST_ASSERT(sc->entities[new_coin_i].parent_id == pb_id);
+        }
+
+        /* Drag asset from Assets Browser onto empty point on Scene Stage -> spawns bound entity */
+        size_t          before_cnt = sc->entity_count;
+        StudioAssetItem mesh_item  = {
+            .kind    = "mesh",
+            .name    = "hero.mesh.dron",
+            .path    = "",
+            .ws_id   = STUDIO_WS_MODELER,
+            .version = 1u,
+            .on_disk = false,
+        };
+        float drop_sx = sc->last_stage_rect.x + sc->last_stage_rect.w * 0.25f;
+        float drop_sy = sc->last_stage_rect.y + sc->last_stage_rect.h * 0.25f;
+        SUMMA_TEST_ASSERT(studio_app_drop_asset_at(app, &mesh_item, drop_sx, drop_sy));
+        SUMMA_TEST_ASSERT(sc->entity_count == before_cnt + 1u);
+        SUMMA_TEST_ASSERT_EQ_STR("mesh", sc->entities[sc->entity_count - 1u].kind);
+        SUMMA_TEST_ASSERT_EQ_STR("hero.mesh.dron", sc->entities[sc->entity_count - 1u].asset_ref);
+
+        /* Drag asset onto rendered Hierarchy row -> binds onto that entity */
+        sc->entities[studio_scene_find_index_by_id(sc, pb_id)].expanded = true;
+        studio_app_step(app, 1.0f / 60.0f, false);
+        SUMMA_TEST_ASSERT(hg->row_count > 0u);
+        StudioAssetItem tex_item = {
+            .kind    = "texture",
+            .name    = "stone.tex.dron",
+            .path    = "",
+            .ws_id   = STUDIO_WS_TEXTURE,
+            .version = 2u,
+            .on_disk = false,
+        };
+        size_t tgt_ei = hg->rows[0].entity_idx;
+        float  hmx    = hg->rows[0].row_rect.x + hg->rows[0].row_rect.w * 0.5f;
+        float  hmy    = hg->rows[0].row_rect.y + hg->rows[0].row_rect.h * 0.5f;
+        SUMMA_TEST_ASSERT(studio_app_drop_asset_at(app, &tex_item, hmx, hmy));
+        SUMMA_TEST_ASSERT_EQ_STR("stone.tex.dron", sc->entities[tgt_ei].asset_ref);
+
+        /* Deleting a parent re-parents its children cleanly */
+        int32_t pb_cur = studio_scene_find_index_by_id(sc, pb_id);
+        SUMMA_TEST_ASSERT(pb_cur >= 0);
+        sc->selected_idx = pb_cur;
+        studio_scene_delete_selected(sc);
+        int32_t coin_after = studio_scene_find_index_by_id(sc, coin_id);
+        SUMMA_TEST_ASSERT(coin_after >= 0 && sc->entities[coin_after].parent_id == 0u);
+
+        /* Verify new MCP tools */
+        char resp[8192];
+        call_mcp(
+            app,
+            "{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":{\"name\":\"studio/get_dock_tree\","
+            "\"arguments\":{}}}",
+            resp,
+            sizeof(resp));
+        SUMMA_TEST_ASSERT(strstr(resp, "hierarchy") != nullptr && strstr(resp, "assets") != nullptr);
+    }
+    reset_test_settings();
+}
+
 int main(int argc, char** argv) {
+    reset_test_settings();
     summa_test_begin("studio", argc, argv);
     SUMMA_TEST_RUN(test_studio_quad_parallel_threading);
     SUMMA_TEST_RUN(test_studio_dock_tab_drag_drop_and_close);
@@ -687,5 +884,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_studio_embedded_terminal);
     SUMMA_TEST_RUN(test_studio_ai_agent_mcp_build_export_and_boot);
     SUMMA_TEST_RUN(test_studio_scene_surgical_script_sync);
-    return summa_test_end();
+    SUMMA_TEST_RUN(test_studio_settings_dron_persistence);
+    SUMMA_TEST_RUN(test_studio_hierarchy_scene_graph_and_asset_dnd);
+    int rc = summa_test_end();
+    remove(test_settings_file());
+    return rc;
 }

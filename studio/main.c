@@ -7,6 +7,7 @@
 #include <string.h>
 #include <studio/studio_app.h>
 #include <studio/studio_export.h>
+#include <studio/studio_settings.h>
 
 static void print_usage(void) {
     printf("Summa Studio — Unified Application & Game Suite (built on Komodo)\n\n"
@@ -15,9 +16,11 @@ static void print_usage(void) {
            "interactive applications and games, standardized on tagged .dron manifests and .zip\n"
            "cartridge bundles.\n\n"
            "Usage: studio [options]\n"
-           "  --layout NAME          Dock preset: starter (default), quad, scene+code,\n"
+           "  --layout NAME          Dock preset: engine (default), starter, quad, scene+code,\n"
            "                         code+term, modeler+texture, pixelart+scene, daw+sfx\n"
            "  --project DIR          Load or scaffold Studio project directory\n"
+           "  --settings PATH        Override user settings DRON path\n"
+           "  --no-settings          Disable loading/saving user settings DRON\n"
            "  --width N              Window width (default: 1440)\n"
            "  --height N             Window height (default: 900)\n"
            "  --workers N            Parallel worker threads (default: 3, max: 4)\n"
@@ -31,17 +34,21 @@ static void print_usage(void) {
 }
 
 int main(int argc, char** argv) {
-    const char* layout      = "starter";
-    const char* project_dir = nullptr;
-    const char* mcp_ns      = nullptr;
-    const char* export_zip  = nullptr;
-    uint32_t    width       = 1440u;
-    uint32_t    height      = 900u;
-    uint32_t    workers     = 3u;
-    bool        headless    = false;
-    bool        mcp_mode    = false;
-    bool        gui_mcp     = false;
-    uint64_t    max_frames  = 0u;
+    const char* layout        = nullptr;
+    const char* project_dir   = nullptr;
+    const char* settings_path = nullptr;
+    const char* mcp_ns        = nullptr;
+    const char* export_zip    = nullptr;
+    uint32_t    width         = 1440u;
+    uint32_t    height        = 900u;
+    bool        width_set     = false;
+    bool        height_set    = false;
+    bool        no_settings   = false;
+    uint32_t    workers       = 3u;
+    bool        headless      = false;
+    bool        mcp_mode      = false;
+    bool        gui_mcp       = false;
+    uint64_t    max_frames    = 0u;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -51,14 +58,22 @@ int main(int argc, char** argv) {
             layout = argv[++i];
         } else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) {
             project_dir = argv[++i];
+        } else if (strcmp(argv[i], "--settings") == 0 && i + 1 < argc) {
+            settings_path = argv[++i];
+        } else if (strcmp(argv[i], "--no-settings") == 0) {
+            no_settings = true;
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             long w = strtol(argv[++i], nullptr, 10);
-            if (w >= 320 && w <= 7680)
-                width = (uint32_t)w;
+            if (w >= 320 && w <= 7680) {
+                width     = (uint32_t)w;
+                width_set = true;
+            }
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             long h = strtol(argv[++i], nullptr, 10);
-            if (h >= 240 && h <= 4320)
-                height = (uint32_t)h;
+            if (h >= 240 && h <= 4320) {
+                height     = (uint32_t)h;
+                height_set = true;
+            }
         } else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
             long w = strtol(argv[++i], nullptr, 10);
             if (w >= 0 && w <= 4)
@@ -79,6 +94,23 @@ int main(int argc, char** argv) {
             export_zip = argv[++i];
         } else if (argv[i][0] != '-' && !project_dir) {
             project_dir = argv[i];
+        }
+    }
+
+    if (no_settings) {
+        setenv("SUMMA_STUDIO_NO_SETTINGS", "1", 1);
+    } else if (settings_path && *settings_path) {
+        setenv("SUMMA_STUDIO_SETTINGS_PATH", settings_path, 1);
+    }
+
+    if (!no_settings && (!width_set || !height_set)) {
+        StudioUserSettings saved;
+        studio_settings_init_defaults(&saved);
+        if (studio_settings_load_file(&saved, nullptr, settings_path, nullptr, 0u)) {
+            if (!width_set && saved.window_width >= 640u && saved.window_width <= 7680u)
+                width = saved.window_width;
+            if (!height_set && saved.window_height >= 400u && saved.window_height <= 4320u)
+                height = saved.window_height;
         }
     }
 
