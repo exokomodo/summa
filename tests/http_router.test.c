@@ -605,7 +605,7 @@ static StaticFixture* create_static_fixture(void) {
         fclose(f);
     }
     (void)unlink(fx->link_file);
-    (void)symlink(fx->outside_file, fx->link_file);
+    SUMMA_TEST_ASSERT_EQ_INT(0, symlink(fx->outside_file, fx->link_file));
     return fx;
 }
 

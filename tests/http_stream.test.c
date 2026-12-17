@@ -94,7 +94,12 @@ static ScopedTempPath make_temp_disk_file(uint64_t size, uint64_t* out_hash) {
             hash ^= b;
             hash *= 1099511628211ULL;
         }
-        (void)fwrite(buf, 1u, chunk, f);
+        if (fwrite(buf, 1u, chunk, f) != chunk) {
+            fclose(f);
+            unlink(tp.path);
+            tp.path[0] = '\0';
+            return tp;
+        }
         off += chunk;
     }
     fclose(f);
