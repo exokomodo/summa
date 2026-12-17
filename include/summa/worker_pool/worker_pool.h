@@ -350,34 +350,6 @@ static bool summa_wp_pop_oldest_for_drop_locked(SummaWorkerPool* pool, SummaWpTa
     return false;
 }
 
-static void summa_wp_exec_task(const SummaWpTask* task, uint32_t worker_id, void* worker_tls) {
-    if (task->future) {
-        SummaWorkerFuture* f      = task->future;
-        bool               do_run = false;
-        summa_wp_mu_lock(&f->mu);
-        if (!f->cancelled) {
-            f->started = true;
-            do_run     = true;
-        }
-        summa_wp_mu_unlock(&f->mu);
-
-        if (do_run) {
-            void* res = f->fn(f->userdata, worker_id, worker_tls);
-            summa_wp_mu_lock(&f->mu);
-            f->result = res;
-            f->done   = true;
-            summa_wp_cv_broadcast(&f->cv);
-            summa_wp_mu_unlock(&f->mu);
-        }
-        summa_wp_future_release(f);
-    } else if (task->fn) {
-        task->fn(task->userdata, worker_id, worker_tls);
-    }
-
-    if (task->fence)
-        summa_wp_fence_dec(task->fence);
-}
-
 static SUMMA_WP_THREAD_RET summa_wp_worker_main(void* raw) {
     SummaWpWorkerArg* arg  = raw;
     SummaWorkerPool*  pool = arg->pool;
@@ -413,13 +385,48 @@ static SUMMA_WP_THREAD_RET summa_wp_worker_main(void* raw) {
         summa_wp_cv_signal(&pool->space_cv);
         summa_wp_mu_unlock(&pool->mu);
 
-        uint64_t t0 = summa_wp_now_us();
-        summa_wp_exec_task(&task, wid, worker_tls);
+        uint64_t t0      = summa_wp_now_us();
+        void*    fut_res = nullptr;
+        bool     ran_fut = false;
+        if (task.future) {
+            SummaWorkerFuture* f      = task.future;
+            bool               do_run = false;
+            summa_wp_mu_lock(&f->mu);
+            if (!f->cancelled) {
+                f->started = true;
+                do_run     = true;
+            }
+            summa_wp_mu_unlock(&f->mu);
+            if (do_run) {
+                fut_res = f->fn(f->userdata, wid, worker_tls);
+                ran_fut = true;
+            }
+        } else if (task.fn) {
+            task.fn(task.userdata, wid, worker_tls);
+        }
         uint64_t dt = summa_wp_now_us() - t0;
 
+        /* Update completed stats before signaling fence/future waiters so stats() immediately observes completion. */
         summa_wp_mu_lock(&pool->mu);
         pool->completed++;
         pool->busy_us += dt;
+        summa_wp_mu_unlock(&pool->mu);
+
+        if (task.future) {
+            SummaWorkerFuture* f = task.future;
+            if (ran_fut) {
+                summa_wp_mu_lock(&f->mu);
+                f->result = fut_res;
+                f->done   = true;
+                summa_wp_cv_broadcast(&f->cv);
+                summa_wp_mu_unlock(&f->mu);
+            }
+            summa_wp_future_release(f);
+        }
+        if (task.fence)
+            summa_wp_fence_dec(task.fence);
+
+        summa_wp_mu_lock(&pool->mu);
         pool->active_workers--;
         if (pool->total_queued == 0u && pool->active_workers == 0u)
             summa_wp_cv_broadcast(&pool->drain_cv);
