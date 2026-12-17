@@ -165,6 +165,74 @@ void test_jit_fixnum_arithmetic_and_overflow(void) {
                             "(rem-loop 5 0)");
 }
 
+void test_jit_quotient_remainder_modulo(void) {
+    /* Sign combinations & hot loop execution across JIT threshold */
+    assert_jit_parity("(define (triple a b) (list (quotient a b) (remainder a b) (modulo a b)))"
+                      "(define (spin k a b acc)"
+                      "  (if (= k 0) acc (spin (- k 1) a b (triple a b))))"
+                      "(list (spin 25 13 4 '())"
+                      "      (spin 25 -13 4 '())"
+                      "      (spin 25 13 -4 '())"
+                      "      (spin 25 -13 -4 '())"
+                      "      (spin 25 12 -4 '())"
+                      "      (spin 25 -12 4 '())"
+                      "      (spin 25 0 -7 '()))",
+                      "((3 1 1) (-3 -1 3) (-3 1 -3) (3 -1 -1) (-3 0 0) (-3 0 0) (0 0 0))");
+
+    /* Hot trial-division and register-aliasing loops */
+    assert_jit_parity("(define (divisible-sum n d acc)"
+                      "  (if (= n 0) acc"
+                      "      (divisible-sum (- n 1) d"
+                      "                     (if (zero? (modulo n d)) (+ acc (quotient n d)) acc))))"
+                      "(define (halve-count x steps)"
+                      "  (if (= x 0) steps (halve-count (quotient x 3) (+ steps 1))))"
+                      "(list (divisible-sum 100 7 0)"
+                      "      (halve-count 1000000 0))",
+                      "(105 13)");
+
+    /* 48-bit fixnum boundary: MIN_FIXNUM / -1 overflows 48 bits -> boxed int64 deopt */
+    assert_jit_parity("(define (qstep x d k)"
+                      "  (if (= k 0) (quotient x d) (qstep x d (- k 1))))"
+                      "(define (mstep x d k)"
+                      "  (if (= k 0) (modulo x d) (mstep x d (- k 1))))"
+                      "(list (qstep -140737488355328 -1 8)"
+                      "      (qstep -140737488355328 2 8)"
+                      "      (qstep -140737488355328 -2 8)"
+                      "      (mstep 1 -140737488355328 8)"
+                      "      (mstep -140737488355328 140737488355327 8)"
+                      "      (mstep -140737488355328 -1 8)"
+                      "      (mstep -1 140737488355327 8)"
+                      "      (qstep 100000000000000000000 3 8)"
+                      "      (mstep -100000000000000000001 7 8))",
+                      "(140737488355328 -70368744177664 70368744177664"
+                      " -140737488355327 140737488355326 0 140737488355326"
+                      " 33333333333333333333 4)");
+
+    /* Divide-by-zero parity under JIT */
+    assert_jit_error_parity("(define (quot-loop k d)"
+                            "  (if (= k 0) (quotient 10 d) (quot-loop (- k 1) d)))"
+                            "(quot-loop 10 0)");
+    assert_jit_error_parity("(define (mod-loop k d)"
+                            "  (if (= k 0) (modulo 10 d) (mod-loop (- k 1) d)))"
+                            "(mod-loop 10 0)");
+
+    /* Mid-loop global rebinding must invalidate quotient/modulo JIT fast-ops */
+    assert_jit_parity("(define orig-quot quotient)"
+                      "(define orig-mod modulo)"
+                      "(define (step-qm a b) (list (quotient a b) (modulo a b)))"
+                      "(define (warm k)"
+                      "  (if (= k 0) (step-qm -13 4)"
+                      "      (begin (step-qm 13 4) (warm (- k 1)))))"
+                      "(let ((before (warm 10)))"
+                      "  (set! quotient (lambda (x y) (+ 100 (orig-quot x y))))"
+                      "  (set! modulo (lambda (x y) (+ 200 (orig-mod x y))))"
+                      "  (let ((during (step-qm -13 4)))"
+                      "    (set! quotient orig-quot)"
+                      "    (set! modulo orig-mod)"
+                      "    (list before during (step-qm -13 4))))",
+                      "((-3 3) (97 203) (-3 3))");
+}
+
 void test_jit_floats_and_nan(void) {
     assert_jit_parity("(define (sum-f n acc)"
                       "  (if (= n 0) acc (sum-f (- n 1) (+ acc 0.5))))"
@@ -363,8 +431,11 @@ void test_jit_arm64_encoder_unit(void) {
         summa_jit_a64_sbfx(&b, A64_X2, A64_X0, 0u, 48u);
         SUMMA_TEST_ASSERT_EQ(0x9340BC02u, b.words[4]);
 
+        summa_jit_a64_eor_reg(&b, A64_X3, A64_X0, A64_X2);
+        SUMMA_TEST_ASSERT_EQ(0xCA020003u, b.words[5]);
+
         summa_jit_a64_ret(&b);
-        SUMMA_TEST_ASSERT_EQ(0xD65F03C0u, b.words[5]);
+        SUMMA_TEST_ASSERT_EQ(0xD65F03C0u, b.words[6]);
 
         /* Forward & backward branch patching */
         const uint32_t fwd_b    = summa_jit_a64_b(&b, 0);
@@ -447,6 +518,14 @@ void test_jit_x64_encoder_unit(void) {
         SUMMA_TEST_ASSERT_EQ(0x4Du, b.bytes[o_rbp + 2u]);
         SUMMA_TEST_ASSERT_EQ(0x00u, b.bytes[o_rbp + 3u]);
 
+        /* xor rdx, rcx -> REX.W (0x48) 31 CA */
+        const uint32_t o_xor = b.len;
+        summa_jit_x64_xor_rr(&b, X64_RDX, X64_RCX);
+        SUMMA_TEST_ASSERT_EQ(3u, b.len - o_xor);
+        SUMMA_TEST_ASSERT_EQ(0x48u, b.bytes[o_xor + 0u]);
+        SUMMA_TEST_ASSERT_EQ(0x31u, b.bytes[o_xor + 1u]);
+        SUMMA_TEST_ASSERT_EQ(0xCAu, b.bytes[o_xor + 2u]);
+
         /* Forward & backward rel32 patching */
         const uint32_t fwd_jmp = summa_jit_x64_jmp_rel32(&b);
         const uint32_t fwd_je  = summa_jit_x64_jcc_rel32(&b, X64_CC_E);
@@ -509,6 +588,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_jit_feature_flag_api);
     SUMMA_TEST_RUN(test_jit_cold_start_threshold);
     SUMMA_TEST_RUN(test_jit_fixnum_arithmetic_and_overflow);
+    SUMMA_TEST_RUN(test_jit_quotient_remainder_modulo);
     SUMMA_TEST_RUN(test_jit_floats_and_nan);
     SUMMA_TEST_RUN(test_jit_self_and_mutual_recursion);
     SUMMA_TEST_RUN(test_jit_closures_upvalues_and_boxes);
