@@ -14,10 +14,11 @@ Proper tail calls closed the depth gap. Every solution below is recursion
 with an accumulator -- how daybreak writes them and how Scheme wants them
 written -- so each problem runs to completion regardless of iteration depth.
 
-With the Tier 3/4A/4B register bytecode VM and NaN-boxed slab allocator,
-Problem 10 (~10^8 Scheme-level calls) now runs cleanly inside CI as part of
-the standard suite (~5s in Release, ~15.5s under ASan) while keeping the
-original trial-division prelude rather than switching to a sieve.
+With the Tier 3/4A/4B/5 register bytecode VM, quotient/modulo opcodes, and
+baseline native JIT, Problem 10 (~10^8 Scheme-level calls) now runs cleanly
+inside CI as part of the standard suite (~0.6s with JIT, ~2.15s Release / ~4.1s
+ASan in bytecode VM) while keeping the original trial-division prelude rather
+than switching to a sieve.
 
 The procedures are no longer a blocker: `+ - * = < > <= >= quotient
 remainder modulo zero? not string-length string-ref char->integer` all
