@@ -6,31 +6,11 @@
 #include <string.h>
 #include <time.h>
 
-typedef struct {
-    KmJobFn     fn;
-    void*       userdata;
-    KmJobFence* fence;
-    KmJobPrio   prio;
-} KmJobTask;
-
-typedef struct {
-    KmJobTask* items;
-    size_t     head;
-    size_t     tail;
-    size_t     count;
-    size_t     cap;
-} KmJobQueue;
-
 struct KmJobSystem {
-    uint32_t        worker_count;
-    pthread_t       threads[KM_JOB_MAX_WORKERS];
-    int             worker_ids[KM_JOB_MAX_WORKERS];
-    bool            shutdown;
-    pthread_mutex_t mu;
-    pthread_cond_t  work_cv;
-    pthread_cond_t  fence_cv;
-    KmJobQueue      queues[2]; /* 0 = FRAME, 1 = ASYNC */
-
+    uint32_t             worker_count;
+    SummaWorkerPool*     pool;
+    pthread_mutex_t      fence_mu;
+    pthread_cond_t       fence_cv;
     atomic_uint_fast64_t frame_jobs_ran;
     atomic_uint_fast64_t async_jobs_completed;
     atomic_uint_fast64_t barrier_wait_us;
@@ -38,123 +18,65 @@ struct KmJobSystem {
 };
 
 struct KmStrand {
-    KmJobSystem*    sys;
-    pthread_mutex_t mu;
-    pthread_cond_t  done_cv;
-    KmJobQueue      queue;
-    bool            scheduled;
+    KmJobSystem*       sys;
+    SummaWorkerStrand* strand;
 };
 
 typedef struct {
     KmJobSystem* sys;
-    uint32_t     worker_id;
-} KmWorkerArg;
+    KmJobFn      fn;
+    void*        userdata;
+    KmJobFence*  fence;
+    KmJobPrio    prio;
+} KmJobClosure;
 
-static KmWorkerArg KM_WORKER_ARGS[KM_JOB_MAX_WORKERS];
+static SummaWorkerPriority km_prio_to_wp(KmJobPrio prio) {
+    return (prio == KM_JOB_PRIO_FRAME) ? SUMMA_WP_PRIO_HIGH : SUMMA_WP_PRIO_LOW;
+}
+
+static void km_fence_signal_dec(KmJobSystem* sys, KmJobFence* fence) {
+    if (!fence)
+        return;
+    uint32_t prev = atomic_fetch_sub_explicit(&fence->pending, 1u, memory_order_acq_rel);
+    if (prev == 1u && sys) {
+        pthread_mutex_lock(&sys->fence_mu);
+        pthread_cond_broadcast(&sys->fence_cv);
+        pthread_mutex_unlock(&sys->fence_mu);
+    }
+}
+
+static void km_record_job_telemetry(KmJobSystem* sys, KmJobPrio prio, int worker_id, uint64_t dt_us) {
+    if (!sys)
+        return;
+    if (prio == KM_JOB_PRIO_FRAME) {
+        atomic_fetch_add_explicit(&sys->frame_jobs_ran, 1u, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&sys->async_jobs_completed, 1u, memory_order_relaxed);
+    }
+    if (worker_id > 0) {
+        atomic_fetch_add_explicit(&sys->total_worker_busy_us, dt_us, memory_order_relaxed);
+    }
+}
+
+static void km_job_trampoline(void* ud, uint32_t wp_wid, void* worker_tls) {
+    (void)worker_tls;
+    KmJobClosure* cl  = ud;
+    KmJobClosure  job = *cl;
+    free(cl);
+
+    const int worker_id = (wp_wid == SUMMA_WP_CALLER_WORKER_ID) ? 0 : (int)(wp_wid + 1u);
+    uint64_t  t0        = km_time_now_us();
+    job.fn(job.userdata, worker_id);
+    uint64_t dt = km_time_now_us() - t0;
+
+    km_record_job_telemetry(job.sys, job.prio, worker_id, dt);
+    km_fence_signal_dec(job.sys, job.fence);
+}
 
 uint64_t km_time_now_us(void) {
     struct timespec ts = {0};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
-}
-
-static bool km_queue_push(KmJobQueue* q, KmJobTask task) {
-    if (q->count == q->cap) {
-        size_t     nc    = q->cap ? (q->cap * 2u) : 64u;
-        KmJobTask* grown = malloc(nc * sizeof(KmJobTask));
-        if (!grown)
-            return false;
-        for (size_t i = 0; i < q->count; ++i) {
-            grown[i] = q->items[(q->head + i) % q->cap];
-        }
-        free(q->items);
-        q->items = grown;
-        q->head  = 0;
-        q->tail  = q->count;
-        q->cap   = nc;
-    }
-    q->items[q->tail] = task;
-    q->tail           = (q->tail + 1u) % q->cap;
-    q->count++;
-    return true;
-}
-
-static bool km_queue_pop(KmJobQueue* q, KmJobTask* out) {
-    if (q->count == 0)
-        return false;
-    *out    = q->items[q->head];
-    q->head = (q->head + 1u) % q->cap;
-    q->count--;
-    return true;
-}
-
-static bool km_job_system_pop_locked(KmJobSystem* sys, bool frame_only, KmJobTask* out) {
-    if (km_queue_pop(&sys->queues[KM_JOB_PRIO_FRAME], out))
-        return true;
-    if (!frame_only && km_queue_pop(&sys->queues[KM_JOB_PRIO_ASYNC], out))
-        return true;
-    return false;
-}
-
-static void km_strand_trampoline(void* ud, int worker_id);
-
-static void km_job_exec(KmJobSystem* sys, const KmJobTask* task, int worker_id, bool count_telemetry) {
-    uint64_t t0 = km_time_now_us();
-    task->fn(task->userdata, worker_id);
-    uint64_t dt = km_time_now_us() - t0;
-
-    if (count_telemetry && sys && task->fn != km_strand_trampoline) {
-        if (task->prio == KM_JOB_PRIO_FRAME) {
-            atomic_fetch_add_explicit(&sys->frame_jobs_ran, 1u, memory_order_relaxed);
-        } else {
-            atomic_fetch_add_explicit(&sys->async_jobs_completed, 1u, memory_order_relaxed);
-        }
-        if (worker_id > 0) {
-            atomic_fetch_add_explicit(&sys->total_worker_busy_us, dt, memory_order_relaxed);
-        }
-    }
-
-    if (task->fence) {
-        pthread_mutex_lock(&sys->mu);
-        uint32_t prev = atomic_fetch_sub_explicit(&task->fence->pending, 1u, memory_order_acq_rel);
-        if (prev == 1u) {
-            pthread_cond_broadcast(&sys->fence_cv);
-        }
-        pthread_mutex_unlock(&sys->mu);
-    }
-}
-
-typedef struct {
-    KmJobSystem* sys;
-    int          id;
-} KmThreadCtx;
-
-static void* km_worker_main(void* arg) {
-    KmThreadCtx* ctx = arg;
-    KmJobSystem* sys = ctx->sys;
-    int          wid = ctx->id;
-    free(ctx);
-
-    for (;;) {
-        KmJobTask task = {0};
-        pthread_mutex_lock(&sys->mu);
-        while (!sys->shutdown && !km_job_system_pop_locked(sys, false, &task)) {
-            pthread_cond_wait(&sys->work_cv, &sys->mu);
-        }
-        if (sys->shutdown && sys->queues[0].count == 0 && sys->queues[1].count == 0) {
-            pthread_mutex_unlock(&sys->mu);
-            break;
-        }
-        if (!task.fn) {
-            pthread_mutex_unlock(&sys->mu);
-            continue;
-        }
-        pthread_mutex_unlock(&sys->mu);
-
-        km_job_exec(sys, &task, wid, true);
-    }
-    (void)KM_WORKER_ARGS;
-    return nullptr;
 }
 
 KmJobSystem* km_job_system_create(uint32_t worker_count) {
@@ -163,24 +85,21 @@ KmJobSystem* km_job_system_create(uint32_t worker_count) {
     KmJobSystem* sys = calloc(1u, sizeof(*sys));
     if (!sys)
         return nullptr;
+
     sys->worker_count = worker_count;
-    pthread_mutex_init(&sys->mu, nullptr);
-    pthread_cond_init(&sys->work_cv, nullptr);
+    pthread_mutex_init(&sys->fence_mu, nullptr);
     pthread_cond_init(&sys->fence_cv, nullptr);
 
-    for (uint32_t i = 0; i < worker_count; ++i) {
-        KmThreadCtx* ctx = malloc(sizeof(*ctx));
-        if (!ctx) {
-            sys->worker_count = i;
-            break;
-        }
-        ctx->sys           = sys;
-        ctx->id            = (int)(i + 1u);
-        sys->worker_ids[i] = ctx->id;
-        if (pthread_create(&sys->threads[i], nullptr, km_worker_main, ctx) != 0) {
-            free(ctx);
-            sys->worker_count = i;
-            break;
+    if (worker_count > 0u) {
+        SummaWorkerPoolConfig cfg = summa_worker_pool_config_default();
+        cfg.thread_count          = worker_count;
+        cfg.queue_capacity        = 0u;
+        sys->pool                 = summa_worker_pool_create(&cfg);
+        if (!sys->pool) {
+            pthread_cond_destroy(&sys->fence_cv);
+            pthread_mutex_destroy(&sys->fence_mu);
+            free(sys);
+            return nullptr;
         }
     }
     return sys;
@@ -189,21 +108,9 @@ KmJobSystem* km_job_system_create(uint32_t worker_count) {
 void km_job_system_destroy(KmJobSystem* sys) {
     if (!sys)
         return;
-    pthread_mutex_lock(&sys->mu);
-    sys->shutdown = true;
-    pthread_cond_broadcast(&sys->work_cv);
-    pthread_cond_broadcast(&sys->fence_cv);
-    pthread_mutex_unlock(&sys->mu);
-
-    for (uint32_t i = 0; i < sys->worker_count; ++i) {
-        pthread_join(sys->threads[i], nullptr);
-    }
-
-    free(sys->queues[0].items);
-    free(sys->queues[1].items);
+    summa_worker_pool_destroy(sys->pool);
     pthread_cond_destroy(&sys->fence_cv);
-    pthread_cond_destroy(&sys->work_cv);
-    pthread_mutex_destroy(&sys->mu);
+    pthread_mutex_destroy(&sys->fence_mu);
     free(sys);
 }
 
@@ -243,86 +150,56 @@ void km_job_fence_init(KmJobFence* fence, KmJobSystem* sys) {
 bool km_job_submit(KmJobSystem* sys, KmJobPrio prio, KmJobFn fn, void* userdata, KmJobFence* fence) {
     if (!fn)
         return false;
-    KmJobTask task = {.fn = fn, .userdata = userdata, .fence = fence, .prio = prio};
     if (fence) {
         fence->sys = sys;
         atomic_fetch_add_explicit(&fence->pending, 1u, memory_order_relaxed);
     }
-    if (!sys || sys->worker_count == 0u) {
+    if (!sys || !sys->pool) {
         uint64_t t0 = km_time_now_us();
         fn(userdata, 0);
-        (void)(km_time_now_us() - t0);
-        if (sys) {
-            if (prio == KM_JOB_PRIO_FRAME)
-                atomic_fetch_add_explicit(&sys->frame_jobs_ran, 1u, memory_order_relaxed);
-            else
-                atomic_fetch_add_explicit(&sys->async_jobs_completed, 1u, memory_order_relaxed);
-        }
+        uint64_t dt = km_time_now_us() - t0;
+        km_record_job_telemetry(sys, prio, 0, dt);
         if (fence) {
             atomic_fetch_sub_explicit(&fence->pending, 1u, memory_order_acq_rel);
         }
         return true;
     }
 
-    pthread_mutex_lock(&sys->mu);
-    if (sys->shutdown) {
-        pthread_mutex_unlock(&sys->mu);
-        if (fence)
-            atomic_fetch_sub_explicit(&fence->pending, 1u, memory_order_acq_rel);
+    KmJobClosure* cl = malloc(sizeof(*cl));
+    if (!cl) {
+        km_fence_signal_dec(sys, fence);
         return false;
     }
-    bool ok = km_queue_push(&sys->queues[prio == KM_JOB_PRIO_FRAME ? 0 : 1], task);
-    if (ok) {
-        pthread_cond_signal(&sys->work_cv);
-    } else if (fence) {
-        atomic_fetch_sub_explicit(&fence->pending, 1u, memory_order_acq_rel);
+    *cl = (KmJobClosure){.sys = sys, .fn = fn, .userdata = userdata, .fence = fence, .prio = prio};
+    if (!summa_worker_pool_submit(sys->pool, km_job_trampoline, cl, nullptr, km_prio_to_wp(prio))) {
+        free(cl);
+        km_fence_signal_dec(sys, fence);
+        return false;
     }
-    pthread_mutex_unlock(&sys->mu);
-    return ok;
+    return true;
 }
 
 void km_job_fence_wait(KmJobFence* fence) {
     if (!fence)
         return;
     KmJobSystem* sys = fence->sys;
-    if (!sys || sys->worker_count == 0u)
+    if (!sys || !sys->pool)
         return;
 
     uint64_t t0 = km_time_now_us();
     for (;;) {
-        pthread_mutex_lock(&sys->mu);
-        if (atomic_load_explicit(&fence->pending, memory_order_acquire) == 0u) {
-            pthread_mutex_unlock(&sys->mu);
+        if (atomic_load_explicit(&fence->pending, memory_order_acquire) == 0u)
             break;
-        }
-        KmJobTask stolen = {0};
-        if (km_job_system_pop_locked(sys, true /* steal frame jobs first */, &stolen)) {
-            pthread_mutex_unlock(&sys->mu);
-            km_job_exec(sys, &stolen, 0, true);
+        if (summa_worker_pool_try_steal_prio(sys->pool, SUMMA_WP_PRIO_HIGH))
             continue;
+        pthread_mutex_lock(&sys->fence_mu);
+        if (atomic_load_explicit(&fence->pending, memory_order_acquire) > 0u) {
+            pthread_cond_wait(&sys->fence_cv, &sys->fence_mu);
         }
-        pthread_cond_wait(&sys->fence_cv, &sys->mu);
-        pthread_mutex_unlock(&sys->mu);
+        pthread_mutex_unlock(&sys->fence_mu);
     }
     uint64_t dt = km_time_now_us() - t0;
     atomic_fetch_add_explicit(&sys->barrier_wait_us, dt, memory_order_relaxed);
-}
-
-static void km_strand_trampoline(void* ud, int worker_id) {
-    KmStrand* st = ud;
-    for (;;) {
-        pthread_mutex_lock(&st->mu);
-        KmJobTask next = {0};
-        if (!km_queue_pop(&st->queue, &next)) {
-            st->scheduled = false;
-            pthread_cond_broadcast(&st->done_cv);
-            pthread_mutex_unlock(&st->mu);
-            break;
-        }
-        pthread_mutex_unlock(&st->mu);
-
-        km_job_exec(st->sys, &next, worker_id, true);
-    }
 }
 
 KmStrand* km_strand_create(KmJobSystem* sys) {
@@ -330,92 +207,62 @@ KmStrand* km_strand_create(KmJobSystem* sys) {
     if (!st)
         return nullptr;
     st->sys = sys;
-    pthread_mutex_init(&st->mu, nullptr);
-    pthread_cond_init(&st->done_cv, nullptr);
+    if (sys && sys->pool) {
+        st->strand = summa_worker_strand_create(sys->pool);
+        if (!st->strand) {
+            free(st);
+            return nullptr;
+        }
+    }
     return st;
 }
 
 void km_strand_destroy(KmStrand* strand) {
     if (!strand)
         return;
-    pthread_mutex_lock(&strand->mu);
-    while (strand->scheduled || strand->queue.count > 0) {
-        pthread_cond_wait(&strand->done_cv, &strand->mu);
-    }
-    pthread_mutex_unlock(&strand->mu);
-    free(strand->queue.items);
-    pthread_cond_destroy(&strand->done_cv);
-    pthread_mutex_destroy(&strand->mu);
+    summa_worker_strand_destroy(strand->strand);
     free(strand);
 }
 
 bool km_strand_submit(KmStrand* strand, KmJobPrio prio, KmJobFn fn, void* userdata, KmJobFence* fence) {
     if (!fn)
         return false;
-    if (!strand || !strand->sys || strand->sys->worker_count == 0u) {
+    if (!strand || !strand->sys || !strand->strand) {
         return km_job_submit(strand ? strand->sys : nullptr, prio, fn, userdata, fence);
     }
-    KmJobSystem* sys  = strand->sys;
-    KmJobTask    task = {.fn = fn, .userdata = userdata, .fence = fence, .prio = prio};
     if (fence) {
-        fence->sys = sys;
+        fence->sys = strand->sys;
         atomic_fetch_add_explicit(&fence->pending, 1u, memory_order_relaxed);
     }
-
-    bool need_dispatch = false;
-    pthread_mutex_lock(&strand->mu);
-    bool pushed = km_queue_push(&strand->queue, task);
-    if (pushed && !strand->scheduled) {
-        strand->scheduled = true;
-        need_dispatch     = true;
-    }
-    pthread_mutex_unlock(&strand->mu);
-
-    if (!pushed) {
-        if (fence)
-            atomic_fetch_sub_explicit(&fence->pending, 1u, memory_order_acq_rel);
+    KmJobClosure* cl = malloc(sizeof(*cl));
+    if (!cl) {
+        km_fence_signal_dec(strand->sys, fence);
         return false;
     }
-    if (need_dispatch) {
-        if (!km_job_submit(sys, prio, km_strand_trampoline, strand, nullptr)) {
-            pthread_mutex_lock(&strand->mu);
-            /* unwind safely if system shut down */
-            KmJobTask dropped = {0};
-            while (km_queue_pop(&strand->queue, &dropped)) {
-                if (dropped.fence) {
-                    atomic_fetch_sub_explicit(&dropped.fence->pending, 1u, memory_order_acq_rel);
-                }
-            }
-            strand->scheduled = false;
-            pthread_cond_broadcast(&strand->done_cv);
-            pthread_mutex_unlock(&strand->mu);
-            return false;
-        }
+    *cl = (KmJobClosure){.sys = strand->sys, .fn = fn, .userdata = userdata, .fence = fence, .prio = prio};
+    if (!summa_worker_strand_submit(strand->strand, km_job_trampoline, cl, nullptr, km_prio_to_wp(prio))) {
+        free(cl);
+        km_fence_signal_dec(strand->sys, fence);
+        return false;
     }
     return true;
 }
 
 void km_cancel_token_init(KmCancelToken* tok) {
     if (tok)
-        atomic_init(&tok->gen, 1u);
+        summa_worker_cancel_token_init(&tok->inner);
 }
 
 uint64_t km_cancel_token_bump(KmCancelToken* tok) {
-    if (!tok)
-        return 0u;
-    return atomic_fetch_add_explicit(&tok->gen, 1u, memory_order_acq_rel) + 1u;
+    return tok ? summa_worker_cancel_token_bump(&tok->inner) : 0u;
 }
 
 uint64_t km_cancel_token_snapshot(const KmCancelToken* tok) {
-    if (!tok)
-        return 0u;
-    return atomic_load_explicit(&tok->gen, memory_order_acquire);
+    return tok ? summa_worker_cancel_token_generation(&tok->inner) : 0u;
 }
 
 bool km_cancel_token_is_cancelled(const KmCancelToken* tok, uint64_t snapshot) {
-    if (!tok)
-        return false;
-    return atomic_load_explicit(&tok->gen, memory_order_acquire) != snapshot;
+    return tok ? summa_worker_cancel_token_is_stale(&tok->inner, snapshot) : false;
 }
 
 bool km_audio_ring_init(KmAudioRing* ring, uint32_t capacity_frames, uint32_t channels) {

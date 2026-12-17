@@ -128,6 +128,7 @@ void summa_worker_fence_wait_steal(SummaWorkerFence* fence, SummaWorkerPool* poo
 void summa_worker_fence_destroy(SummaWorkerFence* fence);
 
 bool summa_worker_pool_try_steal_one(SummaWorkerPool* pool);
+bool summa_worker_pool_try_steal_prio(SummaWorkerPool* pool, SummaWorkerPriority max_prio);
 
 SummaWorkerStrand* summa_worker_strand_create(SummaWorkerPool* pool);
 bool               summa_worker_strand_submit(
@@ -148,6 +149,7 @@ void               summa_worker_strand_destroy(SummaWorkerStrand* strand);
 void     summa_worker_cancel_token_init(SummaWorkerCancelToken* tok);
 void     summa_worker_cancel_token_cancel(SummaWorkerCancelToken* tok);
 void     summa_worker_cancel_token_reset(SummaWorkerCancelToken* tok);
+uint64_t summa_worker_cancel_token_bump(SummaWorkerCancelToken* tok);
 bool     summa_worker_cancel_token_is_cancelled(const SummaWorkerCancelToken* tok);
 uint64_t summa_worker_cancel_token_generation(const SummaWorkerCancelToken* tok);
 bool     summa_worker_cancel_token_is_stale(const SummaWorkerCancelToken* tok, uint64_t expected_gen);
@@ -409,14 +411,23 @@ static bool summa_wp_queue_pop(SummaWpQueue* q, SummaWpTask* out) {
     return true;
 }
 
-static bool summa_wp_pop_highest_locked(SummaWorkerPool* pool, SummaWpTask* out) {
-    for (int p = 0; p < (int)SUMMA_WP_PRIO_COUNT; ++p) {
+static bool summa_wp_pop_up_to_locked(SummaWorkerPool* pool, SummaWorkerPriority max_prio, SummaWpTask* out) {
+    int limit = (int)max_prio;
+    if (limit < 0)
+        limit = 0;
+    if (limit >= (int)SUMMA_WP_PRIO_COUNT)
+        limit = (int)SUMMA_WP_PRIO_COUNT - 1;
+    for (int p = 0; p <= limit; ++p) {
         if (summa_wp_queue_pop(&pool->queues[p], out)) {
             pool->total_queued--;
             return true;
         }
     }
     return false;
+}
+
+static bool summa_wp_pop_highest_locked(SummaWorkerPool* pool, SummaWpTask* out) {
+    return summa_wp_pop_up_to_locked(pool, SUMMA_WP_PRIO_LOW, out);
 }
 
 static bool summa_wp_pop_oldest_for_drop_locked(SummaWorkerPool* pool, SummaWpTask* out) {
@@ -782,7 +793,7 @@ void summa_worker_fence_init_pool(SummaWorkerFence* fence, SummaWorkerPool* pool
     fence->pool = pool;
 }
 
-bool summa_worker_pool_try_steal_one(SummaWorkerPool* pool) {
+bool summa_worker_pool_try_steal_prio(SummaWorkerPool* pool, SummaWorkerPriority max_prio) {
     if (!pool)
         return false;
     const bool is_same_pool_worker = (SUMMA_WP_TLS_POOL == pool);
@@ -795,7 +806,7 @@ bool summa_worker_pool_try_steal_one(SummaWorkerPool* pool) {
         summa_wp_mu_unlock(&pool->mu);
         return false;
     }
-    if (!summa_wp_pop_highest_locked(pool, &task)) {
+    if (!summa_wp_pop_up_to_locked(pool, max_prio, &task)) {
         summa_wp_mu_unlock(&pool->mu);
         return false;
     }
@@ -813,6 +824,10 @@ bool summa_worker_pool_try_steal_one(SummaWorkerPool* pool) {
         summa_wp_cv_broadcast(&pool->drain_cv);
     summa_wp_mu_unlock(&pool->mu);
     return true;
+}
+
+bool summa_worker_pool_try_steal_one(SummaWorkerPool* pool) {
+    return summa_worker_pool_try_steal_prio(pool, SUMMA_WP_PRIO_LOW);
 }
 
 void summa_worker_fence_wait_steal(SummaWorkerFence* fence, SummaWorkerPool* pool) {
@@ -1223,11 +1238,16 @@ void summa_worker_cancel_token_cancel(SummaWorkerCancelToken* tok) {
     atomic_fetch_add_explicit(&tok->generation, 1u, memory_order_acq_rel);
 }
 
-void summa_worker_cancel_token_reset(SummaWorkerCancelToken* tok) {
+uint64_t summa_worker_cancel_token_bump(SummaWorkerCancelToken* tok) {
     if (!tok)
-        return;
-    atomic_fetch_add_explicit(&tok->generation, 1u, memory_order_acq_rel);
+        return 0u;
+    uint64_t next = (uint64_t)atomic_fetch_add_explicit(&tok->generation, 1u, memory_order_acq_rel) + 1u;
     atomic_store_explicit(&tok->cancelled, false, memory_order_release);
+    return next;
+}
+
+void summa_worker_cancel_token_reset(SummaWorkerCancelToken* tok) {
+    (void)summa_worker_cancel_token_bump(tok);
 }
 
 bool summa_worker_cancel_token_is_cancelled(const SummaWorkerCancelToken* tok) {

@@ -1,3 +1,6 @@
+#define SUMMA_WORKER_POOL_IMPLEMENTATION
+#include <summa/worker_pool/worker_pool.h>
+
 #define SUMMA_ARENA_IMPLEMENTATION
 #include <summa/arena/arena.h>
 
