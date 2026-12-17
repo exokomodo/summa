@@ -31,13 +31,14 @@ typedef struct {
 } SimGate;
 
 struct SimplogicKernelState {
-    SimGate  gates[SIM_MAX_GATES];
-    size_t   gate_count;
-    uint64_t tick_count;
-    float    clock_timer;
-    bool     dirty_publish;
-    uint64_t asset_version;
-    char     file_path[512];
+    SimGate            gates[SIM_MAX_GATES];
+    size_t             gate_count;
+    uint64_t           tick_count;
+    float              clock_timer;
+    bool               dirty_publish;
+    uint64_t           asset_version;
+    char               file_path[512];
+    SimplogicWaveform* waveform;
 };
 
 static const char* sim_gate_kind_name(SimGateKind k) {
@@ -113,13 +114,22 @@ static void* sim_create(KmEngine* host, KmJobSystem* jobs) {
     SimplogicKernelState* st = calloc(1u, sizeof(*st));
     if (!st)
         return nullptr;
+    st->waveform = simplogic_waveform_create(SIMPLOGIC_WAVE_DEFAULT_CAP, SIMPLOGIC_WAVE_DEFAULT_PROBES);
+    if (!st->waveform) {
+        free(st);
+        return nullptr;
+    }
     snprintf(st->file_path, sizeof(st->file_path), "half_adder.circuit.dron");
     sim_load_half_adder(st);
     return st;
 }
 
 static void sim_destroy(void* ptr) {
-    free(ptr);
+    SimplogicKernelState* st = ptr;
+    if (!st)
+        return;
+    simplogic_waveform_destroy(st->waveform);
+    free(st);
 }
 
 int32_t simplogic_kernel_add_gate(SimplogicKernelState* st, const char* kind_name, float x, float y) {
@@ -173,6 +183,36 @@ size_t simplogic_kernel_gate_count(const SimplogicKernelState* st) {
     return st ? st->gate_count : 0u;
 }
 
+SimplogicWaveform* simplogic_kernel_waveform(SimplogicKernelState* st) {
+    return st ? st->waveform : nullptr;
+}
+
+static bool sim_record_waveform_at(SimplogicKernelState* st, uint64_t tick) {
+    if (!st || !st->waveform || simplogic_waveform_is_paused(st->waveform))
+        return false;
+    size_t pcnt = simplogic_waveform_probe_count(st->waveform);
+    if (pcnt == 0u)
+        return false;
+    if (!simplogic_waveform_begin_tick(st->waveform, tick))
+        return false;
+    for (size_t i = 0u; i < pcnt; ++i) {
+        const SimplogicWaveProbe* pr  = simplogic_waveform_probe_at(st->waveform, i);
+        uint16_t                  val = 0u;
+        if (pr) {
+            if (pr->kind == SIMPLOGIC_PROBE_BUS) {
+                for (uint8_t b = 0u; b < pr->bit_width; ++b) {
+                    if (simplogic_kernel_gate_output(st, pr->src_ids[b]))
+                        val |= (uint16_t)(1u << b);
+                }
+            } else {
+                val = simplogic_kernel_gate_output(st, pr->src_ids[0]) ? 1u : 0u;
+            }
+        }
+        simplogic_waveform_stage_value(st->waveform, i, val);
+    }
+    return simplogic_waveform_commit_tick(st->waveform);
+}
+
 void simplogic_kernel_step(SimplogicKernelState* st) {
     if (!st)
         return;
@@ -214,6 +254,7 @@ void simplogic_kernel_step(SimplogicKernelState* st) {
             st->gates[i].value = st->gates[i].next_value;
     }
     st->tick_count++;
+    sim_record_waveform_at(st, st->tick_count);
 }
 
 static bool sim_serialize(const void* ptr, char** out_text, size_t* out_len) {
@@ -476,6 +517,227 @@ static bool sim_scm_step(size_t argc, const KmHostValue* argv, KmHostValue* out,
     return true;
 }
 
+static bool
+sim_scm_wave_add_signal(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SimplogicKernelState* st = ud;
+    if (!st || !st->waveform || argc != 2u || argv[0].kind != KM_HOST_STRING || argv[1].kind != KM_HOST_INT) {
+        snprintf(err, cap, "simplogic-waveform-add-signal! expects (name gate-idx)");
+        return false;
+    }
+    int32_t pid = simplogic_waveform_add_signal_probe(
+        st->waveform, argv[0].as.string, SIMPLOGIC_PROBE_SRC_NODE_OUT, (int32_t)argv[1].as.integer, 0);
+    *out = km_host_int(pid);
+    return true;
+}
+
+static bool
+sim_scm_wave_add_bus(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SimplogicKernelState* st = ud;
+    if (!st || !st->waveform || argc != 2u || argv[0].kind != KM_HOST_STRING || argv[1].kind != KM_HOST_LIST) {
+        snprintf(err, cap, "simplogic-waveform-add-bus! expects (name gate-idx-list)");
+        return false;
+    }
+    size_t n = argv[1].as.list.count;
+    if (n < 1u || n > SIMPLOGIC_WAVE_MAX_BUS_BITS) {
+        snprintf(err, cap, "simplogic-waveform-add-bus! expects 1..16 gate indices");
+        return false;
+    }
+    int32_t ids[SIMPLOGIC_WAVE_MAX_BUS_BITS]  = {};
+    int32_t pins[SIMPLOGIC_WAVE_MAX_BUS_BITS] = {};
+    for (size_t i = 0u; i < n; ++i) {
+        if (argv[1].as.list.items[i].kind != KM_HOST_INT) {
+            snprintf(err, cap, "simplogic-waveform-add-bus! gate indices must be integers");
+            return false;
+        }
+        ids[i] = (int32_t)argv[1].as.list.items[i].as.integer;
+    }
+    int32_t pid = simplogic_waveform_add_bus_probe(st->waveform, argv[0].as.string, (uint8_t)n, ids, pins);
+    *out        = km_host_int(pid);
+    return true;
+}
+
+static bool
+sim_scm_wave_remove_probe(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SimplogicKernelState* st = ud;
+    if (!st || !st->waveform || argc != 1u || argv[0].kind != KM_HOST_INT) {
+        snprintf(err, cap, "simplogic-waveform-remove-probe! expects (probe-id)");
+        return false;
+    }
+    *out = km_host_bool(simplogic_waveform_remove_probe(st->waveform, (int32_t)argv[0].as.integer));
+    return true;
+}
+
+static bool
+sim_scm_wave_record_tick(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SimplogicKernelState* st = ud;
+    if (!st || !st->waveform || argc > 1u) {
+        snprintf(err, cap, "simplogic-waveform-record-tick! expects () or (tick)");
+        return false;
+    }
+    uint64_t tick = st->tick_count;
+    if (argc == 1u) {
+        if (argv[0].kind != KM_HOST_INT || argv[0].as.integer < 0) {
+            snprintf(err, cap, "simplogic-waveform-record-tick! tick must be non-negative int");
+            return false;
+        }
+        tick = (uint64_t)argv[0].as.integer;
+    }
+    *out = km_host_bool(sim_record_waveform_at(st, tick));
+    return true;
+}
+
+static bool
+sim_scm_wave_clear(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    SimplogicKernelState* st = ud;
+    if (st && st->waveform)
+        simplogic_waveform_clear_samples(st->waveform);
+    *out = km_host_bool(st != nullptr && st->waveform != nullptr);
+    return true;
+}
+
+static bool
+sim_scm_wave_pause(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SimplogicKernelState* st = ud;
+    if (!st || !st->waveform || argc != 1u || argv[0].kind != KM_HOST_BOOL) {
+        snprintf(err, cap, "simplogic-waveform-pause! expects (paused?)");
+        return false;
+    }
+    simplogic_waveform_set_paused(st->waveform, argv[0].as.boolean);
+    *out = km_host_bool(simplogic_waveform_is_paused(st->waveform));
+    return true;
+}
+
+static bool
+sim_scm_wave_paused(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    SimplogicKernelState* st = ud;
+    *out                     = km_host_bool(st && st->waveform && simplogic_waveform_is_paused(st->waveform));
+    return true;
+}
+
+static bool
+sim_scm_wave_set_radix(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SimplogicKernelState* st = ud;
+    if (!st || !st->waveform || argc != 1u || argv[0].kind != KM_HOST_STRING) {
+        snprintf(err, cap, "simplogic-waveform-set-radix! expects (\"BIN\"|\"OCT\"|\"HEX\")");
+        return false;
+    }
+    SimplogicWaveRadix r = SIMPLOGIC_WAVE_RADIX_HEX;
+    if (!simplogic_waveform_parse_radix(argv[0].as.string, &r)) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    simplogic_waveform_set_radix(st->waveform, r);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool
+sim_scm_wave_radix(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    SimplogicKernelState* st = ud;
+    SimplogicWaveRadix    r = (st && st->waveform) ? simplogic_waveform_radix(st->waveform) : SIMPLOGIC_WAVE_RADIX_HEX;
+    *out                    = km_host_string_dup(simplogic_waveform_radix_name(r));
+    return true;
+}
+
+static bool
+sim_scm_wave_probe_count(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    SimplogicKernelState* st = ud;
+    *out = km_host_int((int64_t)(st && st->waveform ? simplogic_waveform_probe_count(st->waveform) : 0u));
+    return true;
+}
+
+static bool
+sim_scm_wave_sample_count(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)cap;
+    SimplogicKernelState* st = ud;
+    *out = km_host_int((int64_t)(st && st->waveform ? simplogic_waveform_sample_count(st->waveform) : 0u));
+    return true;
+}
+
+static bool
+sim_scm_wave_sample_at(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SimplogicKernelState* st = ud;
+    if (!st || !st->waveform || argc != 2u || argv[0].kind != KM_HOST_INT || argv[1].kind != KM_HOST_INT ||
+        argv[1].as.integer < 0) {
+        snprintf(err, cap, "simplogic-waveform-sample-at expects (probe-id tick)");
+        return false;
+    }
+    int32_t idx = simplogic_waveform_find_probe_index(st->waveform, (int32_t)argv[0].as.integer);
+    if (idx < 0) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    uint16_t val = 0u;
+    if (!simplogic_waveform_sample_at_tick(st->waveform, (size_t)idx, (uint64_t)argv[1].as.integer, &val)) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    *out = km_host_int((int64_t)val);
+    return true;
+}
+
+static bool
+sim_scm_wave_cursor_values(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t cap, void* ud) {
+    SimplogicKernelState* st = ud;
+    if (!st || !st->waveform || (argc != 1u && argc != 2u) || argv[0].kind != KM_HOST_INT || argv[0].as.integer < 0) {
+        snprintf(err, cap, "simplogic-waveform-cursor-values expects (tick [radix])");
+        return false;
+    }
+    SimplogicWaveRadix rad = simplogic_waveform_radix(st->waveform);
+    if (argc == 2u) {
+        if (argv[1].kind != KM_HOST_STRING || !simplogic_waveform_parse_radix(argv[1].as.string, &rad)) {
+            snprintf(err, cap, "simplogic-waveform-cursor-values invalid radix");
+            return false;
+        }
+    }
+    uint64_t    tick = (uint64_t)argv[0].as.integer;
+    size_t      pcnt = simplogic_waveform_probe_count(st->waveform);
+    size_t      lidx = 0u;
+    bool        hit  = simplogic_waveform_find_tick_le(st->waveform, tick, &lidx);
+    KmHostValue res  = km_host_list_new(pcnt);
+    for (size_t i = 0u; i < pcnt; ++i) {
+        const SimplogicWaveProbe* pr = simplogic_waveform_probe_at(st->waveform, i);
+        if (!pr)
+            continue;
+        uint16_t val   = 0u;
+        bool     valid = hit && simplogic_waveform_sample_at_index(st->waveform, i, lidx, &val);
+        char     fbuf[32];
+        if (valid) {
+            simplogic_waveform_format_value(val, pr->bit_width, rad, fbuf, sizeof(fbuf));
+        } else {
+            snprintf(fbuf, sizeof(fbuf), "-");
+        }
+        KmHostValue row = km_host_list_new(5u);
+        km_host_list_push(&row, km_host_int(pr->id));
+        km_host_list_push(&row, km_host_string_dup(pr->name));
+        km_host_list_push(&row, km_host_int(pr->bit_width));
+        km_host_list_push(&row, valid ? km_host_int((int64_t)val) : km_host_bool(false));
+        km_host_list_push(&row, km_host_string_dup(fbuf));
+        km_host_list_push(&res, row);
+    }
+    *out = res;
+    return true;
+}
+
 static bool sim_register_scheme(KmCartridge* cart, void* state_or_null, char* err_buf, size_t err_cap) {
     (void)err_buf;
     (void)err_cap;
@@ -483,6 +745,19 @@ static bool sim_register_scheme(KmCartridge* cart, void* state_or_null, char* er
     const KmHostNativeEntry  entries[] = {
         {"simplogic-add-gate!", sim_scm_add_gate, state_or_null},
         {"simplogic-step!", sim_scm_step, state_or_null},
+        {"simplogic-waveform-add-signal!", sim_scm_wave_add_signal, state_or_null},
+        {"simplogic-waveform-add-bus!", sim_scm_wave_add_bus, state_or_null},
+        {"simplogic-waveform-remove-probe!", sim_scm_wave_remove_probe, state_or_null},
+        {"simplogic-waveform-record-tick!", sim_scm_wave_record_tick, state_or_null},
+        {"simplogic-waveform-clear!", sim_scm_wave_clear, state_or_null},
+        {"simplogic-waveform-pause!", sim_scm_wave_pause, state_or_null},
+        {"simplogic-waveform-paused?", sim_scm_wave_paused, state_or_null},
+        {"simplogic-waveform-set-radix!", sim_scm_wave_set_radix, state_or_null},
+        {"simplogic-waveform-radix", sim_scm_wave_radix, state_or_null},
+        {"simplogic-waveform-probe-count", sim_scm_wave_probe_count, state_or_null},
+        {"simplogic-waveform-sample-count", sim_scm_wave_sample_count, state_or_null},
+        {"simplogic-waveform-sample-at", sim_scm_wave_sample_at, state_or_null},
+        {"simplogic-waveform-cursor-values", sim_scm_wave_cursor_values, state_or_null},
     };
     return km_cartridge_register_library(cart, LIB, 3u, entries, sizeof(entries) / sizeof(entries[0]));
 }

@@ -28,6 +28,8 @@
     mano-reset!
     mano-load-program!
     mano-run-until-halt!
+    mano-default-probe-specs
+    mano-register-default-probes!
     mano-demo-program-source)
 
   (import (scheme base)
@@ -536,6 +538,53 @@
               ((string=? (node-label (car ns)) lbl) (car ns))
               (else (loop (cdr ns))))))
 
+    (define (find-node-by-label-and-kind c lbl kind)
+      (let loop ((ns (circuit-nodes c)))
+        (cond ((null? ns) (find-node-by-label c lbl))
+              ((and (eq? (node-kind (car ns)) kind)
+                    (string=? (node-label (car ns)) lbl))
+               (car ns))
+              (else (loop (cdr ns))))))
+
+    (define (mano-collect-bus-ids c prefix width)
+      (let loop ((i 0) (acc '()))
+        (if (>= i width)
+            (reverse acc)
+            (let* ((lbl (string-append prefix (number->string i)))
+                   (n (find-node-by-label-and-kind c lbl 'OUTPUT)))
+              (if n
+                  (loop (+ i 1) (cons (node-id n) acc))
+                  #f)))))
+
+    (define (mano-default-probe-specs c)
+      (let ((specs '()))
+        (let ((clk (find-node-by-label-and-kind c "CLK" 'CLOCK)))
+          (when clk
+            (set! specs (cons (list 'signal "CLK" (node-id clk) 0) specs))))
+        (for-each
+          (lambda (reg)
+            (let ((ids (mano-collect-bus-ids c (car reg) (cdr reg))))
+              (when ids
+                (set! specs (cons (list 'bus (car reg) ids) specs)))))
+          '(("PC" . 12) ("AR" . 12) ("AC" . 16) ("IR" . 16) ("DR" . 16) ("BUS" . 16)))
+        (let ((hlt (find-node-by-label-and-kind c "HALT" 'OUTPUT)))
+          (when hlt
+            (set! specs (cons (list 'signal "HALT" (node-id hlt) 0) specs))))
+        (reverse specs)))
+
+    (define (mano-register-default-probes! wf c)
+      (let ((specs (mano-default-probe-specs c))
+            (added 0))
+        (for-each
+          (lambda (sp)
+            (let ((pid (if (eq? (car sp) 'signal)
+                           (waveform-add-signal! wf (list-ref sp 1) (list-ref sp 2) (list-ref sp 3))
+                           (waveform-add-bus! wf (list-ref sp 1) (list-ref sp 2)))))
+              (when pid
+                (set! added (+ added 1)))))
+          specs)
+        added))
+
     (define (mano-find-ram c)
       (let ((n (find-node-by-label c "MANO-RAM")))
         (if n
@@ -606,17 +655,22 @@
           (mano-reset! c (mano-asm-start-addr res)))
         res))
 
-    (define (mano-run-until-halt! c max-ticks)
-      (let ((halt-node (find-node-by-label c "HALT")))
+    (define (mano-run-until-halt! c max-ticks . rest)
+      (let ((halt-node (find-node-by-label-and-kind c "HALT" 'OUTPUT))
+            (wf (and (pair? rest) (waveform? (car rest)) (car rest))))
         (if (not halt-node)
             #f
             (let ((hid (node-id halt-node)))
+              (when wf
+                (waveform-record-tick! wf c))
               (let loop ((i 0))
                 (cond
                   ((circuit-node-output c hid) #t)
                   ((>= i max-ticks) #f)
                   (else
                    (circuit-tick! c)
+                   (when wf
+                     (waveform-record-tick! wf c))
                    (loop (+ i 1)))))))))
 
     (define (mano-demo-program-source)
