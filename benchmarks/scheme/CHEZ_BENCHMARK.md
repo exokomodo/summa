@@ -480,3 +480,77 @@ All 23 cases remain verified equal in return values against Chez Scheme `10.4.1`
 `net_allocs == 0` across every case, zero leaks under Darwin `leaks --atExit`, zero warnings under Apple Clang 21 and
 Homebrew GCC 13 (`-std=c2x -O2 -D_FORTIFY_SOURCE=1 -Wall -Wextra -Wpedantic -Werror`), and `67/67` tests passing under
 both `--config=asan` and `--config=release`.
+
+---
+
+## 8. Tier 4A — VM Micro-Architecture Optimizations (#151)
+
+Implementing Tier 4A directly inside [`include/summa/scheme/scheme.h`](../../include/summa/scheme/scheme.h) cut
+steady-state runtime by another **~3.14x over Tier 3** (**~127.8x cumulative geomean speedup over Baseline**, bringing
+overall slowdown vs. Chez `-O2` down from `920.1x` -> `152.4x` -> `22.6x` -> **`7.2x`**, with the 13-case micro suite at
+**`4.9x`** vs. Chez `-O2`), restored in-process cold startup to **0.0029 ms** (**5.17x** faster than Baseline), and
+kept `net_allocs == 0` and exact return-value parity across all 23 cases:
+
+- **Non-owning VM call frames & lazy reification**: `SummaSchemeVmFrame` borrows `proc`, `proto`, and `base_env` from
+  caller frames and the global environment (`owns_proc` / `owns_proto` flags), retaining only lazily inside
+  `summa_scheme_vm_reify_frames` (or via `summa_scheme_vm_pin_borrowed_frames` before global `set!` / native C calls)
+  and deferring mid-flight `vm_proto` invalidation until VM exit. Eliminates all per-call refcount traffic on
+  `VM_OP_CALL_SELF`, `VM_OP_CALL_KNOWN`, `VM_OP_TAIL_CALL_KNOWN`, and `VM_OP_RET`.
+- **Direct fixed-arity self-tail lowering + operand register reuse**: Lowers fixed-arity self-tail calls into in-place
+  parameter updates (skipping identity-passed arguments, moving overlapping temps with `VM_OP_MOVE_TAKE`, and jumping
+  via `VM_OP_JMP` for immutable `letrec`/named-`let` loops or 1-instruction `VM_OP_JMP_SELF` for global loops), paired
+  with `vm_compile_operand` to operate directly on unboxed local registers without redundant `VM_OP_MOVE` instructions.
+- **Epoch-guarded call-site inline caches & tiny 1-expression leaf inlining**: Added `VM_OP_CALL_KNOWN` /
+  `VM_OP_TAIL_CALL_KNOWN` backed by per-call-site `SummaSchemeVmCallSite` entries guarded by a unified
+  `SUMMA_SCHEME_IC_EPOCH`, plus hygienic 1-expression pure-leaf inlining guarded by `VM_OP_JMP_NOT_EPOCH` with
+  out-of-line cold `CALL_KNOWN` stubs for mid-flight `set!` rebinding.
+- **Feature-guarded computed-goto threaded dispatch**: Dispatches via `__extension__` label-address table on GCC/Clang
+  with a pure ISO C23 `for (;;) { switch (op) }` fallback (`-DSUMMA_SCHEME_VM_NO_COMPUTED_GOTO` or non-GNU compilers).
+- **Non-escaping closure environment elision**: Skips `SummaSchemeEnvironment` materialization on non-escaping /
+  internal `VM_OP_MAKE_CLOSURE` sites (named `let`, non-escaping internal `define` / `letrec`, and non-tail `lambda`s)
+  while preserving right-sized closure environment materialization on tail-escaping closures (`scheme.environment.test.c`).
+
+### Aggregate Baseline -> Tier 1 -> Tier 2 -> Tier 3 -> Tier 4A
+
+| Metric                           |  Baseline |    Tier 1 |    Tier 2 |    Tier 3 |   Tier 4A | vs. Base | vs. T3 |
+| :------------------------------- | --------: | --------: | --------: | --------: | --------: | -------: | -----: |
+| In-process embed cold start      | 0.0150 ms | 0.0041 ms | 0.0029 ms | 0.0072 ms | 0.0029 ms |    5.17x |  2.48x |
+| Micro suite (13) geomean vs. -O2 |    938.2x |    239.0x |    157.7x |     21.7x |      4.9x |  191.47x |  4.43x |
+| Micro suite (13) geomean vs. -O3 |   1016.1x |    258.7x |    170.1x |     23.5x |      5.4x |  188.17x |  4.35x |
+| Macro suite (10) geomean vs. -O2 |    897.1x |    224.1x |    145.8x |     23.8x |     11.8x |   76.03x |  2.02x |
+| Macro suite (10) geomean vs. -O3 |    945.0x |    235.1x |    154.9x |     24.9x |     12.4x |   76.21x |  2.01x |
+| All 23 cases geomean vs. -O2     |    920.1x |    232.4x |    152.4x |     22.6x |      7.2x |  127.79x |  3.14x |
+| All 23 cases geomean vs. -O3     |    984.6x |    248.2x |    163.3x |     24.1x |      7.7x |  127.87x |  3.13x |
+
+### Micro-Benchmark Tier 3 -> Tier 4A (13 cases)
+
+| Case                 | Base (ms) | T3 (ms) | T4A (ms) | vs. Base | vs. T3 | T4A -O2 | T4A -O3 | Allocs/call | Bytes/call |
+| :------------------- | --------: | ------: | -------: | -------: | -----: | ------: | ------: | ----------: | ---------: |
+| call/tail-loop       |  212.1260 |  6.6488 |   1.1930 |  177.81x |  5.57x |    3.9x |    4.1x |        0.00 |        0.2 |
+| call/nullary         |  301.1999 |  9.2041 |   1.2319 |  244.50x |  7.47x |    2.7x |    2.8x |        0.00 |        0.1 |
+| call/ternary         |  327.3041 | 10.2830 |   1.9181 |  170.64x |  5.36x |    4.3x |    4.4x |        0.00 |        0.1 |
+| args/list-thread-1   |  150.7280 |  3.2890 |   0.6149 |  245.13x |  5.35x |    4.0x |    4.4x |        0.00 |        0.5 |
+| args/list-thread-16  |  151.5741 |  3.2871 |   0.6089 |  248.93x |  5.40x |    3.8x |    4.4x |        0.00 |        0.5 |
+| args/list-thread-128 |  153.1050 |  3.2952 |   0.6130 |  249.76x |  5.38x |    4.0x |    4.5x |        0.00 |        0.7 |
+| args/list-walk-32    |  234.1380 |  4.8940 |   2.1331 |  109.76x |  2.29x |   13.0x |   16.8x |        0.00 |        0.4 |
+| args/list-walk-256   |  225.7900 |  4.6539 |   1.5230 |  148.25x |  3.06x |    9.5x |   11.9x |        0.00 |        0.8 |
+| lookup/chain-1       |   84.4080 |  2.1422 |   0.6101 |  138.35x |  3.51x |    5.5x |    5.5x |        0.00 |        0.3 |
+| lookup/chain-32      |  122.5750 |  2.2120 |   0.6170 |  198.66x |  3.59x |    5.5x |    5.5x |        0.01 |        0.6 |
+| lookup/globals-8     |  120.4240 |  2.2330 |   0.7291 |  165.17x |  3.06x |    4.7x |    5.3x |        0.00 |        0.5 |
+| lookup/globals-256   |  141.5880 |  2.2349 |   0.7181 |  197.17x |  3.11x |    4.7x |    5.2x |        0.02 |        2.9 |
+| symbols/wide-frame   |  289.8080 | 10.0172 |   2.9850 |   97.09x |  3.36x |    4.2x |    4.3x |        0.00 |        0.3 |
+
+### Macro-Benchmark Tier 3 -> Tier 4A (10 cases)
+
+| Case              | Base (ms) | T3 (ms) | T4A (ms) | vs. Base | vs. T3 | T4A -O2 | T4A -O3 | Allocs/call | Bytes/call |
+| :---------------- | --------: | ------: | -------: | -------: | -----: | ------: | ------: | ----------: | ---------: |
+| macro/tail-sum    |  216.4679 |  3.7920 |   1.1902 |  181.88x |  3.19x |    4.3x |    4.2x |        0.00 |        0.2 |
+| macro/fib         |  397.5360 | 14.0350 |   8.4651 |   46.96x |  1.66x |   11.6x |   11.1x |        0.00 |        0.1 |
+| macro/tak         |  379.0781 | 11.1051 |   6.7430 |   56.22x |  1.65x |   12.8x |   13.1x |        0.00 |        0.2 |
+| macro/ack         |  212.9431 |  4.7560 |   2.2540 |   94.47x |  2.11x |    9.1x |    9.1x |        0.00 |        1.2 |
+| macro/deriv       |   55.7249 |  1.6849 |   1.0171 |   54.79x |  1.66x |   19.1x |   19.3x |        0.35 |       31.0 |
+| macro/diviter     |   23.6580 |  0.5751 |   0.3350 |   70.62x |  1.72x |   15.3x |   15.9x |        1.02 |       87.1 |
+| macro/divrec      |   22.8958 |  0.6120 |   0.4039 |   56.69x |  1.52x |   15.1x |   15.1x |        1.02 |       87.9 |
+| macro/nqueens     |  163.2509 |  4.0288 |   2.5258 |   64.63x |  1.60x |   15.4x |   15.8x |        0.04 |        3.7 |
+| macro/sieve       |    8.1499 |  0.2041 |   0.0739 |  110.28x |  2.76x |    7.6x |   10.3x |        0.07 |       21.4 |
+| macro/closure-map |   45.0830 |  1.8609 |   1.0359 |   43.52x |  1.80x |   17.5x |   20.7x |        0.27 |       25.4 |

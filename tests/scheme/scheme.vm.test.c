@@ -413,6 +413,165 @@ void test_vm_limits_tail_flatness_and_large_branch(void) {
     }
 }
 
+static SummaSchemeError
+test_native_rebind_caller(SummaSchemeEnvironment env, const SummaList args, void* userdata, SummaSchemeValue* out) {
+    (void)userdata;
+    if (args->length != 1u || args->value[0].type != SummaSchemeSymbolType) {
+        return summa_make_error("rebind-target expects 1 symbol");
+    }
+    const SummaSchemeError err =
+        summa_scheme_environment_assign(env, args->value[0].value.symbol.value, summa_make_scheme_integer(999));
+    if (err.had) {
+        return err;
+    }
+    *out = summa_make_scheme_integer(77);
+    return summa_success();
+}
+
+void test_vm_tier4a_self_tail_lowering_and_boxed_params(void) {
+    /* Overlapping param reads (swap-loop) and identity-passed heap lists. */
+    assert_vm_prints("(define (swap-fib n a b)"
+                     "  (if (= n 0) (list a b) (swap-fib (- n 1) b (+ a b))))"
+                     "(define (thread-list n xs acc)"
+                     "  (if (= n 0) acc (thread-list (- n 1) xs (+ acc (car xs)))))"
+                     "(list (swap-fib 10 0 1) (thread-list 50 '(3 4 5) 0))",
+                     "((55 89) 150)");
+
+    /* Boxed/mutated params captured by closures on each iteration of a lowered self-tail loop. */
+    assert_vm_prints("(define (make-boxed-fns n acc)"
+                     "  (if (= n 0)"
+                     "      acc"
+                     "      (let ((fn (lambda () n)))"
+                     "        (set! n (+ n 100))"
+                     "        (make-boxed-fns (- n 101) (cons fn acc)))))"
+                     "(let ((fns (make-boxed-fns 4 '())))"
+                     "  (list ((car fns)) ((cadr fns)) ((caddr fns)) ((cadddr fns))))",
+                     "(101 102 103 104)");
+
+    /* Direct-param dest safety for `and`, `or`, and 1-clause `cond` reading the updated param. */
+    assert_vm_prints("(define (and-tail n acc)"
+                     "  (if (= n 0) acc (and-tail (- n 1) (and (> n 0) (+ acc n)))))"
+                     "(define (or-tail n acc)"
+                     "  (if (= n 0) acc (or-tail (- n 1) (or (and (= n 3) (+ acc 100)) (+ acc n)))))"
+                     "(define (cond-tail n acc)"
+                     "  (if (= n 0)"
+                     "      acc"
+                     "      (cond-tail (- n 1) (cond ((and (= n 2) (+ acc 50))) (else (+ acc n))))))"
+                     "(list (and-tail 5 0) (or-tail 5 0) (cond-tail 5 0))",
+                     "(15 112 63)");
+}
+
+void test_vm_tier4a_inline_cache_and_leaf_inlining(void) {
+    /* Tiny 1-expression leaf inlining + mid-flight rebind via set! (VM_OP_JMP_NOT_EPOCH cold stub). */
+    assert_vm_prints("(define (unit) 1)"
+                     "(define (three a b c) a)"
+                     "(define (wide a b c d)"
+                     "  (let* ((p (+ a b)) (q (+ c d))) (+ p q)))"
+                     "(define (loop-inlined n acc)"
+                     "  (if (= n 3) (set! unit (lambda () 100)))"
+                     "  (if (= n 2) (set! three (lambda (a b c) c)))"
+                     "  (if (= n 0)"
+                     "      acc"
+                     "      (loop-inlined (- n 1) (+ acc (unit) (three 1 2 10) (wide 1 2 3 4)))))"
+                     "(loop-inlined 5 0)",
+                     "375");
+
+    /* Leaf inlining hygiene: caller lexically shadows `+`, callee must still use global `+`. */
+    assert_vm_integer("(define (inc x) (+ x 1))"
+                      "(define (caller +) (inc 5))"
+                      "(caller *)",
+                      6);
+
+    /* VM_OP_CALL_KNOWN & VM_OP_TAIL_CALL_KNOWN: mutual tail recursion + mid-flight rebind + direct C rebind. */
+    assert_vm_prints("(define (ping n acc)"
+                     "  (if (= n 2) (set! pong (lambda (k a) (+ k a 500))))"
+                     "  (if (= n 0) acc (pong (- n 1) (+ acc 1))))"
+                     "(define (pong n acc)"
+                     "  (if (= n 0) acc (ping (- n 1) (+ acc 2))))"
+                     "(define (use-len xs) (length xs))"
+                     "(define l1 (use-len '(1 2 3)))"
+                     "(set! length (lambda (xs) (+ 10 (car xs))))"
+                     "(define l2 (use-len '(4 5)))"
+                     "(list (ping 4 0) l1 l2)",
+                     "(505 3 14)");
+
+    /* VM_OP_CALL_KNOWN rebinding to a non-procedure must raise wrong-type error cleanly. */
+    assert_vm_error("(define (helper x) (+ x 1))"
+                    "(define (run n)"
+                    "  (if (= n 2) (set! helper 42))"
+                    "  (if (= n 0) 0 (+ (helper n) (run (- n 1)))))"
+                    "(run 4)",
+                    "Wrong type to apply");
+
+    /* Recompiling a proc mid-flight (deferred_protos) while an outer frame executes old proto + call/cc. */
+    assert_vm_prints("(define saved-k #f)"
+                     "(define (recomp n)"
+                     "  (if (= n 2)"
+                     "      (begin (set! + +) (call/cc (lambda (k) (set! saved-k k) (recomp (- n 1)))))"
+                     "      (if (= n 0) 1 (+ 10 (recomp (- n 1))))))"
+                     "(define (run-recomp)"
+                     "  (let ((out '()))"
+                     "    (set! out (cons (recomp 3) out))"
+                     "    (if saved-k"
+                     "        (let ((k saved-k)) (set! saved-k #f) (k 5))"
+                     "        (reverse out))))"
+                     "(run-recomp)",
+                     "(21 15)");
+}
+
+void test_vm_tier4a_non_escaping_closures_and_borrowed_frames(void) {
+    /* Non-escaping closures skip SummaSchemeEnvironment materialization while keeping values intact. */
+    SCOPED_GLOBAL_ENV(env) {
+        assert_eval_prints(env,
+                           "(define (fold-sum n)"
+                           "  (define (step i acc)"
+                           "    (if (= i 0) acc (step (- i 1) (+ acc i))))"
+                           "  (let ((apply2 (lambda (f a b) (f a b))))"
+                           "    (let loop ((k n) (tot 0))"
+                           "      (if (= k 0)"
+                           "          tot"
+                           "          (loop (- k 1) (apply2 (lambda (x y) (+ x y)) tot (step k 0)))))))"
+                           "(fold-sum 5)",
+                           "35");
+        const size_t envs_before = summa_scheme_environment_live_count();
+        assert_eval_prints(env, "(fold-sum 40)", "11480");
+        const size_t envs_after = summa_scheme_environment_live_count();
+        SUMMA_TEST_ASSERT_EQ(envs_before, envs_after);
+    }
+
+    /* Multi-shot call/cc across a chain of non-owning CALL_KNOWN and CALL_SELF frames. */
+    assert_vm_prints("(define saved #f)"
+                     "(define (leaf n)"
+                     "  (if (= n 0)"
+                     "      (call/cc (lambda (k) (set! saved k) 1))"
+                     "      (+ 10 (leaf (- n 1)))))"
+                     "(define (mid n) (+ 100 (leaf n)))"
+                     "(define (top n) (+ 1000 (mid n)))"
+                     "(define (driver)"
+                     "  (let ((out '()))"
+                     "    (set! out (cons (top 2) out))"
+                     "    (if saved"
+                     "        (let ((k saved)) (set! saved #f) (k 7))"
+                     "        (reverse out))))"
+                     "(driver)",
+                     "(1121 1127)");
+
+    /* Native C proc mutating global binding of its borrowed VM caller (tests pin_borrowed_frames). */
+    SCOPED_GLOBAL_ENV(env) {
+        summa_scheme_environment_set(
+            env,
+            summa_scheme_binding_make(summa_scheme_symbol_intern("rebind-target!"),
+                                      summa_make_scheme_native(summa_scheme_symbol_intern("rebind-target!"),
+                                                               test_native_rebind_caller,
+                                                               nullptr)));
+        assert_eval_prints(env,
+                           "(define (victim x) (+ x (rebind-target! 'victim)))"
+                           "(define (entry x) (+ 1 (victim x)))"
+                           "(list (entry 5) victim)",
+                           "(83 999)");
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("scheme.vm", argc, argv);
     SUMMA_TEST_RUN(test_vm_deep_closures_and_upvalues);
@@ -426,5 +585,8 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_vm_call_with_values_and_values);
     SUMMA_TEST_RUN(test_vm_cek_hybrid_interop_and_macros);
     SUMMA_TEST_RUN(test_vm_limits_tail_flatness_and_large_branch);
+    SUMMA_TEST_RUN(test_vm_tier4a_self_tail_lowering_and_boxed_params);
+    SUMMA_TEST_RUN(test_vm_tier4a_inline_cache_and_leaf_inlining);
+    SUMMA_TEST_RUN(test_vm_tier4a_non_escaping_closures_and_borrowed_frames);
     return summa_test_end();
 }
