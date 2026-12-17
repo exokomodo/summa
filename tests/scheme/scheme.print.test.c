@@ -234,8 +234,15 @@ void test_scheme_print_dotted_and_cyclic_pairs() {
     }
 }
 
+static SummaSchemeError print_test_native_noop([[maybe_unused]] SummaSchemeEnvironment env,
+                                               [[maybe_unused]] const SummaList        args,
+                                               [[maybe_unused]] void*                  userdata,
+                                               SummaSchemeValue*                       out) {
+    *out = summa_make_scheme_unspecified();
+    return summa_success();
+}
+
 void test_scheme_print_procedure() {
-    // TODO: Finish
     SummaSchemeSymbolList def_bindings       = summa_symbol_list_make_empty();
     SummaList             def_body           = summa_list_make_empty();
     SummaSchemeSymbolList body_proc_bindings = summa_symbol_list_make_empty();
@@ -255,6 +262,35 @@ void test_scheme_print_procedure() {
         SummaSchemeError error = summa_scheme_print(def, f.file);
         SUMMA_TEST_ASSERT(!error.had);
         SUMMA_TEST_ASSERT_FILE_EQ_STR(f, "#<procedure add2 (x y)>");
+    }
+
+    SUMMA_TEST_SCOPED_VALUE(
+        SummaSchemeEnvironment, env, summa_scheme_environment_make_global(), summa_scheme_environment_free) {
+        const struct {
+            const char* expr;
+            const char* expected;
+        } proc_cases[] = {
+            {"(lambda (x y) (+ x y))", "#<procedure lambda (x y)>"},
+            {"(lambda (x . rest) rest)", "#<procedure lambda (x . rest)>"},
+            {"(lambda args args)", "#<procedure lambda (args)>"},
+            {"+", "#<procedure + ()>"},
+        };
+        for (size_t i = 0; i < sizeof(proc_cases) / sizeof(proc_cases[0]); i++) {
+            SummaSchemeValue evaluated = {};
+            SUMMA_TEST_ASSERT(!summa_scheme_eval_cstr(env, proc_cases[i].expr, &evaluated).had);
+            SCOPED_VALUE(val, evaluated)
+            SUMMA_TEST_SCOPED_FILE(pf) {
+                SUMMA_TEST_ASSERT(!summa_scheme_print(val, pf.file).had);
+                SUMMA_TEST_ASSERT_FILE_EQ_STR(pf, proc_cases[i].expected);
+            }
+        }
+    }
+
+    SCOPED_VALUE(
+        nat, summa_make_scheme_native(summa_scheme_symbol_intern("custom-native"), print_test_native_noop, nullptr))
+    SUMMA_TEST_SCOPED_FILE(nf) {
+        SUMMA_TEST_ASSERT(!summa_scheme_print(nat, nf.file).had);
+        SUMMA_TEST_ASSERT_FILE_EQ_STR(nf, "#<procedure custom-native (native)>");
     }
 }
 
@@ -294,10 +330,6 @@ void test_scheme_print_vector() {
     }
 }
 
-static void free_scm_val(SummaSchemeValue v) {
-    summa_scheme_value_free(&v);
-}
-
 void test_scheme_print_r7rs_bytevectors_rationals_complex_pipes() {
     const uint8_t bytes[3] = {1, 2, 255};
     SUMMA_TEST_SCOPED_FILE(f_bv)
@@ -310,13 +342,13 @@ void test_scheme_print_r7rs_bytevectors_rationals_complex_pipes() {
     }
 
     SUMMA_TEST_SCOPED_FILE(f_rat)
-    SUMMA_TEST_SCOPED_VALUE(SummaSchemeValue, rat, summa_scheme_make_rational_i64(-3, 4), free_scm_val) {
+    SCOPED_VALUE(rat, summa_scheme_make_rational_i64(-3, 4)) {
         SUMMA_TEST_ASSERT(!summa_scheme_print(rat, f_rat.file).had);
         SUMMA_TEST_ASSERT_FILE_EQ_STR(f_rat, "-3/4");
     }
 
     SUMMA_TEST_SCOPED_FILE(f_cx)
-    SUMMA_TEST_SCOPED_VALUE(SummaSchemeValue, cx, summa_scheme_make_complex_i64(1, 2, -3, 4), free_scm_val) {
+    SCOPED_VALUE(cx, summa_scheme_make_complex_i64(1, 2, -3, 4)) {
         SUMMA_TEST_ASSERT(!summa_scheme_print(cx, f_cx.file).had);
         SUMMA_TEST_ASSERT_FILE_EQ_STR(f_cx, "1/2-3/4i");
     }

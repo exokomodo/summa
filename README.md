@@ -25,7 +25,7 @@ Zero external dependencies — only standard C23:
 | `pixelart/`    | Multi-layer sprite studio, blends, dithering, symmetry, animation tags, `^PixelSprite` DRON                   |
 | `ref_count/`   | Intrusive atomic/non-atomic reference counting                                                                |
 | `regex/`       | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine                                        |
-| `scheme/`      | R7RS-small + R7RS-large (Red & Tangerine Editions) Scheme interpreter, bytecode VM, and native FFI            |
+| `scheme/`      | R7RS-small + R7RS-large Scheme interpreter, NaN-boxed bytecode VM, optional ARM64/x86-64 JIT, and native FFI  |
 | `sfx/`         | Procedural SFX synthesizer (FM/subtractive/noise, ADSR, SVF, delay), `^SfxPatch` DRON & WAV                   |
 | `spirv/`       | Direct Scheme S-expression to SPIR-V 1.3 binary + Metal MSL                                                   |
 | `spitball/`    | 3D rigid-body physics (15-axis SAT, GJK/EPA, swept CCD, 4-wide SIMD solver, BVH, joints/limits/motors)        |
