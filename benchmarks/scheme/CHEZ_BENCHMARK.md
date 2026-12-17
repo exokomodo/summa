@@ -620,3 +620,79 @@ Baseline), while preserving `100%` C API compatibility (`SummaSchemeValue` remai
 | macro/nqueens     |  163.2509 |   2.5258 |   2.1279 |   76.72x |   1.19x |   13.2x |   13.9x |        0.00 |        1.8 |
 | macro/sieve       |    8.1499 |   0.0739 |   0.0632 |  128.95x |   1.17x |    6.7x |    9.1x |        0.04 |       30.0 |
 | macro/closure-map |   45.0830 |   1.0359 |   0.7110 |   63.41x |   1.46x |   12.4x |   14.5x |        0.01 |        4.8 |
+
+---
+
+## 10. Tier 5 — Optional Single-Pass Baseline Native JIT (#153)
+
+Implementing Tier 5 directly inside [`include/summa/scheme/scheme.h`](../../include/summa/scheme/scheme.h) with zero
+external dependencies cuts the overall 23-case geometric mean slowdown against Chez Scheme `10.4.1` in half from
+`6.6x` -> **`3.3x`** vs. `-O2` (**`3.6x`** vs. `-O3`, **~278.8x** cumulative geomean speedup over Baseline, **`2.4x`**
+on the 13-case micro suite, **`5.0x`** on the 10-case macro suite), while preserving `0.0069 ms` in-process cold start,
+exact return-value parity, and `net_allocs == 0` on all 23 cases:
+
+- **Opt-in feature flag with portable ISO C23 bytecode default**: Controlled via `summa_scheme_jit_set_enabled(bool)`,
+  `SUMMA_SCHEME_JIT=1`, or `-DSUMMA_SCHEME_JIT_DEFAULT=1` (and cleanly disabled via `-DSUMMA_SCHEME_NO_JIT` or
+  `-DSUMMA_SCHEME_COPY_PAYLOADS`). Per-proto executable pages attach to `SummaSchemeVmProto` and automatically `munmap`
+  inside `summa_scheme_vm_proto_release`.
+- **Single-pass ARM64 (`AArch64`) and x86-64 (`System V AMD64`) baseline template JIT**: Compiles each
+  `SummaSchemeVmProto` lazily after crossing a 2-hit call/back-edge threshold (keeping one-shot cold startup untouched),
+  using `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` on macOS ARM64 and strict W^X
+  (`mmap(RW)` -> `mprotect(RX)`) on Linux.
+- **Pinned VM registers, inline NaN-boxed fast paths, and hardware RSB calls**: Pins `ctx`, `vm`, `fr`, `base`,
+  `consts`, and `SUMMA_VM_HEAP_MIN` in callee-saved registers, lowers moves, 48-bit fixnum arithmetic/comparisons,
+  fused compare-and-branches, inline `car`/`cdr`/`cadr`/`cddr`/`vector-ref`/`vector-set!`/global IC/upvalues/boxes, and
+  native-to-native `CALL_SELF`/`TAIL_SELF`/`CALL_KNOWN`/`TAIL_CALL_KNOWN`/`CALL`/`RET` with exact per-PC deoptimization
+  on overflow, non-fixnums, `set!` epoch invalidation, rest args, `call/cc`, and exceptions.
+
+Reproduce locally:
+
+```sh
+bazel build --config=release //benchmarks:scheme
+python3 benchmarks/scheme/compare_chez.py --jit
+```
+
+### Aggregate Baseline -> Tier 1 -> Tier 2 -> Tier 3 -> Tier 4A -> Tier 4B -> Tier 5
+
+| Metric                           |  Baseline |    Tier 1 |    Tier 2 |    Tier 3 |   Tier 4A |   Tier 4B |    Tier 5 | vs. Base | vs. T4B |
+| :------------------------------- | --------: | --------: | --------: | --------: | --------: | --------: | --------: | -------: | ------: |
+| In-process embed cold start      | 0.0150 ms | 0.0041 ms | 0.0029 ms | 0.0072 ms | 0.0029 ms | 0.0069 ms | 0.0069 ms |    2.17x |   1.00x |
+| Micro suite (13) geomean vs. -O2 |    938.2x |    239.0x |    157.7x |     21.7x |      4.9x |      5.0x |      2.4x |  390.92x |   2.08x |
+| Micro suite (13) geomean vs. -O3 |   1016.1x |    258.7x |    170.1x |     23.5x |      5.4x |      5.4x |      2.6x |  390.81x |   2.08x |
+| Macro suite (10) geomean vs. -O2 |    897.1x |    224.1x |    145.8x |     23.8x |     11.8x |      9.3x |      5.0x |  179.42x |   1.86x |
+| Macro suite (10) geomean vs. -O3 |    945.0x |    235.1x |    154.9x |     24.9x |     12.4x |      9.8x |      5.3x |  178.30x |   1.85x |
+| All 23 cases geomean vs. -O2     |    920.1x |    232.4x |    152.4x |     22.6x |      7.2x |      6.6x |      3.3x |  278.82x |   2.00x |
+| All 23 cases geomean vs. -O3     |    984.6x |    248.2x |    163.3x |     24.1x |      7.7x |      7.0x |      3.6x |  273.50x |   1.94x |
+
+### Micro-Benchmark Tier 4B -> Tier 5 (13 cases)
+
+| Case                 | Base (ms) | T4B (ms) | T5 (ms) | vs. Base | vs. T4B | T5 -O2 | T5 -O3 | Allocs/call | Bytes/call |
+| :------------------- | --------: | -------: | ------: | -------: | ------: | -----: | -----: | ----------: | ---------: |
+| call/tail-loop       |  212.1260 |   2.1949 |  0.7100 |  298.77x |   3.09x |   2.6x |   2.6x |        0.00 |        0.5 |
+| call/nullary         |  301.1999 |   1.3890 |  0.5791 |  520.12x |   2.40x |   1.4x |   1.4x |        0.00 |        0.3 |
+| call/ternary         |  327.3041 |   3.3052 |  0.9491 |  344.86x |   3.48x |   2.2x |   2.2x |        0.00 |        0.3 |
+| args/list-thread-1   |  150.7280 |   0.6368 |  0.3538 |  426.03x |   1.80x |   2.4x |   2.6x |        0.00 |        1.0 |
+| args/list-thread-16  |  151.5741 |   0.6011 |  0.3541 |  428.05x |   1.70x |   2.4x |   2.6x |        0.00 |        1.0 |
+| args/list-thread-128 |  153.1050 |   0.6001 |  0.3071 |  498.55x |   1.95x |   2.1x |   2.3x |        0.00 |        1.1 |
+| args/list-walk-32    |  234.1380 |   1.6470 |  1.0800 |  216.79x |   1.52x |   6.8x |   8.8x |        0.00 |        0.8 |
+| args/list-walk-256   |  225.7900 |   1.1170 |  0.8500 |  265.64x |   1.31x |   5.4x |   6.8x |        0.00 |        1.1 |
+| lookup/chain-1       |   84.4080 |   0.4590 |  0.2158 |  391.14x |   2.13x |   2.0x |   2.0x |        0.00 |        0.8 |
+| lookup/chain-32      |  122.5750 |   0.4470 |  0.2289 |  535.50x |   1.95x |   2.1x |   2.1x |        0.00 |        1.0 |
+| lookup/globals-8     |  120.4240 |   0.6452 |  0.3531 |  341.05x |   1.83x |   2.4x |   2.6x |        0.00 |        1.1 |
+| lookup/globals-256   |  141.5880 |   0.6471 |  0.3250 |  435.66x |   1.99x |   2.2x |   2.4x |        0.01 |        2.8 |
+| symbols/wide-frame   |  289.8080 |   2.3592 |  1.0052 |  288.31x |   2.35x |   1.4x |   1.4x |        0.00 |        0.5 |
+
+### Macro-Benchmark Tier 4B -> Tier 5 (10 cases)
+
+| Case              | Base (ms) | T4B (ms) | T5 (ms) | vs. Base | vs. T4B | T5 -O2 | T5 -O3 | Allocs/call | Bytes/call |
+| :---------------- | --------: | -------: | ------: | -------: | ------: | -----: | -----: | ----------: | ---------: |
+| macro/tail-sum    |  216.4679 |   1.0312 |  0.3970 |  545.26x |   2.60x |   1.5x |   1.5x |        0.00 |        0.5 |
+| macro/fib         |  397.5360 |   8.5149 |  2.1110 |  188.32x |   4.03x |   3.0x |   3.0x |        0.00 |        0.3 |
+| macro/tak         |  379.0781 |   6.1901 |  1.9891 |  190.58x |   3.11x |   4.0x |   4.0x |        0.00 |        0.4 |
+| macro/ack         |  212.9431 |   1.8771 |  1.0500 |  202.80x |   1.79x |   4.4x |   4.4x |        0.00 |        1.1 |
+| macro/deriv       |   55.7249 |   0.7801 |  0.4570 |  121.94x |   1.71x |   8.9x |   9.0x |        0.01 |        6.0 |
+| macro/diviter     |   23.6580 |   0.1490 |  0.1571 |  150.59x |   0.95x |   7.7x |   7.7x |        0.02 |       13.7 |
+| macro/divrec      |   22.8958 |   0.2291 |  0.2329 |   98.31x |   0.98x |   8.9x |   9.0x |        0.02 |       13.8 |
+| macro/nqueens     |  163.2509 |   2.1279 |  0.7119 |  229.32x |   2.99x |   4.4x |   4.7x |        0.00 |        2.1 |
+| macro/sieve       |    8.1499 |   0.0632 |  0.0472 |  172.67x |   1.34x |   5.0x |   7.0x |        0.05 |       31.8 |
+| macro/closure-map |   45.0830 |   0.7110 |  0.5121 |   88.04x |   1.39x |   9.0x |  10.5x |        0.01 |        5.5 |

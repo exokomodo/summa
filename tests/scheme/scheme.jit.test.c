@@ -1,0 +1,523 @@
+#define SUMMA_TEST_IMPLEMENTATION
+#include <summa/test/test.h>
+
+#include <summa/scheme/scheme.h>
+#include <summa/scheme/scheme.h> /* verify include guard */
+
+#define SUMMA_SCHEME_JIT_TEST_ENCODERS
+#define SUMMA_SCHEME_IMPLEMENTATION
+#include <summa/scheme/scheme.h>
+
+#define SUMMA_STRING_IMPLEMENTATION
+#include <summa/string/string.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SCOPED_GLOBAL_ENV(var) \
+    SUMMA_TEST_SCOPED_VALUE(   \
+        SummaSchemeEnvironment, var, summa_scheme_environment_make_global(), summa_scheme_environment_free)
+
+typedef SummaJitA64Buf* JitTestA64BufPtr;
+typedef SummaJitX64Buf* JitTestX64BufPtr;
+
+static void jit_test_free_a64_buf(JitTestA64BufPtr b) {
+    summa_jit_a64_dispose(b);
+}
+
+static void jit_test_free_x64_buf(JitTestX64BufPtr b) {
+    summa_jit_x64_dispose(b);
+}
+
+#define SCOPED_A64_BUF(var)  \
+    SummaJitA64Buf var = {}; \
+    SUMMA_TEST_SCOPED_VALUE(JitTestA64BufPtr, var##_ptr, (summa_jit_a64_init(&var), &var), jit_test_free_a64_buf)
+
+#define SCOPED_X64_BUF(var)  \
+    SummaJitX64Buf var = {}; \
+    SUMMA_TEST_SCOPED_VALUE(JitTestX64BufPtr, var##_ptr, (summa_jit_x64_init(&var), &var), jit_test_free_x64_buf)
+
+typedef void* JitTestHeapPtr;
+#define SCOPED_HEAP_PTR(var, init) SUMMA_TEST_SCOPED_VALUE(JitTestHeapPtr, var, (init), free)
+
+static void assert_eval_prints_mode(const bool jit_on, const char* program, const char* expected) {
+    const bool prev = summa_scheme_jit_is_enabled();
+    summa_scheme_jit_set_enabled(jit_on);
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue       result = {};
+        const SummaSchemeError err    = summa_scheme_eval_cstr(env, program, &result);
+        SUMMA_TEST_ASSERT_MSG(!err.had, err.message);
+        if (!err.had) {
+            SUMMA_TEST_SCOPED_FILE(f) {
+                SUMMA_TEST_ASSERT(!summa_scheme_print(result, f.file).had);
+                SUMMA_TEST_ASSERT_FILE_EQ_STR(f, expected);
+            }
+        }
+        summa_scheme_value_free(&result); /* out-parameter filled by eval */
+    }
+    summa_scheme_jit_set_enabled(prev);
+}
+
+static void assert_jit_parity(const char* program, const char* expected) {
+    assert_eval_prints_mode(false, program, expected);
+    assert_eval_prints_mode(true, program, expected);
+}
+
+static void assert_jit_error_parity(const char* program) {
+    const bool prev = summa_scheme_jit_is_enabled();
+    for (int mode = 0; mode < 2; mode++) {
+        summa_scheme_jit_set_enabled(mode != 0);
+        SCOPED_GLOBAL_ENV(env) {
+            SummaSchemeValue       result = {};
+            const SummaSchemeError err    = summa_scheme_eval_cstr(env, program, &result);
+            SUMMA_TEST_ASSERT(err.had);
+            summa_scheme_value_free(&result); /* out-parameter filled by eval */
+        }
+    }
+    summa_scheme_jit_set_enabled(prev);
+}
+
+void test_jit_feature_flag_api(void) {
+    const bool prev = summa_scheme_jit_is_enabled();
+    const bool sup  = summa_scheme_jit_is_supported();
+
+    summa_scheme_jit_set_enabled(false);
+    SUMMA_TEST_ASSERT(!summa_scheme_jit_is_enabled());
+
+    summa_scheme_jit_set_enabled(true);
+    SUMMA_TEST_ASSERT_EQ(sup, summa_scheme_jit_is_enabled());
+
+    summa_scheme_jit_shutdown();
+    summa_scheme_jit_set_enabled(prev);
+}
+
+void test_jit_cold_start_threshold(void) {
+    const bool prev = summa_scheme_jit_is_enabled();
+    summa_scheme_jit_set_enabled(true);
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue       res = {};
+        const SummaSchemeError e0  = summa_scheme_eval_cstr(env, "(define (inc x) (+ x 1)) (inc 10)", &res);
+        SUMMA_TEST_ASSERT_MSG(!e0.had, e0.message);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, res.type);
+        SUMMA_TEST_ASSERT(res.value.integer.value == 11);
+        summa_scheme_value_free(&res); /* out-parameter filled by eval */
+
+        /* After a single call, hotness < threshold so native JIT code is not yet emitted. */
+        const SummaSchemeSymbolName inc_sym = summa_scheme_symbol_intern("inc");
+        SummaSchemeBinding          b       = {};
+        SUMMA_TEST_ASSERT(!summa_scheme_environment_get_name(env, inc_sym, &b).had);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeProcedureType, b.value.type);
+        const SummaSchemeProcedure inc_proc = b.value.value.procedure;
+        SUMMA_TEST_ASSERT(inc_proc != nullptr);
+        SUMMA_TEST_ASSERT(inc_proc->vm_proto != nullptr);
+        SUMMA_TEST_ASSERT(inc_proc->vm_proto->jit_code == nullptr);
+
+        /* Calling again crosses SUMMA_SCHEME_JIT_THRESHOLD and emits native code when supported. */
+        const SummaSchemeError e1 = summa_scheme_eval_cstr(env, "(+ (inc 20) (inc 30))", &res);
+        SUMMA_TEST_ASSERT_MSG(!e1.had, e1.message);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeIntegerType, res.type);
+        SUMMA_TEST_ASSERT(res.value.integer.value == 52);
+        summa_scheme_value_free(&res); /* out-parameter filled by eval */
+
+        if (summa_scheme_jit_is_supported()) {
+            SUMMA_TEST_ASSERT(inc_proc->vm_proto->jit_code != nullptr);
+        }
+    }
+    summa_scheme_jit_set_enabled(prev);
+}
+
+void test_jit_fixnum_arithmetic_and_overflow(void) {
+    /* Tight fixnum loop with +, -, unary -, *, remainder, comparisons, zero?, not */
+    assert_jit_parity("(define (arith-loop n acc)"
+                      "  (if (zero? n) acc"
+                      "      (let* ((a (+ n 7))"
+                      "             (b (- a 3))"
+                      "             (c (- b))"
+                      "             (d (* (remainder n 11) 3))"
+                      "             (ok (and (not (< a b)) (>= a b) (> a 0) (<= d 30) (= (+ b c) 0))))"
+                      "        (arith-loop (- n 1) (+ acc (if ok d 0))))))"
+                      "(arith-loop 100 0)",
+                      "1488");
+
+    /* 48-bit fixnum boundary overflow -> int64_t and BigInt exact deoptimization */
+    assert_jit_parity("(define (add-n a b k)"
+                      "  (if (= k 0) a (add-n (+ a b) b (- k 1))))"
+                      "(list (add-n 140737488355320 5 4)"
+                      "      (add-n -140737488355320 -5 4)"
+                      "      (add-n 9223372036854775800 10 3))",
+                      "(140737488355340 -140737488355340 9223372036854775830)");
+
+    /* Multiply overflow & negate of MIN_FIXNUM (-2^47) */
+    assert_jit_parity("(define (mul-step a b k)"
+                      "  (if (= k 0) a (mul-step (* a b) b (- k 1))))"
+                      "(define (neg-loop x k)"
+                      "  (if (= k 0) x (neg-loop (- x) (- k 1))))"
+                      "(list (mul-step 100000 100000 3)"
+                      "      (neg-loop -140737488355328 3)"
+                      "      (neg-loop -140737488355328 4))",
+                      "(100000000000000000000 140737488355328 -140737488355328)");
+
+    /* Remainder by zero must raise error identically under JIT */
+    assert_jit_error_parity("(define (rem-loop k d)"
+                            "  (if (= k 0) (remainder 10 d) (rem-loop (- k 1) d)))"
+                            "(rem-loop 5 0)");
+}
+
+void test_jit_floats_and_nan(void) {
+    assert_jit_parity("(define (sum-f n acc)"
+                      "  (if (= n 0) acc (sum-f (- n 1) (+ acc 0.5))))"
+                      "(list (sum-f 10 0.0) (< 1.5 2.5) (= 0.0 -0.0) (nan? (+ +inf.0 -inf.0)))",
+                      "(5.0 #t #t #t)");
+}
+
+void test_jit_self_and_mutual_recursion(void) {
+    /* Deep self recursion: fib, tak, ack */
+    assert_jit_parity(
+        "(define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))"
+        "(define (tak x y z) (if (not (< y x)) z (tak (tak (- x 1) y z) (tak (- y 1) z x) (tak (- z 1) x y))))"
+        "(define (ack m n)"
+        "  (cond ((= m 0) (+ n 1))"
+        "        ((= n 0) (ack (- m 1) 1))"
+        "        (else (ack (- m 1) (ack m (- n 1))))))"
+        "(list (fib 20) (tak 12 6 3) (ack 3 4))",
+        "(6765 4 125)");
+
+    /* Deep mutual tail recursion across two compiled protos (tests TAIL_CALL_KNOWN TCO) */
+    assert_jit_parity("(define (my-even? n) (if (= n 0) #t (my-odd? (- n 1))))"
+                      "(define (my-odd? n) (if (= n 0) #f (my-even? (- n 1))))"
+                      "(list (my-even? 20000) (my-odd? 20000) (my-odd? 19999))",
+                      "(#t #f #t)");
+
+    /* Hard recursion limit error parity */
+    assert_jit_error_parity("(define (blow n) (+ 1 (blow (+ n 1))))"
+                            "(blow 0)");
+}
+
+void test_jit_closures_upvalues_and_boxes(void) {
+    /* Closures, mutable captured boxes, closure map, and wide frame (> 16 regs) */
+    assert_jit_parity("(define (make-counter start)"
+                      "  (let ((n start))"
+                      "    (lambda (step) (set! n (+ n step)) n)))"
+                      "(define (run-cnt c k acc)"
+                      "  (if (= k 0) acc (run-cnt c (- k 1) (+ acc (c 2)))))"
+                      "(define (wide a b c d e f g h)"
+                      "  (let* ((r1 (+ a b)) (r2 (+ c d)) (r3 (+ e f)) (r4 (+ g h))"
+                      "         (r5 (+ r1 r2)) (r6 (+ r3 r4)) (r7 (+ r5 r1)) (r8 (+ r6 r2))"
+                      "         (r9 (+ r7 r3)) (r10 (+ r8 r4)) (r11 (+ r9 r10)))"
+                      "    (- r11 (+ r5 r6))))"
+                      "(define (wide-loop k acc)"
+                      "  (if (= k 0) acc (wide-loop (- k 1) (+ acc (wide 1 2 3 4 5 6 7 8)))))"
+                      "(list (run-cnt (make-counter 10) 10 0) (wide-loop 20 0))",
+                      "(210 720)");
+}
+
+void test_jit_pairs_vectors_and_cyclic_gc(void) {
+    /* cons/car/cdr/cadr/cddr/list/null?/pair?/vector-ref/vector-set! */
+    assert_jit_parity("(define (iota n acc) (if (= n 0) acc (iota (- n 1) (cons n acc))))"
+                      "(define (sum-pairs l acc)"
+                      "  (if (null? l) acc"
+                      "      (if (pair? (cdr l))"
+                      "          (sum-pairs (cddr l) (+ acc (+ (car l) (cadr l))))"
+                      "          (+ acc (car l)))))"
+                      "(define (vec-test n)"
+                      "  (let ((v (make-vector n #f)))"
+                      "    (let loop ((i 0))"
+                      "      (if (< i n)"
+                      "          (begin (vector-set! v i (if (= (remainder i 2) 0) i (list i (+ i 1))))"
+                      "                 (loop (+ i 1)))"
+                      "          (let sum ((j 0) (acc 0))"
+                      "            (if (= j n) acc"
+                      "                (let ((el (vector-ref v j)))"
+                      "                  (sum (+ j 1) (+ acc (if (pair? el) (car el) el))))))))))"
+                      "(list (sum-pairs (iota 40 '()) 0) (vec-test 20))",
+                      "(820 190)");
+
+    /* Out-of-bounds vector-ref/vector-set! error parity */
+    assert_jit_error_parity("(define (bad-vref v k) (if (= k 0) (vector-ref v 99) (bad-vref v (- k 1))))"
+                            "(bad-vref #(1 2 3) 4)");
+    assert_jit_error_parity("(define (bad-vset v k) (if (= k 0) (vector-set! v -1 0) (bad-vset v (- k 1))))"
+                            "(bad-vset (vector 1 2 3) 4)");
+
+    /* Cyclic pair GC inside JITted loop must leave zero live environments/cycles */
+    const bool prev = summa_scheme_jit_is_enabled();
+    summa_scheme_jit_set_enabled(true);
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue       res = {};
+        const SummaSchemeError err = summa_scheme_eval_cstr(env,
+                                                            "(define (mk-cycles k)"
+                                                            "  (if (= k 0) 'done"
+                                                            "      (let ((p (cons 1 2)))"
+                                                            "        (set-cdr! p p)"
+                                                            "        (mk-cycles (- k 1)))))"
+                                                            "(mk-cycles 50)",
+                                                            &res);
+        SUMMA_TEST_ASSERT_MSG(!err.had, err.message);
+        summa_scheme_value_free(&res); /* out-parameter filled by eval */
+    }
+    summa_scheme_collect_cycles();
+    summa_scheme_jit_set_enabled(prev);
+}
+
+void test_jit_set_rebinding_and_epoch_invalidation(void) {
+    /* Rebinding fast-op `+` mid-loop must invalidate JIT fast-ops and use new `+` */
+    assert_jit_parity("(define orig+ +)"
+                      "(define (step x) (+ x 1))"
+                      "(define (run)"
+                      "  (let ((a (step 1)) (b (step 2)) (c (step 3)))"
+                      "    (set! + (lambda (x y) (orig+ x (orig+ y 10))))"
+                      "    (let ((d (step 4)))"
+                      "      (set! + orig+)"
+                      "      (list a b c d (step 5)))))"
+                      "(run)",
+                      "(2 3 4 15 6)");
+
+    /* Rebinding a global self-recursive procedure mid-recursion */
+    assert_jit_parity("(define (f n)"
+                      "  (if (= n 0) 0"
+                      "      (begin"
+                      "        (if (= n 3) (set! f (lambda (k) (+ k 100))) #f)"
+                      "        (+ n (f (- n 1))))))"
+                      "(f 6)",
+                      "120");
+}
+
+void test_jit_callcc_dynamic_wind_and_guard(void) {
+    /* call/cc escape out of deep JIT frames */
+    assert_jit_parity("(define (search n k)"
+                      "  (if (= n 0) 0"
+                      "      (if (= n 7) (k 777)"
+                      "          (+ n (search (- n 1) k)))))"
+                      "(call/cc (lambda (k) (search 20 k)))",
+                      "777");
+
+    /* Multi-shot continuation re-entered across JIT frames */
+    assert_jit_parity("(define saved #f)"
+                      "(define (work n)"
+                      "  (if (= n 0) (call/cc (lambda (k) (set! saved k) 1))"
+                      "      (+ 10 (work (- n 1)))))"
+                      "(let ((r1 (work 5)))"
+                      "  (if (= r1 51) (saved 100) r1))",
+                      "150");
+
+    /* dynamic-wind around JIT escape */
+    assert_jit_parity("(define log '())"
+                      "(define (dive n esc)"
+                      "  (if (= n 0) (esc 'hit) (+ 1 (dive (- n 1) esc))))"
+                      "(let ((res (call/cc (lambda (esc)"
+                      "             (dynamic-wind"
+                      "               (lambda () (set! log (cons 'in log)))"
+                      "               (lambda () (dive 10 esc))"
+                      "               (lambda () (set! log (cons 'out log))))))))"
+                      "  (list res log))",
+                      "(hit (out in))");
+
+    /* guard catching error raised from deep inside JIT frames */
+    assert_jit_parity("(define (boom n)"
+                      "  (if (= n 0) (car 42) (+ 1 (boom (- n 1)))))"
+                      "(guard (ex ((error-object? ex) 'caught))"
+                      "  (boom 10))",
+                      "caught");
+
+    /* Multi-value return into single-value JIT call site must raise catchable error */
+    assert_jit_parity("(define (mv n) (if (= n 0) (values 1 2) (mv (- n 1))))"
+                      "(define (caller n) (if (= n 0) (+ 1 (mv 5)) (caller (- n 1))))"
+                      "(guard (ex ((error-object? ex) 'mv-caught))"
+                      "  (caller 5))",
+                      "mv-caught");
+}
+
+void test_jit_rest_args_and_arity_errors(void) {
+    assert_jit_parity("(define (sum-all first . rest)"
+                      "  (let loop ((xs rest) (acc first))"
+                      "    (if (null? xs) acc (loop (cdr xs) (+ acc (car xs))))))"
+                      "(define (driver k acc)"
+                      "  (if (= k 0) acc (driver (- k 1) (+ acc (sum-all 1 2 3 4)))))"
+                      "(driver 10 0)",
+                      "100");
+
+    assert_jit_error_parity("(define (pair-fn a b) (+ a b))"
+                            "(define (driver k) (if (= k 0) (pair-fn 1) (driver (- k 1))))"
+                            "(driver 5)");
+
+    assert_jit_error_parity("(define (apply-bad f k) (if (= k 0) (f 1) (apply-bad f (- k 1))))"
+                            "(apply-bad 123 5)");
+}
+
+void test_jit_arm64_encoder_unit(void) {
+    SCOPED_A64_BUF(b) {
+        /* Verify canonical AArch64 instruction words */
+        summa_jit_a64_movz(&b, A64_X0, 0x1234u, 0u);
+        SUMMA_TEST_ASSERT_EQ(0xD2824680u, b.words[0]);
+
+        summa_jit_a64_movk(&b, A64_X0, 0x5678u, 1u);
+        SUMMA_TEST_ASSERT_EQ(0xF2AACF00u, b.words[1]);
+
+        summa_jit_a64_add_imm(&b, A64_X0, A64_X0, 42u);
+        SUMMA_TEST_ASSERT_EQ(0x9100A800u, b.words[2]);
+
+        summa_jit_a64_ubfx(&b, A64_X1, A64_X0, 0u, 48u);
+        SUMMA_TEST_ASSERT_EQ(0xD340BC01u, b.words[3]);
+
+        summa_jit_a64_sbfx(&b, A64_X2, A64_X0, 0u, 48u);
+        SUMMA_TEST_ASSERT_EQ(0x9340BC02u, b.words[4]);
+
+        summa_jit_a64_ret(&b);
+        SUMMA_TEST_ASSERT_EQ(0xD65F03C0u, b.words[5]);
+
+        /* Forward & backward branch patching */
+        const uint32_t fwd_b    = summa_jit_a64_b(&b, 0);
+        const uint32_t fwd_cond = summa_jit_a64_b_cond(&b, A64_COND_EQ, 0);
+        const uint32_t fwd_cbz  = summa_jit_a64_cbz_x(&b, A64_X0, 0);
+        const uint32_t fwd_adr  = summa_jit_a64_adr(&b, A64_X16, 0);
+        const uint32_t target_w = b.len;
+        summa_jit_a64_ret(&b);
+        const uint32_t back_b = summa_jit_a64_b(&b, 0);
+
+        SUMMA_TEST_ASSERT(summa_jit_a64_patch(&b, fwd_b, target_w, A64_FIXUP_B26));
+        SUMMA_TEST_ASSERT(summa_jit_a64_patch(&b, fwd_cond, target_w, A64_FIXUP_BCOND19));
+        SUMMA_TEST_ASSERT(summa_jit_a64_patch(&b, fwd_cbz, target_w, A64_FIXUP_CBZ19));
+        SUMMA_TEST_ASSERT(summa_jit_a64_patch(&b, fwd_adr, target_w, A64_FIXUP_ADR21));
+        SUMMA_TEST_ASSERT(summa_jit_a64_patch(&b, back_b, target_w, A64_FIXUP_B26));
+
+        SUMMA_TEST_ASSERT_EQ(0x14000004u, b.words[fwd_b]);    /* B +4 words */
+        SUMMA_TEST_ASSERT_EQ(0x54000060u, b.words[fwd_cond]); /* B.EQ +3 words */
+        SUMMA_TEST_ASSERT_EQ(0xB4000040u, b.words[fwd_cbz]);  /* CBZ X0, +2 words */
+        SUMMA_TEST_ASSERT_EQ(0x10000030u, b.words[fwd_adr]);  /* ADR X16, +4 bytes */
+        SUMMA_TEST_ASSERT_EQ(0x17FFFFFFu, b.words[back_b]);   /* B -1 word */
+        SUMMA_TEST_ASSERT(!b.failed);
+    }
+
+    /* Emit full ARM64 code for a real compiled Scheme procedure */
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue res = {};
+        SUMMA_TEST_ASSERT(
+            !summa_scheme_eval_cstr(env, "(define (f n) (if (< n 2) n (+ (f (- n 1)) (f (- n 2))))) (f 3)", &res).had);
+        summa_scheme_value_free(&res); /* out-parameter filled by eval */
+        SummaSchemeBinding b = {};
+        SUMMA_TEST_ASSERT(!summa_scheme_environment_get_name(env, summa_scheme_symbol_intern("f"), &b).had);
+        const SummaSchemeVmProto proto = b.value.value.procedure->vm_proto;
+        SUMMA_TEST_ASSERT(proto != nullptr);
+
+        uint32_t* words    = nullptr;
+        uint32_t  word_len = 0u;
+        uint32_t  fast_off = 0u;
+        uint32_t  tail_off = 0u;
+        uint32_t* pc_offs  = nullptr;
+        SUMMA_TEST_ASSERT(summa_scheme_jit_emit_arm64(proto, &words, &word_len, &fast_off, &tail_off, &pc_offs));
+        SCOPED_HEAP_PTR(words_guard, words)
+        SCOPED_HEAP_PTR(pcoffs_guard, pc_offs) {
+            SUMMA_TEST_ASSERT(word_len > 20u);
+            SUMMA_TEST_ASSERT(fast_off > 0u && tail_off > fast_off);
+            SUMMA_TEST_ASSERT_EQ(0u, pc_offs[0]);
+            for (uint32_t i = 1u; i < proto->code_len; i++) {
+                SUMMA_TEST_ASSERT(pc_offs[i] >= pc_offs[i - 1u]);
+            }
+        }
+    }
+}
+
+void test_jit_x64_encoder_unit(void) {
+    SCOPED_X64_BUF(b) {
+        /* Verify canonical x86-64 encodings including R12 SIB & RBP disp0 rules */
+        summa_jit_x64_push(&b, X64_RBP);
+        SUMMA_TEST_ASSERT_EQ(0x55u, b.bytes[0]);
+
+        summa_jit_x64_push(&b, X64_R12);
+        SUMMA_TEST_ASSERT_EQ(0x41u, b.bytes[1]);
+        SUMMA_TEST_ASSERT_EQ(0x54u, b.bytes[2]);
+
+        /* mov rax, [r12 + 0x10] -> REX.WB (0x49) 8B 44 24 10 */
+        const uint32_t o_r12 = b.len;
+        summa_jit_x64_mov_rm64(&b, X64_RAX, X64_R12, 0x10);
+        SUMMA_TEST_ASSERT_EQ(5u, b.len - o_r12);
+        SUMMA_TEST_ASSERT_EQ(0x49u, b.bytes[o_r12 + 0u]);
+        SUMMA_TEST_ASSERT_EQ(0x8Bu, b.bytes[o_r12 + 1u]);
+        SUMMA_TEST_ASSERT_EQ(0x44u, b.bytes[o_r12 + 2u]);
+        SUMMA_TEST_ASSERT_EQ(0x24u, b.bytes[o_r12 + 3u]);
+        SUMMA_TEST_ASSERT_EQ(0x10u, b.bytes[o_r12 + 4u]);
+
+        /* mov rcx, [rbp + 0] -> REX.W (0x48) 8B 4D 00 (must use mod=01 disp8=0!) */
+        const uint32_t o_rbp = b.len;
+        summa_jit_x64_mov_rm64(&b, X64_RCX, X64_RBP, 0);
+        SUMMA_TEST_ASSERT_EQ(4u, b.len - o_rbp);
+        SUMMA_TEST_ASSERT_EQ(0x48u, b.bytes[o_rbp + 0u]);
+        SUMMA_TEST_ASSERT_EQ(0x8Bu, b.bytes[o_rbp + 1u]);
+        SUMMA_TEST_ASSERT_EQ(0x4Du, b.bytes[o_rbp + 2u]);
+        SUMMA_TEST_ASSERT_EQ(0x00u, b.bytes[o_rbp + 3u]);
+
+        /* Forward & backward rel32 patching */
+        const uint32_t fwd_jmp = summa_jit_x64_jmp_rel32(&b);
+        const uint32_t fwd_je  = summa_jit_x64_jcc_rel32(&b, X64_CC_E);
+        const uint32_t target  = b.len;
+        summa_jit_x64_ret(&b);
+        const uint32_t back_jmp = summa_jit_x64_jmp_rel32(&b);
+
+        SUMMA_TEST_ASSERT(summa_jit_x64_patch_rel32(&b, fwd_jmp, target));
+        SUMMA_TEST_ASSERT(summa_jit_x64_patch_rel32(&b, fwd_je, target));
+        SUMMA_TEST_ASSERT(summa_jit_x64_patch_rel32(&b, back_jmp, target));
+
+        /* fwd_jmp is followed by 6-byte JE rel32 -> rel32 == +6 */
+        int32_t rel_fwd = 0;
+        memcpy(&rel_fwd, b.bytes + fwd_jmp, sizeof(rel_fwd));
+        SUMMA_TEST_ASSERT_EQ(6, rel_fwd);
+
+        /* fwd_je lands immediately after itself -> rel32 == 0 */
+        int32_t rel_je = 0;
+        memcpy(&rel_je, b.bytes + fwd_je, sizeof(rel_je));
+        SUMMA_TEST_ASSERT_EQ(0, rel_je);
+
+        /* back_jmp jumps over ret (1) + jmp rel32 (5) -> rel32 == -6 */
+        int32_t rel_back = 0;
+        memcpy(&rel_back, b.bytes + back_jmp, sizeof(rel_back));
+        SUMMA_TEST_ASSERT_EQ(-6, rel_back);
+        SUMMA_TEST_ASSERT(!b.failed);
+    }
+
+    /* Emit full x86-64 code for a real compiled Scheme procedure */
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue res = {};
+        SUMMA_TEST_ASSERT(
+            !summa_scheme_eval_cstr(env, "(define (f n) (if (< n 2) n (+ (f (- n 1)) (f (- n 2))))) (f 3)", &res).had);
+        summa_scheme_value_free(&res); /* out-parameter filled by eval */
+        SummaSchemeBinding b = {};
+        SUMMA_TEST_ASSERT(!summa_scheme_environment_get_name(env, summa_scheme_symbol_intern("f"), &b).had);
+        const SummaSchemeVmProto proto = b.value.value.procedure->vm_proto;
+        SUMMA_TEST_ASSERT(proto != nullptr);
+
+        uint8_t*  bytes    = nullptr;
+        uint32_t  byte_len = 0u;
+        uint32_t  fast_off = 0u;
+        uint32_t  tail_off = 0u;
+        uint32_t* pc_offs  = nullptr;
+        SUMMA_TEST_ASSERT(summa_scheme_jit_emit_x64(proto, &bytes, &byte_len, &fast_off, &tail_off, &pc_offs));
+        SCOPED_HEAP_PTR(bytes_guard, bytes)
+        SCOPED_HEAP_PTR(pcoffs_guard, pc_offs) {
+            SUMMA_TEST_ASSERT(byte_len > 64u);
+            SUMMA_TEST_ASSERT(fast_off > 0u && tail_off > fast_off);
+            SUMMA_TEST_ASSERT_EQ(0u, pc_offs[0]);
+            for (uint32_t i = 1u; i < proto->code_len; i++) {
+                SUMMA_TEST_ASSERT(pc_offs[i] >= pc_offs[i - 1u]);
+            }
+        }
+    }
+}
+
+int main(int argc, char** argv) {
+    summa_test_begin("scheme.jit", argc, argv);
+    SUMMA_TEST_RUN(test_jit_feature_flag_api);
+    SUMMA_TEST_RUN(test_jit_cold_start_threshold);
+    SUMMA_TEST_RUN(test_jit_fixnum_arithmetic_and_overflow);
+    SUMMA_TEST_RUN(test_jit_floats_and_nan);
+    SUMMA_TEST_RUN(test_jit_self_and_mutual_recursion);
+    SUMMA_TEST_RUN(test_jit_closures_upvalues_and_boxes);
+    SUMMA_TEST_RUN(test_jit_pairs_vectors_and_cyclic_gc);
+    SUMMA_TEST_RUN(test_jit_set_rebinding_and_epoch_invalidation);
+    SUMMA_TEST_RUN(test_jit_callcc_dynamic_wind_and_guard);
+    SUMMA_TEST_RUN(test_jit_rest_args_and_arity_errors);
+    SUMMA_TEST_RUN(test_jit_arm64_encoder_unit);
+    SUMMA_TEST_RUN(test_jit_x64_encoder_unit);
+    summa_scheme_jit_shutdown();
+    return summa_test_end();
+}
