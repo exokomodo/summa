@@ -561,6 +561,136 @@ void test_jit_rest_args_and_arity_errors(void) {
                             "(apply-bad 123 5)");
 }
 
+void test_jit_containers_chars_and_minmax(void) {
+    /* 1. Inline flonum boxing across vector-ref, vector-set!, car, cadr, get-global */
+    assert_jit_parity("(define g-flt -0.0)"
+                      "(define (vec-accum v i acc)"
+                      "  (if (= i (vector-length v)) acc"
+                      "      (let ((x (vector-ref v i)))"
+                      "        (vector-set! v i (+ x 1.25))"
+                      "        (vec-accum v (+ i 1) (+ acc (vector-ref v i))))))"
+                      "(define v (vector 1.5 -0.0 2 '#(pair)))"
+                      "(vector-set! v 3 -3.5)"
+                      "(define p (cons 4.5 (cons -2.25 9.5)))"
+                      "(define (read-cells k acc)"
+                      "  (if (= k 0) acc"
+                      "      (read-cells (- k 1) (+ acc (car p) (cadr p) g-flt))))"
+                      "(list (vec-accum v 0 0.0)"
+                      "      (let ((s (vector-ref v 1))) (list (inexact? s) s))"
+                      "      (eqv? g-flt -0.0)"
+                      "      (read-cells 12 0.0))",
+                      "(5.0 (#t 1.25) #t 27.0)");
+
+    /* Vector flonum -0.0 / NaN / Inf round-trip in hot JIT loop */
+    assert_jit_parity("(define v (vector 0.0 0.0 0.0))"
+                      "(define (fill-special k)"
+                      "  (if (= k 0)"
+                      "      (list (eqv? (vector-ref v 0) -0.0)"
+                      "            (= (vector-ref v 1) +inf.0)"
+                      "            (nan? (vector-ref v 2)))"
+                      "      (begin"
+                      "        (vector-set! v 0 -0.0)"
+                      "        (vector-set! v 1 +inf.0)"
+                      "        (vector-set! v 2 (+ +inf.0 -inf.0))"
+                      "        (fill-special (- k 1)))))"
+                      "(fill-special 15)",
+                      "(#t #t #t)");
+
+    /* 2. abs across fixnums, MIN_FIXNUM overflow, -0.0, -inf.0, +nan.0, rationals */
+    assert_jit_parity("(define (run-abs k x acc)"
+                      "  (if (= k 0) acc (run-abs (- k 1) x (abs x))))"
+                      "(list (run-abs 12 -42 0)"
+                      "      (run-abs 12 17 0)"
+                      "      (run-abs 12 -140737488355328 0)"
+                      "      (eqv? (run-abs 12 -0.0 0.0) 0.0)"
+                      "      (run-abs 12 -3.25 0.0)"
+                      "      (run-abs 12 -inf.0 0.0)"
+                      "      (nan? (run-abs 12 +nan.0 0.0))"
+                      "      (run-abs 12 -3/4 0))",
+                      "(42 17 140737488355328 #t 3.25 +inf.0 #t 3/4)");
+    assert_jit_error_parity("(define (bad-abs k x) (if (= k 0) (abs x) (bad-abs (- k 1) x)))"
+                            "(bad-abs 10 'nope)");
+
+    /* 3. min / max across 2-arg, 4-arg, mixed exact/inexact, +/-inf.0, -0.0, NaN in both positions */
+    assert_jit_parity("(define (clamp x lo hi) (min hi (max lo x)))"
+                      "(define (spin k a b c d)"
+                      "  (if (= k 0)"
+                      "      (list (min a b) (max a b) (min a b c d) (max a b c d) (clamp b a c))"
+                      "      (spin (- k 1) a b c d)))"
+                      "(list (spin 15 5 -3 2 -9)"
+                      "      (spin 15 3 2.5 4 1)"
+                      "      (inexact? (max 3 2.5))"
+                      "      (let ((ns (spin 15 1.0 +nan.0 2.0 3.0)))"
+                      "        (list (nan? (car ns)) (nan? (cadr ns)) (nan? (list-ref ns 2))"
+                      "              (nan? (list-ref ns 3)) (nan? (list-ref ns 4))))"
+                      "      (list (nan? (max +nan.0 1.0)) (nan? (min 1 +nan.0)) (= -inf.0 (min -inf.0 5 1.0))))",
+                      "((-3 5 -9 5 2) (2.5 3.0 1.0 4.0 3.0) #t (#t #t #t #t #t) (#t #t #t))");
+    assert_jit_parity("(define (negz-check k)"
+                      "  (if (= k 0)"
+                      "      (list (eqv? (min -0.0 0.0) -0.0)"
+                      "            (eqv? (max -0.0 0.0) -0.0)"
+                      "            (eqv? (min 0.0 -0.0) 0.0))"
+                      "      (negz-check (- k 1))))"
+                      "(negz-check 15)",
+                      "(#t #t #t)");
+    assert_jit_error_parity("(define (bad-max k a b) (if (= k 0) (max a b) (bad-max (- k 1) a b)))"
+                            "(bad-max 10 1 'bad)");
+
+    /* 4. char=? ASCII/Unicode & wrong-type parity */
+    assert_jit_parity("(define (count-eq cs target acc)"
+                      "  (if (null? cs) acc"
+                      "      (count-eq (cdr cs) target (if (char=? (car cs) target) (+ acc 1) acc))))"
+                      "(define (warm k)"
+                      "  (if (= k 0)"
+                      "      (list (count-eq '(#\\a #\\b #\\a #\\λ #\\a) #\\a 0)"
+                      "            (char=? #\\λ #\\λ)"
+                      "            (char=? #\\a #\\A))"
+                      "      (begin (count-eq '(#\\a #\\b) #\\a 0) (warm (- k 1)))))"
+                      "(warm 15)",
+                      "(3 #t #f)");
+    assert_jit_error_parity("(define (bad-ceq k a b) (if (= k 0) (char=? a b) (bad-ceq (- k 1) a b)))"
+                            "(bad-ceq 10 1 1)");
+
+    /* 5. length & list-ref across normal, boundary (>4095), dotted, cyclic, out-of-range, non-list */
+    assert_jit_parity("(define (build n acc) (if (= n 0) acc (build (- n 1) (cons n acc))))"
+                      "(define long-list (build 4200 '()))"
+                      "(define (warm-list k xs)"
+                      "  (if (= k 0)"
+                      "      (list (length '()) (length xs) (list-ref xs 0) (list-ref xs 3)"
+                      "            (list-ref '(9.5 . 7) 0) (length long-list) (list-ref long-list 4100))"
+                      "      (begin (length xs) (list-ref xs 1) (warm-list (- k 1) xs))))"
+                      "(warm-list 15 '(10 20 30 40.5))",
+                      "(0 4 10 40.5 9.5 4200 4101)");
+    assert_jit_error_parity("(define (bad-len k xs) (if (= k 0) (length xs) (bad-len (- k 1) xs)))"
+                            "(bad-len 10 '(1 2 . 3))");
+    assert_jit_error_parity("(define (bad-cyc k)"
+                            "  (let ((c (list 1 2))) (set-cdr! (cdr c) c)"
+                            "    (if (= k 0) (length c) (length c))))"
+                            "(let loop ((k 12)) (if (= k 0) (bad-cyc 0) (begin (length '(1 2)) (loop (- k 1)))))");
+    assert_jit_error_parity("(define (bad-lref k xs i) (if (= k 0) (list-ref xs i) (bad-lref (- k 1) xs i)))"
+                            "(bad-lref 10 '(1 2) 2)");
+    assert_jit_error_parity("(define (neg-lref k xs i) (if (= k 0) (list-ref xs i) (neg-lref (- k 1) xs i)))"
+                            "(neg-lref 10 '(1 2) -1)");
+    assert_jit_error_parity("(define (bad-vlen k x) (if (= k 0) (vector-length x) (bad-vlen (- k 1) x)))"
+                            "(bad-vlen 10 '(1 2))");
+
+    /* 6. Mid-loop global rebinding invalidates new JIT fast-ops */
+    assert_jit_parity("(define orig-max max)"
+                      "(define orig-len length)"
+                      "(define (step x xs) (list (orig-max 1 2) (max x 10) (length xs)))"
+                      "(define (warm k)"
+                      "  (if (= k 0) (step 5 '(1 2 3))"
+                      "      (begin (step 1 '(1)) (warm (- k 1)))))"
+                      "(let ((before (warm 12)))"
+                      "  (set! max (lambda (a b) (+ 100 (orig-max a b))))"
+                      "  (set! length (lambda (xs) (+ 200 (orig-len xs))))"
+                      "  (let ((during (step 5 '(1 2 3))))"
+                      "    (set! max orig-max)"
+                      "    (set! length orig-len)"
+                      "    (list before during (step 5 '(1 2 3)))))",
+                      "((2 10 3) (2 110 203) (2 10 3))");
+}
+
 void test_jit_arm64_encoder_unit(void) {
     SCOPED_A64_BUF(b) {
         /* Verify canonical AArch64 instruction words */
@@ -644,6 +774,15 @@ void test_jit_arm64_encoder_unit(void) {
 
         summa_jit_a64_fcmp_d_zero(&fb, A64_D0);
         SUMMA_TEST_ASSERT_EQ(0x1E602008u, fb.words[11]);
+
+        summa_jit_a64_fabs_d(&fb, A64_D0, A64_D0);
+        SUMMA_TEST_ASSERT_EQ(0x1E60C000u, fb.words[12]);
+
+        summa_jit_a64_fcsel_d(&fb, A64_D0, A64_D1, A64_D0, A64_COND_GT);
+        SUMMA_TEST_ASSERT_EQ(0x1E60CC20u, fb.words[13]);
+
+        summa_jit_a64_fcsel_d(&fb, A64_D0, A64_D1, A64_D0, A64_COND_MI);
+        SUMMA_TEST_ASSERT_EQ(0x1E604C20u, fb.words[14]);
         SUMMA_TEST_ASSERT(!fb.failed);
     }
 
@@ -802,45 +941,6 @@ void test_jit_x64_encoder_unit(void) {
         SUMMA_TEST_ASSERT(!b.failed);
     }
 
-    SCOPED_A64_BUF(fb) {
-        summa_jit_a64_sub_reg(&fb, A64_X3, A64_X1, A64_X2);
-        SUMMA_TEST_ASSERT_EQ(0xCB020023u, fb.words[0]);
-
-        summa_jit_a64_csel(&fb, A64_X0, A64_X3, A64_X0, A64_COND_VS);
-        SUMMA_TEST_ASSERT_EQ(0x9A806060u, fb.words[1]);
-
-        summa_jit_a64_fmov_d_x(&fb, A64_D0, A64_X1);
-        SUMMA_TEST_ASSERT_EQ(0x9E670020u, fb.words[2]);
-
-        summa_jit_a64_fmov_x_d(&fb, A64_X0, A64_D0);
-        SUMMA_TEST_ASSERT_EQ(0x9E660000u, fb.words[3]);
-
-        summa_jit_a64_scvtf_d_x(&fb, A64_D0, A64_X1);
-        SUMMA_TEST_ASSERT_EQ(0x9E620020u, fb.words[4]);
-
-        summa_jit_a64_fadd_d(&fb, A64_D0, A64_D0, A64_D1);
-        SUMMA_TEST_ASSERT_EQ(0x1E612800u, fb.words[5]);
-
-        summa_jit_a64_fsub_d(&fb, A64_D0, A64_D0, A64_D1);
-        SUMMA_TEST_ASSERT_EQ(0x1E613800u, fb.words[6]);
-
-        summa_jit_a64_fmul_d(&fb, A64_D0, A64_D0, A64_D1);
-        SUMMA_TEST_ASSERT_EQ(0x1E610800u, fb.words[7]);
-
-        summa_jit_a64_fdiv_d(&fb, A64_D0, A64_D0, A64_D1);
-        SUMMA_TEST_ASSERT_EQ(0x1E611800u, fb.words[8]);
-
-        summa_jit_a64_fneg_d(&fb, A64_D0, A64_D0);
-        SUMMA_TEST_ASSERT_EQ(0x1E614000u, fb.words[9]);
-
-        summa_jit_a64_fcmp_d(&fb, A64_D0, A64_D1);
-        SUMMA_TEST_ASSERT_EQ(0x1E612000u, fb.words[10]);
-
-        summa_jit_a64_fcmp_d_zero(&fb, A64_D0);
-        SUMMA_TEST_ASSERT_EQ(0x1E602008u, fb.words[11]);
-        SUMMA_TEST_ASSERT(!fb.failed);
-    }
-
     /* Emit full x86-64 code for a real compiled Scheme procedure */
     SCOPED_GLOBAL_ENV(env) {
         SummaSchemeValue res = {};
@@ -884,6 +984,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_jit_set_rebinding_and_epoch_invalidation);
     SUMMA_TEST_RUN(test_jit_callcc_dynamic_wind_and_guard);
     SUMMA_TEST_RUN(test_jit_rest_args_and_arity_errors);
+    SUMMA_TEST_RUN(test_jit_containers_chars_and_minmax);
     SUMMA_TEST_RUN(test_jit_arm64_encoder_unit);
     SUMMA_TEST_RUN(test_jit_x64_encoder_unit);
     summa_scheme_jit_shutdown();
