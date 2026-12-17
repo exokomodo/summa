@@ -240,6 +240,154 @@ void test_jit_floats_and_nan(void) {
                       "(5.0 #t #t #t)");
 }
 
+void test_jit_flonum_arithmetic_and_branches(void) {
+    /* 1. Hot flonum integration loop (+, -, *, /, multi-arg /, unary -, mixed fixnum/flonum, RI +/-) */
+    assert_jit_parity("(define (fp-step n x y)"
+                      "  (if (= n 0) (+ x y)"
+                      "      (let* ((a (+ x 1))"
+                      "             (b (- a 2))"
+                      "             (c (- y))"
+                      "             (nx (+ x (* y 0.25) (/ (- a b) 4.0) (/ 8.0 2 2))))"
+                      "        (fp-step (- n 1) nx (if (> nx 5.0) (+ c 1.5) (- nx 0.5))))))"
+                      "(let* ((v (fp-step 40 0.0 1.0))"
+                      "       (mix (list (+ 2 0.5) (+ 0.5 2) (- 5 1.25) (- 5.25 1) (* 3 1.5) (* 1.5 3))))"
+                      "  (list (and (number? v) (inexact? v) (> v 0.0)) mix))",
+                      "(#t (2.5 2.5 3.75 4.25 4.5 4.5))");
+
+    /* 2. All 10 fused RR/RI branches & value comparisons across doubles, mixed fixnum/double, -0.0, +/-inf.0, +nan.0
+     */
+    assert_jit_parity("(define (cmp-val a b)"
+                      "  (list (= a b) (< a b) (> a b) (<= a b) (>= a b) (zero? a)))"
+                      "(define (cmp-br a b)"
+                      "  (list (if (= a b) 1 0)"
+                      "        (if (not (= a b)) 1 0)"
+                      "        (if (< a b) 1 0)"
+                      "        (if (not (< a b)) 1 0)"
+                      "        (if (> a b) 1 0)"
+                      "        (if (not (> a b)) 1 0)"
+                      "        (if (<= a b) 1 0)"
+                      "        (if (not (<= a b)) 1 0)"
+                      "        (if (>= a b) 1 0)"
+                      "        (if (not (>= a b)) 1 0)))"
+                      "(define (cmp-ri x)"
+                      "  (list (if (= x 3) 1 0)"
+                      "        (if (not (= x 3)) 1 0)"
+                      "        (if (< x 3) 1 0)"
+                      "        (if (not (< x 3)) 1 0)"
+                      "        (if (> x 3) 1 0)"
+                      "        (if (not (> x 3)) 1 0)"
+                      "        (if (<= x 3) 1 0)"
+                      "        (if (not (<= x 3)) 1 0)"
+                      "        (if (>= x 3) 1 0)"
+                      "        (if (not (>= x 3)) 1 0)"
+                      "        (if (zero? x) 1 0)"
+                      "        (if (not (zero? x)) 1 0)))"
+                      "(define (warm-cmp n a b)"
+                      "  (if (= n 0) (list (cmp-val a b) (cmp-br a b)) (warm-cmp (- n 1) a b)))"
+                      "(define (warm-ri n x)"
+                      "  (if (= n 0) (cmp-ri x) (warm-ri (- n 1) x)))"
+                      "(list (warm-cmp 15 1.5 2.5)"
+                      "      (warm-cmp 15 42 42.0)"
+                      "      (warm-cmp 15 3 3.5)"
+                      "      (warm-cmp 15 -0.0 0.0))",
+                      "(((#f #t #f #t #f #f) (0 1 1 0 0 1 1 0 0 1))"
+                      " ((#t #f #f #t #t #f) (1 0 0 1 0 1 1 0 1 0))"
+                      " ((#f #t #f #t #f #f) (0 1 1 0 0 1 1 0 0 1))"
+                      " ((#t #f #f #t #t #t) (1 0 0 1 0 1 1 0 1 0)))");
+
+    assert_jit_parity("(define (cmp-val a b)"
+                      "  (list (= a b) (< a b) (> a b) (<= a b) (>= a b) (zero? a)))"
+                      "(define (cmp-br a b)"
+                      "  (list (if (= a b) 1 0)"
+                      "        (if (not (= a b)) 1 0)"
+                      "        (if (< a b) 1 0)"
+                      "        (if (not (< a b)) 1 0)"
+                      "        (if (> a b) 1 0)"
+                      "        (if (not (> a b)) 1 0)"
+                      "        (if (<= a b) 1 0)"
+                      "        (if (not (<= a b)) 1 0)"
+                      "        (if (>= a b) 1 0)"
+                      "        (if (not (>= a b)) 1 0)))"
+                      "(define (warm-cmp n a b)"
+                      "  (if (= n 0) (list (cmp-val a b) (cmp-br a b)) (warm-cmp (- n 1) a b)))"
+                      "(list (warm-cmp 15 -inf.0 +inf.0)"
+                      "      (warm-cmp 15 +nan.0 1.0)"
+                      "      (warm-cmp 15 1.0 +nan.0)"
+                      "      (warm-cmp 15 +nan.0 +nan.0))",
+                      "(((#f #t #f #t #f #f) (0 1 1 0 0 1 1 0 0 1))"
+                      " ((#f #f #f #f #f #f) (0 1 0 1 0 1 0 1 0 1))"
+                      " ((#f #f #f #f #f #f) (0 1 0 1 0 1 0 1 0 1))"
+                      " ((#f #f #f #f #f #f) (0 1 0 1 0 1 0 1 0 1)))");
+
+    assert_jit_parity("(define (cmp-ri x)"
+                      "  (list (if (= x 3) 1 0)"
+                      "        (if (not (= x 3)) 1 0)"
+                      "        (if (< x 3) 1 0)"
+                      "        (if (not (< x 3)) 1 0)"
+                      "        (if (> x 3) 1 0)"
+                      "        (if (not (> x 3)) 1 0)"
+                      "        (if (<= x 3) 1 0)"
+                      "        (if (not (<= x 3)) 1 0)"
+                      "        (if (>= x 3) 1 0)"
+                      "        (if (not (>= x 3)) 1 0)"
+                      "        (if (zero? x) 1 0)"
+                      "        (if (not (zero? x)) 1 0)))"
+                      "(define (warm-ri n x)"
+                      "  (if (= n 0) (cmp-ri x) (warm-ri (- n 1) x)))"
+                      "(list (warm-ri 15 3.0)"
+                      "      (warm-ri 15 -0.0)"
+                      "      (warm-ri 15 +nan.0))",
+                      "((1 0 0 1 0 1 1 0 1 0 0 1)"
+                      " (0 1 1 0 0 1 1 0 0 1 1 0)"
+                      " (0 1 0 1 0 1 0 1 0 1 0 1))");
+
+    /* 3. Signed zero & NaN-producing arithmetic stored across hot JIT loops without corrupting tags */
+    assert_jit_parity("(define (mk-nans k)"
+                      "  (let ((n1 (+ +inf.0 -inf.0))"
+                      "        (n2 (* 0.0 +inf.0))"
+                      "        (n3 (/ 1.0 +nan.0))"
+                      "        (n4 (- +nan.0))"
+                      "        (n5 (- (+ +inf.0 -inf.0)))"
+                      "        (z1 (- 0.0))"
+                      "        (z2 (- -0.0 0)))"
+                      "    (if (= k 0) (list (nan? n1) (nan? n2) (nan? n3) (nan? n4) (nan? n5)"
+                      "                    (zero? z1) (zero? z2)"
+                      "                    (- z1) (number->string z1) (number->string z2))"
+                      "        (mk-nans (- k 1)))))"
+                      "(mk-nans 20)",
+                      "(#t #t #t #t #t #t #t 0.0 \"-0.0\" \"-0.0\")");
+
+    /* 4. Exact rational/integer preservation and divide-by-zero error parity */
+    assert_jit_parity("(define (div-loop k acc)"
+                      "  (if (= k 0) acc"
+                      "      (div-loop (- k 1) (list (/ 1 2) (/ 6 2) (/ 1 2 3.0) (/ 3.0 2)))))"
+                      "(div-loop 20 '())",
+                      "(1/2 3 0.16666666666666666 1.5)");
+
+    assert_jit_error_parity("(define (d0-loop k x) (if (= k 0) (/ 1.0 x) (d0-loop (- k 1) x)))"
+                            "(d0-loop 15 0.0)");
+    assert_jit_error_parity("(define (dneg0-loop k x) (if (= k 0) (/ 1.0 x) (dneg0-loop (- k 1) x)))"
+                            "(dneg0-loop 15 -0.0)");
+    assert_jit_error_parity("(define (dfix0-loop k x) (if (= k 0) (/ 1.0 x) (dfix0-loop (- k 1) x)))"
+                            "(dfix0-loop 15 0)");
+    assert_jit_error_parity("(define (dmix0-loop k x) (if (= k 0) (/ 1 x) (dmix0-loop (- k 1) x)))"
+                            "(dmix0-loop 15 0.0)");
+    assert_jit_error_parity("(define (dint0-loop k x) (if (= k 0) (/ 1 x) (dint0-loop (- k 1) x)))"
+                            "(dint0-loop 15 0)");
+
+    /* 5. Mid-loop global rebinding must invalidate `/` JIT fast-ops */
+    assert_jit_parity("(define orig-div /)"
+                      "(define (halve x) (/ x 2.0))"
+                      "(define (warm k)"
+                      "  (if (= k 0) (halve 8.0) (begin (halve 4.0) (warm (- k 1)))))"
+                      "(let ((before (warm 15)))"
+                      "  (set! / (lambda (a b) (+ 100.0 (orig-div a b))))"
+                      "  (let ((during (halve 8.0)))"
+                      "    (set! / orig-div)"
+                      "    (list before during (halve 8.0))))",
+                      "(4.0 104.0 4.0)");
+}
+
 void test_jit_self_and_mutual_recursion(void) {
     /* Deep self recursion: fib, tak, ack */
     assert_jit_parity(
@@ -460,6 +608,45 @@ void test_jit_arm64_encoder_unit(void) {
         SUMMA_TEST_ASSERT(!b.failed);
     }
 
+    SCOPED_A64_BUF(fb) {
+        summa_jit_a64_sub_reg(&fb, A64_X3, A64_X1, A64_X2);
+        SUMMA_TEST_ASSERT_EQ(0xCB020023u, fb.words[0]);
+
+        summa_jit_a64_csel(&fb, A64_X0, A64_X3, A64_X0, A64_COND_VS);
+        SUMMA_TEST_ASSERT_EQ(0x9A806060u, fb.words[1]);
+
+        summa_jit_a64_fmov_d_x(&fb, A64_D0, A64_X1);
+        SUMMA_TEST_ASSERT_EQ(0x9E670020u, fb.words[2]);
+
+        summa_jit_a64_fmov_x_d(&fb, A64_X0, A64_D0);
+        SUMMA_TEST_ASSERT_EQ(0x9E660000u, fb.words[3]);
+
+        summa_jit_a64_scvtf_d_x(&fb, A64_D0, A64_X1);
+        SUMMA_TEST_ASSERT_EQ(0x9E620020u, fb.words[4]);
+
+        summa_jit_a64_fadd_d(&fb, A64_D0, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E612800u, fb.words[5]);
+
+        summa_jit_a64_fsub_d(&fb, A64_D0, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E613800u, fb.words[6]);
+
+        summa_jit_a64_fmul_d(&fb, A64_D0, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E610800u, fb.words[7]);
+
+        summa_jit_a64_fdiv_d(&fb, A64_D0, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E611800u, fb.words[8]);
+
+        summa_jit_a64_fneg_d(&fb, A64_D0, A64_D0);
+        SUMMA_TEST_ASSERT_EQ(0x1E614000u, fb.words[9]);
+
+        summa_jit_a64_fcmp_d(&fb, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E612000u, fb.words[10]);
+
+        summa_jit_a64_fcmp_d_zero(&fb, A64_D0);
+        SUMMA_TEST_ASSERT_EQ(0x1E602008u, fb.words[11]);
+        SUMMA_TEST_ASSERT(!fb.failed);
+    }
+
     /* Emit full ARM64 code for a real compiled Scheme procedure */
     SCOPED_GLOBAL_ENV(env) {
         SummaSchemeValue res = {};
@@ -526,6 +713,67 @@ void test_jit_x64_encoder_unit(void) {
         SUMMA_TEST_ASSERT_EQ(0x31u, b.bytes[o_xor + 1u]);
         SUMMA_TEST_ASSERT_EQ(0xCAu, b.bytes[o_xor + 2u]);
 
+        /* movq xmm0, rax -> 66 48 0F 6E C0 */
+        const uint32_t o_mq1 = b.len;
+        summa_jit_x64_movq_xmm_r64(&b, X64_XMM0, X64_RAX);
+        SUMMA_TEST_ASSERT_EQ(5u, b.len - o_mq1);
+        SUMMA_TEST_ASSERT_EQ(0x66u, b.bytes[o_mq1 + 0u]);
+        SUMMA_TEST_ASSERT_EQ(0x48u, b.bytes[o_mq1 + 1u]);
+        SUMMA_TEST_ASSERT_EQ(0x0Fu, b.bytes[o_mq1 + 2u]);
+        SUMMA_TEST_ASSERT_EQ(0x6Eu, b.bytes[o_mq1 + 3u]);
+        SUMMA_TEST_ASSERT_EQ(0xC0u, b.bytes[o_mq1 + 4u]);
+
+        /* movq rax, xmm0 -> 66 48 0F 7E C0 */
+        const uint32_t o_mq2 = b.len;
+        summa_jit_x64_movq_r64_xmm(&b, X64_RAX, X64_XMM0);
+        SUMMA_TEST_ASSERT_EQ(5u, b.len - o_mq2);
+        SUMMA_TEST_ASSERT_EQ(0x66u, b.bytes[o_mq2 + 0u]);
+        SUMMA_TEST_ASSERT_EQ(0x48u, b.bytes[o_mq2 + 1u]);
+        SUMMA_TEST_ASSERT_EQ(0x0Fu, b.bytes[o_mq2 + 2u]);
+        SUMMA_TEST_ASSERT_EQ(0x7Eu, b.bytes[o_mq2 + 3u]);
+        SUMMA_TEST_ASSERT_EQ(0xC0u, b.bytes[o_mq2 + 4u]);
+
+        /* cvtsi2sd xmm0, rax -> F2 48 0F 2A C0 */
+        const uint32_t o_cv = b.len;
+        summa_jit_x64_cvtsi2sd(&b, X64_XMM0, X64_RAX);
+        SUMMA_TEST_ASSERT_EQ(5u, b.len - o_cv);
+        SUMMA_TEST_ASSERT_EQ(0xF2u, b.bytes[o_cv + 0u]);
+        SUMMA_TEST_ASSERT_EQ(0x48u, b.bytes[o_cv + 1u]);
+        SUMMA_TEST_ASSERT_EQ(0x0Fu, b.bytes[o_cv + 2u]);
+        SUMMA_TEST_ASSERT_EQ(0x2Au, b.bytes[o_cv + 3u]);
+        SUMMA_TEST_ASSERT_EQ(0xC0u, b.bytes[o_cv + 4u]);
+
+        /* addsd/subsd/mulsd/divsd xmm0, xmm1 -> F2 0F 58|5C|59|5E C1 */
+        const uint32_t o_sd = b.len;
+        summa_jit_x64_addsd(&b, X64_XMM0, X64_XMM1);
+        summa_jit_x64_subsd(&b, X64_XMM0, X64_XMM1);
+        summa_jit_x64_mulsd(&b, X64_XMM0, X64_XMM1);
+        summa_jit_x64_divsd(&b, X64_XMM0, X64_XMM1);
+        SUMMA_TEST_ASSERT_EQ(16u, b.len - o_sd);
+        SUMMA_TEST_ASSERT_EQ(0x58u, b.bytes[o_sd + 2u]);
+        SUMMA_TEST_ASSERT_EQ(0x5Cu, b.bytes[o_sd + 6u]);
+        SUMMA_TEST_ASSERT_EQ(0x59u, b.bytes[o_sd + 10u]);
+        SUMMA_TEST_ASSERT_EQ(0x5Eu, b.bytes[o_sd + 14u]);
+        SUMMA_TEST_ASSERT_EQ(0xC1u, b.bytes[o_sd + 15u]);
+
+        /* ucomisd xmm0, xmm1 -> 66 0F 2E C1 */
+        const uint32_t o_uc = b.len;
+        summa_jit_x64_ucomisd(&b, X64_XMM0, X64_XMM1);
+        SUMMA_TEST_ASSERT_EQ(4u, b.len - o_uc);
+        SUMMA_TEST_ASSERT_EQ(0x66u, b.bytes[o_uc + 0u]);
+        SUMMA_TEST_ASSERT_EQ(0x0Fu, b.bytes[o_uc + 1u]);
+        SUMMA_TEST_ASSERT_EQ(0x2Eu, b.bytes[o_uc + 2u]);
+        SUMMA_TEST_ASSERT_EQ(0xC1u, b.bytes[o_uc + 3u]);
+
+        /* cmovp rax, rdx -> 48 0F 4A C2 */
+        const uint32_t o_cm = b.len;
+        summa_jit_x64_cmovcc_rr(&b, X64_CC_P, X64_RAX, X64_RDX);
+        SUMMA_TEST_ASSERT_EQ(4u, b.len - o_cm);
+        SUMMA_TEST_ASSERT_EQ(0x48u, b.bytes[o_cm + 0u]);
+        SUMMA_TEST_ASSERT_EQ(0x0Fu, b.bytes[o_cm + 1u]);
+        SUMMA_TEST_ASSERT_EQ(0x4Au, b.bytes[o_cm + 2u]);
+        SUMMA_TEST_ASSERT_EQ(0xC2u, b.bytes[o_cm + 3u]);
+
         /* Forward & backward rel32 patching */
         const uint32_t fwd_jmp = summa_jit_x64_jmp_rel32(&b);
         const uint32_t fwd_je  = summa_jit_x64_jcc_rel32(&b, X64_CC_E);
@@ -552,6 +800,45 @@ void test_jit_x64_encoder_unit(void) {
         memcpy(&rel_back, b.bytes + back_jmp, sizeof(rel_back));
         SUMMA_TEST_ASSERT_EQ(-6, rel_back);
         SUMMA_TEST_ASSERT(!b.failed);
+    }
+
+    SCOPED_A64_BUF(fb) {
+        summa_jit_a64_sub_reg(&fb, A64_X3, A64_X1, A64_X2);
+        SUMMA_TEST_ASSERT_EQ(0xCB020023u, fb.words[0]);
+
+        summa_jit_a64_csel(&fb, A64_X0, A64_X3, A64_X0, A64_COND_VS);
+        SUMMA_TEST_ASSERT_EQ(0x9A806060u, fb.words[1]);
+
+        summa_jit_a64_fmov_d_x(&fb, A64_D0, A64_X1);
+        SUMMA_TEST_ASSERT_EQ(0x9E670020u, fb.words[2]);
+
+        summa_jit_a64_fmov_x_d(&fb, A64_X0, A64_D0);
+        SUMMA_TEST_ASSERT_EQ(0x9E660000u, fb.words[3]);
+
+        summa_jit_a64_scvtf_d_x(&fb, A64_D0, A64_X1);
+        SUMMA_TEST_ASSERT_EQ(0x9E620020u, fb.words[4]);
+
+        summa_jit_a64_fadd_d(&fb, A64_D0, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E612800u, fb.words[5]);
+
+        summa_jit_a64_fsub_d(&fb, A64_D0, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E613800u, fb.words[6]);
+
+        summa_jit_a64_fmul_d(&fb, A64_D0, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E610800u, fb.words[7]);
+
+        summa_jit_a64_fdiv_d(&fb, A64_D0, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E611800u, fb.words[8]);
+
+        summa_jit_a64_fneg_d(&fb, A64_D0, A64_D0);
+        SUMMA_TEST_ASSERT_EQ(0x1E614000u, fb.words[9]);
+
+        summa_jit_a64_fcmp_d(&fb, A64_D0, A64_D1);
+        SUMMA_TEST_ASSERT_EQ(0x1E612000u, fb.words[10]);
+
+        summa_jit_a64_fcmp_d_zero(&fb, A64_D0);
+        SUMMA_TEST_ASSERT_EQ(0x1E602008u, fb.words[11]);
+        SUMMA_TEST_ASSERT(!fb.failed);
     }
 
     /* Emit full x86-64 code for a real compiled Scheme procedure */
@@ -590,6 +877,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_jit_fixnum_arithmetic_and_overflow);
     SUMMA_TEST_RUN(test_jit_quotient_remainder_modulo);
     SUMMA_TEST_RUN(test_jit_floats_and_nan);
+    SUMMA_TEST_RUN(test_jit_flonum_arithmetic_and_branches);
     SUMMA_TEST_RUN(test_jit_self_and_mutual_recursion);
     SUMMA_TEST_RUN(test_jit_closures_upvalues_and_boxes);
     SUMMA_TEST_RUN(test_jit_pairs_vectors_and_cyclic_gc);
