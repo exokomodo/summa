@@ -79,6 +79,24 @@ int main(void) {
     summa_sha256(decrypted, msg_len, digest);
     print_hex("SHA-256", digest, sizeof(digest));
 
+    /* Generate ephemeral Ed25519 keypair from OS CSPRNG, sign and verify */
+    uint8_t ed_seed[SUMMA_CRYPTO_ED25519_SEED_SIZE];
+    uint8_t ed_pub[SUMMA_CRYPTO_ED25519_PUBLIC_KEY_SIZE];
+    uint8_t ed_sig[SUMMA_CRYPTO_ED25519_SIGNATURE_SIZE];
+    if (!summa_crypto_random_bytes(ed_seed, sizeof(ed_seed))) {
+        fprintf(stderr, "CSPRNG failed\n");
+        return 1;
+    }
+    summa_ed25519_public_key(ed_pub, ed_seed);
+    summa_ed25519_sign(ed_sig, decrypted, msg_len, ed_seed);
+    if (!summa_ed25519_verify(ed_sig, decrypted, msg_len, ed_pub)) {
+        fprintf(stderr, "Ed25519 verify failed\n");
+        return 1;
+    }
+    print_hex("Ed25519 pub", ed_pub, sizeof(ed_pub));
+    print_hex("Ed25519 sig", ed_sig, sizeof(ed_sig));
+
+    summa_crypto_wipe(ed_seed, sizeof(ed_seed));
     summa_crypto_wipe(alice_priv, sizeof(alice_priv));
     summa_crypto_wipe(bob_priv, sizeof(bob_priv));
     summa_crypto_wipe(alice_shared, sizeof(alice_shared));
