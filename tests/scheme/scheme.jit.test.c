@@ -746,6 +746,95 @@ void test_jit_inline_cons_list_and_pair_release(void) {
                       "(225 1680)");
 }
 
+void test_jit_symbol_boxing_proc_ret_and_indirect_tail_call(void) {
+    /* 1. Inline symbol boxing from pairs and globals across >=30 iterations */
+    assert_jit_parity("(define g-sym 'alpha)"
+                      "(define (walk-sym expr k acc)"
+                      "  (if (= k 0) acc"
+                      "      (let ((op (car expr)) (lhs (cadr expr)) (rhs (caddr expr)) (dot '(p . q)))"
+                      "        (walk-sym expr (- k 1)"
+                      "                  (+ acc (if (eq? op '+) 1 0)"
+                      "                         (if (eq? lhs 'x) 2 0)"
+                      "                         (if (eq? (car dot) 'p) 4 0)"
+                      "                         (if (eq? g-sym 'alpha) 8 0)"
+                      "                         (if (symbol? rhs) 0 16))))))"
+                      "(walk-sym '(+ x 3) 40 0)",
+                      "1240");
+
+    /* 2. Inline OWNS_PROC fast-path closure returns (count >= 2) + one-shot closure slow disposal (count == 1) */
+    assert_jit_parity("(define (my-map f xs)"
+                      "  (if (null? xs) '() (cons (f (car xs)) (my-map f (cdr xs)))))"
+                      "(define (my-fold f init xs)"
+                      "  (if (null? xs) init (my-fold f (f init (car xs)) (cdr xs))))"
+                      "(define (mk-iota n acc)"
+                      "  (if (= n 0) acc (mk-iota (- n 1) (cons n acc))))"
+                      "(define (oneshot-churn k acc)"
+                      "  (if (= k 0) acc"
+                      "      (oneshot-churn (- k 1)"
+                      "                     (+ acc (((lambda (y) (lambda (x) (+ x y))) k) k)))))"
+                      "(let* ((xs (mk-iota 50 '()))"
+                      "       (bias 3)"
+                      "       (mapped (my-map (lambda (n) (+ n bias)) xs))"
+                      "       (sum (my-fold (lambda (a b) (+ a b)) 0 mapped)))"
+                      "  (list sum (oneshot-churn 25 0)))",
+                      "(1425 650)");
+
+    /* 3. Native indirect VM_OP_TAIL_CALL: deep 100k TCO, callee_reg < argc, mutual closure TCO */
+    assert_jit_parity("(define (tco-driver n acc step)"
+                      "  (if (= n 0) acc (step n acc step)))"
+                      "(define (make-stepper delta)"
+                      "  (lambda (n acc self)"
+                      "    (if (= n 0) acc (tco-driver (- n 1) (+ acc delta) self))))"
+                      "(define (tramp-0 f x y) (f x y))"
+                      "(define (tramp-hi a b f) (f (+ a 1) (+ b 2)))"
+                      "(define (mutual-indirect n e? o?)"
+                      "  (if (= n 0) #t (o? (- n 1) o? e?)))"
+                      "(define (odd-k n self other)"
+                      "  (if (= n 0) #f (other (- n 1) other self)))"
+                      "(let* ((delta 2)"
+                      "       (stepper (make-stepper delta))"
+                      "       (deep (tco-driver 100000 0 stepper))"
+                      "       (t0 (tramp-0 (lambda (u v) (+ (* u 10) v)) 3 4))"
+                      "       (thi (tramp-hi 5 6 (lambda (u v) (+ u v))))"
+                      "       (ev (mutual-indirect 20000 mutual-indirect odd-k)))"
+                      "  (list deep t0 thi ev))",
+                      "(200000 34 14 #t)");
+
+    /* 4. One-shot (count==1) -> one-shot -> static proc indirect tail chains & larger callee max_regs */
+    assert_jit_parity("(define (static-fin x) (+ x 1000))"
+                      "(define (call-static f n) (f n))"
+                      "(define (big-frame x)"
+                      "  (let* ((a (+ x 1)) (b (+ a 2)) (c (+ b 3)) (d (+ c 4))"
+                      "         (e (+ d 5)) (g (+ e 6)) (h (+ g 7)) (i (+ h 8))"
+                      "         (j (+ i 9)) (k (+ j 10)) (l (+ k 11)) (m (+ l 12)))"
+                      "    (+ m 1)))"
+                      "(define (chain-step k acc)"
+                      "  (if (= k 0) acc"
+                      "      (let ((res (((lambda (f1)"
+                      "                     (lambda (x) (f1 (+ x 1))))"
+                      "                   ((lambda (bias)"
+                      "                      (lambda (v) (call-static static-fin (+ v bias))))"
+                      "                    k))"
+                      "                  k)))"
+                      "        (chain-step (- k 1) (+ acc (call-static big-frame k) res)))))"
+                      "(chain-step 30 0)",
+                      "33795");
+
+    /* 5. Indirect tail call deopt fallbacks: variadic closure, C builtin, arity error & call/cc */
+    assert_jit_parity("(define (apply2 f x y) (f x y))"
+                      "(define (apply1 f x) (f x))"
+                      "(define (run-fallbacks k acc)"
+                      "  (if (= k 0) acc"
+                      "      (let* ((v1 (apply2 (lambda (a . rest) (+ a (car rest))) k (+ k 1)))"
+                      "             (v2 (apply2 + k 2))"
+                      "             (v3 (call-with-current-continuation"
+                      "                  (lambda (esc) (apply1 (lambda (n) (esc (+ n 3))) k))))"
+                      "             (v4 (guard (err (#t 100)) (apply2 (lambda (one) one) k 99))))"
+                      "        (run-fallbacks (- k 1) (+ acc v1 v2 v3 v4)))))"
+                      "(run-fallbacks 25 0)",
+                      "3950");
+}
+
 void test_jit_arm64_encoder_unit(void) {
     SCOPED_A64_BUF(b) {
         /* Verify canonical AArch64 instruction words */
@@ -1041,6 +1130,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_jit_rest_args_and_arity_errors);
     SUMMA_TEST_RUN(test_jit_containers_chars_and_minmax);
     SUMMA_TEST_RUN(test_jit_inline_cons_list_and_pair_release);
+    SUMMA_TEST_RUN(test_jit_symbol_boxing_proc_ret_and_indirect_tail_call);
     SUMMA_TEST_RUN(test_jit_arm64_encoder_unit);
     SUMMA_TEST_RUN(test_jit_x64_encoder_unit);
     summa_scheme_jit_shutdown();
