@@ -3025,7 +3025,8 @@ static SummaHttpClientError summa_http_cli__perform_internal(SummaHttpClient*   
             summa_http_cli__set_resp_err(resp, final_err, "request cancelled");
             goto done;
         }
-        if (strcmp(cur_url.scheme, "http") != 0) {
+        if (strcmp(cur_url.scheme, "http") != 0 &&
+            !(strcmp(cur_url.scheme, "https") == 0 && dial_fn != summa_http_transport_dial_tcp)) {
             final_err = SUMMA_HTTP_CLIENT_ERR_UNSUPPORTED_SCHEME;
             summa_http_cli__set_resp_err(resp, final_err, "only http:// scheme is supported without TLS transport");
             goto done;
@@ -4159,7 +4160,7 @@ SummaHttpClientError summa_http_client_sse_connect(const SummaHttpClientSseConfi
     SummaHttpUrl url = {0};
     if (!summa_http_url_parse(cfg->url, &url))
         return SUMMA_HTTP_CLIENT_ERR_INVALID_URL;
-    if (strcmp(url.scheme, "http") != 0) {
+    if (strcmp(url.scheme, "http") != 0 && !(strcmp(url.scheme, "https") == 0 && cfg->dial_fn != nullptr)) {
         summa_http_url_free(&url);
         return SUMMA_HTTP_CLIENT_ERR_UNSUPPORTED_SCHEME;
     }
@@ -4424,7 +4425,8 @@ SummaHttpClientError summa_http_client_ws_connect(const SummaHttpClientWsConfig*
     SummaHttpUrl url = {0};
     if (!summa_http_url_parse(cfg->url, &url))
         return SUMMA_HTTP_CLIENT_ERR_INVALID_URL;
-    if (strcmp(url.scheme, "ws") != 0 && strcmp(url.scheme, "http") != 0) {
+    if (strcmp(url.scheme, "ws") != 0 && strcmp(url.scheme, "http") != 0 &&
+        !((strcmp(url.scheme, "wss") == 0 || strcmp(url.scheme, "https") == 0) && cfg->dial_fn != nullptr)) {
         summa_http_url_free(&url);
         return SUMMA_HTTP_CLIENT_ERR_UNSUPPORTED_SCHEME;
     }
