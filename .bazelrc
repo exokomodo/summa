@@ -3,7 +3,7 @@
 
 test --test_output=errors
 
-# Treat external repository headers (@sdl3, @stb) as system headers so
+# Treat external repository headers (@sdl3) as system headers so
 # first-party -Werror flags in defs.bzl stay strict.
 build --features=external_include_paths
 

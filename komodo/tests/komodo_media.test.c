@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <summa/image/image.h>
 #include <summa/test/test.h>
 
 static void test_texture_atlas_sprite_and_png_roundtrip(void) {
@@ -69,7 +70,7 @@ static void test_texture_atlas_sprite_and_png_roundtrip(void) {
     SUMMA_TEST_ASSERT_EQ(12, outside_clip.g);
     SUMMA_TEST_ASSERT_EQ(18, outside_clip.b);
 
-    /* Encode framebuffer to PNG and reload through stbi_load_from_memory */
+    /* Encode framebuffer to PNG and reload through summa/image */
     uint8_t* png_bytes = nullptr;
     size_t   png_len   = 0;
     SUMMA_TEST_ASSERT(km_png_encode(eng.fb.width, eng.fb.height, eng.fb.pixels, &png_bytes, &png_len));
@@ -83,9 +84,32 @@ static void test_texture_atlas_sprite_and_png_roundtrip(void) {
     size_t idx = (30u * 160u + 30u) * 4u;
     SUMMA_TEST_ASSERT_EQ(blue_px.b, rt->pixels[idx + 2u]);
 
+    /* Also reload non-PNG formats (QOI and BMP) through km_texture_load_memory */
+    SummaImageEncodeResult qoi_enc =
+        summa_image_encode(SUMMA_IMAGE_FORMAT_QOI, eng.fb.pixels, eng.fb.width, eng.fb.height, 4u);
+    SUMMA_TEST_ASSERT_EQ(SUMMA_IMAGE_OK, qoi_enc.error);
+    KmTextureId qoi_id = km_texture_load_memory(&eng.textures, qoi_enc.data, qoi_enc.len, KM_FILTER_NEAREST);
+    summa_image_encode_result_free(&qoi_enc);
+    SUMMA_TEST_ASSERT(qoi_id != 0);
+    const KmTexture* qt = km_texture_get(&eng.textures, qoi_id);
+    SUMMA_TEST_ASSERT(qt != nullptr && qt->width == 160u && qt->height == 120u);
+    SUMMA_TEST_ASSERT_EQ(blue_px.b, qt->pixels[idx + 2u]);
+
+    SummaImageEncodeResult bmp_enc =
+        summa_image_encode(SUMMA_IMAGE_FORMAT_BMP, eng.fb.pixels, eng.fb.width, eng.fb.height, 4u);
+    SUMMA_TEST_ASSERT_EQ(SUMMA_IMAGE_OK, bmp_enc.error);
+    KmTextureId bmp_id = km_texture_load_memory(&eng.textures, bmp_enc.data, bmp_enc.len, KM_FILTER_NEAREST);
+    summa_image_encode_result_free(&bmp_enc);
+    SUMMA_TEST_ASSERT(bmp_id != 0);
+    const KmTexture* bt = km_texture_get(&eng.textures, bmp_id);
+    SUMMA_TEST_ASSERT(bt != nullptr && bt->width == 160u && bt->height == 120u);
+    SUMMA_TEST_ASSERT_EQ(blue_px.b, bt->pixels[idx + 2u]);
+
     km_texture_destroy(&eng.textures, tid);
     km_texture_destroy(&eng.textures, lin_id);
     km_texture_destroy(&eng.textures, reloaded);
+    km_texture_destroy(&eng.textures, qoi_id);
+    km_texture_destroy(&eng.textures, bmp_id);
     SUMMA_TEST_ASSERT(km_texture_get(&eng.textures, tid) == nullptr);
 
     km_engine_free(&eng);

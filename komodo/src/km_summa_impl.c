@@ -21,3 +21,6 @@
 
 #define SUMMA_TTF_IMPLEMENTATION
 #include <summa/ttf/ttf.h>
+
+#define SUMMA_IMAGE_IMPLEMENTATION
+#include <summa/image/image.h>
