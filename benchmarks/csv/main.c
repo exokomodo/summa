@@ -1,7 +1,18 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #define SUMMA_TIME_IMPLEMENTATION
 #define SUMMA_CSV_IMPLEMENTATION
-#include <summa/csv/csv.h>
 #include <summa/time/time.h>
+
+#include <summa/csv/csv.h>
 
 #include <stdint.h>
 #include <stdio.h>
