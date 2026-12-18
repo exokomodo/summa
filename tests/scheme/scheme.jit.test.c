@@ -691,6 +691,61 @@ void test_jit_containers_chars_and_minmax(void) {
                       "((2 10 3) (2 110 203) (2 10 3))");
 }
 
+void test_jit_inline_cons_list_and_pair_release(void) {
+    /* 1. cons & small list (1..4 and 5+ args) across all 6 fast inline types + slow heap/imm types */
+    assert_jit_parity("(define (mk-all k x s v)"
+                      "  (if (= k 0)"
+                      "      (let* ((a (list 42))"
+                      "             (b (list -0.0 'sym))"
+                      "             (c (list #t () +nan.0))"
+                      "             (d (list 1 2 3 a))"
+                      "             (e (list 1 2 3 4 5))"
+                      "             (f (cons #\\z (cons s (cons v (cons 100000000000000000000 (lambda (y) y)))))))"
+                      "        (list (car a) (eqv? (car b) -0.0) (cadr b)"
+                      "              (car c) (null? (cadr c)) (nan? (list-ref c 2))"
+                      "              (length d) (caar (cdddr d)) (length e)"
+                      "              (car f) (cadr f) (vector-ref (car (cddr f)) 0) ((cdr (cdddr f)) 9)))"
+                      "      (begin (list 1 2) (list 1 2 3 4) (cons x '()) (mk-all (- k 1) x s v))))"
+                      "(mk-all 15 7 \"hi\" #(99))",
+                      "(42 #t sym #t #t #t 4 42 5 #\\z \"hi\" 99 9)");
+
+    /* 2. Multi-slab live pairs (>1500 across >=3 512-slot slabs) + build/drop reuse cycle */
+    assert_jit_parity("(define (build-n n acc)"
+                      "  (if (= n 0) acc (build-n (- n 1) (cons n acc))))"
+                      "(define (drop-churn k acc)"
+                      "  (if (= k 0) acc"
+                      "      (let ((xs (build-n 600 '())))"
+                      "        (drop-churn (- k 1) (+ acc (car xs) (length xs))))))"
+                      "(let* ((big (build-n 1600 '()))"
+                      "       (churn (drop-churn 15 0)))"
+                      "  (list (length big) (car big) (list-ref big 1599) churn))",
+                      "(1600 1 1600 9015)");
+
+    /* 3. Self-cons shared car/cdr retain parity */
+    assert_jit_parity("(define (self-cons-loop k acc)"
+                      "  (if (= k 0) acc"
+                      "      (let* ((p (cons k (+ k 1)))"
+                      "             (q (cons p p)))"
+                      "        (self-cons-loop (- k 1) (+ acc (car (car q)) (cdr (cdr q)))))))"
+                      "(self-cons-loop 30 0)",
+                      "960");
+
+    /* 4. Mixed scalar/heap spine release + mid-spine slow handoff + registered circular pairs */
+    assert_jit_parity("(define (mixed-churn k acc)"
+                      "  (if (= k 0) acc"
+                      "      (let* ((tail (list 10 20 \"mid\" #(30)))"
+                      "             (head (cons 1 (cons #t (cons 'x tail))))"
+                      "             (l2 (list \"front\" 2 3 4)))"
+                      "        (mixed-churn (- k 1) (+ acc (car head) (length tail) (length l2))))))"
+                      "(define (cycle-step k acc)"
+                      "  (if (= k 0) acc"
+                      "      (let ((c (cons k (cons (+ k 1) '()))))"
+                      "        (set-cdr! (cdr c) c)"
+                      "        (cycle-step (- k 1) (+ acc (car c) (cadr c))))))"
+                      "(list (mixed-churn 25 0) (cycle-step 40 0))",
+                      "(225 1680)");
+}
+
 void test_jit_arm64_encoder_unit(void) {
     SCOPED_A64_BUF(b) {
         /* Verify canonical AArch64 instruction words */
@@ -985,6 +1040,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_jit_callcc_dynamic_wind_and_guard);
     SUMMA_TEST_RUN(test_jit_rest_args_and_arity_errors);
     SUMMA_TEST_RUN(test_jit_containers_chars_and_minmax);
+    SUMMA_TEST_RUN(test_jit_inline_cons_list_and_pair_release);
     SUMMA_TEST_RUN(test_jit_arm64_encoder_unit);
     SUMMA_TEST_RUN(test_jit_x64_encoder_unit);
     summa_scheme_jit_shutdown();
