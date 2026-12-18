@@ -23,6 +23,7 @@ Zero external dependencies — only standard C23:
 | `http/`        | HTTP/1.1 server & client (RFC 9110/10008, routing, JWT/auth, JSON/forms, streaming, SSE, WebSockets, Scheme)  |
 | `image/`       | Zero-dependency C23 multi-format image codec (PNG via `summa/png`, QOI, BMP, TGA, Netpbm P2/P3/P5/P6)         |
 | `json/`        | Strict RFC 8259 JSON parser, UTF-8 DOM/builder, and serializer                                                |
+| `kv/`          | Embedded CRC-32 WAL KV store (AVL scans, atomic batches, TTL, ChaCha20-Poly1305 encryption, Scheme bindings)  |
 | `macros/`      | Token pasting & utility macros                                                                                |
 | `modeler/`     | Half-edge/n-gon 3D mesh editor, UVs, modifiers, rigging, `.mesh.dron`, `.obj`/`.gltf`/`.glb`                  |
 | `pixelart/`    | Multi-layer sprite studio, blends, dithering, symmetry, animation tags, `^PixelSprite` DRON                   |
