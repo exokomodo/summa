@@ -242,6 +242,8 @@ static const char* summa_http_cli_scm__err_symbol(SummaHttpClientError err) {
         return "ws-protocol";
     case SUMMA_HTTP_CLIENT_ERR_JSON:
         return "json";
+    case SUMMA_HTTP_CLIENT_ERR_DECOMPRESS:
+        return "decompress";
     case SUMMA_HTTP_CLIENT_ERR_MEM:
         return "mem";
     default:
@@ -264,6 +266,8 @@ typedef struct SummaHttpCliScmOwnedReq {
     int              total_timeout_ms;
     int              max_redirects;
     bool             disable_redirects;
+    size_t           max_response_body_bytes;
+    bool             disable_auto_decompress;
 } SummaHttpCliScmOwnedReq;
 
 static void summa_http_cli_scm__owned_req_free(SummaHttpCliScmOwnedReq* r) {
@@ -498,6 +502,15 @@ static bool summa_http_cli_scm__apply_req_alist(
                     else
                         out->max_redirects = (int)mr;
                 }
+            } else if (v && (summa_http_cli_scm__key_matches(key, "auto-decompress?") ||
+                             summa_http_cli_scm__key_matches(key, "auto-decompress"))) {
+                out->disable_auto_decompress = !summa_scheme_truthy(v);
+            } else if (v && summa_http_cli_scm__key_matches(key, "disable-auto-decompress")) {
+                out->disable_auto_decompress = summa_scheme_truthy(v);
+            } else if (v && summa_http_cli_scm__key_matches(key, "max-response-body-bytes")) {
+                int64_t mb = 0;
+                if (summa_scheme_number_to_i64(v, &mb) && mb > 0)
+                    out->max_response_body_bytes = (size_t)mb;
             }
         }
         cur = cur.value.pair->cdr;
@@ -570,18 +583,20 @@ static bool summa_http_cli_scm__build_owned_req(const SummaSchemeValue*  spec_or
 }
 
 static SummaHttpClientRequest summa_http_cli_scm__to_c_req(const SummaHttpCliScmOwnedReq* owned) {
-    SummaHttpClientRequest req = summa_http_client_request_default();
-    req.method                 = owned->method;
-    req.url                    = owned->url;
-    req.headers                = owned->headers;
-    req.header_count           = owned->header_count;
-    req.body                   = owned->body;
-    req.body_len               = owned->body_len;
-    req.connect_timeout_ms     = owned->connect_timeout_ms;
-    req.read_timeout_ms        = owned->read_timeout_ms;
-    req.total_timeout_ms       = owned->total_timeout_ms;
-    req.max_redirects          = owned->max_redirects;
-    req.disable_redirects      = owned->disable_redirects;
+    SummaHttpClientRequest req  = summa_http_client_request_default();
+    req.method                  = owned->method;
+    req.url                     = owned->url;
+    req.headers                 = owned->headers;
+    req.header_count            = owned->header_count;
+    req.body                    = owned->body;
+    req.body_len                = owned->body_len;
+    req.connect_timeout_ms      = owned->connect_timeout_ms;
+    req.read_timeout_ms         = owned->read_timeout_ms;
+    req.total_timeout_ms        = owned->total_timeout_ms;
+    req.max_redirects           = owned->max_redirects;
+    req.disable_redirects       = owned->disable_redirects;
+    req.max_response_body_bytes = owned->max_response_body_bytes;
+    req.disable_auto_decompress = owned->disable_auto_decompress;
     return req;
 }
 
@@ -1452,6 +1467,11 @@ static SummaSchemeError summa_http_cli_scm__native_make_client([[maybe_unused]] 
                     cfg.enable_cookies = summa_scheme_truthy(v);
                 } else if (v && summa_http_cli_scm__key_matches(key, "keep-alive?")) {
                     cfg.disable_keepalive = !summa_scheme_truthy(v);
+                } else if (v && (summa_http_cli_scm__key_matches(key, "auto-decompress?") ||
+                                 summa_http_cli_scm__key_matches(key, "auto-decompress"))) {
+                    cfg.disable_auto_decompress = !summa_scheme_truthy(v);
+                } else if (v && summa_http_cli_scm__key_matches(key, "disable-auto-decompress")) {
+                    cfg.disable_auto_decompress = summa_scheme_truthy(v);
                 } else if (v && summa_http_cli_scm__key_matches(key, "connect-timeout-ms")) {
                     if (summa_scheme_number_to_i64(v, &iv) && iv > 0)
                         cfg.connect_timeout_ms = (int)iv;

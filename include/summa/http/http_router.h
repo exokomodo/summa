@@ -24,6 +24,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <summa/deflate/deflate.h>
 #include <summa/http/http.h>
 #include <summa/regex/regex.h>
 
@@ -31,6 +32,7 @@
 
 #define SUMMA_HTTP_ROUTER_MAX_PARAMS 32u
 #define SUMMA_HTTP_ROUTER_DEFAULT_MAX_STATIC_BYTES (16u * 1024u * 1024u)
+#define SUMMA_HTTP_COMPRESS_DEFAULT_MIN_BYTES 256u
 
 /* ── Types ────────────────────────────────────────────────────────────────── */
 
@@ -86,6 +88,14 @@ typedef struct SummaHttpLoggerConfig {
     SummaHttpAccessLogFn callback;
     void*                user_ctx;
 } SummaHttpLoggerConfig;
+
+typedef struct SummaHttpCompressConfig {
+    size_t min_bytes;          /* 0 => SUMMA_HTTP_COMPRESS_DEFAULT_MIN_BYTES (256) */
+    int    level;              /* <= 0 => default (6), 1..9 => DEFLATE compression level */
+    bool   disable_gzip;       /* false => gzip (RFC 1952) enabled */
+    bool   disable_deflate;    /* false => deflate (RFC 1950 zlib) enabled */
+    bool   compress_all_types; /* false => only compressible MIME types */
+} SummaHttpCompressConfig;
 
 typedef struct SummaHttpStaticConfig {
     const char* root_dir;       /* required filesystem root directory */
@@ -166,6 +176,15 @@ void summa_http_router_logger_middleware(const SummaHttpRequest* req,
                                          const SummaHttpNext*    next_ctx,
                                          void*                   mw_ctx);
 
+SummaHttpCompressConfig summa_http_compress_config_default(void);
+void                    summa_http_router_compress_middleware(const SummaHttpRequest* req,
+                                                              SummaHttpResponse*      resp,
+                                                              uint32_t                worker_id,
+                                                              void*                   worker_tls,
+                                                              SummaHttpNextFn         next,
+                                                              const SummaHttpNext*    next_ctx,
+                                                              void*                   mw_ctx);
+
 SummaHttpStaticConfig summa_http_static_config_default(const char* root_dir);
 const char*           summa_http_router_guess_mime(const char* path);
 bool                  summa_http_router_serve_static_file(const char*        root_dir,
@@ -188,6 +207,247 @@ void                  summa_http_router_static_handler(
 /* Registers (summa http) router & middleware DSL into `env` (matches SummaHttpSchemeExtFn). */
 bool summa_http_router_scheme_register(SummaSchemeEnvironment env);
 #endif
+
+/* ── Shared Compression Negotiation & Header Helpers ──────────────────────── */
+#if (defined(SUMMA_HTTP_ROUTER_IMPLEMENTATION) || defined(SUMMA_HTTP_ROUTER_SCHEME_IMPLEMENTATION)) && \
+    !defined(SUMMA_HTTP_ROUTER_COMPRESS_HELPERS_ONCE)
+#define SUMMA_HTTP_ROUTER_COMPRESS_HELPERS_ONCE
+
+#include <ctype.h>
+#include <string.h>
+
+static bool summa_http_router__cmp_eq_ci_n(const char* a, size_t alen, const char* b) {
+    if (!a || !b)
+        return false;
+    size_t blen = strlen(b);
+    if (alen != blen)
+        return false;
+    for (size_t i = 0u; i < alen; ++i) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
+            return false;
+    }
+    return true;
+}
+
+static bool summa_http_router__header_has_token_ci(const char* val, const char* token) {
+    if (!val || !token || !*token)
+        return false;
+    const char* p = val;
+    while (*p != '\0') {
+        const char* start = p;
+        while (*p != '\0' && *p != ',')
+            ++p;
+        const char* end = p;
+        for (const char* q = start; q < end; ++q) {
+            if (*q == ';' || *q == '=') {
+                end = q;
+                break;
+            }
+        }
+        while (start < end && (*start == ' ' || *start == '\t'))
+            ++start;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+            --end;
+        if (end > start && summa_http_router__cmp_eq_ci_n(start, (size_t)(end - start), token))
+            return true;
+        if (*p == ',')
+            ++p;
+    }
+    return false;
+}
+
+static bool summa_http_router__is_compressible_mime(const char* content_type) {
+    if (!content_type || !*content_type)
+        return false;
+    const char* start = content_type;
+    while (*start == ' ' || *start == '\t')
+        ++start;
+    const char* end = start;
+    while (*end != '\0' && *end != ';')
+        ++end;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+        --end;
+    size_t len = (size_t)(end - start);
+    if (len == 0u)
+        return false;
+
+    if (len >= 5u && tolower((unsigned char)start[0]) == 't' && tolower((unsigned char)start[1]) == 'e' &&
+        tolower((unsigned char)start[2]) == 'x' && tolower((unsigned char)start[3]) == 't' && start[4] == '/') {
+        return true;
+    }
+    if (len >= 5u && summa_http_router__cmp_eq_ci_n(start + len - 5u, 5u, "+json"))
+        return true;
+    if (len >= 4u && summa_http_router__cmp_eq_ci_n(start + len - 4u, 4u, "+xml"))
+        return true;
+
+    static const char* const COMPRESSIBLE_TYPES[] = {
+        "application/json",
+        "application/javascript",
+        "application/ecmascript",
+        "application/xml",
+        "application/xhtml+xml",
+        "application/rss+xml",
+        "application/atom+xml",
+        "application/wasm",
+        "application/x-www-form-urlencoded",
+        "image/svg+xml",
+    };
+    for (size_t i = 0u; i < sizeof(COMPRESSIBLE_TYPES) / sizeof(COMPRESSIBLE_TYPES[0]); ++i) {
+        if (summa_http_router__cmp_eq_ci_n(start, len, COMPRESSIBLE_TYPES[i]))
+            return true;
+    }
+    return false;
+}
+
+static bool summa_http_router__parse_qvalue(const char* s, size_t len, int* out_q) {
+    if (!s || len == 0u || !out_q)
+        return false;
+    if (s[0] == '1') {
+        if (len == 1u) {
+            *out_q = 1000;
+            return true;
+        }
+        if (s[1] != '.' || len > 5u)
+            return false;
+        for (size_t i = 2u; i < len; ++i) {
+            if (s[i] != '0')
+                return false;
+        }
+        *out_q = 1000;
+        return true;
+    }
+    if (s[0] == '0') {
+        if (len == 1u) {
+            *out_q = 0;
+            return true;
+        }
+        if (s[1] != '.' || len > 5u)
+            return false;
+        int val   = 0;
+        int scale = 100;
+        for (size_t i = 2u; i < len; ++i) {
+            if (s[i] < '0' || s[i] > '9')
+                return false;
+            val += (int)(s[i] - '0') * scale;
+            scale /= 10;
+        }
+        *out_q = val;
+        return true;
+    }
+    return false;
+}
+
+static const char*
+summa_http_router__negotiate_encoding(const char* accept_encoding, bool allow_gzip, bool allow_deflate) {
+    if (!accept_encoding || !*accept_encoding || (!allow_gzip && !allow_deflate))
+        return nullptr;
+
+    bool has_gzip     = false;
+    bool has_deflate  = false;
+    bool has_identity = false;
+    bool has_star     = false;
+    int  q_gzip       = 0;
+    int  q_deflate    = 0;
+    int  q_identity   = 0;
+    int  q_star       = 0;
+
+    const char* p = accept_encoding;
+    while (*p != '\0') {
+        const char* item_start = p;
+        while (*p != '\0' && *p != ',')
+            ++p;
+        const char* item_end = p;
+        if (*p == ',')
+            ++p;
+
+        const char* tok_end = item_start;
+        while (tok_end < item_end && *tok_end != ';')
+            ++tok_end;
+
+        const char* tok_start = item_start;
+        while (tok_start < tok_end && (*tok_start == ' ' || *tok_start == '\t'))
+            ++tok_start;
+        const char* tok_trim_end = tok_end;
+        while (tok_trim_end > tok_start && (tok_trim_end[-1] == ' ' || tok_trim_end[-1] == '\t'))
+            --tok_trim_end;
+        if (tok_trim_end == tok_start)
+            continue;
+
+        int         q       = 1000;
+        bool        valid_q = true;
+        const char* param   = tok_end;
+        while (param < item_end) {
+            ++param;
+            const char* pend = param;
+            while (pend < item_end && *pend != ';')
+                ++pend;
+            const char* ps = param;
+            while (ps < pend && (*ps == ' ' || *ps == '\t'))
+                ++ps;
+            const char* pe = pend;
+            while (pe > ps && (pe[-1] == ' ' || pe[-1] == '\t'))
+                --pe;
+            if ((size_t)(pe - ps) >= 2u && (ps[0] == 'q' || ps[0] == 'Q')) {
+                const char* eq = ps + 1;
+                while (eq < pe && (*eq == ' ' || *eq == '\t'))
+                    ++eq;
+                if (eq < pe && *eq == '=') {
+                    const char* qs = eq + 1;
+                    while (qs < pe && (*qs == ' ' || *qs == '\t'))
+                        ++qs;
+                    if (!summa_http_router__parse_qvalue(qs, (size_t)(pe - qs), &q))
+                        valid_q = false;
+                    break;
+                }
+            }
+            param = pend;
+        }
+        if (!valid_q)
+            continue;
+
+        size_t tlen = (size_t)(tok_trim_end - tok_start);
+        if (summa_http_router__cmp_eq_ci_n(tok_start, tlen, "gzip") ||
+            summa_http_router__cmp_eq_ci_n(tok_start, tlen, "x-gzip")) {
+            if (!has_gzip || q > q_gzip)
+                q_gzip = q;
+            has_gzip = true;
+        } else if (summa_http_router__cmp_eq_ci_n(tok_start, tlen, "deflate")) {
+            if (!has_deflate || q > q_deflate)
+                q_deflate = q;
+            has_deflate = true;
+        } else if (summa_http_router__cmp_eq_ci_n(tok_start, tlen, "identity")) {
+            if (!has_identity || q > q_identity)
+                q_identity = q;
+            has_identity = true;
+        } else if (tlen == 1u && tok_start[0] == '*') {
+            if (!has_star || q > q_star)
+                q_star = q;
+            has_star = true;
+        }
+    }
+
+    int eff_gzip    = allow_gzip ? (has_gzip ? q_gzip : (has_star ? q_star : 0)) : 0;
+    int eff_deflate = allow_deflate ? (has_deflate ? q_deflate : (has_star ? q_star : 0)) : 0;
+    int eff_ident   = has_identity ? q_identity : 0;
+
+    const char* best_enc = nullptr;
+    int         best_q   = 0;
+    if (eff_gzip > 0 && eff_gzip >= eff_deflate) {
+        best_enc = "gzip";
+        best_q   = eff_gzip;
+    } else if (eff_deflate > 0) {
+        best_enc = "deflate";
+        best_q   = eff_deflate;
+    }
+
+    if (!best_enc || best_q <= 0)
+        return nullptr;
+    if (has_identity && eff_ident > best_q)
+        return nullptr;
+    return best_enc;
+}
+
+#endif /* SUMMA_HTTP_ROUTER_COMPRESS_HELPERS_ONCE */
 
 /* ── C Router Implementation ──────────────────────────────────────────────── */
 #ifdef SUMMA_HTTP_ROUTER_IMPLEMENTATION
@@ -1275,6 +1535,43 @@ const char* summa_http_router_param(const SummaHttpRequest* req, const char* nam
 
 /* ── Built-in CORS Middleware ─────────────────────────────────────────────── */
 
+static const char* summa_http_router__resp_get_header(const SummaHttpResponse* resp, const char* name) {
+    if (!resp || !name)
+        return nullptr;
+    for (size_t i = 0u; i < resp->header_count; ++i) {
+        if (resp->headers[i].name && summa_http_router__eq_ci(resp->headers[i].name, name))
+            return resp->headers[i].value;
+    }
+    return nullptr;
+}
+
+static void summa_http_router__resp_append_vary(SummaHttpResponse* resp, const char* token) {
+    if (!resp || !token || !*token)
+        return;
+    const char* existing = summa_http_router__resp_get_header(resp, "vary");
+    if (!existing || !*existing) {
+        (void)summa_http_response_set_header(resp, "Vary", token);
+        return;
+    }
+    const char* s = existing;
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    if (strcmp(s, "*") == 0 || summa_http_router__header_has_token_ci(existing, token))
+        return;
+
+    size_t elen   = strlen(existing);
+    size_t tlen   = strlen(token);
+    char*  merged = malloc(elen + 2u + tlen + 1u);
+    if (!merged)
+        return;
+    memcpy(merged, existing, elen);
+    merged[elen]      = ',';
+    merged[elen + 1u] = ' ';
+    memcpy(merged + elen + 2u, token, tlen + 1u);
+    (void)summa_http_response_set_header(resp, "Vary", merged);
+    free(merged);
+}
+
 SummaHttpCorsConfig summa_http_cors_config_default(void) {
     return (SummaHttpCorsConfig){
         .allow_origin      = "*",
@@ -1314,7 +1611,7 @@ void summa_http_router_cors_middleware(const SummaHttpRequest* req,
         resp->status = 204;
         summa_http_response_set_header(resp, "Access-Control-Allow-Origin", origin_out);
         if (vary_origin)
-            summa_http_response_set_header(resp, "Vary", "Origin");
+            summa_http_router__resp_append_vary(resp, "Origin");
         const char* methods = (cfg->allow_methods && *cfg->allow_methods)
                                   ? cfg->allow_methods
                                   : "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, QUERY";
@@ -1338,7 +1635,7 @@ void summa_http_router_cors_middleware(const SummaHttpRequest* req,
 
     summa_http_response_set_header(resp, "Access-Control-Allow-Origin", origin_out);
     if (vary_origin)
-        summa_http_response_set_header(resp, "Vary", "Origin");
+        summa_http_router__resp_append_vary(resp, "Origin");
     if (cfg->expose_headers && *cfg->expose_headers)
         summa_http_response_set_header(resp, "Access-Control-Expose-Headers", cfg->expose_headers);
     if (cfg->allow_credentials)
@@ -1377,6 +1674,135 @@ void summa_http_router_logger_middleware(const SummaHttpRequest* req,
                 resp ? resp->status : 0,
                 (unsigned long long)dt);
     }
+}
+
+/* ── Built-in Gzip / Deflate Compression Middleware ───────────────────────── */
+
+SummaHttpCompressConfig summa_http_compress_config_default(void) {
+    return (SummaHttpCompressConfig){
+        .min_bytes          = SUMMA_HTTP_COMPRESS_DEFAULT_MIN_BYTES,
+        .level              = SUMMA_DEFLATE_LEVEL_BALANCED,
+        .disable_gzip       = false,
+        .disable_deflate    = false,
+        .compress_all_types = false,
+    };
+}
+
+void summa_http_router_compress_middleware(const SummaHttpRequest* req,
+                                           SummaHttpResponse*      resp,
+                                           uint32_t                worker_id,
+                                           void*                   worker_tls,
+                                           SummaHttpNextFn         next,
+                                           const SummaHttpNext*    next_ctx,
+                                           void*                   mw_ctx) {
+    next(req, resp, worker_id, worker_tls, next_ctx);
+
+    if (!req || !resp)
+        return;
+
+    SummaHttpCompressConfig cfg =
+        mw_ctx ? *(const SummaHttpCompressConfig*)mw_ctx : summa_http_compress_config_default();
+    if (cfg.disable_gzip && cfg.disable_deflate)
+        return;
+
+    if (req->method && strcmp(req->method, "HEAD") == 0)
+        return;
+    if (resp->status < 200 || resp->status == 204 || resp->status == 205 || resp->status == 304)
+        return;
+
+    const char* existing_ce = summa_http_router__resp_get_header(resp, "content-encoding");
+    if (existing_ce && *existing_ce)
+        return;
+    const char* content_range = summa_http_router__resp_get_header(resp, "content-range");
+    if (content_range && *content_range)
+        return;
+    const char* cache_ctrl = summa_http_router__resp_get_header(resp, "cache-control");
+    if (cache_ctrl && summa_http_router__header_has_token_ci(cache_ctrl, "no-transform"))
+        return;
+
+    size_t min_bytes = (cfg.min_bytes > 0u) ? cfg.min_bytes : SUMMA_HTTP_COMPRESS_DEFAULT_MIN_BYTES;
+    if (!resp->body || resp->body_len < min_bytes)
+        return;
+
+    if (!cfg.compress_all_types) {
+        const char* ct = summa_http_router__resp_get_header(resp, "content-type");
+        if (!summa_http_router__is_compressible_mime(ct))
+            return;
+    }
+
+    summa_http_router__resp_append_vary(resp, "Accept-Encoding");
+
+    const char* ae_vals[16];
+    size_t      ae_count = summa_http_request_header_all(req, "accept-encoding", ae_vals, 16u);
+    if (ae_count == 0u)
+        return;
+    size_t ae_cap = (ae_count < 16u) ? ae_count : 16u;
+
+    const char* chosen_ae = ae_vals[0];
+    char*       joined_ae = nullptr;
+    if (ae_cap > 1u) {
+        size_t total = 1u;
+        for (size_t i = 0u; i < ae_cap; ++i) {
+            if (ae_vals[i] && *ae_vals[i])
+                total += strlen(ae_vals[i]) + 2u;
+        }
+        joined_ae = malloc(total);
+        if (!joined_ae)
+            return;
+        size_t pos = 0u;
+        for (size_t i = 0u; i < ae_cap; ++i) {
+            if (!ae_vals[i] || !*ae_vals[i])
+                continue;
+            size_t len = strlen(ae_vals[i]);
+            if (pos > 0u) {
+                joined_ae[pos++] = ',';
+                joined_ae[pos++] = ' ';
+            }
+            memcpy(joined_ae + pos, ae_vals[i], len);
+            pos += len;
+        }
+        joined_ae[pos] = '\0';
+        chosen_ae      = joined_ae;
+    }
+
+    const char* enc = summa_http_router__negotiate_encoding(chosen_ae, !cfg.disable_gzip, !cfg.disable_deflate);
+    free(joined_ae);
+    if (!enc)
+        return;
+
+    int level = cfg.level;
+    if (level <= 0)
+        level = SUMMA_DEFLATE_LEVEL_BALANCED;
+    else if (level > 9)
+        level = 9;
+    SummaDeflateCompressOptions dopts = {.level = level};
+
+    SummaDeflateResult cres = (strcmp(enc, "gzip") == 0)
+                                  ? summa_gzip_compress((const uint8_t*)resp->body, resp->body_len, &dopts)
+                                  : summa_zlib_compress((const uint8_t*)resp->body, resp->body_len, &dopts);
+
+    if (cres.error == SUMMA_DEFLATE_OK && cres.data && cres.len < resp->body_len) {
+        if (summa_http_response_set_body(resp, (const char*)cres.data, cres.len)) {
+            (void)summa_http_response_set_header(resp, "Content-Encoding", enc);
+            const char* etag = summa_http_router__resp_get_header(resp, "etag");
+            if (etag) {
+                while (*etag == ' ' || *etag == '\t')
+                    ++etag;
+                if (etag[0] == '"') {
+                    size_t elen  = strlen(etag);
+                    char*  wetag = malloc(elen + 3u);
+                    if (wetag) {
+                        wetag[0] = 'W';
+                        wetag[1] = '/';
+                        memcpy(wetag + 2u, etag, elen + 1u);
+                        (void)summa_http_response_set_header(resp, "ETag", wetag);
+                        free(wetag);
+                    }
+                }
+            }
+        }
+    }
+    summa_deflate_result_free(&cres);
 }
 
 /* ── Built-in Static Directory Responder Helper ───────────────────────────── */
@@ -1762,6 +2188,110 @@ static SummaSchemeError summa_http_router_scm__native_regex_valid([[maybe_unused
     return summa_success();
 }
 
+static SummaSchemeError
+summa_http_router_scm__native_compressible_type([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                const SummaList                               args,
+                                                [[maybe_unused]] void*                        userdata,
+                                                SummaSchemeValue*                             out) {
+    if (!args || args->length != 1u || args->value[0].type != SummaSchemeStringType ||
+        !args->value[0].value.string.value || !args->value[0].value.string.value->value) {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+    *out =
+        summa_make_scheme_boolean(summa_http_router__is_compressible_mime(args->value[0].value.string.value->value));
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_http_router_scm__native_header_has_token([[maybe_unused]] const SummaSchemeEnvironment env,
+                                               const SummaList                               args,
+                                               [[maybe_unused]] void*                        userdata,
+                                               SummaSchemeValue*                             out) {
+    if (!args || args->length != 2u || args->value[0].type != SummaSchemeStringType ||
+        !args->value[0].value.string.value || !args->value[0].value.string.value->value ||
+        args->value[1].type != SummaSchemeStringType || !args->value[1].value.string.value ||
+        !args->value[1].value.string.value->value) {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+    *out = summa_make_scheme_boolean(summa_http_router__header_has_token_ci(args->value[0].value.string.value->value,
+                                                                            args->value[1].value.string.value->value));
+    return summa_success();
+}
+
+static SummaSchemeError
+summa_http_router_scm__native_compress_negotiate([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                 const SummaList                               args,
+                                                 [[maybe_unused]] void*                        userdata,
+                                                 SummaSchemeValue*                             out) {
+    if (!args || args->length != 3u || args->value[0].type != SummaSchemeStringType ||
+        !args->value[0].value.string.value || !args->value[0].value.string.value->value) {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+    bool        allow_gzip    = summa_scheme_truthy(&args->value[1]);
+    bool        allow_deflate = summa_scheme_truthy(&args->value[2]);
+    const char* enc =
+        summa_http_router__negotiate_encoding(args->value[0].value.string.value->value, allow_gzip, allow_deflate);
+    *out = enc ? summa_make_scheme_string(enc) : summa_make_scheme_boolean(false);
+    return summa_success();
+}
+
+static SummaSchemeError summa_http_router_scm__native_compress_body([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                    const SummaList                               args,
+                                                                    [[maybe_unused]] void* userdata,
+                                                                    SummaSchemeValue*      out) {
+    if (!args || args->length != 4u || args->value[0].type != SummaSchemeStringType ||
+        !args->value[0].value.string.value || !args->value[0].value.string.value->value) {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+    const char*    enc  = args->value[0].value.string.value->value;
+    const uint8_t* src  = nullptr;
+    size_t         slen = 0u;
+    if (args->value[1].type == SummaSchemeStringType && args->value[1].value.string.value) {
+        src  = (const uint8_t*)args->value[1].value.string.value->value;
+        slen = args->value[1].value.string.value->length;
+    } else if (args->value[1].type == SummaSchemeBytevectorType && args->value[1].value.bytevector.value) {
+        src  = args->value[1].value.bytevector.value->data;
+        slen = args->value[1].value.bytevector.value->length;
+    } else {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+
+    int64_t lvl64 = 6;
+    int64_t min64 = (int64_t)SUMMA_HTTP_COMPRESS_DEFAULT_MIN_BYTES;
+    (void)summa_scheme_number_to_i64(&args->value[2], &lvl64);
+    (void)summa_scheme_number_to_i64(&args->value[3], &min64);
+    size_t min_bytes = (min64 > 0) ? (size_t)min64 : SUMMA_HTTP_COMPRESS_DEFAULT_MIN_BYTES;
+    if (!src || slen < min_bytes) {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+
+    int                         level = (lvl64 <= 0) ? SUMMA_DEFLATE_LEVEL_BALANCED : (lvl64 > 9 ? 9 : (int)lvl64);
+    SummaDeflateCompressOptions dopts = {.level = level};
+    SummaDeflateResult          cres  = {0};
+    if (strcmp(enc, "gzip") == 0)
+        cres = summa_gzip_compress(src, slen, &dopts);
+    else if (strcmp(enc, "deflate") == 0)
+        cres = summa_zlib_compress(src, slen, &dopts);
+    else {
+        *out = summa_make_scheme_boolean(false);
+        return summa_success();
+    }
+
+    if (cres.error == SUMMA_DEFLATE_OK && cres.data && cres.len < slen) {
+        *out = summa_make_scheme_bytevector(summa_scheme_bytevector_make_from_bytes(cres.data, cres.len));
+    } else {
+        *out = summa_make_scheme_boolean(false);
+    }
+    summa_deflate_result_free(&cres);
+    return summa_success();
+}
+
 /* Split into chunks well under the ISO C 4095-byte string literal limit (-Woverlength-strings). */
 static const char* const SUMMA_HTTP_ROUTER_SCHEME_PRELUDES[] = {
     /* Chunk 1: Basic alist / request / response helpers + path splitting */
@@ -1816,6 +2346,33 @@ static const char* const SUMMA_HTTP_ROUTER_SCHEME_PRELUDES[] = {
     "        (if (and (pair? (car hs)) (string? (caar hs)) (string-ci=? (caar hs) name))\n"
     "            #t\n"
     "            (loop (cdr hs))))))\n"
+    "\n"
+    "(define (summa-http-router-resp-hdr resp name)\n"
+    "  (let loop ((hs (summa-http-router-assoc-ref resp 'headers '())))\n"
+    "    (if (not (pair? hs))\n"
+    "        #f\n"
+    "        (if (and (pair? (car hs)) (string? (caar hs)) (string-ci=? (caar hs) name))\n"
+    "            (cdar hs)\n"
+    "            (loop (cdr hs))))))\n"
+    "\n"
+    "(define (summa-http-router-resp-add-vary resp token)\n"
+    "  (let ((cur (summa-http-router-resp-hdr resp \"Vary\")))\n"
+    "    (cond ((or (not cur) (string=? cur \"\"))\n"
+    "           (summa-http-router-resp-with-hdr resp \"Vary\" token))\n"
+    "          ((or (string=? cur \"*\") (%summa-http-header-has-token? cur token))\n"
+    "           resp)\n"
+    "          (else\n"
+    "           (summa-http-router-resp-with-hdr resp \"Vary\" (string-append cur \", \" token))))))\n"
+    "\n"
+    "(define (summa-http-router-req-headers-joined req name)\n"
+    "  (let loop ((hs (summa-http-router-assoc-ref req 'headers '())) (acc '()))\n"
+    "    (if (not (pair? hs))\n"
+    "        (if (null? acc) #f (summa-http-router-join-comma (reverse acc)))\n"
+    "        (let ((h (car hs)))\n"
+    "          (if (and (pair? h) (string? (car h)) (string-ci=? (car h) name) (string? (cdr h)) (> (string-length "
+    "(cdr h)) 0))\n"
+    "              (loop (cdr hs) (cons (cdr h) acc))\n"
+    "              (loop (cdr hs) acc))))))\n"
     "\n"
     "(define (summa-http-router-join-comma items)\n"
     "  (let loop ((rest items) (acc \"\"))\n"
@@ -2191,7 +2748,7 @@ static const char* const SUMMA_HTTP_ROUTER_SCHEME_PRELUDES[] = {
     "    (if (and (string=? (summa-http-router-req-method req) \"OPTIONS\") req-acrm)\n"
     "        (let* ((r0 (list (cons 'status 204) (cons 'headers '()) (cons 'body \"\")))\n"
     "               (r1 (summa-http-router-resp-with-hdr r0 \"Access-Control-Allow-Origin\" origin-out))\n"
-    "               (r2 (if vary? (summa-http-router-resp-with-hdr r1 \"Vary\" \"Origin\") r1))\n"
+    "               (r2 (if vary? (summa-http-router-resp-add-vary r1 \"Origin\") r1))\n"
     "               (r3 (summa-http-router-resp-with-hdr r2 \"Access-Control-Allow-Methods\" methods-cfg))\n"
     "               (ah (or headers-cfg req-acrh \"Content-Type, Authorization\"))\n"
     "               (r4 (summa-http-router-resp-with-hdr r3 \"Access-Control-Allow-Headers\" ah))\n"
@@ -2202,7 +2759,7 @@ static const char* const SUMMA_HTTP_ROUTER_SCHEME_PRELUDES[] = {
     "              r5))\n"
     "        (let* ((resp ((summa-http-router-ensure-proc handler) req))\n"
     "               (r1 (summa-http-router-resp-with-hdr resp \"Access-Control-Allow-Origin\" origin-out))\n"
-    "               (r2 (if vary? (summa-http-router-resp-with-hdr r1 \"Vary\" \"Origin\") r1))\n"
+    "               (r2 (if vary? (summa-http-router-resp-add-vary r1 \"Origin\") r1))\n"
     "               (r3 (if expose-cfg (summa-http-router-resp-with-hdr r2 \"Access-Control-Expose-Headers\" "
     "expose-cfg) r2)))\n"
     "          (if creds (summa-http-router-resp-with-hdr r3 \"Access-Control-Allow-Credentials\" \"true\") r3)))))\n"
@@ -2241,6 +2798,75 @@ static const char* const SUMMA_HTTP_ROUTER_SCHEME_PRELUDES[] = {
     "    (eval (list 'lambda '(req)\n"
     "                (list 'summa-http-router-mw-recover (list 'quote handler) (list 'quote on-err) 'req))\n"
     "          (interaction-environment))))\n",
+
+    /* Chunk 8a: Compression response helpers */
+    "(define (summa-http-router-resp-set-body resp new-body)\n"
+    "  (list (cons 'status (summa-http-router-assoc-ref resp 'status 200))\n"
+    "        (cons 'headers (summa-http-router-assoc-ref resp 'headers '()))\n"
+    "        (cons 'body new-body)))\n"
+    "\n"
+    "(define (summa-http-router-weaken-etag resp)\n"
+    "  (let ((etag (summa-http-router-resp-hdr resp \"ETag\")))\n"
+    "    (if (and etag (> (string-length etag) 0))\n"
+    "        (let ((trimmed (let loop ((i 0))\n"
+    "                         (if (and (< i (string-length etag))\n"
+    "                                  (or (char=? (string-ref etag i) #\\space)\n"
+    "                                      (char=? (string-ref etag i) #\\tab)))\n"
+    "                             (loop (+ i 1))\n"
+    "                             (substring etag i (string-length etag))))))\n"
+    "          (if (and (> (string-length trimmed) 0) (char=? (string-ref trimmed 0) #\\\"))\n"
+    "              (summa-http-router-resp-with-hdr resp \"ETag\" (string-append \"W/\" trimmed))\n"
+    "              resp))\n"
+    "        resp)))\n",
+
+    /* Chunk 8b: Compression middleware wrapper (wrap-compress) */
+    "(define (summa-http-router-mw-compress handler opts req)\n"
+    "  (let* ((raw-resp ((summa-http-router-ensure-proc handler) req))\n"
+    "         (resp (if (string? raw-resp)\n"
+    "                   (list (cons 'status 200) (cons 'headers '()) (cons 'body raw-resp))\n"
+    "                   raw-resp))\n"
+    "         (min-bytes (let ((m (summa-http-router-opt-ref opts 'min-bytes 256)))\n"
+    "                      (if (and (integer? m) (> m 0)) m 256)))\n"
+    "         (level (let ((l (summa-http-router-opt-ref opts 'level 6)))\n"
+    "                  (if (integer? l) l 6)))\n"
+    "         (allow-gzip (summa-http-router-opt-ref opts 'gzip? #t))\n"
+    "         (allow-deflate (summa-http-router-opt-ref opts 'deflate? #t))\n"
+    "         (all-types (summa-http-router-opt-ref opts 'compress-all? #f))\n"
+    "         (method (summa-http-router-req-method req))\n"
+    "         (st (summa-http-router-assoc-ref resp 'status 200))\n"
+    "         (ce (summa-http-router-resp-hdr resp \"Content-Encoding\"))\n"
+    "         (cr (summa-http-router-resp-hdr resp \"Content-Range\"))\n"
+    "         (cc (summa-http-router-resp-hdr resp \"Cache-Control\"))\n"
+    "         (ct (summa-http-router-resp-hdr resp \"Content-Type\"))\n"
+    "         (bd (summa-http-router-assoc-ref resp 'body \"\"))\n"
+    "         (blen (cond ((bytevector? bd) (bytevector-length bd))\n"
+    "                     ((string? bd) (bytevector-length (string->utf8 bd)))\n"
+    "                     (else 0))))\n"
+    "    (if (or (string=? method \"HEAD\")\n"
+    "            (< st 200) (= st 204) (= st 205) (= st 304)\n"
+    "            (and (not allow-gzip) (not allow-deflate))\n"
+    "            (and ce (> (string-length ce) 0))\n"
+    "            (and cr (> (string-length cr) 0))\n"
+    "            (and cc (%summa-http-header-has-token? cc \"no-transform\"))\n"
+    "            (< blen min-bytes)\n"
+    "            (and (not all-types) (or (not ct) (not (%summa-http-compressible-type? ct)))))\n"
+    "        resp\n"
+    "        (let* ((resp-v (summa-http-router-resp-add-vary resp \"Accept-Encoding\"))\n"
+    "               (ae (summa-http-router-req-headers-joined req \"Accept-Encoding\"))\n"
+    "               (enc (and ae (%summa-http-compress-negotiate ae allow-gzip allow-deflate)))\n"
+    "               (compressed (and enc (%summa-http-compress-body enc bd level min-bytes))))\n"
+    "          (if compressed\n"
+    "              (summa-http-router-weaken-etag\n"
+    "                (summa-http-router-resp-with-hdr\n"
+    "                  (summa-http-router-resp-set-body resp-v compressed)\n"
+    "                  \"Content-Encoding\" enc))\n"
+    "              resp-v)))))\n"
+    "\n"
+    "(define (wrap-compress handler . rest)\n"
+    "  (let ((opts (if (pair? rest) (car rest) '())))\n"
+    "    (eval (list 'lambda '(req)\n"
+    "                (list 'summa-http-router-mw-compress (list 'quote handler) (list 'quote opts) 'req))\n"
+    "          (interaction-environment))))\n",
 };
 
 bool summa_http_router_scheme_register(SummaSchemeEnvironment env) {
@@ -2253,6 +2879,10 @@ bool summa_http_router_scheme_register(SummaSchemeEnvironment env) {
     } NATIVES[] = {
         {"http-regex-match?", summa_http_router_scm__native_regex_match},
         {"%summa-http-regex-valid?", summa_http_router_scm__native_regex_valid},
+        {"%summa-http-compressible-type?", summa_http_router_scm__native_compressible_type},
+        {"%summa-http-header-has-token?", summa_http_router_scm__native_header_has_token},
+        {"%summa-http-compress-negotiate", summa_http_router_scm__native_compress_negotiate},
+        {"%summa-http-compress-body", summa_http_router_scm__native_compress_body},
     };
     for (size_t i = 0u; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
         SummaSchemeError err = summa_scheme_environment_define_native(env, NATIVES[i].name, NATIVES[i].fn, nullptr);
