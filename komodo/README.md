@@ -6,11 +6,9 @@ and `SDL-Game-Engine`) into a Raylib/Love2D-style C23 + `summa/scheme` runtime.
 ## Architecture
 
 - **`//komodo:core`**: Zero-leak C23 draw list, 5x7 bitmap font + TrueType font atlas (`km_ttf` backed by
-  `summa/ttf`), RGBA8 textures and sprite-sheet atlas (`km_texture`), deterministic software audio mixer/synth/WAV
-  loader (`km_audio`), immediate-mode UI (`km_ui`), OpenWomb-style deterministic RNG/state/input-replay engine
-  (`km_engine`), software rasterizer + zero-dep PNG writer (`km_raster`), and DRON snapshots.
-- **`//komodo:stb_impl`**: Strictly isolated `@stb` (`stb_image`) translation unit so third-party
-  warnings and headers never leak into `include/summa/` or first-party `SUMMA_COPTS` code.
+  `summa/ttf`), RGBA8 textures (`km_texture` backed by `summa/image`) and sprite-sheet atlas, deterministic software
+  audio mixer/synth/WAV loader (`km_audio`), immediate-mode UI (`km_ui`), OpenWomb-style deterministic RNG/state/input-replay
+  engine (`km_engine`), software rasterizer + zero-dep PNG writer (`km_raster`), and DRON snapshots.
 - **`//komodo:scheme`**: Embedded `summa/scheme` cartridge host (`km/*` FFI bindings), live shader compilation via
   `summa/spirv`, generic `km/host-call` embedding hook, and stdio JSON-RPC 2.0 MCP server (`km_mcp`).
 - **`//komodo:sdl3`**: SDL3 windowing, `SDL_AudioStream` output, and `SDL_GPUDevice` renderer compiling Scheme

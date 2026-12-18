@@ -21,6 +21,7 @@ Zero external dependencies — only standard C23:
 | `hash_set/`    | Open-addressed hash sets                                                                                      |
 | `hot_reload/`  | Dynamic shared-library hot reloading helpers                                                                  |
 | `http/`        | HTTP/1.1 server & client suite (RFC 9110/10008, routing, JSON/forms, streaming, SSE, WebSockets, Scheme)      |
+| `image/`       | Zero-dependency C23 multi-format image codec (PNG via `summa/png`, QOI, BMP, TGA, Netpbm P2/P3/P5/P6)         |
 | `json/`        | Strict RFC 8259 JSON parser, UTF-8 DOM/builder, and serializer                                                |
 | `macros/`      | Token pasting & utility macros                                                                                |
 | `modeler/`     | Half-edge/n-gon 3D mesh editor, UVs, modifiers, rigging, `.mesh.dron`, `.obj`/`.gltf`/`.glb`                  |
