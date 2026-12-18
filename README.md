@@ -39,6 +39,7 @@ Zero external dependencies — only standard C23:
 | `terminal/`    | VT100/ANSI/xterm grid kernel, alt screen, scrollback, UTF-8, TrueColor SGR, `^TerminalSession`                |
 | `test/`        | Minimal unit test runner + scoped cleanup helpers                                                             |
 | `texture/`     | Tileable 23-node procedural PBR texture graph, seamless paint, Cook-Torrance preview, DRON                    |
+| `time/`        | Civil calendar, RFC 3339, HTTP-date (RFC 9110), compound durations, monotonic stopwatch, and Scheme bindings  |
 | `ttf/`         | Zero-dependency C23 TrueType (`.ttf`/`.ttc`) parser, AA scanline rasterizer, and glyph atlas baker            |
 | `utf8/`        | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width                                       |
 | `worker_pool/` | Work-stealing thread pool, strands, cancel tokens, futures/fences, IPC (mq/shm), and Scheme bindings          |
