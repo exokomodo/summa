@@ -35,6 +35,9 @@
 #define SUMMA_CRYPTO_POLY1305_KEY_SIZE 32u
 #define SUMMA_CRYPTO_POLY1305_TAG_SIZE 16u
 #define SUMMA_CRYPTO_X25519_KEY_SIZE 32u
+#define SUMMA_CRYPTO_ED25519_SEED_SIZE 32u
+#define SUMMA_CRYPTO_ED25519_PUBLIC_KEY_SIZE 32u
+#define SUMMA_CRYPTO_ED25519_SIGNATURE_SIZE 64u
 
 /* ── Context Types ────────────────────────────────────────────────────────── */
 
@@ -171,6 +174,13 @@ bool summa_chacha20_poly1305_decrypt(const uint8_t key[32],
 bool summa_x25519(uint8_t out_shared[32], const uint8_t scalar[32], const uint8_t peer_pub[32]);
 void summa_x25519_public_key(uint8_t out_pub[32], const uint8_t scalar[32]);
 
+/* ── OS CSPRNG & RFC 8032 Ed25519 Signatures ──────────────────────────────── */
+
+bool summa_crypto_random_bytes(void* out, size_t len);
+void summa_ed25519_public_key(uint8_t out_pub[32], const uint8_t seed[32]);
+void summa_ed25519_sign(uint8_t out_sig[64], const void* msg, size_t msg_len, const uint8_t seed[32]);
+bool summa_ed25519_verify(const uint8_t sig[64], const void* msg, size_t msg_len, const uint8_t pub[32]);
+
 /* ── RFC 4648 Encodings (Hex, Base64, Base64URL) ──────────────────────────── */
 
 size_t summa_crypto_hex_encode(const uint8_t* src, size_t src_len, char* out, size_t out_cap, bool uppercase);
@@ -189,7 +199,16 @@ bool   summa_crypto_base64url_decode(const char* src, size_t src_len, uint8_t* o
 #ifndef SUMMA_CRYPTO_IMPLEMENTATION_ONCE
 #define SUMMA_CRYPTO_IMPLEMENTATION_ONCE
 
+#include <stdio.h>
 #include <string.h>
+
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<sys/random.h>)
+#include <errno.h>
+#include <sys/random.h>
+#define SUMMA_CRYPTO_HAS_LINUX_GETRANDOM 1
+#endif
+#endif
 
 /* ── Byte Order & Rotation Helpers ────────────────────────────────────────── */
 
@@ -1510,6 +1529,487 @@ bool summa_x25519(uint8_t out_shared[32], const uint8_t scalar[32], const uint8_
 void summa_x25519_public_key(uint8_t out_pub[32], const uint8_t scalar[32]) {
     static const uint8_t BASE[32] = {9u};
     (void)summa_x25519(out_pub, scalar, BASE);
+}
+
+/* ── OS CSPRNG ────────────────────────────────────────────────────────────── */
+
+bool summa_crypto_random_bytes(void* out, size_t len) {
+    if (len == 0u)
+        return true;
+    if (!out)
+        return false;
+
+    uint8_t* dst = (uint8_t*)out;
+    size_t   off = 0u;
+#ifdef SUMMA_CRYPTO_HAS_LINUX_GETRANDOM
+    while (off < len) {
+        size_t  chunk = len - off;
+        ssize_t got   = getrandom(dst + off, chunk, 0u);
+        if (got > 0) {
+            off += (size_t)got;
+            continue;
+        }
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0 && errno == ENOSYS)
+            break;
+        summa_crypto_wipe(out, len);
+        return false;
+    }
+    if (off == len)
+        return true;
+#endif
+
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) {
+        summa_crypto_wipe(out, len);
+        return false;
+    }
+    (void)setvbuf(f, nullptr, _IONBF, 0u);
+    while (off < len) {
+        size_t got = fread(dst + off, 1u, len - off, f);
+        if (got == 0u) {
+            fclose(f);
+            summa_crypto_wipe(out, len);
+            return false;
+        }
+        off += got;
+    }
+    fclose(f);
+    return true;
+}
+
+/* ── RFC 8032 Ed25519 Digital Signatures ──────────────────────────────────── */
+
+static const int64_t SUMMA_CRYPTO__ED_D[16] = {
+    0x78a3,
+    0x1359,
+    0x4dca,
+    0x75eb,
+    0xd8ab,
+    0x4141,
+    0x0a4d,
+    0x0070,
+    0xe898,
+    0x7779,
+    0x4079,
+    0x8cc7,
+    0xfe73,
+    0x2b6f,
+    0x6cee,
+    0x5203,
+};
+static const int64_t SUMMA_CRYPTO__ED_D2[16] = {
+    0xf159,
+    0x26b2,
+    0x9b94,
+    0xebd6,
+    0xb156,
+    0x8283,
+    0x149a,
+    0x00e0,
+    0xd130,
+    0xeef3,
+    0x80f2,
+    0x198e,
+    0xfce7,
+    0x56df,
+    0xd9dc,
+    0x2406,
+};
+static const int64_t SUMMA_CRYPTO__ED_I[16] = {
+    0xa0b0,
+    0x4a0e,
+    0x1b27,
+    0xc4ee,
+    0xe478,
+    0xad2f,
+    0x1806,
+    0x2f43,
+    0xd7a7,
+    0x3dfb,
+    0x0099,
+    0x2b4d,
+    0xdf0b,
+    0x4fc1,
+    0x2480,
+    0x2b83,
+};
+static const int64_t SUMMA_CRYPTO__ED_BX[16] = {
+    0xd51a,
+    0x8f25,
+    0x2d60,
+    0xc956,
+    0xa7b2,
+    0x9525,
+    0xc760,
+    0x692c,
+    0xdc5c,
+    0xfdd6,
+    0xe231,
+    0xc0a4,
+    0x53fe,
+    0xcd6e,
+    0x36d3,
+    0x2169,
+};
+static const int64_t SUMMA_CRYPTO__ED_BY[16] = {
+    0x6658,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+    0x6666,
+};
+static const uint8_t SUMMA_CRYPTO__ED_L[32] = {
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+};
+
+static uint8_t summa_crypto__ed_par25519(const int64_t a[16]) {
+    uint8_t d[32];
+    summa_crypto__pack25519(d, a);
+    uint8_t par = (uint8_t)(d[0] & 1u);
+    summa_crypto_wipe(d, sizeof(d));
+    return par;
+}
+
+static bool summa_crypto__ed_is_zero(const int64_t a[16]) {
+    static const uint8_t ZEROS[32] = {0};
+    uint8_t              d[32];
+    summa_crypto__pack25519(d, a);
+    bool z = summa_crypto_ct_eq(d, ZEROS, 32u);
+    summa_crypto_wipe(d, sizeof(d));
+    return z;
+}
+
+static void summa_crypto__ed_pow2523(int64_t o[16], const int64_t i[16]) {
+    int64_t c[16];
+    for (int a = 0; a < 16; ++a)
+        c[a] = i[a];
+    for (int a = 250; a >= 0; --a) {
+        summa_crypto__fsqr(c, c);
+        if (a != 1)
+            summa_crypto__fmul(c, c, i);
+    }
+    for (int a = 0; a < 16; ++a)
+        o[a] = c[a];
+    summa_crypto_wipe(c, sizeof(c));
+}
+
+static void summa_crypto__ed_cswap(int64_t p[4][16], int64_t q[4][16], int b) {
+    for (int i = 0; i < 4; ++i)
+        summa_crypto__sel25519(p[i], q[i], b);
+}
+
+static void summa_crypto__ed_add(int64_t p[4][16], const int64_t q[4][16]) {
+    int64_t a[16], b[16], c[16], d[16], t[16], u[16], e[16], f[16], g[16], h[16];
+
+    summa_crypto__fsub(t, p[1], p[0]);
+    summa_crypto__fsub(u, q[1], q[0]);
+    summa_crypto__fmul(a, t, u);
+
+    summa_crypto__fadd(t, p[1], p[0]);
+    summa_crypto__fadd(u, q[1], q[0]);
+    summa_crypto__fmul(b, t, u);
+
+    summa_crypto__fmul(t, p[3], q[3]);
+    summa_crypto__fmul(c, t, SUMMA_CRYPTO__ED_D2);
+
+    summa_crypto__fmul(t, p[2], q[2]);
+    summa_crypto__fadd(d, t, t);
+
+    summa_crypto__fsub(e, b, a);
+    summa_crypto__fsub(f, d, c);
+    summa_crypto__fadd(g, d, c);
+    summa_crypto__fadd(h, b, a);
+
+    summa_crypto__fmul(p[0], e, f);
+    summa_crypto__fmul(p[1], h, g);
+    summa_crypto__fmul(p[2], g, f);
+    summa_crypto__fmul(p[3], e, h);
+}
+
+static void summa_crypto__ed_scalarmult(int64_t p[4][16], const int64_t base[4][16], const uint8_t s[32]) {
+    int64_t acc[4][16] = {{0}, {1}, {1}, {0}};
+    int64_t q[4][16];
+    memcpy(q, base, sizeof(q));
+
+    for (int i = 255; i >= 0; --i) {
+        int b = (int)((s[i / 8] >> (i & 7)) & 1u);
+        summa_crypto__ed_cswap(acc, q, b);
+        summa_crypto__ed_add(q, acc);
+        summa_crypto__ed_add(acc, acc);
+        summa_crypto__ed_cswap(acc, q, b);
+    }
+    memcpy(p, acc, sizeof(acc));
+    summa_crypto_wipe(acc, sizeof(acc));
+    summa_crypto_wipe(q, sizeof(q));
+}
+
+static void summa_crypto__ed_scalarmult_base(int64_t p[4][16], const uint8_t s[32]) {
+    int64_t base[4][16] = {{0}};
+    for (int i = 0; i < 16; ++i) {
+        base[0][i] = SUMMA_CRYPTO__ED_BX[i];
+        base[1][i] = SUMMA_CRYPTO__ED_BY[i];
+    }
+    base[2][0] = 1;
+    summa_crypto__fmul(base[3], base[0], base[1]);
+    summa_crypto__ed_scalarmult(p, base, s);
+}
+
+static void summa_crypto__ed_pack(uint8_t r[32], const int64_t p[4][16]) {
+    int64_t zi[16], tx[16], ty[16];
+    summa_crypto__inv25519(zi, p[2]);
+    summa_crypto__fmul(tx, p[0], zi);
+    summa_crypto__fmul(ty, p[1], zi);
+    summa_crypto__pack25519(r, ty);
+    r[31] ^= (uint8_t)(summa_crypto__ed_par25519(tx) << 7u);
+    summa_crypto_wipe(zi, sizeof(zi));
+    summa_crypto_wipe(tx, sizeof(tx));
+    summa_crypto_wipe(ty, sizeof(ty));
+}
+
+static bool summa_crypto__ed_unpack_neg(int64_t r[4][16], const uint8_t enc[32]) {
+    static const int64_t GF0[16] = {0};
+    static const int64_t GF1[16] = {1};
+
+    int64_t t[16], chk[16], num[16], den[16], den2[16], den4[16], den6[16];
+    memset(r, 0, sizeof(int64_t[4][16]));
+    r[2][0] = 1;
+    summa_crypto__unpack25519(r[1], enc);
+
+    /* Enforce canonical y < p (RFC 8032 Section 5.1.3). */
+    uint8_t ycheck[32];
+    uint8_t enc_y[32];
+    memcpy(enc_y, enc, 32u);
+    enc_y[31] &= 0x7fu;
+    summa_crypto__pack25519(ycheck, r[1]);
+    if (!summa_crypto_ct_eq(ycheck, enc_y, 32u))
+        return false;
+
+    summa_crypto__fsqr(t, r[1]);
+    summa_crypto__fmul(den, t, SUMMA_CRYPTO__ED_D);
+    summa_crypto__fsub(num, t, GF1);
+    summa_crypto__fadd(den, den, GF1);
+
+    summa_crypto__fsqr(den2, den);
+    summa_crypto__fsqr(den4, den2);
+    summa_crypto__fmul(den6, den4, den2);
+    summa_crypto__fmul(t, den6, num);
+    summa_crypto__fmul(t, t, den);
+
+    summa_crypto__ed_pow2523(t, t);
+    summa_crypto__fmul(t, t, num);
+    summa_crypto__fmul(t, t, den2);
+    summa_crypto__fmul(r[0], t, den);
+
+    summa_crypto__fsqr(chk, r[0]);
+    summa_crypto__fmul(chk, chk, den);
+    summa_crypto__fsub(chk, chk, num);
+    if (!summa_crypto__ed_is_zero(chk)) {
+        summa_crypto__fmul(r[0], r[0], SUMMA_CRYPTO__ED_I);
+        summa_crypto__fsqr(chk, r[0]);
+        summa_crypto__fmul(chk, chk, den);
+        summa_crypto__fsub(chk, chk, num);
+        if (!summa_crypto__ed_is_zero(chk))
+            return false;
+    }
+
+    uint8_t sign_bit = (uint8_t)((enc[31] >> 7u) & 1u);
+    if (summa_crypto__ed_is_zero(r[0]) && sign_bit != 0u)
+        return false;
+
+    if (summa_crypto__ed_par25519(r[0]) == sign_bit)
+        summa_crypto__fsub(r[0], GF0, r[0]);
+
+    summa_crypto__fmul(r[3], r[0], r[1]);
+    return true;
+}
+
+static int64_t summa_crypto__ed_fdiv(int64_t v, int64_t d) {
+    return (v >= 0) ? (v / d) : -((-v + d - 1) / d);
+}
+
+static void summa_crypto__ed_modL(uint8_t r[32], int64_t x[64]) {
+    for (int i = 63; i >= 32; --i) {
+        int64_t carry = 0;
+        int     k     = i - 32;
+        for (int j = i - 32; j < i - 12; ++j) {
+            x[j] += carry - 16 * x[i] * (int64_t)SUMMA_CRYPTO__ED_L[j - (i - 32)];
+            carry = summa_crypto__ed_fdiv(x[j] + 128, 256);
+            x[j] -= carry * 256;
+            k = j;
+        }
+        x[k + 1] += carry;
+        x[i] = 0;
+    }
+
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int j = 0; j < 31; ++j) {
+            int64_t c = summa_crypto__ed_fdiv(x[j], 256);
+            x[j] -= c * 256;
+            x[j + 1] += c;
+        }
+        int64_t q = summa_crypto__ed_fdiv(x[31], 16);
+        for (int j = 0; j < 32; ++j)
+            x[j] -= q * (int64_t)SUMMA_CRYPTO__ED_L[j];
+    }
+
+    for (int j = 0; j < 31; ++j) {
+        int64_t c = summa_crypto__ed_fdiv(x[j], 256);
+        x[j] -= c * 256;
+        x[j + 1] += c;
+    }
+
+    int64_t need_add = (int64_t)(((uint64_t)x[31]) >> 63u);
+    int64_t carry    = 0;
+    for (int j = 0; j < 32; ++j) {
+        int64_t s = x[j] + need_add * (int64_t)SUMMA_CRYPTO__ED_L[j] + carry;
+        x[j]      = s & 255;
+        carry     = summa_crypto__ed_fdiv(s, 256);
+    }
+
+    uint8_t diff[32];
+    int32_t borrow = 0;
+    for (int j = 0; j < 32; ++j) {
+        int32_t d = (int32_t)x[j] - (int32_t)SUMMA_CRYPTO__ED_L[j] - borrow;
+        borrow    = (int32_t)(((uint32_t)d >> 31u) & 1u);
+        diff[j]   = (uint8_t)((uint32_t)d & 0xffu);
+    }
+    uint8_t mask = (uint8_t)(0u - (uint32_t)borrow);
+    for (int j = 0; j < 32; ++j)
+        r[j] = (uint8_t)((diff[j] & (uint8_t)~mask) | ((uint8_t)x[j] & mask));
+}
+
+static void summa_crypto__ed_reduce(uint8_t r[64]) {
+    int64_t x[64];
+    for (int i = 0; i < 64; ++i)
+        x[i] = (int64_t)r[i];
+    memset(r, 0, 64u);
+    summa_crypto__ed_modL(r, x);
+    summa_crypto_wipe(x, sizeof(x));
+}
+
+static bool summa_crypto__ed_is_lt_L(const uint8_t s[32]) {
+    int32_t borrow = 0;
+    for (int j = 0; j < 32; ++j) {
+        int32_t d = (int32_t)s[j] - (int32_t)SUMMA_CRYPTO__ED_L[j] - borrow;
+        borrow    = (int32_t)(((uint32_t)d >> 31u) & 1u);
+    }
+    return borrow != 0;
+}
+
+void summa_ed25519_public_key(uint8_t out_pub[32], const uint8_t seed[32]) {
+    if (!out_pub || !seed)
+        return;
+
+    uint8_t az[64];
+    summa_sha512(seed, 32u, az);
+    az[0] &= 248u;
+    az[31] = (uint8_t)((az[31] & 127u) | 64u);
+
+    int64_t A[4][16];
+    summa_crypto__ed_scalarmult_base(A, az);
+    summa_crypto__ed_pack(out_pub, A);
+
+    summa_crypto_wipe(az, sizeof(az));
+    summa_crypto_wipe(A, sizeof(A));
+}
+
+void summa_ed25519_sign(uint8_t out_sig[64], const void* msg, size_t msg_len, const uint8_t seed[32]) {
+    if (!out_sig || !seed || (msg_len > 0u && !msg))
+        return;
+
+    uint8_t az[64];
+    summa_sha512(seed, 32u, az);
+    az[0] &= 248u;
+    az[31] = (uint8_t)((az[31] & 127u) | 64u);
+
+    int64_t A[4][16];
+    summa_crypto__ed_scalarmult_base(A, az);
+    uint8_t pub[32];
+    summa_crypto__ed_pack(pub, A);
+
+    SummaSha512Ctx ctx;
+    uint8_t        nonce[64];
+    summa_sha512_init(&ctx);
+    summa_sha512_update(&ctx, az + 32u, 32u);
+    if (msg_len > 0u)
+        summa_sha512_update(&ctx, msg, msg_len);
+    summa_sha512_final(&ctx, nonce);
+    summa_crypto__ed_reduce(nonce);
+
+    int64_t R[4][16];
+    summa_crypto__ed_scalarmult_base(R, nonce);
+    summa_crypto__ed_pack(out_sig, R);
+
+    uint8_t hram[64];
+    summa_sha512_init(&ctx);
+    summa_sha512_update(&ctx, out_sig, 32u);
+    summa_sha512_update(&ctx, pub, 32u);
+    if (msg_len > 0u)
+        summa_sha512_update(&ctx, msg, msg_len);
+    summa_sha512_final(&ctx, hram);
+    summa_crypto__ed_reduce(hram);
+
+    int64_t x[64] = {0};
+    for (int i = 0; i < 32; ++i)
+        x[i] = (int64_t)nonce[i];
+    for (int i = 0; i < 32; ++i) {
+        for (int j = 0; j < 32; ++j)
+            x[i + j] += (int64_t)hram[i] * (int64_t)az[j];
+    }
+    summa_crypto__ed_modL(out_sig + 32u, x);
+
+    summa_crypto_wipe(az, sizeof(az));
+    summa_crypto_wipe(pub, sizeof(pub));
+    summa_crypto_wipe(nonce, sizeof(nonce));
+    summa_crypto_wipe(hram, sizeof(hram));
+    summa_crypto_wipe(x, sizeof(x));
+    summa_crypto_wipe(A, sizeof(A));
+    summa_crypto_wipe(R, sizeof(R));
+    summa_crypto_wipe(&ctx, sizeof(ctx));
+}
+
+bool summa_ed25519_verify(const uint8_t sig[64], const void* msg, size_t msg_len, const uint8_t pub[32]) {
+    if (!sig || !pub || (msg_len > 0u && !msg))
+        return false;
+    if (!summa_crypto__ed_is_lt_L(sig + 32u))
+        return false;
+
+    int64_t negA[4][16];
+    if (!summa_crypto__ed_unpack_neg(negA, pub))
+        return false;
+
+    SummaSha512Ctx ctx;
+    uint8_t        h[64];
+    summa_sha512_init(&ctx);
+    summa_sha512_update(&ctx, sig, 32u);
+    summa_sha512_update(&ctx, pub, 32u);
+    if (msg_len > 0u)
+        summa_sha512_update(&ctx, msg, msg_len);
+    summa_sha512_final(&ctx, h);
+    summa_crypto__ed_reduce(h);
+
+    int64_t p1[4][16], p2[4][16];
+    summa_crypto__ed_scalarmult_base(p1, sig + 32u);
+    summa_crypto__ed_scalarmult(p2, negA, h);
+    summa_crypto__ed_add(p1, p2);
+
+    uint8_t rcheck[32];
+    summa_crypto__ed_pack(rcheck, p1);
+    return summa_crypto_ct_eq(rcheck, sig, 32u);
 }
 
 /* ── RFC 4648 Hex, Base64, & Base64URL Codecs ─────────────────────────────── */

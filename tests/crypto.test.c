@@ -556,6 +556,131 @@ void test_crypto_hex_and_base64(void) {
     SUMMA_TEST_ASSERT(!summa_crypto_base64url_decode("aaaaa", 5u, dec_buf, sizeof(dec_buf), &dec_len));
 }
 
+void test_crypto_random_bytes(void) {
+    uint8_t dummy = 0xAAu;
+    SUMMA_TEST_ASSERT(summa_crypto_random_bytes(&dummy, 0u));
+    SUMMA_TEST_ASSERT_EQ(0xAAu, dummy);
+    SUMMA_TEST_ASSERT(!summa_crypto_random_bytes(nullptr, 16u));
+
+    uint8_t a[32] = {0};
+    uint8_t b[32] = {0};
+    SUMMA_TEST_ASSERT(summa_crypto_random_bytes(a, sizeof(a)));
+    SUMMA_TEST_ASSERT(summa_crypto_random_bytes(b, sizeof(b)));
+    SUMMA_TEST_ASSERT(!summa_crypto_ct_eq(a, b, sizeof(a)));
+
+    uint8_t zeros[32] = {0};
+    SUMMA_TEST_ASSERT(!summa_crypto_ct_eq(a, zeros, sizeof(a)));
+
+    uint8_t wide[256] = {0};
+    SUMMA_TEST_ASSERT(summa_crypto_random_bytes(wide, sizeof(wide)));
+    bool   seen[256] = {false};
+    size_t uniq      = 0u;
+    for (size_t i = 0u; i < sizeof(wide); i++) {
+        if (!seen[wide[i]]) {
+            seen[wide[i]] = true;
+            uniq++;
+        }
+    }
+    SUMMA_TEST_ASSERT(uniq >= 64u);
+}
+
+void test_crypto_ed25519(void) {
+    /* RFC 8032 Section 7.1 Test Vector 1 (empty message) */
+    uint8_t seed1[32], msg_tv4[64], pub[32], sig[64];
+    decode_hex_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed1, sizeof(seed1));
+    summa_ed25519_public_key(pub, seed1);
+    ASSERT_HEX_EQ(pub, 32u, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    summa_ed25519_sign(sig, nullptr, 0u, seed1);
+    ASSERT_HEX_EQ(sig,
+                  64u,
+                  "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25"
+                  "bf5f0595bbe24655141438e7a100b");
+    SUMMA_TEST_ASSERT(summa_ed25519_verify(sig, nullptr, 0u, pub));
+
+    /* RFC 8032 Section 7.1 Test Vector 2 (1-byte message 0x72) */
+    uint8_t       seed2[32];
+    const uint8_t m2[1] = {0x72u};
+    decode_hex_bytes("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", seed2, sizeof(seed2));
+    summa_ed25519_public_key(pub, seed2);
+    ASSERT_HEX_EQ(pub, 32u, "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+    summa_ed25519_sign(sig, m2, sizeof(m2), seed2);
+    ASSERT_HEX_EQ(sig,
+                  64u,
+                  "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387"
+                  "b2eaeb4302aeeb00d291612bb0c00");
+    SUMMA_TEST_ASSERT(summa_ed25519_verify(sig, m2, sizeof(m2), pub));
+
+    /* RFC 8032 Section 7.1 Test Vector 3 (2-byte message 0xaf82) */
+    uint8_t       seed3[32];
+    const uint8_t m3[2] = {0xafu, 0x82u};
+    decode_hex_bytes("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", seed3, sizeof(seed3));
+    summa_ed25519_public_key(pub, seed3);
+    ASSERT_HEX_EQ(pub, 32u, "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
+    summa_ed25519_sign(sig, m3, sizeof(m3), seed3);
+    ASSERT_HEX_EQ(sig,
+                  64u,
+                  "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7"
+                  "c15e9716ed28dc027beceea1ec40a");
+    SUMMA_TEST_ASSERT(summa_ed25519_verify(sig, m3, sizeof(m3), pub));
+
+    /* RFC 8032 Section 7.1 Test Vector 4 (SHA(abc), 64 bytes) */
+    uint8_t seed4[32];
+    decode_hex_bytes("f5e5767cf153319517630f226876b86c8160cc583bc013744c6bf255f5cc0ee5", seed4, sizeof(seed4));
+    decode_hex_bytes("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd"
+                     "454d4423643ce80e2a9ac94fa54ca49f",
+                     msg_tv4,
+                     sizeof(msg_tv4));
+    summa_ed25519_public_key(pub, seed4);
+    ASSERT_HEX_EQ(pub, 32u, "278117fc144c72340f67d0f2316e8386ceffbf2b2428c9c51fef7c597f1d426e");
+    summa_ed25519_sign(sig, msg_tv4, sizeof(msg_tv4), seed4);
+    ASSERT_HEX_EQ(sig,
+                  64u,
+                  "f43f7b7aa9758bce7bdcc41d3774acb1950b27fff41aab020cd8be565f6428b8675a79a6b50708dbe80c10686dc84377aff"
+                  "be4aef5a66c750fa2237cc085b20f");
+    SUMMA_TEST_ASSERT(summa_ed25519_verify(sig, msg_tv4, sizeof(msg_tv4), pub));
+
+    /* Tampered message, signature R/S, public key, malleable S >= L, and non-canonical y must fail */
+    uint8_t bad_msg[64];
+    memcpy(bad_msg, msg_tv4, sizeof(msg_tv4));
+    bad_msg[0] ^= 0x01u;
+    SUMMA_TEST_ASSERT(!summa_ed25519_verify(sig, bad_msg, sizeof(bad_msg), pub));
+
+    uint8_t bad_sig[64];
+    memcpy(bad_sig, sig, 64u);
+    bad_sig[0] ^= 0x01u;
+    SUMMA_TEST_ASSERT(!summa_ed25519_verify(bad_sig, msg_tv4, sizeof(msg_tv4), pub));
+
+    memcpy(bad_sig, sig, 64u);
+    bad_sig[63] ^= 0x01u;
+    SUMMA_TEST_ASSERT(!summa_ed25519_verify(bad_sig, msg_tv4, sizeof(msg_tv4), pub));
+
+    /* Malleability check: adding L to sig[32..63] must fail */
+    static const uint8_t L_LE[32] = {
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    };
+    memcpy(bad_sig, sig, 64u);
+    uint16_t carry = 0u;
+    for (int i = 0; i < 32; i++) {
+        uint16_t s      = (uint16_t)bad_sig[32 + i] + (uint16_t)L_LE[i] + carry;
+        bad_sig[32 + i] = (uint8_t)(s & 0xffu);
+        carry           = s >> 8u;
+    }
+    SUMMA_TEST_ASSERT(!summa_ed25519_verify(bad_sig, msg_tv4, sizeof(msg_tv4), pub));
+
+    /* Non-canonical y = p (= 2^255 - 19 = ed ff ff ... 7f) and negative zero (01 00 ... 80) rejected */
+    uint8_t non_canon[32];
+    memset(non_canon, 0xff, sizeof(non_canon));
+    non_canon[0]  = 0xedu;
+    non_canon[31] = 0x7fu;
+    SUMMA_TEST_ASSERT(!summa_ed25519_verify(sig, msg_tv4, sizeof(msg_tv4), non_canon));
+
+    uint8_t neg_zero[32] = {0};
+    neg_zero[0]          = 0x01u;
+    neg_zero[31]         = 0x80u;
+    SUMMA_TEST_ASSERT(!summa_ed25519_verify(sig, msg_tv4, sizeof(msg_tv4), neg_zero));
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("crypto", argc, argv);
     SUMMA_TEST_RUN(test_crypto_ct_eq_and_wipe);
@@ -564,5 +689,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_crypto_chacha20_poly1305_aead);
     SUMMA_TEST_RUN(test_crypto_x25519);
     SUMMA_TEST_RUN(test_crypto_hex_and_base64);
+    SUMMA_TEST_RUN(test_crypto_random_bytes);
+    SUMMA_TEST_RUN(test_crypto_ed25519);
     return summa_test_end();
 }

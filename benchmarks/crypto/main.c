@@ -131,6 +131,34 @@ int main(int argc, char** argv) {
            ms,
            ms > 0.0 ? (double)x_iters / (ms / 1000.0) : 0.0);
 
+    uint8_t ed_pub[32], ed_sig[64];
+    summa_ed25519_public_key(ed_pub, key);
+    timespec_get(&t0, TIME_UTC);
+    for (int i = 0; i < x_iters; i++) {
+        summa_ed25519_sign(ed_sig, "summa-ed25519-bench", 19u, key);
+        sink ^= ed_sig[0];
+    }
+    timespec_get(&t1, TIME_UTC);
+    ms = elapsed_ms(t0, t1);
+    printf("%-20s %8d ops    %8.2f ms  %8.1f ops/s\n",
+           "ed25519-sign",
+           x_iters,
+           ms,
+           ms > 0.0 ? (double)x_iters / (ms / 1000.0) : 0.0);
+
+    timespec_get(&t0, TIME_UTC);
+    for (int i = 0; i < x_iters; i++) {
+        bool ok = summa_ed25519_verify(ed_sig, "summa-ed25519-bench", 19u, ed_pub);
+        sink ^= (uint8_t)ok;
+    }
+    timespec_get(&t1, TIME_UTC);
+    ms = elapsed_ms(t0, t1);
+    printf("%-20s %8d ops    %8.2f ms  %8.1f ops/s\n",
+           "ed25519-verify",
+           x_iters,
+           ms,
+           ms > 0.0 ? (double)x_iters / (ms / 1000.0) : 0.0);
+
     if (sink == 0xffu) {
         fprintf(stderr, "sink\n");
     }
