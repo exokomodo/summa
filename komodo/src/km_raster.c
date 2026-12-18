@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/deflate/deflate.h>
 
 typedef struct {
     int x0;
@@ -588,28 +589,6 @@ static void km_write_be32(uint8_t* p, uint32_t v) {
     p[3] = (uint8_t)(v & 0xffu);
 }
 
-static uint32_t km_crc32(const uint8_t* data, size_t len) {
-    uint32_t crc = 0xffffffffu;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= (uint32_t)data[i];
-        for (int b = 0; b < 8; ++b) {
-            uint32_t mask = -(crc & 1u);
-            crc           = (crc >> 1) ^ (0xedb88320u & mask);
-        }
-    }
-    return ~crc;
-}
-
-static uint32_t km_adler32(const uint8_t* data, size_t len) {
-    uint32_t s1 = 1u;
-    uint32_t s2 = 0u;
-    for (size_t i = 0; i < len; ++i) {
-        s1 = (s1 + data[i]) % 65521u;
-        s2 = (s2 + s1) % 65521u;
-    }
-    return (s2 << 16) | s1;
-}
-
 static bool km_append_png_chunk(uint8_t* buf, size_t* pos, const char tag[4], const uint8_t* payload, uint32_t len) {
     km_write_be32(buf + *pos, len);
     *pos += 4;
@@ -620,7 +599,7 @@ static bool km_append_png_chunk(uint8_t* buf, size_t* pos, const char tag[4], co
         memcpy(buf + *pos, payload, len);
         *pos += len;
     }
-    uint32_t crc = km_crc32(buf + crc_start, 4u + (size_t)len);
+    uint32_t crc = summa_deflate_crc32(0u, buf + crc_start, 4u + (size_t)len);
     km_write_be32(buf + *pos, crc);
     *pos += 4;
     return true;
@@ -643,43 +622,17 @@ bool km_png_encode(uint32_t width, uint32_t height, const uint8_t* rgba, uint8_t
         memcpy(raw + row_off + 1u, rgba + (size_t)y * stride, stride);
     }
 
-    size_t block_count = (raw_len + 65534u) / 65535u;
-    if (block_count == 0)
-        block_count = 1;
-    size_t   zlib_len = 2u + block_count * 5u + raw_len + 4u;
-    uint8_t* zlib_buf = malloc(zlib_len);
-    if (!zlib_buf) {
-        free(raw);
+    SummaDeflateResult zres = summa_zlib_compress(raw, raw_len, nullptr);
+    free(raw);
+    if (zres.error != SUMMA_DEFLATE_OK || zres.len > UINT32_MAX) {
+        summa_deflate_result_free(&zres);
         return false;
     }
 
-    size_t zp      = 0;
-    zlib_buf[zp++] = 0x78u; /* CMF: Deflate, 32K window */
-    zlib_buf[zp++] = 0x01u; /* FLG: FCHECK makes 0x7801 % 31 == 0 */
-    size_t rem     = raw_len;
-    size_t rp      = 0;
-    while (rem > 0) {
-        uint16_t chunk  = (rem > 65535u) ? 65535u : (uint16_t)rem;
-        bool     last   = (rem == (size_t)chunk);
-        zlib_buf[zp++]  = last ? 0x01u : 0x00u;
-        zlib_buf[zp++]  = (uint8_t)(chunk & 0xffu);
-        zlib_buf[zp++]  = (uint8_t)((chunk >> 8) & 0xffu);
-        uint16_t nchunk = (uint16_t)(~chunk);
-        zlib_buf[zp++]  = (uint8_t)(nchunk & 0xffu);
-        zlib_buf[zp++]  = (uint8_t)((nchunk >> 8) & 0xffu);
-        memcpy(zlib_buf + zp, raw + rp, chunk);
-        zp += chunk;
-        rp += chunk;
-        rem -= chunk;
-    }
-    km_write_be32(zlib_buf + zp, km_adler32(raw, raw_len));
-    zp += 4;
-    free(raw);
-
-    size_t   total_png = 8u + (12u + 13u) + (12u + zp) + 12u;
+    size_t   total_png = 8u + (12u + 13u) + (12u + zres.len) + 12u;
     uint8_t* png       = malloc(total_png);
     if (!png) {
-        free(zlib_buf);
+        summa_deflate_result_free(&zres);
         return false;
     }
 
@@ -696,10 +649,10 @@ bool km_png_encode(uint32_t width, uint32_t height, const uint8_t* rgba, uint8_t
     ihdr[11] = 0u;
     ihdr[12] = 0u;
     km_append_png_chunk(png, &pos, "IHDR", ihdr, 13u);
-    km_append_png_chunk(png, &pos, "IDAT", zlib_buf, (uint32_t)zp);
+    km_append_png_chunk(png, &pos, "IDAT", zres.data, (uint32_t)zres.len);
     km_append_png_chunk(png, &pos, "IEND", nullptr, 0u);
 
-    free(zlib_buf);
+    summa_deflate_result_free(&zres);
     *out_bytes = png;
     *out_len   = pos;
     return true;

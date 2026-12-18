@@ -74,6 +74,22 @@ static void test_png_encode_structure(void) {
     free(png);
     km_draw_free(&dl);
     km_fb_free(&fb);
+
+    /* Larger 64x64 solid + rect framebuffer compresses well with zlib IDAT */
+    KmFramebuffer fb2 = {0};
+    SUMMA_TEST_ASSERT(km_fb_init(&fb2, 64, 64));
+    KmDrawList dl2 = {0};
+    km_draw_init(&dl2);
+    km_clear(&dl2, km_color_rgb(12, 34, 56));
+    km_draw_rect(&dl2, (KmRect){8.0f, 8.0f, 24.0f, 24.0f}, km_color_rgb(250, 100, 10));
+    km_raster_draw_list(&fb2, &dl2);
+    uint8_t* png2 = nullptr;
+    size_t   len2 = 0u;
+    SUMMA_TEST_ASSERT(km_png_encode(fb2.width, fb2.height, fb2.pixels, &png2, &len2));
+    SUMMA_TEST_ASSERT(len2 > 50u && len2 < 2048u);
+    free(png2);
+    km_draw_free(&dl2);
+    km_fb_free(&fb2);
 }
 
 static void sim_update(KmEngine* eng, float dt, void* ud) {
@@ -537,17 +553,30 @@ static void test_zip_bundle_store_roundtrip(void) {
     const char*   dron_payload   = "^StudioProject {:name \"ZipDemo\" :version 1}";
     const uint8_t bin_payload[5] = {0x89u, 'P', 'N', 'G', 0x0Du};
 
+    char big_dron[4096];
+    memset(big_dron, 0, sizeof(big_dron));
+    for (size_t off = 0u; off + 64u < sizeof(big_dron);) {
+        int n = snprintf(big_dron + off, sizeof(big_dron) - off, "^Entity {:id %zu :kind :enemy}\n", off % 4u);
+        if (n <= 0) {
+            break;
+        }
+        off += (size_t)n;
+    }
+
     KmZipWriter w = {0};
     SUMMA_TEST_ASSERT(km_zip_writer_open(&w, zip_path));
     SUMMA_TEST_ASSERT(km_zip_writer_add_memory(&w, "sub/project.dron", dron_payload, strlen(dron_payload)));
     SUMMA_TEST_ASSERT(km_zip_writer_add_memory(&w, "assets/icon.bin", bin_payload, sizeof(bin_payload)));
+    SUMMA_TEST_ASSERT(km_zip_writer_add_memory(&w, "assets/scene.dron", big_dron, strlen(big_dron)));
     SUMMA_TEST_ASSERT(km_zip_writer_close(&w));
 
     KmZipEntryInfo* entries = nullptr;
     size_t          count   = 0u;
     SUMMA_TEST_ASSERT(km_zip_list_entries(zip_path, &entries, &count));
-    SUMMA_TEST_ASSERT_EQ(2u, count);
+    SUMMA_TEST_ASSERT_EQ(3u, count);
     SUMMA_TEST_ASSERT_EQ_STR("sub/project.dron", entries[0].name);
+    SUMMA_TEST_ASSERT_EQ(SUMMA_ZIP_METHOD_DEFLATE, entries[2].method);
+    SUMMA_TEST_ASSERT(entries[2].compressed_size < entries[2].size / 2u);
     free(entries);
 
     uint8_t* read_dron = nullptr;
@@ -555,6 +584,12 @@ static void test_zip_bundle_store_roundtrip(void) {
     SUMMA_TEST_ASSERT(km_zip_read_entry(zip_path, "sub/project.dron", &read_dron, &read_sz));
     SUMMA_TEST_ASSERT_EQ_STR(dron_payload, (const char*)read_dron);
     free(read_dron);
+
+    uint8_t* read_scene = nullptr;
+    size_t   scene_sz   = 0u;
+    SUMMA_TEST_ASSERT(km_zip_read_entry(zip_path, "assets/scene.dron", &read_scene, &scene_sz));
+    SUMMA_TEST_ASSERT_EQ_STR(big_dron, (const char*)read_scene);
+    free(read_scene);
 
     SUMMA_TEST_ASSERT(km_zip_extract_to_dir(zip_path, out_dir));
     FILE* f = fopen(extracted_file, "rb");
@@ -567,12 +602,14 @@ static void test_zip_bundle_store_roundtrip(void) {
         SUMMA_TEST_ASSERT_EQ_STR(dron_payload, buf);
     }
 
-    char sub_dir[256], assets_dir[256], icon_file[256];
+    char sub_dir[256], assets_dir[256], icon_file[256], scene_file[256];
     snprintf(sub_dir, sizeof(sub_dir), "%s/sub", out_dir);
     snprintf(assets_dir, sizeof(assets_dir), "%s/assets", out_dir);
     snprintf(icon_file, sizeof(icon_file), "%s/assets/icon.bin", out_dir);
+    snprintf(scene_file, sizeof(scene_file), "%s/assets/scene.dron", out_dir);
     remove(extracted_file);
     remove(icon_file);
+    remove(scene_file);
     rmdir(sub_dir);
     rmdir(assets_dir);
     rmdir(out_dir);
