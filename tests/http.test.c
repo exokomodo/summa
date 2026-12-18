@@ -18,12 +18,15 @@
 #include <summa/test/test.h>
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef SummaHttpServer* ScopedHttpSrv;
@@ -776,11 +779,452 @@ void test_http_query_method_rfc10008(void) {
     }
 }
 
+static uint64_t test_now_ms(void) {
+    struct timespec ts = {0};
+#ifdef CLOCK_MONOTONIC
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+    timespec_get(&ts, TIME_UTC);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void test_sleep_ms(int ms) {
+    if (ms <= 0)
+        return;
+    struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
+    (void)nanosleep(&ts, nullptr);
+}
+
+typedef int ScopedSockFd;
+
+static void close_scoped_sock(ScopedSockFd fd) {
+    if (fd >= 0)
+        close(fd);
+}
+
+static int connect_loopback_sock(uint16_t port) {
+    char pstr[16];
+    snprintf(pstr, sizeof(pstr), "%u", (unsigned)port);
+    struct addrinfo  hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
+    struct addrinfo* res   = nullptr;
+    if (getaddrinfo("127.0.0.1", pstr, &hints, &res) != 0 || !res)
+        return -1;
+
+    int fd = -1;
+    for (struct addrinfo* it = res; it; it = it->ai_next) {
+        fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (fd < 0)
+            continue;
+        if (connect(fd, it->ai_addr, it->ai_addrlen) == 0)
+            break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+#define SCOPED_SOCK(var, port) \
+    SUMMA_TEST_SCOPED_VALUE(ScopedSockFd, var, connect_loopback_sock(port), close_scoped_sock)
+
+typedef struct ScopedSock6 {
+    int fds[6];
+} ScopedSock6;
+
+static ScopedSock6 alloc_scoped_sock6(uint16_t port) {
+    ScopedSock6 g = {{-1, -1, -1, -1, -1, -1}};
+    for (int i = 0; i < 6; ++i)
+        g.fds[i] = connect_loopback_sock(port);
+    return g;
+}
+
+static void close_scoped_sock6(ScopedSock6 g) {
+    for (int i = 0; i < 6; ++i) {
+        if (g.fds[i] >= 0)
+            close(g.fds[i]);
+    }
+}
+
+#define SCOPED_SOCK6(var, port) SUMMA_TEST_SCOPED_VALUE(ScopedSock6, var, alloc_scoped_sock6(port), close_scoped_sock6)
+
+static bool tcp_send_all(int fd, const char* data, size_t len) {
+    size_t sent = 0u;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (n == 0)
+            return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static size_t parse_hdr_content_length(const char* hdrs, size_t hdr_len) {
+    for (size_t i = 0u; i + 15u < hdr_len; ++i) {
+        if ((i == 0u || hdrs[i - 1u] == '\n') && tolower((unsigned char)hdrs[i]) == 'c') {
+            static const char CL[] = "content-length:";
+            bool              eq   = true;
+            for (size_t j = 0u; j < 15u; ++j) {
+                if (tolower((unsigned char)hdrs[i + j]) != CL[j]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                size_t p = i + 15u;
+                while (p < hdr_len && (hdrs[p] == ' ' || hdrs[p] == '\t'))
+                    ++p;
+                size_t val = 0u;
+                while (p < hdr_len && isdigit((unsigned char)hdrs[p])) {
+                    val = val * 10u + (size_t)(hdrs[p] - '0');
+                    ++p;
+                }
+                return val;
+            }
+        }
+    }
+    return 0u;
+}
+
+static bool
+tcp_read_http_frame(int fd, char* stash, size_t stash_cap, size_t* io_len, char* out_resp, size_t out_cap) {
+    for (;;) {
+        if (*io_len > 0u) {
+            stash[*io_len]  = '\0';
+            const char* sep = strstr(stash, "\r\n\r\n");
+            if (sep) {
+                size_t hdr_len   = (size_t)((sep + 4) - stash);
+                size_t cl        = parse_hdr_content_length(stash, hdr_len);
+                size_t frame_len = hdr_len + cl;
+                if (*io_len >= frame_len) {
+                    if (frame_len >= out_cap)
+                        return false;
+                    memcpy(out_resp, stash, frame_len);
+                    out_resp[frame_len] = '\0';
+                    size_t rem          = *io_len - frame_len;
+                    if (rem > 0u)
+                        memmove(stash, stash + frame_len, rem);
+                    *io_len = rem;
+                    return true;
+                }
+            }
+        }
+        if (*io_len + 1u >= stash_cap)
+            return false;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int           pr  = poll(&pfd, 1u, 3000);
+        if (pr <= 0)
+            return false;
+        ssize_t n = recv(fd, stash + *io_len, stash_cap - 1u - *io_len, 0);
+        if (n <= 0)
+            return false;
+        *io_len += (size_t)n;
+    }
+}
+
+static bool tcp_expect_clean_eof(int fd, int timeout_ms) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int           pr  = poll(&pfd, 1u, timeout_ms);
+    if (pr <= 0)
+        return false;
+    char    tmp[64];
+    ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+    return n == 0;
+}
+
+void test_http_nonblocking_accept_slowloris(void) {
+    SummaHttpServerConfig cfg = summa_http_server_config_default();
+    cfg.port                  = 0u;
+    cfg.thread_count          = 2u;
+    cfg.read_timeout_ms       = 600;
+    cfg.handler               = c_echo_handler;
+
+    SCOPED_HTTP_SRV(srv, &cfg) {
+        SUMMA_TEST_ASSERT_NOT_NULL(srv);
+        SUMMA_TEST_ASSERT(summa_http_server_start(srv));
+        uint16_t port = summa_http_server_port(srv);
+        SUMMA_TEST_ASSERT(port > 0u);
+
+        SCOPED_SOCK(slow_fd, port) {
+            SUMMA_TEST_ASSERT(slow_fd >= 0);
+            static const char PARTIAL[] = "GET /slow HTTP/1.1\r\nHost: loc";
+            SUMMA_TEST_ASSERT(tcp_send_all(slow_fd, PARTIAL, sizeof(PARTIAL) - 1u));
+
+            uint64_t          t0     = test_now_ms();
+            static const char FAST[] = "GET /fast HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            char              resp_buf[1024];
+            size_t            got = 0u;
+            SUMMA_TEST_ASSERT(tcp_roundtrip(port, FAST, strlen(FAST), resp_buf, sizeof(resp_buf), &got));
+            uint64_t elapsed = test_now_ms() - t0;
+
+            SUMMA_TEST_ASSERT(strstr(resp_buf, "HTTP/1.1 200 OK") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp_buf, "GET /fast||") != nullptr);
+            SUMMA_TEST_ASSERT(elapsed < 300u);
+        }
+
+        summa_http_server_stop(srv);
+    }
+}
+
+void test_http_keep_alive_reuse_pipelining_limits_and_scheme(void) {
+    /* 1. Sequential HTTP/1.1 reuse, Keep-Alive countdown, max-requests EOF & stats */
+    SummaHttpServerConfig cfg   = summa_http_server_config_default();
+    cfg.port                    = 0u;
+    cfg.thread_count            = 2u;
+    cfg.keep_alive              = true;
+    cfg.keep_alive_timeout_ms   = 3000;
+    cfg.keep_alive_max_requests = 4u;
+    cfg.handler                 = c_echo_handler;
+
+    SCOPED_HTTP_SRV(srv, &cfg) {
+        SUMMA_TEST_ASSERT_NOT_NULL(srv);
+        SUMMA_TEST_ASSERT(summa_http_server_start(srv));
+        uint16_t port = summa_http_server_port(srv);
+
+        SCOPED_SOCK(fd, port) {
+            SUMMA_TEST_ASSERT(fd >= 0);
+            char   stash[4096];
+            char   resp[2048];
+            size_t slen = 0u;
+
+            static const char R1[] = "GET /k1?a=1 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            SUMMA_TEST_ASSERT(tcp_send_all(fd, R1, strlen(R1)));
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(fd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "GET /k1|a=1|") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: keep-alive\r\n") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Keep-Alive: timeout=3, max=3\r\n") != nullptr);
+
+            static const char R2[] = "POST /k2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello";
+            SUMMA_TEST_ASSERT(tcp_send_all(fd, R2, strlen(R2)));
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(fd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "POST /k2||hello") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: keep-alive\r\n") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Keep-Alive: timeout=3, max=2\r\n") != nullptr);
+
+            static const char R3[] =
+                "POST /k3 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+            SUMMA_TEST_ASSERT(tcp_send_all(fd, R3, strlen(R3)));
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(fd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "POST /k3||abc") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: keep-alive\r\n") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Keep-Alive: timeout=3, max=1\r\n") != nullptr);
+
+            static const char R4[] = "QUERY /k4 HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n"
+                                     "Content-Length: 3\r\n\r\nq=1";
+            SUMMA_TEST_ASSERT(tcp_send_all(fd, R4, strlen(R4)));
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(fd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "QUERY /k4||q=1") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: close\r\n") != nullptr);
+            SUMMA_TEST_ASSERT(tcp_expect_clean_eof(fd, 2000));
+        }
+
+        SummaHttpServerStats st = summa_http_server_stats(srv);
+        SUMMA_TEST_ASSERT_EQ(1ULL, st.connections_accepted);
+        SUMMA_TEST_ASSERT_EQ(4ULL, st.requests_handled);
+        SUMMA_TEST_ASSERT_EQ(3ULL, st.keep_alive_reuses);
+        SUMMA_TEST_ASSERT_EQ(0ULL, st.bad_requests);
+        summa_http_server_stop(srv);
+    }
+
+    /* 2. Pipelined 2-in-1 send() + HTTP/1.0 keep-alive opt-in */
+    SummaHttpServerConfig pcfg   = summa_http_server_config_default();
+    pcfg.port                    = 0u;
+    pcfg.thread_count            = 2u;
+    pcfg.keep_alive              = true;
+    pcfg.keep_alive_max_requests = 10u;
+    pcfg.handler                 = c_echo_handler;
+
+    SCOPED_HTTP_SRV(psrv, &pcfg) {
+        SUMMA_TEST_ASSERT_NOT_NULL(psrv);
+        SUMMA_TEST_ASSERT(summa_http_server_start(psrv));
+        uint16_t port = summa_http_server_port(psrv);
+
+        SCOPED_SOCK(pfd, port) {
+            SUMMA_TEST_ASSERT(pfd >= 0);
+            static const char PIPE_REQ[] = "GET /p1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                                           "GET /p2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            SUMMA_TEST_ASSERT(tcp_send_all(pfd, PIPE_REQ, strlen(PIPE_REQ)));
+
+            char   stash[4096];
+            char   resp[2048];
+            size_t slen = 0u;
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(pfd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "GET /p1||") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: keep-alive\r\n") != nullptr);
+
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(pfd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "GET /p2||") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: close\r\n") != nullptr);
+            SUMMA_TEST_ASSERT(tcp_expect_clean_eof(pfd, 2000));
+        }
+
+        SCOPED_SOCK(h10fd, port) {
+            SUMMA_TEST_ASSERT(h10fd >= 0);
+            char   stash[4096];
+            char   resp[2048];
+            size_t slen = 0u;
+
+            static const char T1[] = "GET /ten1 HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+            SUMMA_TEST_ASSERT(tcp_send_all(h10fd, T1, strlen(T1)));
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(h10fd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "GET /ten1||") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: keep-alive\r\n") != nullptr);
+
+            static const char T2[] = "GET /ten2 HTTP/1.0\r\nHost: localhost\r\n\r\n";
+            SUMMA_TEST_ASSERT(tcp_send_all(h10fd, T2, strlen(T2)));
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(h10fd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "GET /ten2||") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: close\r\n") != nullptr);
+            SUMMA_TEST_ASSERT(tcp_expect_clean_eof(h10fd, 2000));
+        }
+
+        SummaHttpServerStats pst = summa_http_server_stats(psrv);
+        SUMMA_TEST_ASSERT_EQ(2ULL, pst.connections_accepted);
+        SUMMA_TEST_ASSERT_EQ(4ULL, pst.requests_handled);
+        SUMMA_TEST_ASSERT_EQ(2ULL, pst.keep_alive_reuses);
+        SUMMA_TEST_ASSERT_EQ(0ULL, pst.bad_requests);
+        summa_http_server_stop(psrv);
+    }
+
+    /* 3. Non-starvation + LRU idle eviction + silent idle timeout */
+    SummaHttpServerConfig icfg = summa_http_server_config_default();
+    icfg.port                  = 0u;
+    icfg.thread_count          = 2u;
+    icfg.keep_alive            = true;
+    icfg.keep_alive_timeout_ms = 250;
+    icfg.max_idle_connections  = 4u;
+    icfg.handler               = c_echo_handler;
+
+    SCOPED_HTTP_SRV(isrv, &icfg) {
+        SUMMA_TEST_ASSERT_NOT_NULL(isrv);
+        SUMMA_TEST_ASSERT(summa_http_server_start(isrv));
+        uint16_t port = summa_http_server_port(isrv);
+
+        SCOPED_SOCK6(idle_grp, port) {
+            for (int i = 0; i < 6; ++i) {
+                SUMMA_TEST_ASSERT(idle_grp.fds[i] >= 0);
+                static const char REQ[] = "GET /idle HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                char              stash[1024];
+                char              resp[1024];
+                size_t            slen = 0u;
+                SUMMA_TEST_ASSERT(tcp_send_all(idle_grp.fds[i], REQ, strlen(REQ)));
+                SUMMA_TEST_ASSERT(
+                    tcp_read_http_frame(idle_grp.fds[i], stash, sizeof(stash), &slen, resp, sizeof(resp)));
+                SUMMA_TEST_ASSERT(strstr(resp, "GET /idle||") != nullptr);
+                test_sleep_ms(5);
+            }
+
+            for (int w = 0; w < 20 && summa_http_server_stats(isrv).active_idle_keepalive == 0ULL; ++w)
+                test_sleep_ms(5);
+            SummaHttpServerStats ist1 = summa_http_server_stats(isrv);
+            SUMMA_TEST_ASSERT(ist1.active_idle_keepalive <= 4ULL);
+
+            /* 7th request must succeed immediately even on 2 worker threads */
+            char              r7[1024];
+            size_t            g7   = 0u;
+            static const char Q7[] = "GET /lucky7 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            uint64_t          t0   = test_now_ms();
+            bool              ok7  = tcp_roundtrip(port, Q7, strlen(Q7), r7, sizeof(r7), &g7);
+            uint64_t          el7  = test_now_ms() - t0;
+            SUMMA_TEST_ASSERT(ok7);
+            SUMMA_TEST_ASSERT(el7 < 300u);
+            SUMMA_TEST_ASSERT(strstr(r7, "GET /lucky7||") != nullptr);
+
+            /* Hold idle_grp open so server-side keep_alive_timeout_ms must expire & reap them */
+            for (int w = 0; w < 40 && summa_http_server_stats(isrv).active_idle_keepalive > 0ULL; ++w)
+                test_sleep_ms(25);
+            SummaHttpServerStats ist2 = summa_http_server_stats(isrv);
+            SUMMA_TEST_ASSERT_EQ(0ULL, ist2.active_idle_keepalive);
+            SUMMA_TEST_ASSERT_EQ(0ULL, ist2.bad_requests);
+        }
+        summa_http_server_stop(isrv);
+    }
+
+    /* 4. Scheme make-web-server keep-alive config + web-server-stats */
+    SCOPED_SCM_ENV(env) {
+        SUMMA_TEST_ASSERT_NOT_NULL(env);
+        SUMMA_TEST_ASSERT(summa_http_scheme_register(env));
+
+        static const char SCM_KA_PROG[] = "(define srv\n"
+                                          "  (make-web-server\n"
+                                          "    `((hostname . \"127.0.0.1\")\n"
+                                          "      (port . 0)\n"
+                                          "      (threads . 2)\n"
+                                          "      (keep-alive . #t)\n"
+                                          "      (keep-alive-timeout-ms . 3000)\n"
+                                          "      (keep-alive-max-requests . 5)\n"
+                                          "      (handler . ,(lambda (req)\n"
+                                          "                    (http-response-with-body (http-response)\n"
+                                          "                      (string-append (http-request-method req) \":\"\n"
+                                          "                                     (http-request-path req) \":\"\n"
+                                          "                                     (http-request-body req))))))))\n"
+                                          "(web-server-start! srv)\n"
+                                          "(web-server-port srv)\n";
+
+        SummaSchemeValue pval = summa_make_scheme_unspecified();
+        SummaSchemeError err  = summa_scheme_eval_cstr(env, SCM_KA_PROG, &pval);
+        SUMMA_TEST_ASSERT(!err.had);
+        SUMMA_TEST_ASSERT(pval.type == SummaSchemeIntegerType && pval.value.integer.value > 0);
+        uint16_t port = (uint16_t)pval.value.integer.value;
+        summa_scheme_value_free(&pval);
+
+        SCOPED_SOCK(sfd, port) {
+            SUMMA_TEST_ASSERT(sfd >= 0);
+            char   stash[4096];
+            char   resp[2048];
+            size_t slen = 0u;
+
+            static const char S1[] = "GET /s1 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            SUMMA_TEST_ASSERT(tcp_send_all(sfd, S1, strlen(S1)));
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(sfd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "GET:/s1:") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: keep-alive\r\n") != nullptr);
+
+            static const char S2[] = "POST /s2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nbody2";
+            SUMMA_TEST_ASSERT(tcp_send_all(sfd, S2, strlen(S2)));
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(sfd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "POST:/s2:body2") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: keep-alive\r\n") != nullptr);
+
+            static const char S3[] = "GET /s3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            SUMMA_TEST_ASSERT(tcp_send_all(sfd, S3, strlen(S3)));
+            SUMMA_TEST_ASSERT(tcp_read_http_frame(sfd, stash, sizeof(stash), &slen, resp, sizeof(resp)));
+            SUMMA_TEST_ASSERT(strstr(resp, "GET:/s3:") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp, "Connection: close\r\n") != nullptr);
+            SUMMA_TEST_ASSERT(tcp_expect_clean_eof(sfd, 2000));
+        }
+
+        SummaSchemeValue stats_ok = summa_make_scheme_unspecified();
+        err                       = summa_scheme_eval_cstr(env,
+                                                           "(let ((st (web-server-stats srv)))\n"
+                                                           "  (and (= (cdr (assq 'accepted st)) 1)\n"
+                                                           "       (= (cdr (assq 'handled st)) 3)\n"
+                                                           "       (= (cdr (assq 'keep-alive-reuses st)) 2)\n"
+                                                           "       (= (cdr (assq 'bad-requests st)) 0)))",
+                                                           &stats_ok);
+        SUMMA_TEST_ASSERT(!err.had);
+        SUMMA_TEST_ASSERT(stats_ok.type == SummaSchemeBooleanType && stats_ok.value.boolean.value);
+        summa_scheme_value_free(&stats_ok);
+
+        SummaSchemeValue stop_v = summa_make_scheme_unspecified();
+        err = summa_scheme_eval_cstr(env, "(begin (web-server-stop! srv) (web-server-destroy! srv))", &stop_v);
+        SUMMA_TEST_ASSERT(!err.had);
+        summa_scheme_value_free(&stop_v);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("http", argc, argv);
     SUMMA_TEST_RUN(test_http_parse_and_serialize);
     SUMMA_TEST_RUN(test_http_c_server_concurrent_worker_pool);
     SUMMA_TEST_RUN(test_http_scheme_worker_queue_echo_server);
     SUMMA_TEST_RUN(test_http_query_method_rfc10008);
+    SUMMA_TEST_RUN(test_http_nonblocking_accept_slowloris);
+    SUMMA_TEST_RUN(test_http_keep_alive_reuse_pipelining_limits_and_scheme);
     return summa_test_end();
 }

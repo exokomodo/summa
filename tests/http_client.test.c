@@ -2263,6 +2263,111 @@ void test_http_client_websocket_loopback(void) {
     }
 }
 
+static void native_keepalive_handler(
+    const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t worker_id, void* worker_tls, void* userdata) {
+    (void)worker_id;
+    (void)worker_tls;
+    (void)userdata;
+    resp->status = 200;
+    summa_http_response_set_header(resp, "Content-Type", "text/plain");
+    char buf[256];
+    int  n = snprintf(buf, sizeof(buf), "native:%s:%s", req->method ? req->method : "", req->path ? req->path : "");
+    summa_http_response_set_body(resp, buf, n > 0 ? (size_t)n : 0u);
+}
+
+typedef struct NativePoolCallerArgs {
+    SummaHttpClient* client;
+    uint16_t         port;
+    int              tid;
+    int              count;
+    bool             ok;
+} NativePoolCallerArgs;
+
+static SUMMA_TEST_THREAD_RESULT native_pool_caller_worker(void* raw) {
+    NativePoolCallerArgs* a = raw;
+    a->ok                   = true;
+    for (int i = 0; i < a->count; ++i) {
+        char url[128];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%u/nat/%d/%d", (unsigned)a->port, a->tid, i);
+        SummaHttpClientRequest req = summa_http_client_request_default();
+        req.url                    = url;
+        SCOPED_CLI_RESP(resp) {
+            SummaHttpClientError st = summa_http_client_perform_pooled(a->client, &req, nullptr, nullptr, resp);
+            char                 expected[64];
+            snprintf(expected, sizeof(expected), "native:GET:/nat/%d/%d", a->tid, i);
+            if (st != SUMMA_HTTP_CLIENT_OK || resp->status != 200 || !resp->body || strcmp(resp->body, expected) != 0)
+                a->ok = false;
+        }
+        if (!a->ok)
+            break;
+    }
+    return SUMMA_TEST_THREAD_DONE;
+}
+
+void test_http_client_native_server_keepalive_pool(void) {
+    SummaHttpServerConfig scfg   = summa_http_server_config_default();
+    scfg.port                    = 0u;
+    scfg.thread_count            = 2u;
+    scfg.keep_alive              = true;
+    scfg.keep_alive_timeout_ms   = 5000;
+    scfg.keep_alive_max_requests = 100u;
+    scfg.handler                 = native_keepalive_handler;
+
+    SCOPED_HTTP_SRV(srv, &scfg) {
+        SUMMA_TEST_ASSERT_NOT_NULL(srv);
+        SUMMA_TEST_ASSERT(summa_http_server_start(srv));
+        uint16_t port = summa_http_server_port(srv);
+        SUMMA_TEST_ASSERT(port > 0u);
+
+        SummaHttpClientConfig ccfg = summa_http_client_config_default();
+        ccfg.thread_count          = 2u;
+        ccfg.max_idle_per_host     = 2u;
+        ccfg.disable_keepalive     = false;
+
+        SCOPED_CLIENT(client, &ccfg) {
+            SUMMA_TEST_ASSERT_NOT_NULL(client);
+
+            /* 1. 10 sequential pooled requests reuse 1 connection */
+            for (int i = 0; i < 10; ++i) {
+                char url[128];
+                snprintf(url, sizeof(url), "http://127.0.0.1:%u/seq/%d", (unsigned)port, i);
+                SummaHttpClientRequest req = summa_http_client_request_default();
+                req.url                    = url;
+                SCOPED_CLI_RESP(resp) {
+                    SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK,
+                                         summa_http_client_perform_pooled(client, &req, nullptr, nullptr, resp));
+                    SUMMA_TEST_ASSERT_EQ_INT(200, resp->status);
+                    char expected[64];
+                    snprintf(expected, sizeof(expected), "native:GET:/seq/%d", i);
+                    SUMMA_TEST_ASSERT_EQ_STR(expected, resp->body);
+                }
+            }
+
+            /* 2. 10 concurrent pooled requests across 2 caller threads */
+            summa_test_thread_t  callers[2];
+            NativePoolCallerArgs args[2] = {
+                {.client = client, .port = port, .tid = 0, .count = 5, .ok = false},
+                {.client = client, .port = port, .tid = 1, .count = 5, .ok = false},
+            };
+            for (int t = 0; t < 2; ++t)
+                summa_test_thread_start(&callers[t], native_pool_caller_worker, &args[t]);
+            for (int t = 0; t < 2; ++t) {
+                summa_test_thread_join(&callers[t]);
+                SUMMA_TEST_ASSERT(args[t].ok);
+            }
+            summa_http_client_wait_all(client);
+        } /* client destroyed first, closing idle keep-alive sockets */
+
+        summa_http_server_stop(srv);
+        SummaHttpServerStats st = summa_http_server_stats(srv);
+        SUMMA_TEST_ASSERT(st.connections_accepted >= 1ULL);
+        SUMMA_TEST_ASSERT(st.connections_accepted <= 4ULL);
+        SUMMA_TEST_ASSERT_EQ(20ULL, st.requests_handled);
+        SUMMA_TEST_ASSERT(st.keep_alive_reuses >= 16ULL);
+        SUMMA_TEST_ASSERT_EQ(0ULL, st.bad_requests);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("http_client", argc, argv);
     SUMMA_TEST_RUN(test_http_client_url_parse_and_resolve);
@@ -2274,5 +2379,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_http_client_json_form_and_multipart);
     SUMMA_TEST_RUN(test_http_client_sse_loopback);
     SUMMA_TEST_RUN(test_http_client_websocket_loopback);
+    SUMMA_TEST_RUN(test_http_client_native_server_keepalive_pool);
     return summa_test_end();
 }
