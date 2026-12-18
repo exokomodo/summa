@@ -1382,6 +1382,8 @@ static bool summa_http_send_and_maybe_reuse(SummaHttpServer*         srv,
         free(wire);
     }
     atomic_fetch_add(&srv->requests_handled, 1u);
+    if (next_served > 1u)
+        atomic_fetch_add(&srv->keep_alive_reuses, 1u);
 
     if (can_reuse && sent_ok &&
         summa_http_return_keepalive(srv, *io_fd, remote, leftover_owned, leftover_len, next_served)) {
@@ -1433,6 +1435,8 @@ static void summa_http_worker_job(void* raw_item, uint32_t worker_id, void* work
                 srv, &conn.client_fd, item->remote, &item->req, &resp, can_reuse, next_served, rem_buf, rem_len);
         } else {
             atomic_fetch_add(&srv->requests_handled, 1u);
+            if (item->requests_served > 0u)
+                atomic_fetch_add(&srv->keep_alive_reuses, 1u);
         }
 
         summa_http_response_free(&resp);
@@ -1704,8 +1708,6 @@ summa_http_try_dispatch(SummaHttpServer* srv, SummaHttpAcceptLoopState* st, size
         return;
     }
 
-    if (c->requests_served > 0u)
-        atomic_fetch_add(&srv->keep_alive_reuses, 1u);
     summa_http_pending_remove(st, idx, false);
     *out_removed = true;
 }
