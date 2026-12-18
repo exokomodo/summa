@@ -688,7 +688,8 @@ static void test_ui_ttf_font_id_measurement_and_ellipsis(void) {
     static const char* SRC = "(define fid 0)\n"
                              "(define sld-val 25.0)\n"
                              "(define (km-init)\n"
-                             "  (set! fid (km/load-font \"komodo/tests/data/test_mono.ttf\" 48.0))\n"
+                             /* test_mono.ttf has 600/1000 em advance (6.3px at 10.5px height). */
+                             "  (set! fid (km/load-font \"komodo/tests/data/test_mono.ttf\" 10.5))\n"
                              "  (km/ui-set-theme! (list (cons 'preset \"forest\") "
                              "(cons 'font-id fid) (cons 'widget-padding-x 6.0)))\n"
                              "  (km/set-state! \"font-id\" fid))\n"
