@@ -730,7 +730,9 @@ summa_kv__append_wal_frame(SummaKv* db, uint8_t frame_type, const uint8_t* plain
 
     if (lseek(db->fd, (off_t)db->wal_bytes, SEEK_SET) < 0 ||
         !summa_kv__write_all(db->fd, frame, SUMMA_KV_FRAME_HEADER_SIZE + payload_len)) {
-        (void)ftruncate(db->fd, (off_t)db->wal_bytes);
+        if (ftruncate(db->fd, (off_t)db->wal_bytes) != 0) {
+            /* Best-effort rollback of partial WAL write before returning SUMMA_KV_ERR_IO. */
+        }
         if (enc)
             summa_crypto_wipe(frame, SUMMA_KV_FRAME_HEADER_SIZE + payload_len);
         free(frame);
