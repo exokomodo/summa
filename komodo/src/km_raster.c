@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <summa/deflate/deflate.h>
+#include <summa/png/png.h>
 
 typedef struct {
     int x0;
@@ -582,96 +582,63 @@ void km_raster_draw_list(KmFramebuffer* fb, const KmDrawList* dl) {
     km_raster_draw_list_ex(fb, dl, nullptr, nullptr);
 }
 
-static void km_write_be32(uint8_t* p, uint32_t v) {
-    p[0] = (uint8_t)((v >> 24) & 0xffu);
-    p[1] = (uint8_t)((v >> 16) & 0xffu);
-    p[2] = (uint8_t)((v >> 8) & 0xffu);
-    p[3] = (uint8_t)(v & 0xffu);
-}
-
-static bool km_append_png_chunk(uint8_t* buf, size_t* pos, const char tag[4], const uint8_t* payload, uint32_t len) {
-    km_write_be32(buf + *pos, len);
-    *pos += 4;
-    size_t crc_start = *pos;
-    memcpy(buf + *pos, tag, 4);
-    *pos += 4;
-    if (len > 0 && payload) {
-        memcpy(buf + *pos, payload, len);
-        *pos += len;
-    }
-    uint32_t crc = summa_deflate_crc32(0u, buf + crc_start, 4u + (size_t)len);
-    km_write_be32(buf + *pos, crc);
-    *pos += 4;
-    return true;
-}
-
 bool km_png_encode(uint32_t width, uint32_t height, const uint8_t* rgba, uint8_t** out_bytes, size_t* out_len) {
     if (!rgba || !out_bytes || !out_len || width == 0 || height == 0)
         return false;
     *out_bytes = nullptr;
     *out_len   = 0;
 
-    size_t   stride  = (size_t)width * 4u;
-    size_t   raw_len = ((size_t)height) * (1u + stride);
-    uint8_t* raw     = malloc(raw_len);
-    if (!raw)
-        return false;
-    for (uint32_t y = 0; y < height; ++y) {
-        size_t row_off = (size_t)y * (1u + stride);
-        raw[row_off]   = 0; /* filter type None */
-        memcpy(raw + row_off + 1u, rgba + (size_t)y * stride, stride);
-    }
-
-    SummaDeflateResult zres = summa_zlib_compress(raw, raw_len, nullptr);
-    free(raw);
-    if (zres.error != SUMMA_DEFLATE_OK || zres.len > UINT32_MAX) {
-        summa_deflate_result_free(&zres);
+    SummaPngEncodeResult res = summa_png_encode(rgba, width, height, 4u, nullptr);
+    if (res.error != SUMMA_PNG_OK || !res.data) {
+        summa_png_encode_result_free(&res);
         return false;
     }
 
-    size_t   total_png = 8u + (12u + 13u) + (12u + zres.len) + 12u;
-    uint8_t* png       = malloc(total_png);
-    if (!png) {
-        summa_deflate_result_free(&zres);
+    *out_bytes = res.data;
+    *out_len   = res.len;
+    return true;
+}
+
+bool km_png_decode(const uint8_t* png_bytes, size_t png_len, KmFramebuffer* out_fb) {
+    if (!png_bytes || png_len == 0u || !out_fb)
+        return false;
+    *out_fb = (KmFramebuffer){0};
+
+    SummaPngDecodeOptions opts = summa_png_decode_options_default();
+    opts.desired_channels      = 4u;
+    SummaPngImage img          = summa_png_decode(png_bytes, png_len, &opts);
+    if (img.error != SUMMA_PNG_OK || !img.pixels || img.width == 0u || img.height == 0u) {
+        summa_png_image_free(&img);
         return false;
     }
 
-    static const uint8_t PNG_SIG[8] = {137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u};
-    memcpy(png, PNG_SIG, 8);
-    size_t pos = 8;
-
-    uint8_t ihdr[13];
-    km_write_be32(ihdr + 0, width);
-    km_write_be32(ihdr + 4, height);
-    ihdr[8]  = 8u; /* bit depth */
-    ihdr[9]  = 6u; /* RGBA */
-    ihdr[10] = 0u;
-    ihdr[11] = 0u;
-    ihdr[12] = 0u;
-    km_append_png_chunk(png, &pos, "IHDR", ihdr, 13u);
-    km_append_png_chunk(png, &pos, "IDAT", zres.data, (uint32_t)zres.len);
-    km_append_png_chunk(png, &pos, "IEND", nullptr, 0u);
-
-    summa_deflate_result_free(&zres);
-    *out_bytes = png;
-    *out_len   = pos;
+    out_fb->width  = img.width;
+    out_fb->height = img.height;
+    out_fb->pixels = img.pixels;
     return true;
 }
 
 bool km_png_write_file(const KmFramebuffer* fb, const char* path) {
     if (!fb || !fb->pixels || !path)
         return false;
-    uint8_t* png     = nullptr;
-    size_t   png_len = 0;
-    if (!km_png_encode(fb->width, fb->height, fb->pixels, &png, &png_len))
+    return summa_png_write_file(path, fb->pixels, fb->width, fb->height, 4u, nullptr) == SUMMA_PNG_OK;
+}
+
+bool km_png_read_file(const char* path, KmFramebuffer* out_fb) {
+    if (!path || !out_fb)
         return false;
-    FILE* f = fopen(path, "wb");
-    if (!f) {
-        free(png);
+    *out_fb = (KmFramebuffer){0};
+
+    SummaPngDecodeOptions opts = summa_png_decode_options_default();
+    opts.desired_channels      = 4u;
+    SummaPngImage img          = summa_png_read_file(path, &opts);
+    if (img.error != SUMMA_PNG_OK || !img.pixels || img.width == 0u || img.height == 0u) {
+        summa_png_image_free(&img);
         return false;
     }
-    size_t written = fwrite(png, 1, png_len, f);
-    int    rc      = fclose(f);
-    free(png);
-    return written == png_len && rc == 0;
+
+    out_fb->width  = img.width;
+    out_fb->height = img.height;
+    out_fb->pixels = img.pixels;
+    return true;
 }

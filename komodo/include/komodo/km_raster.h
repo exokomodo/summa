@@ -2,7 +2,7 @@
 #define KOMODO_KM_RASTER_H
 
 /*
- * komodo/km_raster.h — deterministic software rasterizer & zero-dep PNG writer.
+ * komodo/km_raster.h — deterministic software rasterizer & zero-dep PNG codec.
  */
 
 #include <komodo/km_draw.h>
@@ -31,6 +31,8 @@ void km_raster_draw_list_ex(KmFramebuffer*        fb,
                             const KmFontStore*    fonts);
 
 bool km_png_encode(uint32_t width, uint32_t height, const uint8_t* rgba, uint8_t** out_bytes, size_t* out_len);
+bool km_png_decode(const uint8_t* png_bytes, size_t png_len, KmFramebuffer* out_fb);
 bool km_png_write_file(const KmFramebuffer* fb, const char* path);
+bool km_png_read_file(const char* path, KmFramebuffer* out_fb);
 
 #endif /* KOMODO_KM_RASTER_H */

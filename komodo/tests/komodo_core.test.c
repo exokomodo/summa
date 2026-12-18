@@ -87,6 +87,25 @@ static void test_png_encode_structure(void) {
     size_t   len2 = 0u;
     SUMMA_TEST_ASSERT(km_png_encode(fb2.width, fb2.height, fb2.pixels, &png2, &len2));
     SUMMA_TEST_ASSERT(len2 > 50u && len2 < 2048u);
+
+    KmFramebuffer dec_fb = {0};
+    SUMMA_TEST_ASSERT(km_png_decode(png2, len2, &dec_fb));
+    SUMMA_TEST_ASSERT_EQ(fb2.width, dec_fb.width);
+    SUMMA_TEST_ASSERT_EQ(fb2.height, dec_fb.height);
+    SUMMA_TEST_ASSERT(memcmp(dec_fb.pixels, fb2.pixels, (size_t)fb2.width * (size_t)fb2.height * 4u) == 0);
+    km_fb_free(&dec_fb);
+
+    char tmp_path[128];
+    snprintf(tmp_path, sizeof(tmp_path), "/tmp/summa_km_png_%ld.png", (long)getpid());
+    SUMMA_TEST_ASSERT(km_png_write_file(&fb2, tmp_path));
+    KmFramebuffer file_fb = {0};
+    SUMMA_TEST_ASSERT(km_png_read_file(tmp_path, &file_fb));
+    (void)unlink(tmp_path);
+    SUMMA_TEST_ASSERT_EQ(fb2.width, file_fb.width);
+    SUMMA_TEST_ASSERT_EQ(fb2.height, file_fb.height);
+    SUMMA_TEST_ASSERT(memcmp(file_fb.pixels, fb2.pixels, (size_t)fb2.width * (size_t)fb2.height * 4u) == 0);
+    km_fb_free(&file_fb);
+
     free(png2);
     km_draw_free(&dl2);
     km_fb_free(&fb2);
