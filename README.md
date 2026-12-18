@@ -42,6 +42,7 @@ Zero external dependencies — only standard C23:
 | `texture/`     | Tileable 23-node procedural PBR texture graph, seamless paint, Cook-Torrance preview, DRON                    |
 | `time/`        | Civil calendar, RFC 3339, HTTP-date (RFC 9110), compound durations, monotonic stopwatch, and Scheme bindings  |
 | `ttf/`         | Zero-dependency C23 TrueType (`.ttf`/`.ttc`) parser, AA scanline rasterizer, and glyph atlas baker            |
+| `url/`         | RFC 3986 URI/URL parser, normalizer, resolver, percent codec, query builder, and Scheme bindings              |
 | `utf8/`        | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width                                       |
 | `uuid/`        | Zero-dep C23 RFC 9562 UUID (v4, v5, monotonic v7), Crockford Base32 ULID, and Scheme bindings                 |
 | `worker_pool/` | Work-stealing thread pool, strands, cancel tokens, futures/fences, IPC (mq/shm), and Scheme bindings          |
