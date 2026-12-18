@@ -704,6 +704,7 @@ static void summa_https__handle_conn(void* userdata, uint32_t worker_id, void* w
             summa_http_response_set_header(&resp, "Connection", keep_open ? "keep-alive" : "close");
         }
 
+        atomic_fetch_add(&srv->requests_handled, 1u);
         bool   omit_body = (req.method_kind == SUMMA_HTTP_METHOD_HEAD);
         char*  raw_resp  = nullptr;
         size_t raw_len   = 0u;
@@ -714,7 +715,6 @@ static void summa_https__handle_conn(void* userdata, uint32_t worker_id, void* w
             write_ok    = (summa_tls13_write(tls, raw_resp, raw_len, &sent) == SUMMA_TLS13_OK && sent == raw_len);
             free(raw_resp);
         }
-        atomic_fetch_add(&srv->requests_handled, 1u);
 
         summa_http_response_free(&resp);
         summa_http_request_free(&req);

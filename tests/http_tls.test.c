@@ -256,6 +256,7 @@ void test_https_router_get_post_query_and_keepalive(void) {
                         SUMMA_TEST_ASSERT_EQ_STR("hello,sni", r4.body);
                     }
 
+                    summa_https_server_stop(srv);
                     SummaHttpsServerStats stats = summa_https_server_stats(srv);
                     SUMMA_TEST_ASSERT(stats.requests_handled >= 4u);
                     SUMMA_TEST_ASSERT(stats.tls_handshakes_ok >= 2u);
