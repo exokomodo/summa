@@ -3,9 +3,9 @@ load("//:defs.bzl", "SUMMA_COPTS")
 
 exports_files(["tests/data/test_mono.ttf"])
 
-# Isolated translation unit for stb_image + stb_truetype so third-party
-# warnings stay out of strict first-party SUMMA_COPTS targets, and stb_*.h
-# is never leaked into public headers.
+# Isolated translation unit for stb_image so third-party warnings stay out of
+# strict first-party SUMMA_COPTS targets, and stb_*.h is never leaked into
+# public headers.
 cc_library(
     name = "stb_impl",
     srcs = ["src/km_stb_impl.c"],
@@ -19,7 +19,6 @@ cc_library(
     includes = ["src"],
     deps = [
         "@stb//:stb_image",
-        "@stb//:stb_truetype",
     ],
 )
 

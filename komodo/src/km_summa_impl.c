@@ -18,3 +18,6 @@
 
 #define SUMMA_ZIP_IMPLEMENTATION
 #include <summa/zip/zip.h>
+
+#define SUMMA_TTF_IMPLEMENTATION
+#include <summa/ttf/ttf.h>

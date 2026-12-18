@@ -1,11 +1,10 @@
-#include "km_stb_bridge.h"
-
 #include <komodo/km_draw.h>
 #include <komodo/km_ttf.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/ttf/ttf.h>
 
 static float km_clamp_font_scale(float s) {
     if (!(s > 0.0f) || !isfinite(s))
@@ -27,24 +26,46 @@ bool km_ttf_bake_ascii_rgba(const uint8_t* ttf_bytes,
                             float*         out_descent,
                             float*         out_line_gap,
                             KmGlyph        out_glyphs[96]) {
-    if (!out_glyphs)
+    if (!ttf_bytes || ttf_len < 12u || !out_rgba || !out_w || !out_h || !out_glyphs)
         return false;
-    KmBakedGlyphInfo baked[96] = {0};
-    if (!km_stb_bake_ttf_ascii(
-            ttf_bytes, ttf_len, pixel_height, out_rgba, out_w, out_h, out_ascent, out_descent, out_line_gap, baked)) {
+    if (pixel_height <= 1.0f)
+        pixel_height = 16.0f;
+
+    SummaTtfFont font = {0};
+    if (summa_ttf_init(&font, ttf_bytes, ttf_len, 0u) != SUMMA_TTF_OK)
+        return false;
+
+    SummaTtfAtlas atlas = summa_ttf_bake_range(&font, pixel_height, 32u, 95u, 4u);
+    if (atlas.error != SUMMA_TTF_OK || !atlas.pixels || !atlas.glyphs) {
+        summa_ttf_atlas_free(&atlas);
         return false;
     }
-    for (int i = 0; i < 96; ++i) {
+
+    if (out_ascent)
+        *out_ascent = atlas.ascent;
+    if (out_descent)
+        *out_descent = atlas.descent;
+    if (out_line_gap)
+        *out_line_gap = atlas.line_gap;
+
+    for (uint32_t i = 0u; i < 95u; ++i) {
         out_glyphs[i] = (KmGlyph){
-            .x0       = baked[i].x0,
-            .y0       = baked[i].y0,
-            .x1       = baked[i].x1,
-            .y1       = baked[i].y1,
-            .xoff     = baked[i].xoff,
-            .yoff     = baked[i].yoff,
-            .xadvance = baked[i].xadvance,
+            .x0       = atlas.glyphs[i].x0,
+            .y0       = atlas.glyphs[i].y0,
+            .x1       = atlas.glyphs[i].x1,
+            .y1       = atlas.glyphs[i].y1,
+            .xoff     = atlas.glyphs[i].xoff,
+            .yoff     = atlas.glyphs[i].yoff,
+            .xadvance = atlas.glyphs[i].xadvance,
         };
     }
+    /* Slot 95 serves as fallback ('?') */
+    out_glyphs[95] = out_glyphs['?' - 32];
+
+    *out_rgba = atlas.pixels;
+    *out_w    = atlas.width;
+    *out_h    = atlas.height;
+    free(atlas.glyphs);
     return true;
 }
 
