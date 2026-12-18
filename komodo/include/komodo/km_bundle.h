@@ -2,13 +2,14 @@
 #define KOMODO_KM_BUNDLE_H
 
 /*
- * komodo/km_bundle.h — zero-dependency PKZIP STORE (.zip) archive codec for .dron + asset bundles.
+ * komodo/km_bundle.h — zero-dependency PKZIP archive codec (STORE + DEFLATE)
+ * for .dron + asset bundles, backed by summa/zip and summa/deflate.
  */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
+#include <summa/zip/zip.h>
 
 typedef struct {
     char     name[256];
@@ -16,14 +17,12 @@ typedef struct {
     uint32_t size;
     uint32_t local_header_offset;
     uint32_t data_offset;
+    uint32_t compressed_size;
+    uint16_t method;
 } KmZipEntryInfo;
 
 typedef struct {
-    FILE*           fp;
-    KmZipEntryInfo* entries;
-    size_t          entry_count;
-    size_t          entry_cap;
-    bool            failed;
+    SummaZipWriter writer;
 } KmZipWriter;
 
 uint32_t km_crc32(const void* data, size_t len);

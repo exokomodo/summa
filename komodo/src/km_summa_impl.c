@@ -9,3 +9,9 @@
 
 #define SUMMA_REGEX_IMPLEMENTATION
 #include <summa/regex/regex.h>
+
+#define SUMMA_DEFLATE_IMPLEMENTATION
+#include <summa/deflate/deflate.h>
+
+#define SUMMA_ZIP_IMPLEMENTATION
+#include <summa/zip/zip.h>
