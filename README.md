@@ -14,6 +14,7 @@ Zero external dependencies — only standard C23:
 | `bigint/`      | Arbitrary-precision signed integers                                                                           |
 | `cli/`         | Declarative CLI option, positional, subcommand, and `--help` parser                                           |
 | `daw/`         | Multi-track sequencer, piano roll, synths, mixer, `^DawSong` DRON, and WAV export                             |
+| `deflate/`     | Zero-dependency RFC 1951 DEFLATE, RFC 1950 zlib, RFC 1952 gzip, CRC-32, and Adler-32 codec                    |
 | `dron/`        | S-expression DRON text & binary (`v1`) codec                                                                  |
 | `hash_map/`    | Open-addressed hash maps                                                                                      |
 | `hash_set/`    | Open-addressed hash sets                                                                                      |
@@ -23,6 +24,7 @@ Zero external dependencies — only standard C23:
 | `macros/`      | Token pasting & utility macros                                                                                |
 | `modeler/`     | Half-edge/n-gon 3D mesh editor, UVs, modifiers, rigging, `.mesh.dron`, `.obj`/`.gltf`/`.glb`                  |
 | `pixelart/`    | Multi-layer sprite studio, blends, dithering, symmetry, animation tags, `^PixelSprite` DRON                   |
+| `png/`         | Zero-dependency RFC 2083 PNG encoder & decoder (adaptive filters, PLTE/tRNS, bit depths 1..16, Adam7)         |
 | `ref_count/`   | Intrusive atomic/non-atomic reference counting                                                                |
 | `regex/`       | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine                                        |
 | `scheme/`      | R7RS-small + R7RS-large Scheme interpreter, NaN-boxed bytecode VM, optional ARM64/x86-64 JIT, and native FFI  |
@@ -36,6 +38,7 @@ Zero external dependencies — only standard C23:
 | `texture/`     | Tileable 23-node procedural PBR texture graph, seamless paint, Cook-Torrance preview, DRON                    |
 | `utf8/`        | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width                                       |
 | `worker_pool/` | Work-stealing thread pool, strands, cancel tokens, futures/fences, IPC (mq/shm), and Scheme bindings          |
+| `zip/`         | Zero-dependency PKZIP archive reader and writer (`STORE` + `DEFLATE`)                                         |
 
 ## Applications
 

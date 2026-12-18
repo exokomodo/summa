@@ -1,8 +1,15 @@
 #include "km_stb_bridge.h"
 
 #include <komodo/km_texture.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/png/png.h>
+
+static bool km_has_png_sig(const uint8_t* bytes, size_t len) {
+    static const uint8_t PNG_SIG[8] = {137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u};
+    return bytes && len >= 8u && memcmp(bytes, PNG_SIG, 8u) == 0;
+}
 
 static KmTexture* km_texture_get_mut(KmTextureStore* store, KmTextureId id) {
     if (!store || id == 0u || id > KM_MAX_TEXTURES)
@@ -57,6 +64,27 @@ KmTextureId km_texture_create_rgba(
 KmTextureId km_texture_load_file(KmTextureStore* store, const char* path, KmTextureFilter filter) {
     if (!store || !path)
         return 0u;
+
+    uint8_t head[8]  = {0};
+    size_t  head_len = 0u;
+    FILE*   f        = fopen(path, "rb");
+    if (f) {
+        head_len = fread(head, 1u, sizeof(head), f);
+        fclose(f);
+    }
+    if (km_has_png_sig(head, head_len)) {
+        SummaPngDecodeOptions opts = summa_png_decode_options_default();
+        opts.desired_channels      = 4u;
+        SummaPngImage img          = summa_png_read_file(path, &opts);
+        if (img.error == SUMMA_PNG_OK && img.pixels && img.width > 0u && img.height > 0u) {
+            KmTextureId id = km_texture_create_rgba(store, img.width, img.height, img.pixels, filter);
+            summa_png_image_free(&img);
+            return id;
+        }
+        summa_png_image_free(&img);
+        return 0u;
+    }
+
     int      w  = 0;
     int      h  = 0;
     uint8_t* px = km_stbi_load_file_rgba(path, &w, &h);
@@ -72,6 +100,20 @@ KmTextureId km_texture_load_file(KmTextureStore* store, const char* path, KmText
 KmTextureId km_texture_load_memory(KmTextureStore* store, const uint8_t* bytes, size_t len, KmTextureFilter filter) {
     if (!store || !bytes || len == 0u)
         return 0u;
+
+    if (km_has_png_sig(bytes, len)) {
+        SummaPngDecodeOptions opts = summa_png_decode_options_default();
+        opts.desired_channels      = 4u;
+        SummaPngImage img          = summa_png_decode(bytes, len, &opts);
+        if (img.error == SUMMA_PNG_OK && img.pixels && img.width > 0u && img.height > 0u) {
+            KmTextureId id = km_texture_create_rgba(store, img.width, img.height, img.pixels, filter);
+            summa_png_image_free(&img);
+            return id;
+        }
+        summa_png_image_free(&img);
+        return 0u;
+    }
+
     int      w  = 0;
     int      h  = 0;
     uint8_t* px = km_stbi_load_mem_rgba(bytes, len, &w, &h);
