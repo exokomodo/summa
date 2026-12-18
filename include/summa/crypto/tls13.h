@@ -113,6 +113,7 @@ bool        summa_tls13_is_established(const SummaTls13Conn* conn);
 const char* summa_tls13_negotiated_alpn(const SummaTls13Conn* conn);
 const char* summa_tls13_peer_sni(const SummaTls13Conn* conn);
 uint8_t     summa_tls13_last_alert(const SummaTls13Conn* conn);
+size_t      summa_tls13_pending_read_bytes(const SummaTls13Conn* conn);
 
 #endif /* SUMMA_TLS13_H */
 
@@ -1869,6 +1870,10 @@ const char* summa_tls13_peer_sni(const SummaTls13Conn* conn) {
 
 uint8_t summa_tls13_last_alert(const SummaTls13Conn* conn) {
     return conn ? conn->last_alert : 0u;
+}
+
+size_t summa_tls13_pending_read_bytes(const SummaTls13Conn* conn) {
+    return (conn && conn->app_len > conn->app_pos) ? (conn->app_len - conn->app_pos) : 0u;
 }
 
 #endif /* SUMMA_TLS13_IMPLEMENTATION_ONCE */
