@@ -25,6 +25,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <summa/deflate/deflate.h>
 #include <summa/http/http.h>
 #include <summa/http/http_form.h>
 #include <summa/http/http_headers.h>
@@ -69,6 +70,7 @@ typedef enum SummaHttpClientError {
     SUMMA_HTTP_CLIENT_ERR_WS_HANDSHAKE,
     SUMMA_HTTP_CLIENT_ERR_WS_PROTOCOL,
     SUMMA_HTTP_CLIENT_ERR_JSON,
+    SUMMA_HTTP_CLIENT_ERR_DECOMPRESS,
     SUMMA_HTTP_CLIENT_ERR_MEM,
 } SummaHttpClientError;
 
@@ -164,6 +166,7 @@ typedef struct SummaHttpClientRequest {
     size_t                 max_response_header_bytes; /* 0 => default (65536) */
     size_t                 max_response_body_bytes;   /* 0 => default (64 MiB); ignored when streaming */
     bool                   buffer_body_with_callback; /* false => O(buffer) RAM when on_body_chunk is set */
+    bool                   disable_auto_decompress;   /* false => auto Accept-Encoding & Content-Encoding decode */
     const atomic_bool*     cancel;                    /* optional cooperative cancellation flag */
     SummaHttpDialFn        dial_fn;                   /* optional custom dialer */
     void*                  dial_ctx;
@@ -176,18 +179,19 @@ typedef struct SummaHttpClient              SummaHttpClient;
 typedef struct SummaHttpClientRequestHandle SummaHttpClientRequestHandle;
 
 typedef struct SummaHttpClientConfig {
-    uint32_t        thread_count;       /* 0 => default (4) */
-    size_t          queue_capacity;     /* 0 => unbounded */
-    size_t          max_idle_per_host;  /* 0 => default (8) */
-    size_t          max_idle_total;     /* 0 => default (64) */
-    int             idle_timeout_ms;    /* 0 => default (30000 ms) */
-    int             connect_timeout_ms; /* 0 => default (5000 ms) */
-    int             read_timeout_ms;    /* 0 => default (10000 ms) */
-    int             total_timeout_ms;   /* 0 => unlimited */
-    int             max_redirects;      /* 0 => default (10) */
-    bool            enable_cookies;     /* true => creates thread-safe cookie jar */
-    bool            disable_keepalive;  /* false => keep-alive connection pooling enabled */
-    SummaHttpDialFn dial_fn;            /* optional custom dialer */
+    uint32_t        thread_count;            /* 0 => default (4) */
+    size_t          queue_capacity;          /* 0 => unbounded */
+    size_t          max_idle_per_host;       /* 0 => default (8) */
+    size_t          max_idle_total;          /* 0 => default (64) */
+    int             idle_timeout_ms;         /* 0 => default (30000 ms) */
+    int             connect_timeout_ms;      /* 0 => default (5000 ms) */
+    int             read_timeout_ms;         /* 0 => default (10000 ms) */
+    int             total_timeout_ms;        /* 0 => unlimited */
+    int             max_redirects;           /* 0 => default (10) */
+    bool            enable_cookies;          /* true => creates thread-safe cookie jar */
+    bool            disable_keepalive;       /* false => keep-alive connection pooling enabled */
+    bool            disable_auto_decompress; /* false => auto Accept-Encoding & Content-Encoding decode */
+    SummaHttpDialFn dial_fn;                 /* optional custom dialer */
     void*           dial_ctx;
 } SummaHttpClientConfig;
 
@@ -734,6 +738,8 @@ const char* summa_http_client_error_name(SummaHttpClientError err) {
         return "WebSocket protocol error";
     case SUMMA_HTTP_CLIENT_ERR_JSON:
         return "JSON encode/decode error";
+    case SUMMA_HTTP_CLIENT_ERR_DECOMPRESS:
+        return "content decompression failed";
     case SUMMA_HTTP_CLIENT_ERR_MEM:
         return "out of memory";
     default:
@@ -1527,6 +1533,7 @@ SummaHttpClientRequest summa_http_client_request_default(void) {
         .max_response_header_bytes = SUMMA_HTTP_CLIENT_DEFAULT_MAX_RESP_HEADER_BYTES,
         .max_response_body_bytes   = SUMMA_HTTP_CLIENT_DEFAULT_MAX_RESP_BODY_BYTES,
         .buffer_body_with_callback = false,
+        .disable_auto_decompress   = false,
         .cancel                    = nullptr,
         .dial_fn                   = nullptr,
         .dial_ctx                  = nullptr,
@@ -2791,6 +2798,131 @@ static SummaHttpClientError summa_http_cli__send_body_buffered_or_stream(SummaHt
     return ret;
 }
 
+static SummaHttpClientError summa_http_cli__map_deflate_err(SummaDeflateError err) {
+    if (err == SUMMA_DEFLATE_ERR_OUTPUT_LIMIT)
+        return SUMMA_HTTP_CLIENT_ERR_RESPONSE_TOO_LARGE;
+    if (err == SUMMA_DEFLATE_ERR_NOMEM)
+        return SUMMA_HTTP_CLIENT_ERR_MEM;
+    return SUMMA_HTTP_CLIENT_ERR_DECOMPRESS;
+}
+
+static SummaHttpClientError summa_http_cli__maybe_decompress_response(SummaHttpClientResponse* resp,
+                                                                      size_t                   max_body_bytes) {
+    if (!resp || !resp->body || resp->body_len == 0u)
+        return SUMMA_HTTP_CLIENT_OK;
+
+    const char* ce_vals[8];
+    size_t      ce_hdrs = summa_http_client_response_header_all(resp, "content-encoding", ce_vals, 8u);
+    if (ce_hdrs == 0u)
+        return SUMMA_HTTP_CLIENT_OK;
+    if (ce_hdrs > 8u)
+        return SUMMA_HTTP_CLIENT_ERR_PROTOCOL;
+
+    typedef enum {
+        CE_IDENTITY = 0,
+        CE_GZIP,
+        CE_DEFLATE,
+    } CeKind;
+
+    CeKind tokens[8];
+    size_t token_count  = 0u;
+    bool   needs_decode = false;
+
+    for (size_t i = 0u; i < ce_hdrs; ++i) {
+        const char* p = ce_vals[i];
+        if (!p)
+            continue;
+        while (*p != '\0') {
+            const char* start = p;
+            while (*p != '\0' && *p != ',')
+                ++p;
+            const char* end = p;
+            while (start < end && (*start == ' ' || *start == '\t'))
+                ++start;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+                --end;
+            if (end > start) {
+                if (token_count >= 8u)
+                    return SUMMA_HTTP_CLIENT_ERR_PROTOCOL;
+                size_t tlen = (size_t)(end - start);
+                if (summa_http_cli__slice_eq_ci(start, tlen, "identity")) {
+                    tokens[token_count++] = CE_IDENTITY;
+                } else if (summa_http_cli__slice_eq_ci(start, tlen, "gzip") ||
+                           summa_http_cli__slice_eq_ci(start, tlen, "x-gzip")) {
+                    tokens[token_count++] = CE_GZIP;
+                    needs_decode          = true;
+                } else if (summa_http_cli__slice_eq_ci(start, tlen, "deflate")) {
+                    tokens[token_count++] = CE_DEFLATE;
+                    needs_decode          = true;
+                } else {
+                    /* Leave unknown / unsupported encodings (e.g. zstd, br) untouched on caller. */
+                    return SUMMA_HTTP_CLIENT_OK;
+                }
+            }
+            if (*p == ',')
+                ++p;
+        }
+    }
+
+    if (token_count == 0u || !needs_decode)
+        return SUMMA_HTTP_CLIENT_OK;
+
+    SummaDeflateDecompressOptions dopts = {
+        .max_output_bytes = max_body_bytes > 0u ? max_body_bytes : SUMMA_HTTP_CLIENT_DEFAULT_MAX_RESP_BODY_BYTES,
+        .reject_trailing  = false,
+    };
+
+    const uint8_t* src       = (const uint8_t*)resp->body;
+    size_t         src_len   = resp->body_len;
+    uint8_t*       owned     = nullptr;
+    size_t         owned_len = 0u;
+
+    for (size_t i = token_count; i > 0u; --i) {
+        CeKind kind = tokens[i - 1u];
+        if (kind == CE_IDENTITY)
+            continue;
+
+        SummaDeflateResult dr = {0};
+        if (kind == CE_GZIP) {
+            dr = summa_gzip_decompress(src, src_len, &dopts);
+        } else {
+            dr = summa_zlib_decompress(src, src_len, &dopts);
+            if (dr.error == SUMMA_DEFLATE_ERR_CORRUPT) {
+                summa_deflate_result_free(&dr);
+                dr = summa_deflate_decompress(src, src_len, &dopts);
+            }
+        }
+
+        if (dr.error != SUMMA_DEFLATE_OK) {
+            SummaHttpClientError cerr = summa_http_cli__map_deflate_err(dr.error);
+            summa_deflate_result_free(&dr);
+            free(owned);
+            return cerr;
+        }
+
+        free(owned);
+        owned     = dr.data;
+        owned_len = dr.len;
+        src       = owned ? owned : (const uint8_t*)"";
+        src_len   = owned_len;
+    }
+
+    char* nul_buf = malloc(owned_len + 1u);
+    if (!nul_buf) {
+        free(owned);
+        return SUMMA_HTTP_CLIENT_ERR_MEM;
+    }
+    if (owned_len > 0u && owned)
+        memcpy(nul_buf, owned, owned_len);
+    nul_buf[owned_len] = '\0';
+    free(owned);
+
+    free(resp->body);
+    resp->body     = nul_buf;
+    resp->body_len = owned_len;
+    return SUMMA_HTTP_CLIENT_OK;
+}
+
 static SummaHttpClientError summa_http_cli__perform_internal(SummaHttpClient*                pool_client,
                                                              const SummaHttpClientRequest*   req,
                                                              const SummaHttpClientCallbacks* cbs,
@@ -2869,13 +3001,16 @@ static SummaHttpClientError summa_http_cli__perform_internal(SummaHttpClient*   
 
     uint64_t total_deadline = (total_to > 0) ? (summa_http_cli__now_ms() + (uint64_t)total_to) : 0u;
 
-    char*       cur_method    = summa_http_cli__strdup(init_method);
-    const char* cur_body      = req->body;
-    size_t      cur_body_len  = req->body_len;
-    bool        use_upload_cb = (cbs != nullptr && cbs->on_upload_read != nullptr);
-    bool        drop_body_hdr = false;
-    bool        strip_auth    = false;
-    int         redir_count   = 0;
+    char*       cur_method      = summa_http_cli__strdup(init_method);
+    const char* cur_body        = req->body;
+    size_t      cur_body_len    = req->body_len;
+    bool        use_upload_cb   = (cbs != nullptr && cbs->on_upload_read != nullptr);
+    bool        auto_decompress = !req->disable_auto_decompress &&
+                                  !(pool_client && pool_client->cfg.disable_auto_decompress) &&
+                                  (cbs == nullptr || cbs->on_body_chunk == nullptr);
+    bool        drop_body_hdr   = false;
+    bool        strip_auth      = false;
+    int         redir_count     = 0;
 
     SummaHttpClientError final_err = SUMMA_HTTP_CLIENT_OK;
     if (!cur_method) {
@@ -2935,6 +3070,11 @@ static SummaHttpClientError summa_http_cli__perform_internal(SummaHttpClient*   
         }
         if (hb_ok && !summa_http_cli__has_header(req->headers, req->header_count, "accept")) {
             hb_ok = summa_http_cli__buf_append(&req_hdr, "Accept: */*\r\n");
+        }
+        if (hb_ok && auto_decompress &&
+            !summa_http_cli__has_header(req->headers, req->header_count, "accept-encoding") &&
+            !summa_http_cli__has_header(req->headers, req->header_count, "range")) {
+            hb_ok = summa_http_cli__buf_append(&req_hdr, "Accept-Encoding: gzip, deflate\r\n");
         }
         if (hb_ok && !summa_http_cli__has_header(req->headers, req->header_count, "connection")) {
             bool want_ka = (pool_client != nullptr && !pool_client->cfg.disable_keepalive);
@@ -3366,6 +3506,17 @@ static SummaHttpClientError summa_http_cli__perform_internal(SummaHttpClient*   
                 resp->body     = summa_http_cli__strdup("");
                 resp->body_len = 0u;
             }
+            if (!no_body && auto_decompress && resp->body && resp->body_len > 0u) {
+                SummaHttpClientError dec_err = summa_http_cli__maybe_decompress_response(resp, max_body_bytes);
+                if (dec_err != SUMMA_HTTP_CLIENT_OK) {
+                    free(resp->body);
+                    resp->body     = nullptr;
+                    resp->body_len = 0u;
+                    final_err      = dec_err;
+                    summa_http_cli__set_resp_err(resp, final_err, summa_http_client_error_name(final_err));
+                    goto done;
+                }
+            }
         } else {
             summa_http_cli__buf_free(&sink.buf);
             resp->body     = nullptr;
@@ -3697,19 +3848,20 @@ static void summa_http_cli__handle_release(SummaHttpClientRequestHandle* h) {
 
 SummaHttpClientConfig summa_http_client_config_default(void) {
     return (SummaHttpClientConfig){
-        .thread_count       = 4u,
-        .queue_capacity     = 0u,
-        .max_idle_per_host  = SUMMA_HTTP_CLIENT_DEFAULT_MAX_IDLE_PER_HOST,
-        .max_idle_total     = SUMMA_HTTP_CLIENT_DEFAULT_MAX_IDLE_TOTAL,
-        .idle_timeout_ms    = SUMMA_HTTP_CLIENT_DEFAULT_IDLE_TIMEOUT_MS,
-        .connect_timeout_ms = SUMMA_HTTP_CLIENT_DEFAULT_CONNECT_TIMEOUT_MS,
-        .read_timeout_ms    = SUMMA_HTTP_CLIENT_DEFAULT_READ_TIMEOUT_MS,
-        .total_timeout_ms   = 0,
-        .max_redirects      = SUMMA_HTTP_CLIENT_DEFAULT_MAX_REDIRECTS,
-        .enable_cookies     = false,
-        .disable_keepalive  = false,
-        .dial_fn            = nullptr,
-        .dial_ctx           = nullptr,
+        .thread_count            = 4u,
+        .queue_capacity          = 0u,
+        .max_idle_per_host       = SUMMA_HTTP_CLIENT_DEFAULT_MAX_IDLE_PER_HOST,
+        .max_idle_total          = SUMMA_HTTP_CLIENT_DEFAULT_MAX_IDLE_TOTAL,
+        .idle_timeout_ms         = SUMMA_HTTP_CLIENT_DEFAULT_IDLE_TIMEOUT_MS,
+        .connect_timeout_ms      = SUMMA_HTTP_CLIENT_DEFAULT_CONNECT_TIMEOUT_MS,
+        .read_timeout_ms         = SUMMA_HTTP_CLIENT_DEFAULT_READ_TIMEOUT_MS,
+        .total_timeout_ms        = 0,
+        .max_redirects           = SUMMA_HTTP_CLIENT_DEFAULT_MAX_REDIRECTS,
+        .enable_cookies          = false,
+        .disable_keepalive       = false,
+        .disable_auto_decompress = false,
+        .dial_fn                 = nullptr,
+        .dial_ctx                = nullptr,
     };
 }
 

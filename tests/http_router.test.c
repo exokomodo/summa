@@ -6,6 +6,7 @@
 #endif
 
 #define SUMMA_SCHEME_THREADSAFE
+#define SUMMA_DEFLATE_IMPLEMENTATION
 #define SUMMA_WORKER_POOL_IMPLEMENTATION
 #define SUMMA_REGEX_IMPLEMENTATION
 #define SUMMA_HTTP_IMPLEMENTATION
@@ -93,6 +94,18 @@ static SummaHttpResponse* alloc_http_resp(void) {
 
 typedef SummaHttpResponse* ScopedHttpResp;
 #define SCOPED_HTTP_RESP(var) SUMMA_TEST_SCOPED_VALUE(ScopedHttpResp, var, alloc_http_resp(), destroy_scoped_resp)
+
+static void destroy_scoped_deflate_res(SummaDeflateResult r) {
+    summa_deflate_result_free(&r);
+}
+#define SCOPED_DEFLATE_RES(var, expr) \
+    SUMMA_TEST_SCOPED_VALUE(SummaDeflateResult, var, (expr), destroy_scoped_deflate_res)
+
+static void destroy_scoped_scm_val(SummaSchemeValue v) {
+    summa_scheme_value_free(&v);
+}
+#define SCOPED_SCM_VAL(var) \
+    SUMMA_TEST_SCOPED_VALUE(SummaSchemeValue, var, summa_make_scheme_unspecified(), destroy_scoped_scm_val)
 
 static const char* resp_header(const SummaHttpResponse* resp, const char* name) {
     if (!resp || !name)
@@ -1157,6 +1170,322 @@ void test_router_scheme_dsl_and_live_server(void) {
     }
 }
 
+typedef struct CompressTestPayload {
+    int         status;
+    const char* content_type;
+    const char* content_encoding;
+    const char* content_range;
+    const char* cache_control;
+    const char* etag;
+    const char* body;
+    size_t      body_len;
+} CompressTestPayload;
+
+static void h_compress_payload(
+    const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t worker_id, void* worker_tls, void* userdata) {
+    (void)req;
+    (void)worker_id;
+    (void)worker_tls;
+    const CompressTestPayload* p = userdata;
+    resp->status                 = p->status ? p->status : 200;
+    if (p->content_type)
+        summa_http_response_set_header(resp, "Content-Type", p->content_type);
+    if (p->content_encoding)
+        summa_http_response_set_header(resp, "Content-Encoding", p->content_encoding);
+    if (p->content_range)
+        summa_http_response_set_header(resp, "Content-Range", p->content_range);
+    if (p->cache_control)
+        summa_http_response_set_header(resp, "Cache-Control", p->cache_control);
+    if (p->etag)
+        summa_http_response_set_header(resp, "ETag", p->etag);
+    if (p->body && p->body_len > 0u)
+        summa_http_response_set_body(resp, p->body, p->body_len);
+    else if (p->body)
+        summa_http_response_set_body_cstr(resp, p->body);
+}
+
+void test_http_router_compress_middleware(void) {
+    /* Prepare deterministic compressible text/json (> 256 B) and incompressible pseudo-random bytes */
+    char big_text[1024];
+    for (size_t i = 0u; i < sizeof(big_text) - 1u; ++i)
+        big_text[i] = "abcdefghij0123456789\n"[i % 21u];
+    big_text[sizeof(big_text) - 1u] = '\0';
+
+    char small_text[64];
+    memset(small_text, 'x', sizeof(small_text) - 1u);
+    small_text[sizeof(small_text) - 1u] = '\0';
+
+    char     incompressible[512];
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0u; i < sizeof(incompressible); ++i) {
+        rng ^= rng << 13u;
+        rng ^= rng >> 17u;
+        rng ^= rng << 5u;
+        incompressible[i] = (char)(rng & 0xffu);
+    }
+
+    CompressTestPayload p_json  = {.status       = 200,
+                                   .content_type = "application/json; charset=utf-8",
+                                   .etag         = "\"v1\"",
+                                   .body         = big_text,
+                                   .body_len     = strlen(big_text)};
+    CompressTestPayload p_weak  = {.status       = 200,
+                                   .content_type = "text/plain",
+                                   .etag         = "W/\"v2\"",
+                                   .body         = big_text,
+                                   .body_len     = strlen(big_text)};
+    CompressTestPayload p_small = {
+        .status = 200, .content_type = "text/plain", .body = small_text, .body_len = strlen(small_text)};
+    CompressTestPayload p_png = {
+        .status = 200, .content_type = "image/png", .body = big_text, .body_len = strlen(big_text)};
+    CompressTestPayload p_notrans = {.status        = 200,
+                                     .content_type  = "text/plain",
+                                     .cache_control = "public, no-transform, max-age=60",
+                                     .body          = big_text,
+                                     .body_len      = strlen(big_text)};
+    CompressTestPayload p_preenc  = {.status           = 200,
+                                     .content_type     = "text/plain",
+                                     .content_encoding = "br",
+                                     .body             = big_text,
+                                     .body_len         = strlen(big_text)};
+    CompressTestPayload p_range   = {.status        = 206,
+                                     .content_type  = "text/plain",
+                                     .content_range = "bytes 0-1022/1023",
+                                     .body          = big_text,
+                                     .body_len      = strlen(big_text)};
+    CompressTestPayload p_204     = {.status = 204, .content_type = "text/plain", .body = ""};
+    CompressTestPayload p_nobloat = {
+        .status = 200, .content_type = "text/plain", .body = incompressible, .body_len = sizeof(incompressible)};
+
+    /* 1. Default compression middleware + negotiation & skip semantics */
+    SCOPED_ROUTER(r) {
+        SUMMA_TEST_ASSERT(summa_http_router_use(r, summa_http_router_compress_middleware, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/json", h_compress_payload, &p_json));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/weak", h_compress_payload, &p_weak));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/small", h_compress_payload, &p_small));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/png", h_compress_payload, &p_png));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/notrans", h_compress_payload, &p_notrans));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/preenc", h_compress_payload, &p_preenc));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/range", h_compress_payload, &p_range));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/204", h_compress_payload, &p_204));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/nobloat", h_compress_payload, &p_nobloat));
+
+        /* gzip preferred on Accept-Encoding: gzip, deflate; weakens strong ETag */
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r, "GET /json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip, deflate\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_EQ_INT(200, resp->status);
+            SUMMA_TEST_ASSERT_EQ_STR("gzip", resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_EQ_STR("Accept-Encoding", resp_header(resp, "Vary"));
+            SUMMA_TEST_ASSERT_EQ_STR("W/\"v1\"", resp_header(resp, "ETag"));
+            SUMMA_TEST_ASSERT(resp->body_len < strlen(big_text));
+            SCOPED_DEFLATE_RES(dec, summa_gzip_decompress((const uint8_t*)resp->body, resp->body_len, nullptr)) {
+                SUMMA_TEST_ASSERT_EQ_INT(SUMMA_DEFLATE_OK, dec.error);
+                SUMMA_TEST_ASSERT_EQ(strlen(big_text), dec.len);
+                SUMMA_TEST_ASSERT(memcmp(dec.data, big_text, dec.len) == 0);
+            }
+        }
+
+        /* x-gzip alias negotiates canonical Content-Encoding: gzip */
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r, "GET /json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: x-gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_EQ_STR("gzip", resp_header(resp, "Content-Encoding"));
+            SCOPED_DEFLATE_RES(dec, summa_gzip_decompress((const uint8_t*)resp->body, resp->body_len, nullptr)) {
+                SUMMA_TEST_ASSERT_EQ_INT(SUMMA_DEFLATE_OK, dec.error);
+                SUMMA_TEST_ASSERT_EQ(strlen(big_text), dec.len);
+            }
+        }
+
+        /* deflate higher q-value wins over lower q gzip */
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(dispatch_raw(
+                r, "GET /json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: deflate;q=1.0, gzip;q=0.5\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_EQ_STR("deflate", resp_header(resp, "Content-Encoding"));
+            SCOPED_DEFLATE_RES(dec, summa_zlib_decompress((const uint8_t*)resp->body, resp->body_len, nullptr)) {
+                SUMMA_TEST_ASSERT_EQ_INT(SUMMA_DEFLATE_OK, dec.error);
+                SUMMA_TEST_ASSERT_EQ(strlen(big_text), dec.len);
+                SUMMA_TEST_ASSERT(memcmp(dec.data, big_text, dec.len) == 0);
+            }
+        }
+
+        /* q=0 exclusion leaves body uncompressed while still adding Vary: Accept-Encoding */
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(dispatch_raw(
+                r, "GET /json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip;q=0, deflate;q=0\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_EQ_STR("Accept-Encoding", resp_header(resp, "Vary"));
+            SUMMA_TEST_ASSERT_EQ(strlen(big_text), resp->body_len);
+            SUMMA_TEST_ASSERT_EQ_STR("\"v1\"", resp_header(resp, "ETag"));
+        }
+
+        /* identity with higher q than gzip wins (stays uncompressed) */
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(dispatch_raw(
+                r, "GET /json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: identity;q=1.0, gzip;q=0.5\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_EQ(strlen(big_text), resp->body_len);
+        }
+
+        /* Multiple Accept-Encoding headers are joined cleanly */
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(dispatch_raw(
+                r, "GET /json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: br\r\nAccept-Encoding: deflate\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_EQ_STR("deflate", resp_header(resp, "Content-Encoding"));
+        }
+
+        /* Weak ETag stays untouched (not double-prefixed W/W/) */
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(dispatch_raw(r, "GET /weak HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_EQ_STR("gzip", resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_EQ_STR("W/\"v2\"", resp_header(resp, "ETag"));
+        }
+
+        /* Skips: below threshold, incompressible MIME, no-transform, pre-encoded, Content-Range, HEAD, 204, no-bloat
+         */
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r, "GET /small HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Vary"));
+        }
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(dispatch_raw(r, "GET /png HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Vary"));
+        }
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r, "GET /notrans HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Content-Encoding"));
+        }
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r, "GET /preenc HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_EQ_STR("br", resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_EQ(strlen(big_text), resp->body_len);
+        }
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r, "GET /range HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Content-Encoding"));
+        }
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r, "HEAD /json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Content-Encoding"));
+        }
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(dispatch_raw(r, "GET /204 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Content-Encoding"));
+        }
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r, "GET /nobloat HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_NULL(resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_EQ(sizeof(incompressible), resp->body_len);
+        }
+    }
+
+    /* 2. Custom config: compress_all_types = true + min_bytes + disable_gzip */
+    SummaHttpCompressConfig custom_cfg = summa_http_compress_config_default();
+    custom_cfg.min_bytes               = 128u;
+    custom_cfg.disable_gzip            = true;
+    custom_cfg.compress_all_types      = true;
+    SCOPED_ROUTER(r) {
+        SUMMA_TEST_ASSERT(summa_http_router_use(r, summa_http_router_compress_middleware, &custom_cfg));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/png", h_compress_payload, &p_png));
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r, "GET /png HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip, deflate\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_EQ_STR("deflate", resp_header(resp, "Content-Encoding"));
+        }
+    }
+
+    /* 3. CORS + Compress composition in BOTH orders merges Vary cleanly without clobbering */
+    SummaHttpCorsConfig cors = summa_http_cors_config_default();
+    cors.allow_origin        = "https://app.example";
+
+    SCOPED_ROUTER(r1)
+    SCOPED_ROUTER(r2) {
+        SUMMA_TEST_ASSERT(summa_http_router_use(r1, summa_http_router_cors_middleware, &cors));
+        SUMMA_TEST_ASSERT(summa_http_router_use(r1, summa_http_router_compress_middleware, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r1, "/json", h_compress_payload, &p_json));
+
+        SUMMA_TEST_ASSERT(summa_http_router_use(r2, summa_http_router_compress_middleware, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_use(r2, summa_http_router_cors_middleware, &cors));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r2, "/json", h_compress_payload, &p_json));
+
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r1, "GET /json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_EQ_STR("gzip", resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_EQ_STR("Accept-Encoding, Origin", resp_header(resp, "Vary"));
+        }
+        SCOPED_HTTP_RESP(resp) {
+            SUMMA_TEST_ASSERT(
+                dispatch_raw(r2, "GET /json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", resp));
+            SUMMA_TEST_ASSERT_EQ_STR("gzip", resp_header(resp, "Content-Encoding"));
+            SUMMA_TEST_ASSERT_EQ_STR("Origin, Accept-Encoding", resp_header(resp, "Vary"));
+        }
+    }
+
+    /* 4. Scheme (wrap-compress ...) + live make-web-server round-trip */
+    summa_http_scheme_register_extension(summa_http_router_scheme_register);
+    SCOPED_SCM_ENV(env) {
+        SUMMA_TEST_ASSERT_NOT_NULL(env);
+        SUMMA_TEST_ASSERT(summa_http_scheme_register(env));
+
+        SCOPED_SCM_VAL(port_val) {
+            static const char SCM_PROG[] =
+                "(define r (make-http-router))\n"
+                "(router-get! r \"/big\"\n"
+                "  (lambda (req)\n"
+                "    (let loop ((n 20) (acc \"\"))\n"
+                "      (if (= n 0)\n"
+                "          (http-response 200 '((\"Content-Type\" . \"application/json\") (\"ETag\" . "
+                "\"\\\"s1\\\"\")) acc)\n"
+                "          (loop (- n 1) (string-append acc \"{\\\"item\\\":\\\"compress-me\\\"},\"))))))\n"
+                "(define app (wrap-cors (wrap-compress (router->handler r)) '((origin . \"https://ui.example\"))))\n"
+                "(define srv (make-web-server `((hostname . \"127.0.0.1\") (port . 0) (thread-count . 2) (handler . "
+                ",app))))\n"
+                "(web-server-start! srv)\n"
+                "(web-server-port srv)\n";
+            SummaSchemeError err = summa_scheme_eval_cstr(env, SCM_PROG, &port_val);
+            if (err.had)
+                printf("scheme wrap-compress err: %s\n", err.message);
+            SUMMA_TEST_ASSERT(!err.had);
+            SUMMA_TEST_ASSERT(port_val.type == SummaSchemeIntegerType && port_val.value.integer.value > 0);
+            uint16_t port = (uint16_t)port_val.value.integer.value;
+
+            char              resp_buf[2048];
+            size_t            got        = 0u;
+            static const char GZIP_REQ[] = "GET /big HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n";
+            SUMMA_TEST_ASSERT(tcp_roundtrip(port, GZIP_REQ, strlen(GZIP_REQ), resp_buf, sizeof(resp_buf), &got));
+            SUMMA_TEST_ASSERT(strstr(resp_buf, "HTTP/1.1 200 OK") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp_buf, "Content-Encoding: gzip\r\n") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp_buf, "Vary: Accept-Encoding, Origin\r\n") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(resp_buf, "ETag: W/\"s1\"\r\n") != nullptr);
+
+            const char* sep = strstr(resp_buf, "\r\n\r\n");
+            SUMMA_TEST_ASSERT_NOT_NULL(sep);
+            if (sep) {
+                const uint8_t* wire_body = (const uint8_t*)(sep + 4);
+                size_t         wire_len  = got - (size_t)((sep + 4) - resp_buf);
+                SCOPED_DEFLATE_RES(dec, summa_gzip_decompress(wire_body, wire_len, nullptr)) {
+                    SUMMA_TEST_ASSERT_EQ_INT(SUMMA_DEFLATE_OK, dec.error);
+                    SUMMA_TEST_ASSERT_EQ(20u * 23u, dec.len);
+                }
+            }
+
+            SCOPED_SCM_VAL(stop_v) {
+                err = summa_scheme_eval_cstr(env, "(begin (web-server-stop! srv) (web-server-destroy! srv))", &stop_v);
+                SUMMA_TEST_ASSERT(!err.had);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("http_router", argc, argv);
     SUMMA_TEST_RUN(test_router_specificity_and_params);
@@ -1165,5 +1494,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_router_middleware_cors_logger_and_static);
     SUMMA_TEST_RUN(test_router_c_server_concurrent_loopback);
     SUMMA_TEST_RUN(test_router_scheme_dsl_and_live_server);
+    SUMMA_TEST_RUN(test_http_router_compress_middleware);
     return summa_test_end();
 }

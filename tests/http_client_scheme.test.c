@@ -6,6 +6,7 @@
 #endif
 
 #define SUMMA_SCHEME_THREADSAFE
+#define SUMMA_DEFLATE_IMPLEMENTATION
 #define SUMMA_WORKER_POOL_IMPLEMENTATION
 #define SUMMA_JSON_IMPLEMENTATION
 #define SUMMA_UTF8_IMPLEMENTATION
@@ -104,6 +105,12 @@ static void destroy_scoped_temp_path(ScopedTempPath p) {
 
 #define SCOPED_TEMP_PATH(var) \
     SUMMA_TEST_SCOPED_VALUE(ScopedTempPath, var, make_temp_download_path(), destroy_scoped_temp_path)
+
+static void destroy_scoped_deflate_res(SummaDeflateResult r) {
+    summa_deflate_result_free(&r);
+}
+#define SCOPED_DEFLATE_RES(var, expr) \
+    SUMMA_TEST_SCOPED_VALUE(SummaDeflateResult, var, (expr), destroy_scoped_deflate_res)
 
 /* ── Helper: Define Base URL in Scheme Environment ────────────────────────── */
 
@@ -783,11 +790,138 @@ void test_http_client_scheme_sse_and_ws(void) {
     }
 }
 
+/* ── Test 5: Transparent Client Compression & Decompression Controls ──────── */
+
+static void
+route_big_json_comp(const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)req;
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+
+    char items[1024];
+    items[0]   = '[';
+    size_t pos = 1u;
+    for (int i = 0; i < 32 && pos + 32u < sizeof(items); ++i) {
+        int n = snprintf(items + pos, sizeof(items) - pos, "%s\"item-compress-ok\"", i > 0 ? "," : "");
+        if (n > 0)
+            pos += (size_t)n;
+    }
+    if (pos + 2u < sizeof(items)) {
+        items[pos++] = ']';
+        items[pos]   = '\0';
+    }
+
+    char json[1200];
+    int  jn      = snprintf(json, sizeof(json), "{\"ok\":true,\"count\":32,\"items\":%s}", items);
+    resp->status = 200;
+    summa_http_response_set_header(resp, "Content-Type", "application/json");
+    summa_http_response_set_body(resp, json, (jn > 0) ? (size_t)jn : 0u);
+}
+
+static void
+route_scheme_bomb(const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)req;
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+    typedef uint8_t* ScopedBytes;
+    SUMMA_TEST_SCOPED_VALUE(ScopedBytes, big, calloc(64u * 1024u, 1u), free) {
+        if (big) {
+            memset(big, 'Z', 64u * 1024u);
+            SCOPED_DEFLATE_RES(gz, summa_gzip_compress(big, 64u * 1024u, nullptr)) {
+                resp->status = 200;
+                summa_http_response_set_header(resp, "Content-Type", "text/plain");
+                summa_http_response_set_header(resp, "Content-Encoding", "gzip");
+                summa_http_response_set_body(resp, (const char*)gz.data, gz.len);
+            }
+        }
+    }
+}
+
+void test_http_client_scheme_compression(void) {
+    SCOPED_ROUTER(router) {
+        SUMMA_TEST_ASSERT_NOT_NULL(router);
+        SUMMA_TEST_ASSERT(summa_http_router_use(router, summa_http_router_compress_middleware, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(router, "/big-json", route_big_json_comp, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(router, "/bomb", route_scheme_bomb, nullptr));
+
+        SummaHttpServerConfig cfg = summa_http_server_config_default();
+        cfg.port                  = 0u;
+        cfg.thread_count          = 2u;
+        cfg.handler               = summa_http_router_handler;
+        cfg.handler_userdata      = router;
+
+        SCOPED_HTTP_SRV(srv, &cfg) {
+            SUMMA_TEST_ASSERT_NOT_NULL(srv);
+            SUMMA_TEST_ASSERT(summa_http_server_start(srv));
+            uint16_t port = summa_http_server_port(srv);
+            SUMMA_TEST_ASSERT(port > 0u);
+
+            SCOPED_SCM_ENV(env) {
+                SUMMA_TEST_ASSERT_NOT_NULL(env);
+                SUMMA_TEST_ASSERT(summa_http_scheme_register(env));
+                SUMMA_TEST_ASSERT(summa_http_client_scheme_register(env));
+                SUMMA_TEST_ASSERT(define_base_url(env, "base-url", "http", port));
+
+                SCOPED_SCM_VAL(res) {
+                    static const char PROG[] =
+                        "(let* ((rj (http-get-json (string-append base-url \"/big-json\")))\n"
+                        "       (jd (http-response-data rj))\n"
+                        "       (raw (http-get (string-append base-url \"/big-json\")\n"
+                        "             '((auto-decompress? . #f)\n"
+                        "               (headers . ((\"Accept-Encoding\" . \"gzip\"))))))\n"
+                        "       (rb (http-response-body raw))\n"
+                        "       (cli (make-http-client '((auto-decompress? . #f))))\n"
+                        "       (hc (http-client-submit! cli\n"
+                        "             `((url . ,(string-append base-url \"/big-json\"))\n"
+                        "               (headers . ((\"Accept-Encoding\" . \"gzip\"))))))\n"
+                        "       (rc (http-client-wait! hc))\n"
+                        "       (closed (http-client-close! cli))\n"
+                        "       (cli2 (make-http-client))\n"
+                        "       (hbomb (http-client-submit! cli2\n"
+                        "                `((url . ,(string-append base-url \"/bomb\"))\n"
+                        "                  (max-response-body-bytes . 4096))\n"
+                        "                `((on-error . ,(lambda (code msg) code)))))\n"
+                        "       (bomb-sym (http-client-wait! hbomb))\n"
+                        "       (closed2 (http-client-close! cli2))\n"
+                        "       (bomb-msg (guard (exn (else (if (error-object? exn)\n"
+                        "                                      (error-object-message exn)\n"
+                        "                                      \"\")))\n"
+                        "                   (http-get (string-append base-url \"/bomb\")\n"
+                        "                     '((max-response-body-bytes . 4096)))\n"
+                        "                   \"\")))\n"
+                        "  (and (= (http-response-status rj) 200)\n"
+                        "       (string=? (http-response-header rj \"Content-Encoding\") \"gzip\")\n"
+                        "       (eq? (cdr (assoc \"ok\" jd)) #t)\n"
+                        "       (= (cdr (assoc \"count\" jd)) 32)\n"
+                        "       (string=? (http-response-header raw \"Content-Encoding\") \"gzip\")\n"
+                        "       (= (char->integer (string-ref rb 0)) 31)\n"
+                        "       (< (string-length rb) (string-length (http-response-body rj)))\n"
+                        "       (= (char->integer (string-ref (http-response-body rc) 0)) 31)\n"
+                        "       closed\n"
+                        "       closed2\n"
+                        "       (eq? bomb-sym 'response-too-large)\n"
+                        "       (> (string-length bomb-msg) 0)))";
+                    SummaSchemeError err = summa_scheme_eval_cstr(env, PROG, &res);
+                    if (err.had)
+                        printf("scheme client compression err: %s\n", err.message);
+                    SUMMA_TEST_ASSERT(!err.had);
+                    SUMMA_TEST_ASSERT(res.type == SummaSchemeBooleanType && res.value.boolean.value);
+                }
+            }
+
+            summa_http_server_stop(srv);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("http_client_scheme", argc, argv);
     SUMMA_TEST_RUN(test_http_client_scheme_one_shot_and_query);
     SUMMA_TEST_RUN(test_http_client_scheme_json_form_download);
     SUMMA_TEST_RUN(test_http_client_scheme_pooled_client);
     SUMMA_TEST_RUN(test_http_client_scheme_sse_and_ws);
+    SUMMA_TEST_RUN(test_http_client_scheme_compression);
     return summa_test_end();
 }

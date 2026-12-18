@@ -6,6 +6,7 @@
 #endif
 
 #define SUMMA_WORKER_POOL_IMPLEMENTATION
+#define SUMMA_DEFLATE_IMPLEMENTATION
 #define SUMMA_REGEX_IMPLEMENTATION
 #define SUMMA_UTF8_IMPLEMENTATION
 #define SUMMA_JSON_IMPLEMENTATION
@@ -122,6 +123,12 @@ static void free_scoped_cli_resp(ScopedCliResp r) {
     }
 }
 #define SCOPED_CLI_RESP(var) SUMMA_TEST_SCOPED_VALUE(ScopedCliResp, var, alloc_scoped_cli_resp(), free_scoped_cli_resp)
+
+static void destroy_scoped_deflate_res(SummaDeflateResult r) {
+    summa_deflate_result_free(&r);
+}
+#define SCOPED_DEFLATE_RES(var, expr) \
+    SUMMA_TEST_SCOPED_VALUE(SummaDeflateResult, var, (expr), destroy_scoped_deflate_res)
 
 typedef SummaHttpClientRequestHandle* ScopedReqHandle;
 static void                           destroy_scoped_req_handle(ScopedReqHandle h) {
@@ -2368,6 +2375,324 @@ void test_http_client_native_server_keepalive_pool(void) {
     }
 }
 
+/* ── Compression & Transparent Decompression Test ─────────────────────────── */
+
+static const char* cli_comp_payload(void) {
+    static char buf[1200];
+    static bool init = false;
+    if (!init) {
+        static const char PAT[] = "{\"summa\":\"http-compression-test-payload\"}\n";
+        for (size_t i = 0u; i < sizeof(buf) - 1u; ++i)
+            buf[i] = PAT[i % (sizeof(PAT) - 1u)];
+        buf[sizeof(buf) - 1u] = '\0';
+        init                  = true;
+    }
+    return buf;
+}
+
+static void
+comp_route_text(const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)req;
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+    const char* payload = cli_comp_payload();
+    resp->status        = 200;
+    summa_http_response_set_header(resp, "Content-Type", "application/json");
+    summa_http_response_set_body(resp, payload, strlen(payload));
+}
+
+static void
+comp_route_raw_deflate(const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)req;
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+    const char* payload = cli_comp_payload();
+    SCOPED_DEFLATE_RES(dr, summa_deflate_compress((const uint8_t*)payload, strlen(payload), nullptr)) {
+        resp->status = 200;
+        summa_http_response_set_header(resp, "Content-Type", "application/json");
+        summa_http_response_set_header(resp, "Content-Encoding", "deflate");
+        summa_http_response_set_body(resp, (const char*)dr.data, dr.len);
+    }
+}
+
+static void
+comp_route_stacked(const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)req;
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+    const char* payload = cli_comp_payload();
+    SCOPED_DEFLATE_RES(inner, summa_zlib_compress((const uint8_t*)payload, strlen(payload), nullptr)) {
+        SCOPED_DEFLATE_RES(outer, summa_gzip_compress(inner.data, inner.len, nullptr)) {
+            resp->status = 200;
+            summa_http_response_set_header(resp, "Content-Type", "application/json");
+            summa_http_response_set_header(resp, "Content-Encoding", "deflate, gzip");
+            summa_http_response_set_body(resp, (const char*)outer.data, outer.len);
+        }
+    }
+}
+
+static void
+comp_route_corrupt(const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)req;
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+    resp->status = 200;
+    summa_http_response_set_header(resp, "Content-Type", "text/plain");
+    summa_http_response_set_header(resp, "Content-Encoding", "gzip");
+    summa_http_response_set_body_cstr(resp, "this-is-not-valid-gzip-stream");
+}
+
+static void
+comp_route_bomb(const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)req;
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+    typedef uint8_t* ScopedBytes;
+    SUMMA_TEST_SCOPED_VALUE(ScopedBytes, big, calloc(128u * 1024u, 1u), free) {
+        if (big) {
+            memset(big, 'A', 128u * 1024u);
+            SCOPED_DEFLATE_RES(gz, summa_gzip_compress(big, 128u * 1024u, nullptr)) {
+                resp->status = 200;
+                summa_http_response_set_header(resp, "Content-Type", "text/plain");
+                summa_http_response_set_header(resp, "Content-Encoding", "gzip");
+                summa_http_response_set_body(resp, (const char*)gz.data, gz.len);
+            }
+        }
+    }
+}
+
+static void
+comp_route_unknown_enc(const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)req;
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+    resp->status = 200;
+    summa_http_response_set_header(resp, "Content-Type", "application/octet-stream");
+    summa_http_response_set_header(resp, "Content-Encoding", "br");
+    summa_http_response_set_body_cstr(resp, "raw-br-bytes");
+}
+
+static void
+comp_route_echo_ae(const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+    const char* ae = summa_http_request_header(req, "accept-encoding");
+    resp->status   = 200;
+    summa_http_response_set_header(resp, "Content-Type", "text/plain");
+    summa_http_response_set_body_cstr(resp, ae ? ae : "");
+}
+
+static void comp_route_head_encoded(
+    const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t wid, void* tls, void* userdata) {
+    (void)req;
+    (void)wid;
+    (void)tls;
+    (void)userdata;
+    resp->status = 200;
+    summa_http_response_set_header(resp, "Content-Type", "text/plain");
+    summa_http_response_set_header(resp, "Content-Encoding", "gzip");
+    summa_http_response_set_header(resp, "Content-Length", "100");
+    summa_http_response_set_body_cstr(resp, "");
+}
+
+void test_http_client_compression(void) {
+    const char* expected     = cli_comp_payload();
+    size_t      expected_len = strlen(expected);
+
+    SCOPED_ROUTER(r) {
+        SUMMA_TEST_ASSERT_NOT_NULL(r);
+        SUMMA_TEST_ASSERT(summa_http_router_use(r, summa_http_router_compress_middleware, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/text", comp_route_text, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/raw-deflate", comp_route_raw_deflate, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/stacked", comp_route_stacked, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/corrupt", comp_route_corrupt, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/bomb", comp_route_bomb, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/unknown-enc", comp_route_unknown_enc, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_get(r, "/echo-ae", comp_route_echo_ae, nullptr));
+        SUMMA_TEST_ASSERT(summa_http_router_head(r, "/head-encoded", comp_route_head_encoded, nullptr));
+
+        SummaHttpServerConfig scfg = summa_http_server_config_default();
+        scfg.port                  = 0u;
+        scfg.thread_count          = 2u;
+        scfg.keep_alive            = true;
+        scfg.handler               = summa_http_router_handler;
+        scfg.handler_userdata      = r;
+
+        SCOPED_HTTP_SRV(srv, &scfg) {
+            SUMMA_TEST_ASSERT_NOT_NULL(srv);
+            SUMMA_TEST_ASSERT(summa_http_server_start(srv));
+            uint16_t port = summa_http_server_port(srv);
+            SUMMA_TEST_ASSERT(port > 0u);
+
+            char url[160];
+
+            /* 1. Default one-shot GET auto-sends Accept-Encoding and decompresses gzip */
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u/text", (unsigned)port);
+            SCOPED_CLI_RESP(resp) {
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_get(url, nullptr, 0u, resp));
+                SUMMA_TEST_ASSERT_EQ_INT(200, resp->status);
+                SUMMA_TEST_ASSERT_EQ_STR("gzip", summa_http_client_response_header(resp, "Content-Encoding"));
+                SUMMA_TEST_ASSERT_EQ_STR("Accept-Encoding", summa_http_client_response_header(resp, "Vary"));
+                SUMMA_TEST_ASSERT_EQ(expected_len, resp->body_len);
+                SUMMA_TEST_ASSERT_EQ_STR(expected, resp->body);
+            }
+
+            /* 2. Explicit Accept-Encoding: deflate negotiates zlib deflate and decompresses */
+            const SummaHttpHeader deflate_hdr[] = {{"Accept-Encoding", "deflate"}};
+            SCOPED_CLI_RESP(resp) {
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_get(url, deflate_hdr, 1u, resp));
+                SUMMA_TEST_ASSERT_EQ_STR("deflate", summa_http_client_response_header(resp, "Content-Encoding"));
+                SUMMA_TEST_ASSERT_EQ(expected_len, resp->body_len);
+                SUMMA_TEST_ASSERT_EQ_STR(expected, resp->body);
+            }
+
+            /* 3. req.disable_auto_decompress skips auto header and skips decompression */
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u/echo-ae", (unsigned)port);
+            SCOPED_CLI_RESP(resp) {
+                SummaHttpClientRequest req = summa_http_client_request_default();
+                req.url                    = url;
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_perform(&req, nullptr, nullptr, resp));
+                SUMMA_TEST_ASSERT_EQ_STR("gzip, deflate", resp->body);
+            }
+            SCOPED_CLI_RESP(resp) {
+                SummaHttpClientRequest req  = summa_http_client_request_default();
+                req.url                     = url;
+                req.disable_auto_decompress = true;
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_perform(&req, nullptr, nullptr, resp));
+                SUMMA_TEST_ASSERT_EQ(0u, resp->body_len);
+            }
+            /* Range request must NOT inject Accept-Encoding */
+            SCOPED_CLI_RESP(resp) {
+                const SummaHttpHeader range_hdr[] = {{"Range", "bytes=0-10"}};
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_get(url, range_hdr, 1u, resp));
+                SUMMA_TEST_ASSERT_EQ(0u, resp->body_len);
+            }
+
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u/text", (unsigned)port);
+            SCOPED_CLI_RESP(resp) {
+                const SummaHttpHeader  gz_hdr[] = {{"Accept-Encoding", "gzip"}};
+                SummaHttpClientRequest req      = summa_http_client_request_default();
+                req.url                         = url;
+                req.headers                     = gz_hdr;
+                req.header_count                = 1u;
+                req.disable_auto_decompress     = true;
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_perform(&req, nullptr, nullptr, resp));
+                SUMMA_TEST_ASSERT_EQ_STR("gzip", summa_http_client_response_header(resp, "Content-Encoding"));
+                SUMMA_TEST_ASSERT(resp->body_len < expected_len);
+                SUMMA_TEST_ASSERT_EQ(0x1fu, (uint8_t)resp->body[0]);
+                SUMMA_TEST_ASSERT_EQ(0x8bu, (uint8_t)resp->body[1]);
+                SCOPED_DEFLATE_RES(dec, summa_gzip_decompress((const uint8_t*)resp->body, resp->body_len, nullptr)) {
+                    SUMMA_TEST_ASSERT_EQ_INT(SUMMA_DEFLATE_OK, dec.error);
+                    SUMMA_TEST_ASSERT_EQ(expected_len, dec.len);
+                    SUMMA_TEST_ASSERT(memcmp(dec.data, expected, dec.len) == 0);
+                }
+            }
+
+            /* 4. Raw DEFLATE fallback (RFC 1951 without zlib wrapper) */
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u/raw-deflate", (unsigned)port);
+            SCOPED_CLI_RESP(resp) {
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_get(url, nullptr, 0u, resp));
+                SUMMA_TEST_ASSERT_EQ_STR("deflate", summa_http_client_response_header(resp, "Content-Encoding"));
+                SUMMA_TEST_ASSERT_EQ(expected_len, resp->body_len);
+                SUMMA_TEST_ASSERT_EQ_STR(expected, resp->body);
+            }
+
+            /* 5. Stacked multi-encoding (deflate, gzip) decoded in reverse order */
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u/stacked", (unsigned)port);
+            SCOPED_CLI_RESP(resp) {
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_get(url, nullptr, 0u, resp));
+                SUMMA_TEST_ASSERT_EQ_STR("deflate, gzip", summa_http_client_response_header(resp, "Content-Encoding"));
+                SUMMA_TEST_ASSERT_EQ(expected_len, resp->body_len);
+                SUMMA_TEST_ASSERT_EQ_STR(expected, resp->body);
+            }
+
+            /* 6. Corrupt compressed payload returns SUMMA_HTTP_CLIENT_ERR_DECOMPRESS */
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u/corrupt", (unsigned)port);
+            SCOPED_CLI_RESP(resp) {
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_ERR_DECOMPRESS, summa_http_client_get(url, nullptr, 0u, resp));
+                SUMMA_TEST_ASSERT_NULL(resp->body);
+            }
+
+            /* 7. Zip-bomb protection enforces max_response_body_bytes on decoded stream */
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u/bomb", (unsigned)port);
+            SCOPED_CLI_RESP(resp) {
+                SummaHttpClientRequest req  = summa_http_client_request_default();
+                req.url                     = url;
+                req.max_response_body_bytes = 4096u;
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_ERR_RESPONSE_TOO_LARGE,
+                                     summa_http_client_perform(&req, nullptr, nullptr, resp));
+                SUMMA_TEST_ASSERT_NULL(resp->body);
+            }
+
+            /* 8. Unknown Content-Encoding stays untouched on caller */
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u/unknown-enc", (unsigned)port);
+            SCOPED_CLI_RESP(resp) {
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_get(url, nullptr, 0u, resp));
+                SUMMA_TEST_ASSERT_EQ_STR("br", summa_http_client_response_header(resp, "Content-Encoding"));
+                SUMMA_TEST_ASSERT_EQ_STR("raw-br-bytes", resp->body);
+            }
+
+            /* 9. HEAD with Content-Encoding + non-zero Content-Length leaves body empty */
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u/head-encoded", (unsigned)port);
+            SCOPED_CLI_RESP(resp) {
+                SummaHttpClientRequest req = summa_http_client_request_default();
+                req.method                 = "HEAD";
+                req.url                    = url;
+                SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK, summa_http_client_perform(&req, nullptr, nullptr, resp));
+                SUMMA_TEST_ASSERT_EQ_INT(200, resp->status);
+                SUMMA_TEST_ASSERT_EQ(0u, resp->body_len);
+            }
+
+            /* 10. Pooled keep-alive client decompresses across reused sockets + honors cfg.disable_auto_decompress */
+            SummaHttpClientConfig pool_on = summa_http_client_config_default();
+            pool_on.thread_count          = 2u;
+            SCOPED_CLIENT(c_on, &pool_on) {
+                SUMMA_TEST_ASSERT_NOT_NULL(c_on);
+                for (int i = 0; i < 4; ++i) {
+                    snprintf(
+                        url, sizeof(url), "http://127.0.0.1:%u/%s", (unsigned)port, (i % 2 == 0) ? "text" : "stacked");
+                    SummaHttpClientRequest req = summa_http_client_request_default();
+                    req.url                    = url;
+                    SCOPED_CLI_RESP(resp) {
+                        SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK,
+                                             summa_http_client_perform_pooled(c_on, &req, nullptr, nullptr, resp));
+                        SUMMA_TEST_ASSERT_EQ(expected_len, resp->body_len);
+                        SUMMA_TEST_ASSERT_EQ_STR(expected, resp->body);
+                    }
+                }
+            }
+
+            SummaHttpClientConfig pool_off   = summa_http_client_config_default();
+            pool_off.thread_count            = 1u;
+            pool_off.disable_auto_decompress = true;
+            SCOPED_CLIENT(c_off, &pool_off) {
+                SUMMA_TEST_ASSERT_NOT_NULL(c_off);
+                snprintf(url, sizeof(url), "http://127.0.0.1:%u/text", (unsigned)port);
+                const SummaHttpHeader  gz_hdr[] = {{"Accept-Encoding", "gzip"}};
+                SummaHttpClientRequest req      = summa_http_client_request_default();
+                req.url                         = url;
+                req.headers                     = gz_hdr;
+                req.header_count                = 1u;
+                SCOPED_CLI_RESP(resp) {
+                    SUMMA_TEST_ASSERT_EQ(SUMMA_HTTP_CLIENT_OK,
+                                         summa_http_client_perform_pooled(c_off, &req, nullptr, nullptr, resp));
+                    SUMMA_TEST_ASSERT_EQ(0x1fu, (uint8_t)resp->body[0]);
+                    SUMMA_TEST_ASSERT(resp->body_len < expected_len);
+                }
+            }
+
+            summa_http_server_stop(srv);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("http_client", argc, argv);
     SUMMA_TEST_RUN(test_http_client_url_parse_and_resolve);
@@ -2380,5 +2705,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_http_client_sse_loopback);
     SUMMA_TEST_RUN(test_http_client_websocket_loopback);
     SUMMA_TEST_RUN(test_http_client_native_server_keepalive_pool);
+    SUMMA_TEST_RUN(test_http_client_compression);
     return summa_test_end();
 }
