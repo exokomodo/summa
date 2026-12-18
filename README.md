@@ -13,7 +13,7 @@ Zero external dependencies — only standard C23:
 | `array/`       | Generic dynamic arrays (`SummaArray`, typed macro generators)                                                 |
 | `bigint/`      | Arbitrary-precision signed integers                                                                           |
 | `cli/`         | Declarative CLI option, positional, subcommand, and `--help` parser                                           |
-| `crypto/`      | SHA-1/256/512, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, X25519/Ed25519, CSPRNG, ASN.1 DER/PEM/X.509, Scheme API |
+| `crypto/`      | SHA-1/256/512, HMAC, HKDF, ChaCha20-Poly1305, X25519/Ed25519, CSPRNG, X.509, TLS 1.3, and Scheme bindings     |
 | `csv/`         | RFC 4180 streaming & DOM CSV/TSV parser, header lookup, formula-safe writer, and Scheme bindings              |
 | `daw/`         | Multi-track sequencer, piano roll, synths, mixer, `^DawSong` DRON, and WAV export                             |
 | `deflate/`     | Zero-dependency RFC 1951 DEFLATE, RFC 1950 zlib, RFC 1952 gzip, CRC-32, and Adler-32 codec                    |
