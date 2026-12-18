@@ -1319,6 +1319,10 @@ static bool summa_http_stream_scm_read_body(SummaHttpConn* conn, int* out_err_st
     free(conn->req->body);
     conn->req->body     = buf.data;
     conn->req->body_len = buf.len;
+    if (r.mode == SUMMA_HTTP_BODY_NONE || r.mode == SUMMA_HTTP_BODY_FIXED ||
+        (r.mode == SUMMA_HTTP_BODY_CHUNKED && r.raw_pos == r.raw_len)) {
+        conn->body_drained = true;
+    }
     return true;
 }
 

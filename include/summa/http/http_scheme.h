@@ -794,6 +794,21 @@ static SummaSchemeError summa_http_native_make_server([[maybe_unused]] const Sum
                     int64_t tm = 5000;
                     if (summa_scheme_number_to_i64(v, &tm) && tm > 0)
                         cfg.read_timeout_ms = (int)tm;
+                } else if (summa_http_key_matches(key, "keep-alive") || summa_http_key_matches(key, "keep-alive?")) {
+                    if (v->type == SummaSchemeBooleanType)
+                        cfg.keep_alive = v->value.boolean.value;
+                } else if (summa_http_key_matches(key, "keep-alive-timeout-ms")) {
+                    int64_t ka_tm = 5000;
+                    if (summa_scheme_number_to_i64(v, &ka_tm) && ka_tm > 0)
+                        cfg.keep_alive_timeout_ms = (int)ka_tm;
+                } else if (summa_http_key_matches(key, "keep-alive-max-requests")) {
+                    int64_t ka_max = 100;
+                    if (summa_scheme_number_to_i64(v, &ka_max) && ka_max > 0)
+                        cfg.keep_alive_max_requests = (uint32_t)ka_max;
+                } else if (summa_http_key_matches(key, "max-idle-connections")) {
+                    int64_t mic = 128;
+                    if (summa_scheme_number_to_i64(v, &mic) && mic >= 0)
+                        cfg.max_idle_connections = (size_t)mic;
                 } else if (summa_http_key_matches(key, "handler")) {
                     handler_arg = &entry->value.pair->cdr;
                     /* Unwrap `(handler proc)` 2-element list form if present */
@@ -942,8 +957,8 @@ static SummaSchemeError summa_http_native_server_stats([[maybe_unused]] const Su
     SummaHttpScmServer* sc = summa_http_scm_lookup(&args->value[0]);
     if (!sc)
         return summa_make_error("web-server-stats - invalid or destroyed server handle");
-    SummaHttpServerStats st       = summa_http_server_stats(sc->c_srv);
-    SummaSchemeValue     items[9] = {
+    SummaHttpServerStats st        = summa_http_server_stats(sc->c_srv);
+    SummaSchemeValue     items[11] = {
         summa_http_make_assoc("port", summa_make_scheme_integer((int64_t)st.port)),
         summa_http_make_assoc("threads", summa_make_scheme_integer((int64_t)st.thread_count)),
         summa_http_make_assoc("accepted", summa_make_scheme_integer((int64_t)st.connections_accepted)),
@@ -953,8 +968,10 @@ static SummaSchemeError summa_http_native_server_stats([[maybe_unused]] const Su
         summa_http_make_assoc("submitted", summa_make_scheme_integer((int64_t)st.pool.submitted)),
         summa_http_make_assoc("completed", summa_make_scheme_integer((int64_t)st.pool.completed)),
         summa_http_make_assoc("rejected", summa_make_scheme_integer((int64_t)st.pool.rejected)),
+        summa_http_make_assoc("keep-alive-reuses", summa_make_scheme_integer((int64_t)st.keep_alive_reuses)),
+        summa_http_make_assoc("idle-keep-alive", summa_make_scheme_integer((int64_t)st.active_idle_keepalive)),
     };
-    *out = summa_scheme_list_from_array(items, 9u);
+    *out = summa_scheme_list_from_array(items, 11u);
     return summa_success();
 }
 
