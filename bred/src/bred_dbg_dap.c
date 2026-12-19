@@ -787,20 +787,22 @@ static bool dap_stack(BredDbgBackend* be, BredDbgState* dbg, int64_t thread_id) 
     dbg->frames      = n > 0 ? calloc(n, sizeof(BredDbgFrame)) : nullptr;
     dbg->frame_count = 0;
     for (size_t i = 0; i < n && dbg->frames; ++i) {
-        const SummaJsonValue* f    = summa_json_array_get(arr, i);
-        const SummaJsonValue* src  = summa_json_object_get(f, "source");
-        const char*           nm   = dap_json_str(f, "name");
-        const char*           path = dap_json_str(src, "path");
-        const char*           addr = dap_json_str(f, "instructionPointerReference");
-        BredDbgFrame          df   = {
+        const SummaJsonValue* f       = summa_json_array_get(arr, i);
+        const SummaJsonValue* src     = summa_json_object_get(f, "source");
+        const char*           nm      = dap_json_str(f, "name");
+        const char*           path    = dap_json_str(src, "path");
+        int64_t               src_ref = (int64_t)dap_json_num(src, "sourceReference", 0.0);
+        const char*           addr    = dap_json_str(f, "instructionPointerReference");
+        BredDbgFrame          df      = {
             .index = i,
             .id    = (int64_t)dap_json_num(f, "id", (double)i),
-            .line  = (size_t)dap_json_num(f, "line", 0.0),
-            .col   = (size_t)dap_json_num(f, "column", 0.0),
+            .line  = src_ref > 0 ? 0u : (size_t)dap_json_num(f, "line", 0.0),
+            .col   = src_ref > 0 ? 0u : (size_t)dap_json_num(f, "column", 0.0),
             .addr  = addr ? (uint64_t)strtoull(addr, nullptr, 16) : 0ULL,
         };
         snprintf(df.func, sizeof(df.func), "%s", nm ? nm : "??");
-        snprintf(df.raw_file, sizeof(df.raw_file), "%s", path ? path : "");
+        if (src_ref <= 0 && path)
+            snprintf(df.raw_file, sizeof(df.raw_file), "%s", path);
         dbg->frames[dbg->frame_count++] = df;
     }
     summa_json_free(&resp.value);

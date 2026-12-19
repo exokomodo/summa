@@ -305,20 +305,30 @@ bool bred_dbg_jump_to_location(BredEditor* ed, const char* raw_path, size_t line
     if (!mapped[0])
         return false;
 
-    size_t target_pane = dbg_sm_pick_code_pane(ed);
-    ed->active_pane    = target_pane;
-
     size_t bidx = BRED_INVALID_IDX;
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         const char* bp = ed->buffers[i].path;
         if (bp[0] && (bred_dbg_paths_same_file(bp, mapped) || bred_dbg_paths_same_file(bp, raw_path))) {
             bidx = i;
-            bred_editor_switch_to_buffer_idx(ed, i);
+            break;
+        }
+        if (!bp[0] && ed->buffers[i].name[0] && strcmp(ed->buffers[i].name, raw_path) == 0) {
+            bidx = i;
             break;
         }
     }
-    if (bidx == BRED_INVALID_IDX)
+    if (bidx == BRED_INVALID_IDX && !dbg_sm_file_exists(mapped)) {
+        snprintf(ed->echo, sizeof(ed->echo), "No local source for %.200s", raw_path);
+        return false;
+    }
+
+    size_t target_pane = dbg_sm_pick_code_pane(ed);
+    ed->active_pane    = target_pane;
+    if (bidx != BRED_INVALID_IDX) {
+        bred_editor_switch_to_buffer_idx(ed, bidx);
+    } else {
         bidx = bred_editor_open_file(ed, mapped);
+    }
     if (bidx == BRED_INVALID_IDX)
         return false;
     BredBuffer* buf = &ed->buffers[bidx];
@@ -344,8 +354,10 @@ bool bred_dbg_jump_to_frame(BredEditor* ed, size_t frame_idx) {
     if (!ed || !ed->dbg || frame_idx >= ed->dbg->frame_count)
         return false;
     BredDbgFrame* fr = &ed->dbg->frames[frame_idx];
-    if (!fr->raw_file[0])
+    if (!fr->raw_file[0]) {
+        snprintf(ed->echo, sizeof(ed->echo), "Stopped in %.120s (no local source)", fr->func[0] ? fr->func : "??");
         return false;
+    }
     (void)bred_dbg_sourcemap_to_local(ed->dbg, ed, fr->raw_file, fr->mapped_file, sizeof(fr->mapped_file));
     return bred_dbg_jump_to_location(ed, fr->raw_file, fr->line);
 }

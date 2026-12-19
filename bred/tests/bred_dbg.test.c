@@ -269,6 +269,13 @@ static void test_dbg_sourcemap_and_gutter_ui(void) {
         /* Line edit delta shifts breakpoints below edit line */
         bred_dbg_on_buffer_lines_changed(ed, "demo.c", 3u, 0u, 5u);
         SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 4u) != nullptr);
+
+        /* Non-local/virtual source paths must not create empty phantom buffers */
+        size_t            prev_buf_count = ed->buffer_count;
+        const BredBuffer* prev_active    = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(!bred_dbg_jump_to_location(ed, "/usr/lib/dyld`start", 1749u));
+        SUMMA_TEST_ASSERT_EQ(prev_buf_count, ed->buffer_count);
+        SUMMA_TEST_ASSERT(bred_editor_active_buffer(ed) == prev_active);
     }
 }
 

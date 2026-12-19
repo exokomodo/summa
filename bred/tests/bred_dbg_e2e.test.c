@@ -570,10 +570,130 @@ static void test_e2e_post_exit_breakpoints_and_restarts(void) {
     (void)e2e_run_ok(rm_argv);
 }
 
+static void test_e2e_step_out_of_main_and_header_stepping(void) {
+    char               dbg_exe[BRED_PATH_CAP] = {0};
+    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
+    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
+        printf("    (skip: no host gdb/lldb backend available)\n");
+        return;
+    }
+
+    char cc_exe[BRED_PATH_CAP] = {0};
+    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
+        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
+        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
+        printf("    (skip: no host C compiler available)\n");
+        return;
+    }
+
+    char hdr_path[BRED_PATH_CAP];
+    char src_path[BRED_PATH_CAP];
+    char bin_path[BRED_PATH_CAP];
+    snprintf(hdr_path, sizeof(hdr_path), "%.420s/fib_helper.h", e2e_tmpdir());
+    snprintf(src_path, sizeof(src_path), "%.420s/main_hdr_%ld.c", e2e_tmpdir(), (long)getpid());
+    snprintf(bin_path, sizeof(bin_path), "%.420s/main_hdr_%ld", e2e_tmpdir(), (long)getpid());
+
+    static const char* const FIXTURE_H = "#ifndef FIB_HELPER_H\n"
+                                         "#define FIB_HELPER_H\n"
+                                         "typedef struct FibPair { int a; int b; } FibPair;\n"
+                                         "static int fib_step(FibPair p) {\n"
+                                         "    int sum = p.a + p.b;\n"
+                                         "    return sum;\n"
+                                         "}\n"
+                                         "#endif\n";
+    static const char* const FIXTURE_C = "#include \"fib_helper.h\"\n"
+                                         "int main(void) {\n"
+                                         "    FibPair p = {3, 5};\n"
+                                         "    int r = fib_step(p);\n"
+                                         "    return r - 8;\n"
+                                         "}\n";
+    SUMMA_TEST_ASSERT(e2e_write_file(hdr_path, FIXTURE_H));
+    SUMMA_TEST_ASSERT(e2e_write_file(src_path, FIXTURE_C));
+
+    const char* const argv[] = {cc_exe, "-g", "-O0", "-o", bin_path, src_path, nullptr};
+    SUMMA_TEST_ASSERT(e2e_run_ok(argv));
+
+    SCOPED_E2E_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed          = &env->ed;
+        ed->has_viewport_bounds = true;
+        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
+
+        size_t orig_buf = bred_editor_open_file(ed, src_path);
+        SUMMA_TEST_ASSERT(orig_buf != BRED_INVALID_IDX);
+
+        uint32_t bp = bred_dbg_add_breakpoint(ed, src_path, 4u, nullptr);
+        SUMMA_TEST_ASSERT(bp != 0u);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
+        snprintf(cfg.program, sizeof(cfg.program), "%s", bin_path);
+        snprintf(cfg.cwd, sizeof(cfg.cwd), "%s", e2e_tmpdir());
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        if (ed->dbg->state != BRED_DBG_STOPPED)
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        bred_dbg_jump_to_active_frame(ed);
+        const BredBuffer* active = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(active != nullptr && bred_dbg_paths_same_file(active->path, src_path));
+
+        /* Step into header function */
+        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
+        if (ed->dbg->state != BRED_DBG_STOPPED)
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        bred_dbg_jump_to_active_frame(ed);
+        active = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(active != nullptr);
+        SUMMA_TEST_ASSERT(bred_dbg_paths_same_file(active->path, hdr_path));
+        SUMMA_TEST_ASSERT(active->line_count >= 5u);
+
+        /* Step out back to main_hdr.c */
+        SUMMA_TEST_ASSERT(bred_dbg_step_out(ed));
+        if (ed->dbg->state != BRED_DBG_STOPPED)
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        bred_dbg_jump_to_active_frame(ed);
+        active = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(active != nullptr && bred_dbg_paths_same_file(active->path, src_path));
+
+        /* Step over past return from main: must exit or stay on real source, never open an empty phantom buffer */
+        for (int i = 0; i < 4; ++i) {
+            if (ed->dbg->state == BRED_DBG_EXITED)
+                break;
+            if (ed->dbg->frame_count > 0 && ed->dbg->frames[0].raw_file[0] == '\0')
+                break;
+            SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
+            if (ed->dbg->state != BRED_DBG_STOPPED && ed->dbg->state != BRED_DBG_EXITED) {
+                (void)e2e_poll_until_stopped(ed, 5000);
+            }
+            if (ed->dbg->state == BRED_DBG_STOPPED)
+                bred_dbg_jump_to_active_frame(ed);
+            active = bred_editor_active_buffer(ed);
+            SUMMA_TEST_ASSERT(active != nullptr);
+            SUMMA_TEST_ASSERT(active->line_count > 1u);
+            SUMMA_TEST_ASSERT(bred_dbg_paths_same_file(active->path, src_path) ||
+                              bred_dbg_paths_same_file(active->path, hdr_path));
+            SUMMA_TEST_ASSERT(strstr(active->name, "dyld") == nullptr);
+        }
+
+        (void)bred_dbg_stop(ed);
+        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
+    }
+
+    unlink(hdr_path);
+    unlink(src_path);
+    unlink(bin_path);
+    char dsym[BRED_PATH_CAP + 8u];
+    snprintf(dsym, sizeof(dsym), "%s.dSYM", bin_path);
+    const char* const rm_argv[] = {"rm", "-rf", dsym, nullptr};
+    (void)e2e_run_ok(rm_argv);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_dbg_e2e", argc, argv);
     SUMMA_TEST_RUN(test_e2e_live_host_debugger);
     SUMMA_TEST_RUN(test_e2e_post_exit_breakpoints_and_restarts);
+    SUMMA_TEST_RUN(test_e2e_step_out_of_main_and_header_stepping);
     SUMMA_TEST_RUN(test_e2e_headless_png_capture);
     SUMMA_TEST_RUN(test_e2e_dron_persistence_roundtrip);
     SUMMA_TEST_RUN(test_e2e_mcp_tools_roundtrip);
