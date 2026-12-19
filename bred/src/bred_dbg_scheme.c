@@ -6,10 +6,12 @@
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_scheme.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 typedef struct {
     char type_pattern[BRED_DBG_SHORT_CAP];
@@ -906,4 +908,39 @@ void bred_dbg_scheme_attach(BredEditor* ed) {
     }
     const char* lib_parts[2] = {"bred", "debug-native"};
     (void)km_cartridge_register_library(ed->scheme, lib_parts, 2u, entries, sizeof(entries) / sizeof(entries[0]));
+}
+
+static bool dbg_file_is_regular(const char* path) {
+    if (!path || !path[0])
+        return false;
+    struct stat st = {0};
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+bool bred_dbg_load_project_config(BredEditor* ed) {
+    if (!ed)
+        return false;
+    char candidates[3][BRED_PATH_CAP];
+    int  count = 0;
+    if (ed->project_root[0]) {
+        snprintf(candidates[count++], BRED_PATH_CAP, "%.480s/.bred-debug.scm", ed->project_root);
+    }
+    snprintf(candidates[count++], BRED_PATH_CAP, ".bred-debug.scm");
+    const char* home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(candidates[count++], BRED_PATH_CAP, "%.460s/.config/bred/debug.scm", home);
+    }
+    bool loaded_any = false;
+    for (int i = 0; i < count; ++i) {
+        if (!dbg_file_is_regular(candidates[i]))
+            continue;
+        char err[256] = {0};
+        if (bred_scheme_load_file(ed, candidates[i], err, sizeof(err))) {
+            loaded_any = true;
+            char msg[BRED_PATH_CAP + 48u];
+            snprintf(msg, sizeof(msg), "Loaded debug config: %.480s", candidates[i]);
+            bred_editor_log(ed, msg);
+        }
+    }
+    return loaded_any;
 }

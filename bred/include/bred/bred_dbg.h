@@ -466,5 +466,6 @@ void            bred_dbg_use_mock_backend(struct BredEditor* ed);
 void bred_dbg_on_buffer_lines_changed(
     struct BredEditor* ed, const char* path, size_t before_lines, size_t before_line, size_t after_lines);
 void bred_dbg_jump_to_active_frame(struct BredEditor* ed);
+bool bred_dbg_load_project_config(struct BredEditor* ed);
 
 #endif /* BRED_BRED_DBG_H */

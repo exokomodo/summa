@@ -1,3 +1,6 @@
+#include <bred/bred_dbg.h>
+#include <bred/bred_dbg_scheme.h>
+#include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_kernel.h>
 #include <bred/bred_scheme.h>
 #include <stdio.h>
@@ -117,6 +120,51 @@ static bool bred_k_serialize(const void* ptr, char** out_text, size_t* out_len) 
         summa_dron_list_push(&blist, m);
     }
     summa_dron_map_set(&root, summa_dron_make_keyword("buffers"), blist);
+    if (st->editor.dbg) {
+        const BredDbgState* dbg = st->editor.dbg;
+        SummaDron           dm  = summa_dron_make_map();
+        summa_dron_map_set(
+            &dm, summa_dron_make_keyword("sidebar_visible"), summa_dron_make_bool(dbg->sidebar_visible));
+        summa_dron_map_set(&dm, summa_dron_make_keyword("sidebar_ratio"), summa_dron_make_float(dbg->sidebar_ratio));
+        summa_dron_map_set(
+            &dm, summa_dron_make_keyword("sidebar_dock_left"), summa_dron_make_bool(dbg->sidebar_dock_left));
+
+        SummaDron bps = summa_dron_make_list();
+        for (size_t i = 0; i < dbg->bp_count; ++i) {
+            const BredDbgBreakpoint* bp = &dbg->bps[i];
+            SummaDron                bm = summa_dron_make_map();
+            summa_dron_map_set(&bm, summa_dron_make_keyword("file"), summa_dron_make_string(bp->file));
+            summa_dron_map_set(&bm, summa_dron_make_keyword("line"), summa_dron_make_int((int64_t)bp->line));
+            summa_dron_map_set(&bm, summa_dron_make_keyword("condition"), summa_dron_make_string(bp->condition));
+            summa_dron_map_set(&bm, summa_dron_make_keyword("scheme"), summa_dron_make_bool(bp->is_scheme_cond));
+            summa_dron_map_set(&bm, summa_dron_make_keyword("enabled"), summa_dron_make_bool(bp->enabled));
+            summa_dron_list_push(&bps, bm);
+        }
+        summa_dron_map_set(&dm, summa_dron_make_keyword("breakpoints"), bps);
+
+        SummaDron ws = summa_dron_make_list();
+        for (size_t i = 0; i < dbg->watch_count; ++i) {
+            const BredDbgWatch* w  = &dbg->watches[i];
+            SummaDron           wm = summa_dron_make_map();
+            summa_dron_map_set(&wm,
+                               summa_dron_make_keyword("kind"),
+                               summa_dron_make_string(w->kind == BRED_DBG_WATCH_SCHEME ? "scheme" : "native"));
+            summa_dron_map_set(&wm, summa_dron_make_keyword("expr"), summa_dron_make_string(w->expr));
+            summa_dron_list_push(&ws, wm);
+        }
+        summa_dron_map_set(&dm, summa_dron_make_keyword("watches"), ws);
+
+        SummaDron sms = summa_dron_make_list();
+        for (size_t i = 0; i < dbg->source_map_count; ++i) {
+            const BredDbgSourceMapRule* r  = &dbg->source_maps[i];
+            SummaDron                   sm = summa_dron_make_map();
+            summa_dron_map_set(&sm, summa_dron_make_keyword("target"), summa_dron_make_string(r->target));
+            summa_dron_map_set(&sm, summa_dron_make_keyword("local"), summa_dron_make_string(r->local));
+            summa_dron_list_push(&sms, sm);
+        }
+        summa_dron_map_set(&dm, summa_dron_make_keyword("source_maps"), sms);
+        summa_dron_map_set(&root, summa_dron_make_keyword("debugger"), dm);
+    }
     SummaDron            t   = summa_dron_make_tagged("BredSession", root);
     SummaDronBytesResult res = summa_dron_format_text(&t, true);
     summa_dron_free(&t);
@@ -135,11 +183,111 @@ static bool bred_k_serialize(const void* ptr, char** out_text, size_t* out_len) 
     return true;
 }
 
+static bool bred_dron_copy_str(const SummaDron* val, char* out, size_t cap) {
+    if (!val || !out || cap == 0u || val->type != SummaDronString || !val->as.slice.data)
+        return false;
+    size_t n = val->as.slice.len;
+    if (n >= cap)
+        n = cap - 1u;
+    memcpy(out, val->as.slice.data, n);
+    out[n] = '\0';
+    return true;
+}
+
 static bool bred_k_deserialize(void* ptr, const char* text, char* err_buf, size_t err_cap) {
-    (void)err_buf;
-    (void)err_cap;
     BredKernelState* st = ptr;
-    return st && text != nullptr;
+    if (!st || !text)
+        return false;
+    SummaDronResult res = summa_dron_parse_cstr(text);
+    if (!res.ok) {
+        if (err_buf && err_cap > 0u)
+            snprintf(err_buf, err_cap, "%.120s", res.error.message);
+        return false;
+    }
+    const SummaDron* root = &res.value;
+    if (root->type == SummaDronTagged && root->as.tagged.inner) {
+        root = root->as.tagged.inner;
+    }
+    if (root->type == SummaDronMap) {
+        const SummaDron* dm = summa_dron_map_get_keyword(root, "debugger");
+        if (dm && dm->type == SummaDronMap) {
+            BredDbgState* dbg = bred_dbg_ensure(&st->editor);
+            if (dbg) {
+                const SummaDron* sv = summa_dron_map_get_keyword(dm, "sidebar_visible");
+                if (sv && sv->type == SummaDronBool)
+                    dbg->sidebar_visible = sv->as.boolean;
+                const SummaDron* sr = summa_dron_map_get_keyword(dm, "sidebar_ratio");
+                if (sr && sr->type == SummaDronFloat)
+                    dbg->sidebar_ratio = (float)sr->as.floating;
+                const SummaDron* sl = summa_dron_map_get_keyword(dm, "sidebar_dock_left");
+                if (sl && sl->type == SummaDronBool)
+                    dbg->sidebar_dock_left = sl->as.boolean;
+
+                const SummaDron* bps = summa_dron_map_get_keyword(dm, "breakpoints");
+                if (bps && bps->type == SummaDronList) {
+                    for (size_t i = 0; i < bps->as.list.len; ++i) {
+                        const SummaDron* bm = &bps->as.list.items[i];
+                        if (bm->type != SummaDronMap)
+                            continue;
+                        char             file[BRED_PATH_CAP]      = {0};
+                        char             cond[BRED_DBG_VALUE_CAP] = {0};
+                        const SummaDron* fv                       = summa_dron_map_get_keyword(bm, "file");
+                        const SummaDron* lv                       = summa_dron_map_get_keyword(bm, "line");
+                        const SummaDron* cv                       = summa_dron_map_get_keyword(bm, "condition");
+                        const SummaDron* scv                      = summa_dron_map_get_keyword(bm, "scheme");
+                        const SummaDron* env                      = summa_dron_map_get_keyword(bm, "enabled");
+                        if (!bred_dron_copy_str(fv, file, sizeof(file)) || !lv || lv->type != SummaDronInt ||
+                            lv->as.integer <= 0)
+                            continue;
+                        (void)bred_dron_copy_str(cv, cond, sizeof(cond));
+                        uint32_t id = bred_dbg_add_breakpoint(&st->editor, file, (size_t)lv->as.integer, nullptr);
+                        if (id != 0u) {
+                            if (cond[0])
+                                (void)bred_dbg_set_breakpoint_condition(
+                                    &st->editor, id, cond, scv && scv->type == SummaDronBool && scv->as.boolean);
+                            if (env && env->type == SummaDronBool)
+                                (void)bred_dbg_set_breakpoint_enabled(&st->editor, id, env->as.boolean);
+                        }
+                    }
+                }
+
+                const SummaDron* ws = summa_dron_map_get_keyword(dm, "watches");
+                if (ws && ws->type == SummaDronList) {
+                    for (size_t i = 0; i < ws->as.list.len; ++i) {
+                        const SummaDron* wm = &ws->as.list.items[i];
+                        if (wm->type != SummaDronMap)
+                            continue;
+                        char kind[32]            = {0};
+                        char expr[BRED_PATH_CAP] = {0};
+                        (void)bred_dron_copy_str(summa_dron_map_get_keyword(wm, "kind"), kind, sizeof(kind));
+                        if (!bred_dron_copy_str(summa_dron_map_get_keyword(wm, "expr"), expr, sizeof(expr)) ||
+                            !expr[0])
+                            continue;
+                        BredDbgWatchKind wk =
+                            (strcmp(kind, "scheme") == 0) ? BRED_DBG_WATCH_SCHEME : BRED_DBG_WATCH_NATIVE;
+                        (void)bred_dbg_add_watch(&st->editor, wk, expr);
+                    }
+                }
+
+                const SummaDron* sms = summa_dron_map_get_keyword(dm, "source_maps");
+                if (sms && sms->type == SummaDronList) {
+                    for (size_t i = 0; i < sms->as.list.len; ++i) {
+                        const SummaDron* sm = &sms->as.list.items[i];
+                        if (sm->type != SummaDronMap)
+                            continue;
+                        char target[BRED_PATH_CAP] = {0};
+                        char local[BRED_PATH_CAP]  = {0};
+                        if (bred_dron_copy_str(summa_dron_map_get_keyword(sm, "target"), target, sizeof(target)) &&
+                            bred_dron_copy_str(summa_dron_map_get_keyword(sm, "local"), local, sizeof(local))) {
+                            (void)bred_dbg_sourcemap_add(&st->editor, target, local);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    summa_dron_free(&res.value);
+    return true;
 }
 
 static void
@@ -255,11 +403,20 @@ static void bred_k_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const
     bred_editor_update(&st->editor, &ed_in);
     bred_editor_render_to_list(&st->editor, st->host_engine, &surf->dl, ed_vp);
     const BredBuffer* ab = bred_editor_active_buffer(&st->editor);
-    snprintf(surf->status_line,
-             sizeof(surf->status_line),
-             "bred %s | %zu buffers",
-             ab ? ab->name : "*scratch*",
-             st->editor.buffer_count);
+    if (bred_dbg_is_active(&st->editor)) {
+        snprintf(surf->status_line,
+                 sizeof(surf->status_line),
+                 "bred %s | %zu buffers | dbg:%s",
+                 ab ? ab->name : "*scratch*",
+                 st->editor.buffer_count,
+                 bred_dbg_state_name(st->editor.dbg->state));
+    } else {
+        snprintf(surf->status_line,
+                 sizeof(surf->status_line),
+                 "bred %s | %zu buffers",
+                 ab ? ab->name : "*scratch*",
+                 st->editor.buffer_count);
+    }
 }
 
 static bool bred_k_register_scheme(KmCartridge* cart, void* state_or_null, char* err_buf, size_t err_cap) {
@@ -391,6 +548,164 @@ static bool bred_mcp_open_term(const SummaJsonValue* args, char* out, size_t cap
     return true;
 }
 
+static bool bred_mcp_dbg_launch(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    BredKernelState* st   = ud;
+    const char*      prog = km_mcp_arg_str(args, "program");
+    if (!prog || !prog[0]) {
+        *is_err = true;
+        snprintf(out, cap, "requires 'program'");
+        return true;
+    }
+    BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
+    snprintf(cfg.program, sizeof(cfg.program), "%.511s", prog);
+    const char* a = km_mcp_arg_str(args, "args");
+    if (a)
+        snprintf(cfg.args, sizeof(cfg.args), "%.511s", a);
+    const char* cwd = km_mcp_arg_str(args, "cwd");
+    if (cwd)
+        snprintf(cfg.cwd, sizeof(cfg.cwd), "%.511s", cwd);
+    const char* be = km_mcp_arg_str(args, "backend");
+    if (be && be[0])
+        (void)bred_dbg_backend_from_name(be, &cfg.backend);
+    bool soe = false;
+    if (km_mcp_arg_bool(args, "stop_on_entry", &soe))
+        cfg.stop_on_entry = soe;
+    if (cfg.backend == BRED_DBG_BACKEND_MOCK)
+        bred_dbg_use_mock_backend(&st->editor);
+    bool ok = bred_dbg_launch(&st->editor, &cfg);
+    *is_err = !ok;
+    snprintf(out,
+             cap,
+             ok ? "launched %s (%s)" : "launch failed: %s",
+             ok ? prog : (st->editor.dbg ? st->editor.dbg->last_error : "error"),
+             ok && st->editor.dbg ? bred_dbg_state_name(st->editor.dbg->state) : "");
+    return true;
+}
+
+static bool bred_mcp_dbg_stop(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    (void)args;
+    BredKernelState* st = ud;
+    bool             ok = bred_dbg_stop(&st->editor);
+    *is_err             = !ok;
+    snprintf(out, cap, ok ? "stopped" : "no active debug session");
+    return true;
+}
+
+static bool bred_mcp_dbg_step(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    BredKernelState* st   = ud;
+    const char*      mode = km_mcp_arg_str(args, "mode");
+    bool             ok   = false;
+    if (!mode || strcmp(mode, "over") == 0)
+        ok = bred_dbg_step_over(&st->editor);
+    else if (strcmp(mode, "into") == 0)
+        ok = bred_dbg_step_into(&st->editor);
+    else if (strcmp(mode, "out") == 0)
+        ok = bred_dbg_step_out(&st->editor);
+    *is_err = !ok;
+    if (ok && st->editor.dbg && st->editor.dbg->frame_count > 0) {
+        const BredDbgFrame* f = &st->editor.dbg->frames[st->editor.dbg->active_frame_idx];
+        snprintf(
+            out, cap, "stepped to %s:%zu (%s)", f->mapped_file[0] ? f->mapped_file : f->raw_file, f->line, f->func);
+    } else {
+        snprintf(out, cap, ok ? "stepped" : "step failed");
+    }
+    return true;
+}
+
+static bool bred_mcp_dbg_continue(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    (void)args;
+    BredKernelState* st = ud;
+    bool             ok = bred_dbg_continue(&st->editor);
+    *is_err             = !ok;
+    snprintf(out,
+             cap,
+             ok ? "state=%s" : "continue failed",
+             st->editor.dbg ? bred_dbg_state_name(st->editor.dbg->state) : "idle");
+    return true;
+}
+
+static bool bred_mcp_dbg_toggle_bp(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    BredKernelState* st   = ud;
+    const char*      file = km_mcp_arg_str(args, "file");
+    int64_t          line = 0;
+    if (!file || !file[0] || !km_mcp_arg_i64(args, "line", &line) || line <= 0) {
+        *is_err = true;
+        snprintf(out, cap, "requires 'file' and positive 'line'");
+        return true;
+    }
+    bool ok = bred_dbg_toggle_breakpoint(&st->editor, file, (size_t)line);
+    *is_err = !ok;
+    snprintf(out, cap, ok ? "toggled bp %s:%lld" : "toggle failed", file, (long long)line);
+    return true;
+}
+
+static bool bred_mcp_dbg_locals(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    (void)args;
+    BredKernelState* st  = ud;
+    size_t           pos = 0u;
+    out[0]               = '\0';
+    *is_err              = false;
+    if (!st->editor.dbg || st->editor.dbg->local_count == 0u) {
+        snprintf(out, cap, "(no locals)");
+        return true;
+    }
+    for (size_t i = 0; i < st->editor.dbg->local_count && pos + 80u < cap; ++i) {
+        const BredDbgVar* v = &st->editor.dbg->locals[i];
+        int               n =
+            snprintf(out + pos, cap - pos, "%s%s: %s (%s)", i > 0 ? "\n" : "", v->name, v->display_val, v->type_name);
+        if (n > 0)
+            pos += (size_t)n;
+    }
+    return true;
+}
+
+static bool bred_mcp_dbg_stack(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    (void)args;
+    BredKernelState* st  = ud;
+    size_t           pos = 0u;
+    out[0]               = '\0';
+    *is_err              = false;
+    if (!st->editor.dbg || st->editor.dbg->frame_count == 0u) {
+        snprintf(out, cap, "(no frames)");
+        return true;
+    }
+    for (size_t i = 0; i < st->editor.dbg->frame_count && pos + 80u < cap; ++i) {
+        const BredDbgFrame* f = &st->editor.dbg->frames[i];
+        int                 n = snprintf(out + pos,
+                                         cap - pos,
+                                         "%s#%zu %s %s:%zu",
+                                         i > 0 ? "\n" : "",
+                                         f->index,
+                                         f->func,
+                                         f->mapped_file[0] ? f->mapped_file : f->raw_file,
+                                         f->line);
+        if (n > 0)
+            pos += (size_t)n;
+    }
+    return true;
+}
+
+static bool bred_mcp_dbg_watch_eval(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    BredKernelState* st   = ud;
+    const char*      expr = km_mcp_arg_str(args, "expr");
+    if (!expr || !expr[0]) {
+        *is_err = true;
+        snprintf(out, cap, "requires 'expr'");
+        return true;
+    }
+    bool is_scheme = false;
+    (void)km_mcp_arg_bool(args, "scheme", &is_scheme);
+    char val[BRED_DBG_VALUE_CAP]  = {0};
+    char type[BRED_DBG_SHORT_CAP] = {0};
+    char err[BRED_DBG_MSG_CAP]    = {0};
+    bool ok = is_scheme
+                  ? bred_dbg_eval_scheme_expr(&st->editor, expr, val, sizeof(val), err, sizeof(err))
+                  : bred_dbg_eval_native(&st->editor, expr, val, sizeof(val), type, sizeof(type), err, sizeof(err));
+    *is_err = !ok;
+    snprintf(out, cap, ok ? "%s" : "error: %s", ok ? val : (err[0] ? err : "eval failed"));
+    return true;
+}
+
 void bred_kernel_register_mcp(KmMcpServer* srv, void* state, const char* prefix) {
     if (!srv || !state)
         return;
@@ -427,6 +742,27 @@ void bred_kernel_register_mcp(KmMcpServer* srv, void* state, const char* prefix)
          "{\"type\":\"object\"}",
          bred_mcp_diagnostics},
         {"open_term", "Open embedded GPU *terminal* buffer inside Bred.", "{\"type\":\"object\"}", bred_mcp_open_term},
+        {"dbg_launch",
+         "Launch a debugger target inside Bred.",
+         "{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"},"
+         "\"backend\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"stop_on_entry\":{\"type\":\"boolean\"}}}",
+         bred_mcp_dbg_launch},
+        {"dbg_stop", "Stop the active debugger session.", "{\"type\":\"object\"}", bred_mcp_dbg_stop},
+        {"dbg_step",
+         "Step the active debugger target (over/into/out).",
+         "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"}}}",
+         bred_mcp_dbg_step},
+        {"dbg_continue", "Continue the paused debugger target.", "{\"type\":\"object\"}", bred_mcp_dbg_continue},
+        {"dbg_toggle_breakpoint",
+         "Toggle breakpoint at file:line.",
+         "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"}}}",
+         bred_mcp_dbg_toggle_bp},
+        {"dbg_locals", "List locals in the active debug frame.", "{\"type\":\"object\"}", bred_mcp_dbg_locals},
+        {"dbg_stack", "List call stack frames.", "{\"type\":\"object\"}", bred_mcp_dbg_stack},
+        {"dbg_watch_eval",
+         "Evaluate native or Scheme watch expression against current frame.",
+         "{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"},\"scheme\":{\"type\":\"boolean\"}}}",
+         bred_mcp_dbg_watch_eval},
     };
     for (size_t i = 0; i < sizeof(TOOLS) / sizeof(TOOLS[0]); ++i) {
         char name[64];

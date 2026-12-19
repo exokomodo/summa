@@ -396,6 +396,8 @@ bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override) {
         return false;
 
     bred_scheme_load_user_init(ed);
+    if (!ed->no_user_init)
+        (void)bred_dbg_load_project_config(ed);
     return true;
 }
 

@@ -1898,7 +1898,11 @@ static bool bred_cmd_dbg_focus_sidebar(BredEditor* ed) {
     return true;
 }
 static bool bred_cmd_dbg_load_config(BredEditor* ed) {
-    snprintf(ed->echo, sizeof(ed->echo), "No .bred-debug.scm loader configured yet");
+    if (bred_dbg_load_project_config(ed)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Loaded debug config (.bred-debug.scm)");
+    } else {
+        snprintf(ed->echo, sizeof(ed->echo), "No .bred-debug.scm or ~/.config/bred/debug.scm found");
+    }
     return true;
 }
 
