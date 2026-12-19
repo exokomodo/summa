@@ -6,6 +6,9 @@ cc_library(
     srcs = [
         "src/bred_buffer.c",
         "src/bred_dbg.c",
+        "src/bred_dbg_dap.c",
+        "src/bred_dbg_gdb_mi.c",
+        "src/bred_dbg_lldb_cli.c",
         "src/bred_dbg_proc.c",
         "src/bred_editor.c",
         "src/bred_ergo.c",
@@ -24,6 +27,7 @@ cc_library(
     hdrs = [
         "include/bred/bred_buffer.h",
         "include/bred/bred_dbg.h",
+        "include/bred/bred_dbg_backends.h",
         "include/bred/bred_editor.h",
         "include/bred/bred_ergo.h",
         "include/bred/bred_keymap.h",
@@ -106,6 +110,17 @@ cc_test(
     ]) + [
         "//komodo:tests/data/test_mono.ttf",
     ],
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
+    name = "bred_dbg_backends_test",
+    srcs = ["tests/bred_dbg_backends.test.c"],
+    copts = SUMMA_COPTS,
     deps = [
         ":core",
         "//:summa",

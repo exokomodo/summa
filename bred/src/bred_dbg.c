@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_dbg.h>
+#include <bred/bred_dbg_backends.h>
 #include <bred/bred_editor.h>
 #include <ctype.h>
 #include <inttypes.h>
@@ -632,11 +633,42 @@ static bool bred_dbg_prepare_backend(BredDbgState* dbg, const BredDbgLaunchConfi
         dbg->backend = nullptr;
     }
     char               exe[BRED_PATH_CAP] = {0};
-    BredDbgBackendKind kind               = bred_dbg_select_backend(cfg->backend, exe, sizeof(exe));
+    BredDbgBackendKind kind =
+        cfg->backend_exe[0] ? cfg->backend : bred_dbg_select_backend(cfg->backend, exe, sizeof(exe));
+    if (cfg->backend_exe[0]) {
+        snprintf(exe, sizeof(exe), "%s", cfg->backend_exe);
+        if (kind == BRED_DBG_BACKEND_AUTO) {
+            if (strstr(exe, "dap") || strstr(exe, "vscode"))
+                kind = BRED_DBG_BACKEND_DAP;
+            else if (strstr(exe, "lldb"))
+                kind = BRED_DBG_BACKEND_LLDB_CLI;
+            else
+                kind = BRED_DBG_BACKEND_GDB_MI;
+        }
+    }
     if (kind == BRED_DBG_BACKEND_MOCK) {
         dbg->backend             = bred_dbg_mock_backend_create();
         dbg->active_backend_kind = BRED_DBG_BACKEND_MOCK;
         snprintf(dbg->backend_label, sizeof(dbg->backend_label), "MOCK");
+        return dbg->backend != nullptr;
+    }
+    if (kind == BRED_DBG_BACKEND_GDB_MI) {
+        dbg->backend             = bred_dbg_gdb_mi_backend_create(exe);
+        dbg->active_backend_kind = BRED_DBG_BACKEND_GDB_MI;
+        snprintf(dbg->backend_label, sizeof(dbg->backend_label), "GDB");
+        return dbg->backend != nullptr;
+    }
+    if (kind == BRED_DBG_BACKEND_DAP) {
+        bool is_gdb_dap          = (strstr(exe, "gdb") != nullptr && strstr(exe, "lldb") == nullptr);
+        dbg->backend             = bred_dbg_dap_backend_create(exe, is_gdb_dap);
+        dbg->active_backend_kind = BRED_DBG_BACKEND_DAP;
+        snprintf(dbg->backend_label, sizeof(dbg->backend_label), "%s", is_gdb_dap ? "GDB-DAP" : "LLDB");
+        return dbg->backend != nullptr;
+    }
+    if (kind == BRED_DBG_BACKEND_LLDB_CLI) {
+        dbg->backend             = bred_dbg_lldb_cli_backend_create(exe);
+        dbg->active_backend_kind = BRED_DBG_BACKEND_LLDB_CLI;
+        snprintf(dbg->backend_label, sizeof(dbg->backend_label), "LLDB");
         return dbg->backend != nullptr;
     }
     snprintf(dbg->last_error, sizeof(dbg->last_error), "No compatible debugger backend available");
