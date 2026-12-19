@@ -68,8 +68,11 @@ static bool find_cc_exe(char* out, size_t cap) {
                         cand[dlen] = '/';
                         snprintf(cand + dlen + 1u, sizeof(cand) - dlen - 1u, "%s", CANDIDATES[i]);
                         if (file_exists_exec(cand)) {
-                            snprintf(out, cap, "%s", cand);
-                            return true;
+                            size_t clen = strlen(cand);
+                            if (clen < cap) {
+                                memcpy(out, cand, clen + 1u);
+                                return true;
+                            }
                         }
                     }
                 }
