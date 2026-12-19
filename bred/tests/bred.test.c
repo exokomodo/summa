@@ -6,6 +6,7 @@
 #include <bred/bred_make.h>
 #include <bred/bred_project.h>
 #include <bred/bred_shell.h>
+#include <bred/bred_xref.h>
 #include <komodo/km_raster.h>
 #include <math.h>
 #include <stdlib.h>
@@ -4817,6 +4818,349 @@ static void test_bred_fallback_font_preserved_across_zoom_and_scheme_api(void) {
     }
 }
 
+static void destroy_scoped_span_list(BredSpanList list) {
+    bred_span_list_free(&list);
+}
+#define SCOPED_SPAN_LIST(var) SUMMA_TEST_SCOPED_VALUE(BredSpanList, var, (BredSpanList){0}, destroy_scoped_span_list)
+
+typedef KmEngine*   ScopedKmEnginePtr;
+typedef BredEditor* ScopedBredEditorPtr;
+
+static KmEngine* syn_make_engine(void) {
+    KmEngine* eng = calloc(1u, sizeof(KmEngine));
+    if (eng && !km_engine_init(eng, 800, 600, 1)) {
+        free(eng);
+        return nullptr;
+    }
+    return eng;
+}
+static void syn_destroy_engine(KmEngine* eng) {
+    if (!eng)
+        return;
+    km_engine_free(eng);
+    free(eng);
+}
+static BredEditor* syn_make_editor(KmEngine* eng) {
+    BredEditor* ed = calloc(1u, sizeof(BredEditor));
+    if (!ed)
+        return nullptr;
+    BredInitOptions opts = {.no_init = true};
+    if (!bred_editor_init_with_options(ed, eng, &opts)) {
+        free(ed);
+        return nullptr;
+    }
+    return ed;
+}
+static void syn_destroy_editor(BredEditor* ed) {
+    if (!ed)
+        return;
+    bred_editor_free(ed);
+    free(ed);
+}
+
+typedef BredSymbolDef* ScopedSymDefPtr;
+static void            syn_free_sym_defs(ScopedSymDefPtr p) {
+    free(p);
+}
+
+static bool span_text_has_kind(const char* text, const BredSpanList* spans, const char* needle, BredTokKind kind) {
+    size_t nlen = strlen(needle);
+    for (size_t i = 0; i < spans->count; ++i) {
+        if (spans->items[i].kind != kind || spans->items[i].len != nlen)
+            continue;
+        if (memcmp(text + spans->items[i].start, needle, nlen) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void test_syntax_highlighting_extended_languages(void) {
+    /* Extensions & basenames */
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_CLOJURE, bred_mode_detect("core.clj", "src/core.clj"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_CLOJURE, bred_mode_detect("app.cljs", "app.cljs"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_CLOJURE, bred_mode_detect("bb.edn", "bb.edn"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_RUST, bred_mode_detect("lib.rs", "src/lib.rs"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_GO, bred_mode_detect("main.go", "cmd/main.go"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_TYPESCRIPT, bred_mode_detect("app.ts", "app.ts"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_TYPESCRIPT, bred_mode_detect("view.tsx", "view.tsx"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_JAVASCRIPT, bred_mode_detect("index.js", "index.js"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_JAVASCRIPT, bred_mode_detect("mod.mjs", "mod.mjs"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_HTML, bred_mode_detect("index.html", "index.html"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_HTML, bred_mode_detect("icon.svg", "icon.svg"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_CSS, bred_mode_detect("main.css", "main.css"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_CSS, bred_mode_detect("theme.scss", "theme.scss"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_JSON, bred_mode_detect("data.json", "data.json"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_JSON, bred_mode_detect("log.jsonl", "log.jsonl"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_JSON, bred_mode_detect("tsconfig.jsonc", "tsconfig.jsonc"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_YAML, bred_mode_detect("ci.yml", ".github/workflows/ci.yml"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_YAML, bred_mode_detect("cfg.yaml", "cfg.yaml"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_TOML, bred_mode_detect("Cargo.toml", "Cargo.toml"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_SHELL, bred_mode_detect("run.sh", "scripts/run.sh"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_SHELL, bred_mode_detect(".bashrc", ".bashrc"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_MAKEFILE, bred_mode_detect("Makefile", "Makefile"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_MAKEFILE, bred_mode_detect("rules.mk", "rules.mk"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_BAZEL, bred_mode_detect("WORKSPACE.bazel", "WORKSPACE.bazel"));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_C, bred_mode_detect("main.cpp", "main.cpp"));
+
+    /* Shebang detection for extensionless scripts */
+    const char* sh_bang   = "#!/usr/bin/env bash";
+    const char* bb_bang   = "#!/usr/bin/env bb";
+    const char* node_bang = "#!/usr/bin/env -S node --experimental";
+    const char* tsx_bang  = "#!/usr/bin/env tsx";
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_SHELL, bred_mode_detect_content("setup", "setup", sh_bang, strlen(sh_bang)));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_CLOJURE, bred_mode_detect_content("task", "task", bb_bang, strlen(bb_bang)));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_JAVASCRIPT, bred_mode_detect_content("cli", "cli", node_bang, strlen(node_bang)));
+    SUMMA_TEST_ASSERT_EQ(BRED_MODE_TYPESCRIPT, bred_mode_detect_content("tool", "tool", tsx_bang, strlen(tsx_bang)));
+
+    /* Names, aliases, line comments */
+    BredMajorMode parsed = BRED_MODE_FUNDAMENTAL;
+    SUMMA_TEST_ASSERT(bred_mode_from_name("clj", &parsed) && parsed == BRED_MODE_CLOJURE);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("rs", &parsed) && parsed == BRED_MODE_RUST);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("golang", &parsed) && parsed == BRED_MODE_GO);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("ts", &parsed) && parsed == BRED_MODE_TYPESCRIPT);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("js", &parsed) && parsed == BRED_MODE_JAVASCRIPT);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("svg", &parsed) && parsed == BRED_MODE_HTML);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("scss", &parsed) && parsed == BRED_MODE_CSS);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("jsonc", &parsed) && parsed == BRED_MODE_JSON);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("yml", &parsed) && parsed == BRED_MODE_YAML);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("toml", &parsed) && parsed == BRED_MODE_TOML);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("bash", &parsed) && parsed == BRED_MODE_SHELL);
+    SUMMA_TEST_ASSERT(bred_mode_from_name("make", &parsed) && parsed == BRED_MODE_MAKEFILE);
+    SUMMA_TEST_ASSERT_EQ_STR("Rust", bred_mode_name(BRED_MODE_RUST));
+    SUMMA_TEST_ASSERT_EQ_STR("// ", bred_mode_line_comment(BRED_MODE_RUST));
+    SUMMA_TEST_ASSERT_EQ_STR("# ", bred_mode_line_comment(BRED_MODE_SHELL));
+    SUMMA_TEST_ASSERT_EQ_STR("<!-- ", bred_mode_line_comment(BRED_MODE_HTML));
+    SUMMA_TEST_ASSERT_EQ_STR("; ", bred_mode_line_comment(BRED_MODE_CLOJURE));
+
+    SCOPED_SPAN_LIST(spans) {
+        /* Clojure */
+        BredLexState st  = {0};
+        const char*  clj = "(defn ^:private greet [x] (println :ok #_skip \"hi";
+        bred_syntax_tokenize_line(BRED_MODE_CLOJURE, clj, strlen(clj), &st, &spans);
+        SUMMA_TEST_ASSERT(st.in_string);
+        SUMMA_TEST_ASSERT(span_text_has_kind(clj, &spans, "defn", BRED_TOK_KEYWORD));
+        SUMMA_TEST_ASSERT(span_text_has_kind(clj, &spans, ":ok", BRED_TOK_CONSTANT));
+        SUMMA_TEST_ASSERT(span_text_has_kind(clj, &spans, "println", BRED_TOK_BUILTIN));
+        SUMMA_TEST_ASSERT(span_text_has_kind(clj, &spans, "^:private", BRED_TOK_PREPROC));
+        SUMMA_TEST_ASSERT(span_text_has_kind(clj, &spans, "#_", BRED_TOK_COMMENT));
+
+        /* Rust: usize suffix, nested comments, raw strings, lifetime vs char, macro */
+        st              = (BredLexState){0};
+        const char* rs0 = "/* outer /* inner */ still */";
+        bred_syntax_tokenize_line(BRED_MODE_RUST, rs0, strlen(rs0), &st, &spans);
+        SUMMA_TEST_ASSERT_EQ(0u, st.block_comment_depth);
+        const char* rs1 = "fn f<'a>(n: usize) -> char { println!(\"{}\", 10usize); let c = 'x'; let s = r#\"open";
+        bred_syntax_tokenize_line(BRED_MODE_RUST, rs1, strlen(rs1), &st, &spans);
+        SUMMA_TEST_ASSERT(st.in_raw_string);
+        SUMMA_TEST_ASSERT_EQ(1u, st.raw_delim_hashes);
+        SUMMA_TEST_ASSERT(span_text_has_kind(rs1, &spans, "'a", BRED_TOK_TYPE));
+        SUMMA_TEST_ASSERT(span_text_has_kind(rs1, &spans, "'x'", BRED_TOK_STRING));
+        SUMMA_TEST_ASSERT(span_text_has_kind(rs1, &spans, "10usize", BRED_TOK_NUMBER));
+        SUMMA_TEST_ASSERT(span_text_has_kind(rs1, &spans, "println!", BRED_TOK_BUILTIN));
+        const char* rs2 = "inside\"#; }";
+        bred_syntax_tokenize_line(BRED_MODE_RUST, rs2, strlen(rs2), &st, &spans);
+        SUMMA_TEST_ASSERT(!st.in_raw_string);
+        SUMMA_TEST_ASSERT_EQ(0u, st.raw_delim_hashes);
+
+        /* Go: multi-line backtick raw string */
+        st              = (BredLexState){0};
+        const char* go1 = "func main() { s := `line1";
+        bred_syntax_tokenize_line(BRED_MODE_GO, go1, strlen(go1), &st, &spans);
+        SUMMA_TEST_ASSERT(st.in_raw_string);
+        SUMMA_TEST_ASSERT(span_text_has_kind(go1, &spans, "func", BRED_TOK_KEYWORD));
+        const char* go2 = "line2`; println(len(s), nil) }";
+        bred_syntax_tokenize_line(BRED_MODE_GO, go2, strlen(go2), &st, &spans);
+        SUMMA_TEST_ASSERT(!st.in_raw_string);
+        SUMMA_TEST_ASSERT(span_text_has_kind(go2, &spans, "len", BRED_TOK_BUILTIN));
+        SUMMA_TEST_ASSERT(span_text_has_kind(go2, &spans, "nil", BRED_TOK_CONSTANT));
+
+        /* TS vs JS: interface keyword only in TS */
+        st                 = (BredLexState){0};
+        const char* ts_src = "interface Foo { x: number }";
+        bred_syntax_tokenize_line(BRED_MODE_TYPESCRIPT, ts_src, strlen(ts_src), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(ts_src, &spans, "interface", BRED_TOK_KEYWORD));
+        SUMMA_TEST_ASSERT(span_text_has_kind(ts_src, &spans, "number", BRED_TOK_TYPE));
+        st = (BredLexState){0};
+        bred_syntax_tokenize_line(BRED_MODE_JAVASCRIPT, ts_src, strlen(ts_src), &st, &spans);
+        SUMMA_TEST_ASSERT(!span_text_has_kind(ts_src, &spans, "interface", BRED_TOK_KEYWORD));
+
+        /* HTML: multi-line comment and multi-line tag */
+        st             = (BredLexState){0};
+        const char* h1 = "<!-- start";
+        bred_syntax_tokenize_line(BRED_MODE_HTML, h1, strlen(h1), &st, &spans);
+        SUMMA_TEST_ASSERT_EQ(1u, st.block_comment_depth);
+        const char* h2 = "end --> <a";
+        bred_syntax_tokenize_line(BRED_MODE_HTML, h2, strlen(h2), &st, &spans);
+        SUMMA_TEST_ASSERT_EQ(0u, st.block_comment_depth);
+        SUMMA_TEST_ASSERT(st.in_tag);
+        SUMMA_TEST_ASSERT(span_text_has_kind(h2, &spans, "a", BRED_TOK_KEYWORD));
+        const char* h3 = "  href=\"/x\">hi</a>";
+        bred_syntax_tokenize_line(BRED_MODE_HTML, h3, strlen(h3), &st, &spans);
+        SUMMA_TEST_ASSERT(!st.in_tag);
+        SUMMA_TEST_ASSERT(span_text_has_kind(h3, &spans, "href", BRED_TOK_BUILTIN));
+        SUMMA_TEST_ASSERT(span_text_has_kind(h3, &spans, "\"/x\"", BRED_TOK_STRING));
+
+        /* CSS */
+        st              = (BredLexState){0};
+        const char* css = "@media screen { .btn { color: #ff00aa; width: 100vw !important; --g: 1px; } }";
+        bred_syntax_tokenize_line(BRED_MODE_CSS, css, strlen(css), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(css, &spans, "@media", BRED_TOK_PREPROC));
+        SUMMA_TEST_ASSERT(span_text_has_kind(css, &spans, ".btn", BRED_TOK_TYPE));
+        SUMMA_TEST_ASSERT(span_text_has_kind(css, &spans, "#ff00aa", BRED_TOK_CONSTANT));
+        SUMMA_TEST_ASSERT(span_text_has_kind(css, &spans, "100vw", BRED_TOK_NUMBER));
+        SUMMA_TEST_ASSERT(span_text_has_kind(css, &spans, "!important", BRED_TOK_KEYWORD));
+        SUMMA_TEST_ASSERT(span_text_has_kind(css, &spans, "--g", BRED_TOK_BUILTIN));
+
+        /* JSON / JSONC */
+        st              = (BredLexState){0};
+        const char* jsn = "{\"name\": \"bred\", \"ok\": true} // note";
+        bred_syntax_tokenize_line(BRED_MODE_JSON, jsn, strlen(jsn), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(jsn, &spans, "\"name\"", BRED_TOK_TYPE));
+        SUMMA_TEST_ASSERT(span_text_has_kind(jsn, &spans, "\"bred\"", BRED_TOK_STRING));
+        SUMMA_TEST_ASSERT(span_text_has_kind(jsn, &spans, "true", BRED_TOK_CONSTANT));
+        SUMMA_TEST_ASSERT(span_text_has_kind(jsn, &spans, "// note", BRED_TOK_COMMENT));
+
+        /* YAML */
+        st             = (BredLexState){0};
+        const char* y1 = "---";
+        bred_syntax_tokenize_line(BRED_MODE_YAML, y1, strlen(y1), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(y1, &spans, "---", BRED_TOK_PREPROC));
+        const char* y2 = "defaults: &def true";
+        bred_syntax_tokenize_line(BRED_MODE_YAML, y2, strlen(y2), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(y2, &spans, "defaults", BRED_TOK_KEYWORD));
+        SUMMA_TEST_ASSERT(span_text_has_kind(y2, &spans, "&def", BRED_TOK_TYPE));
+        SUMMA_TEST_ASSERT(span_text_has_kind(y2, &spans, "true", BRED_TOK_CONSTANT));
+
+        /* TOML */
+        st             = (BredLexState){0};
+        const char* t1 = "[package]";
+        bred_syntax_tokenize_line(BRED_MODE_TOML, t1, strlen(t1), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(t1, &spans, "[package]", BRED_TOK_PREPROC));
+        const char* t2 = "desc = \"\"\"open";
+        bred_syntax_tokenize_line(BRED_MODE_TOML, t2, strlen(t2), &st, &spans);
+        SUMMA_TEST_ASSERT(st.in_triple_quote);
+        SUMMA_TEST_ASSERT(span_text_has_kind(t2, &spans, "desc", BRED_TOK_KEYWORD));
+        const char* t3 = "close\"\"\"";
+        bred_syntax_tokenize_line(BRED_MODE_TOML, t3, strlen(t3), &st, &spans);
+        SUMMA_TEST_ASSERT(!st.in_triple_quote);
+
+        /* Shell */
+        st             = (BredLexState){0};
+        const char* s0 = "#!/usr/bin/env bash";
+        bred_syntax_tokenize_line(BRED_MODE_SHELL, s0, strlen(s0), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(s0, &spans, s0, BRED_TOK_PREPROC));
+        const char* s1 = "MSG='multi";
+        bred_syntax_tokenize_line(BRED_MODE_SHELL, s1, strlen(s1), &st, &spans);
+        SUMMA_TEST_ASSERT(st.in_string);
+        SUMMA_TEST_ASSERT(span_text_has_kind(s1, &spans, "MSG", BRED_TOK_TYPE));
+        const char* s2 = "end'; echo $MSG";
+        bred_syntax_tokenize_line(BRED_MODE_SHELL, s2, strlen(s2), &st, &spans);
+        SUMMA_TEST_ASSERT(!st.in_string);
+        SUMMA_TEST_ASSERT(span_text_has_kind(s2, &spans, "echo", BRED_TOK_BUILTIN));
+        SUMMA_TEST_ASSERT(span_text_has_kind(s2, &spans, "$MSG", BRED_TOK_BUILTIN));
+
+        /* Makefile */
+        st             = (BredLexState){0};
+        const char* m1 = ".PHONY: all";
+        bred_syntax_tokenize_line(BRED_MODE_MAKEFILE, m1, strlen(m1), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(m1, &spans, ".PHONY", BRED_TOK_PREPROC));
+        const char* m2 = "\t@echo \"$(NAME) $@\"";
+        bred_syntax_tokenize_line(BRED_MODE_MAKEFILE, m2, strlen(m2), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(m2, &spans, "$(NAME)", BRED_TOK_BUILTIN));
+        SUMMA_TEST_ASSERT(span_text_has_kind(m2, &spans, "$@", BRED_TOK_BUILTIN));
+
+        /* Markdown YAML frontmatter */
+        st              = (BredLexState){0};
+        const char* fm0 = "---";
+        const char* fm1 = "title: \"Ursinia\"";
+        const char* fm2 = "draft: false";
+        const char* fm3 = "# yaml comment";
+        const char* fm4 = "---";
+        const char* fm5 = "# Heading";
+        const char* fm6 = "---";
+        bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, fm0, strlen(fm0), &st, &spans);
+        SUMMA_TEST_ASSERT_EQ(1u, st.frontmatter_state);
+        SUMMA_TEST_ASSERT(span_text_has_kind(fm0, &spans, fm0, BRED_TOK_PREPROC));
+        bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, fm1, strlen(fm1), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(fm1, &spans, "title", BRED_TOK_KEYWORD));
+        SUMMA_TEST_ASSERT(span_text_has_kind(fm1, &spans, "\"Ursinia\"", BRED_TOK_STRING));
+        bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, fm2, strlen(fm2), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(fm2, &spans, "false", BRED_TOK_CONSTANT));
+        bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, fm3, strlen(fm3), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(fm3, &spans, fm3, BRED_TOK_COMMENT));
+        SUMMA_TEST_ASSERT(!span_text_has_kind(fm3, &spans, fm3, BRED_TOK_KEYWORD));
+        bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, fm4, strlen(fm4), &st, &spans);
+        SUMMA_TEST_ASSERT_EQ(2u, st.frontmatter_state);
+        SUMMA_TEST_ASSERT(span_text_has_kind(fm4, &spans, fm4, BRED_TOK_PREPROC));
+        bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, fm5, strlen(fm5), &st, &spans);
+        SUMMA_TEST_ASSERT(span_text_has_kind(fm5, &spans, fm5, BRED_TOK_KEYWORD));
+        bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, fm6, strlen(fm6), &st, &spans);
+        SUMMA_TEST_ASSERT_EQ(2u, st.frontmatter_state);
+
+        /* Blank line 0 prevents line 1 '---' from entering frontmatter */
+        st = (BredLexState){0};
+        bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, "", 0u, &st, &spans);
+        SUMMA_TEST_ASSERT_EQ(2u, st.frontmatter_state);
+        bred_syntax_tokenize_line(BRED_MODE_MARKDOWN, fm0, strlen(fm0), &st, &spans);
+        SUMMA_TEST_ASSERT_EQ(2u, st.frontmatter_state);
+    }
+
+    /* M-x <lang>-mode commands and incremental syntax cache invalidation */
+    SUMMA_TEST_SCOPED_VALUE(ScopedKmEnginePtr, eng, syn_make_engine(), syn_destroy_engine)
+    SUMMA_TEST_SCOPED_VALUE(ScopedBredEditorPtr, ed, syn_make_editor(eng), syn_destroy_editor) {
+        SUMMA_TEST_ASSERT(eng != nullptr && ed != nullptr);
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "rust-mode"));
+        SUMMA_TEST_ASSERT_EQ(BRED_MODE_RUST, bred_editor_active_buffer(ed)->mode);
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "clojure-mode"));
+        SUMMA_TEST_ASSERT_EQ(BRED_MODE_CLOJURE, bred_editor_active_buffer(ed)->mode);
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "typescript-mode"));
+        SUMMA_TEST_ASSERT_EQ(BRED_MODE_TYPESCRIPT, bred_editor_active_buffer(ed)->mode);
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "makefile-mode"));
+        SUMMA_TEST_ASSERT_EQ(BRED_MODE_MAKEFILE, bred_editor_active_buffer(ed)->mode);
+
+        BredBuffer* buf = bred_editor_active_buffer(ed);
+        buf->mode       = BRED_MODE_RUST;
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "let s = r#\"hello\nfn inner() {}\n\"#;\nlet x = 1;"));
+        const BredSpanList* l1 = bred_syntax_cache_get_line(buf, 1u);
+        SUMMA_TEST_ASSERT(l1 != nullptr && span_has_kind(l1, BRED_TOK_STRING));
+        SUMMA_TEST_ASSERT(bred_buffer_replace_range(buf, 0u, 8u, 0u, 11u, "\"", 1u, true));
+        const BredSpanList* l1_after = bred_syntax_cache_get_line(buf, 1u);
+        SUMMA_TEST_ASSERT(l1_after != nullptr && span_has_kind(l1_after, BRED_TOK_STRING));
+        SUMMA_TEST_ASSERT(bred_buffer_replace_range(buf, 0u, 8u, 0u, 9u, "1; //", 5u, true));
+        const BredSpanList* l1_code = bred_syntax_cache_get_line(buf, 1u);
+        SUMMA_TEST_ASSERT(l1_code != nullptr && span_has_kind(l1_code, BRED_TOK_KEYWORD));
+
+        buf->mode = BRED_MODE_HTML;
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "<!-- open\n<div>x</div>\n-->\n<p>ok</p>"));
+        const BredSpanList* hl1 = bred_syntax_cache_get_line(buf, 1u);
+        SUMMA_TEST_ASSERT(hl1 != nullptr && span_has_kind(hl1, BRED_TOK_COMMENT));
+        SUMMA_TEST_ASSERT(bred_buffer_replace_range(buf, 0u, 0u, 0u, 9u, "<!-- ok -->", 11u, true));
+        const BredSpanList* hl1_after = bred_syntax_cache_get_line(buf, 1u);
+        SUMMA_TEST_ASSERT(hl1_after != nullptr && span_has_kind(hl1_after, BRED_TOK_KEYWORD));
+
+        /* Incremental cache invalidation for Markdown YAML frontmatter */
+        buf->mode = BRED_MODE_MARKDOWN;
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "---\n# yaml comment\n---\n# Real Heading"));
+        const BredSpanList* ml1 = bred_syntax_cache_get_line(buf, 1u);
+        SUMMA_TEST_ASSERT(ml1 != nullptr && span_has_kind(ml1, BRED_TOK_COMMENT));
+        SUMMA_TEST_ASSERT(bred_buffer_replace_range(buf, 0u, 0u, 0u, 3u, "intro", 5u, true));
+        const BredSpanList* ml1_after = bred_syntax_cache_get_line(buf, 1u);
+        SUMMA_TEST_ASSERT(ml1_after != nullptr && span_has_kind(ml1_after, BRED_TOK_KEYWORD));
+
+        /* xref markdown indexer skips YAML frontmatter comments */
+        const char*    md_doc = "---\ntitle: Doc\n# yaml comment\n---\n# Real Heading\n";
+        BredSymbolDef* defs   = nullptr;
+        size_t         dcnt = 0u, dcap = 0u;
+        bool           ix_ok =
+            bred_xref_index_text(BRED_MODE_MARKDOWN, md_doc, strlen(md_doc), "doc.md", "doc.md", &defs, &dcnt, &dcap);
+        SUMMA_TEST_SCOPED_VALUE(ScopedSymDefPtr, scoped_defs, defs, syn_free_sym_defs) {
+            SUMMA_TEST_ASSERT(ix_ok);
+            SUMMA_TEST_ASSERT_EQ(1u, dcnt);
+            SUMMA_TEST_ASSERT_EQ_STR("Real Heading", scoped_defs[0].name);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -4827,6 +5171,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_help_system_and_command_registry);
     SUMMA_TEST_RUN(test_minibuffer_completion_history_and_lifecycle);
     SUMMA_TEST_RUN(test_syntax_highlighting_modes_and_parens);
+    SUMMA_TEST_RUN(test_syntax_highlighting_extended_languages);
     SUMMA_TEST_RUN(test_navigation_scrolling_and_ergonomics);
     SUMMA_TEST_RUN(test_mark_region_kill_ring_and_clipboard);
     SUMMA_TEST_RUN(test_isearch_query_replace_and_goto_line);

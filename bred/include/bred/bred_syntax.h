@@ -20,6 +20,18 @@ typedef enum {
     BRED_MODE_DRON,
     BRED_MODE_MARKDOWN,
     BRED_MODE_BAZEL,
+    BRED_MODE_CLOJURE,
+    BRED_MODE_RUST,
+    BRED_MODE_GO,
+    BRED_MODE_TYPESCRIPT,
+    BRED_MODE_JAVASCRIPT,
+    BRED_MODE_HTML,
+    BRED_MODE_CSS,
+    BRED_MODE_JSON,
+    BRED_MODE_YAML,
+    BRED_MODE_TOML,
+    BRED_MODE_SHELL,
+    BRED_MODE_MAKEFILE,
 } BredMajorMode;
 
 typedef enum {
@@ -54,6 +66,10 @@ typedef struct {
     bool     in_triple_quote;
     bool     in_code_fence;
     bool     in_preproc_cont;
+    bool     in_raw_string;
+    uint8_t  raw_delim_hashes;
+    bool     in_tag;
+    uint8_t  frontmatter_state;
 } BredLexState;
 
 typedef struct {
@@ -125,9 +141,11 @@ typedef struct {
 } BredTheme;
 
 BredMajorMode bred_mode_detect(const char* name, const char* path);
-const char*   bred_mode_name(BredMajorMode mode);
-bool          bred_mode_from_name(const char* name, BredMajorMode* out);
-const char*   bred_mode_line_comment(BredMajorMode mode);
+BredMajorMode
+bred_mode_detect_content(const char* name, const char* path, const char* first_line, size_t first_line_len);
+const char* bred_mode_name(BredMajorMode mode);
+bool        bred_mode_from_name(const char* name, BredMajorMode* out);
+const char* bred_mode_line_comment(BredMajorMode mode);
 
 void bred_span_list_free(BredSpanList* list);
 void bred_syntax_tokenize_line(

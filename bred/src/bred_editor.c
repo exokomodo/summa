@@ -1500,6 +1500,42 @@ static bool bred_cmd_mode_markdown(BredEditor* ed) {
 static bool bred_cmd_mode_bazel(BredEditor* ed) {
     return bred_set_active_mode(ed, BRED_MODE_BAZEL);
 }
+static bool bred_cmd_mode_clojure(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_CLOJURE);
+}
+static bool bred_cmd_mode_rust(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_RUST);
+}
+static bool bred_cmd_mode_go(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_GO);
+}
+static bool bred_cmd_mode_typescript(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_TYPESCRIPT);
+}
+static bool bred_cmd_mode_javascript(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_JAVASCRIPT);
+}
+static bool bred_cmd_mode_html(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_HTML);
+}
+static bool bred_cmd_mode_css(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_CSS);
+}
+static bool bred_cmd_mode_json(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_JSON);
+}
+static bool bred_cmd_mode_yaml(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_YAML);
+}
+static bool bred_cmd_mode_toml(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_TOML);
+}
+static bool bred_cmd_mode_shell(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_SHELL);
+}
+static bool bred_cmd_mode_makefile(BredEditor* ed) {
+    return bred_set_active_mode(ed, BRED_MODE_MAKEFILE);
+}
 static bool bred_cmd_mode_fundamental(BredEditor* ed) {
     return bred_set_active_mode(ed, BRED_MODE_FUNDAMENTAL);
 }
@@ -2300,6 +2336,18 @@ static void bred_register_builtins(BredEditor* ed) {
         {"dron-mode", "Modes", "Enable DRON major mode", bred_cmd_mode_dron},
         {"markdown-mode", "Modes", "Enable Markdown major mode", bred_cmd_mode_markdown},
         {"bazel-mode", "Modes", "Enable Bazel/Starlark major mode", bred_cmd_mode_bazel},
+        {"clojure-mode", "Modes", "Enable Clojure/EDN major mode", bred_cmd_mode_clojure},
+        {"rust-mode", "Modes", "Enable Rust major mode", bred_cmd_mode_rust},
+        {"go-mode", "Modes", "Enable Go major mode", bred_cmd_mode_go},
+        {"typescript-mode", "Modes", "Enable TypeScript major mode", bred_cmd_mode_typescript},
+        {"javascript-mode", "Modes", "Enable JavaScript major mode", bred_cmd_mode_javascript},
+        {"html-mode", "Modes", "Enable HTML/XML/SVG major mode", bred_cmd_mode_html},
+        {"css-mode", "Modes", "Enable CSS/SCSS major mode", bred_cmd_mode_css},
+        {"json-mode", "Modes", "Enable JSON/JSONL/JSONC major mode", bred_cmd_mode_json},
+        {"yaml-mode", "Modes", "Enable YAML major mode", bred_cmd_mode_yaml},
+        {"toml-mode", "Modes", "Enable TOML major mode", bred_cmd_mode_toml},
+        {"sh-mode", "Modes", "Enable Shell major mode", bred_cmd_mode_shell},
+        {"makefile-mode", "Modes", "Enable Makefile major mode", bred_cmd_mode_makefile},
         {"fundamental-mode", "Modes", "Enable plain Fundamental mode", bred_cmd_mode_fundamental},
         {"dbg-start", "Debugger", "Launch debugger target via minibuffer", bred_cmd_dbg_start},
         {"dbg-attach", "Debugger", "Attach debugger to running PID", bred_cmd_dbg_attach},

@@ -940,6 +940,8 @@ static void bred_xref_index_markdown(const char*     text,
                                      size_t*         out_cap) {
     size_t line     = 1;
     bool   in_fence = false;
+    bool   in_fm    = false;
+    char   fm_char  = 0;
     size_t p        = 0;
     while (p < len) {
         const char* nl   = memchr(text + p, '\n', len - p);
@@ -950,7 +952,21 @@ static void bred_xref_index_markdown(const char*     text,
         size_t      c  = 0;
         while (c < llen && (ln[c] == ' ' || ln[c] == '\t'))
             c++;
-        if (llen - c >= 3u && memcmp(ln + c, "```", 3u) == 0) {
+        size_t te = llen;
+        while (te > c && (ln[te - 1u] == ' ' || ln[te - 1u] == '\t'))
+            te--;
+        size_t tlen = te - c;
+
+        if (line == 1u && tlen == 3u && (memcmp(ln + c, "---", 3u) == 0 || memcmp(ln + c, "+++", 3u) == 0)) {
+            in_fm   = true;
+            fm_char = ln[c];
+        } else if (in_fm) {
+            if (tlen == 3u &&
+                ((fm_char == '-' && (memcmp(ln + c, "---", 3u) == 0 || memcmp(ln + c, "...", 3u) == 0)) ||
+                 (fm_char == '+' && memcmp(ln + c, "+++", 3u) == 0))) {
+                in_fm = false;
+            }
+        } else if (llen - c >= 3u && memcmp(ln + c, "```", 3u) == 0) {
             in_fence = !in_fence;
         } else if (!in_fence && c < llen && ln[c] == '#') {
             size_t hashes = 0;
