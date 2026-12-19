@@ -3,6 +3,7 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_make.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
@@ -275,7 +276,8 @@ bool bred_minibuffer_push_candidate(BredEditor* ed, const char* s) {
 }
 
 static bool bred_mini_is_fuzzy_popup(BredMinibufferMode mode) {
-    return mode == BRED_MINI_PROJECT_FIND_FILE || mode == BRED_MINI_XREF_SELECT || mode == BRED_MINI_IMENU;
+    return mode == BRED_MINI_PROJECT_FIND_FILE || mode == BRED_MINI_XREF_SELECT || mode == BRED_MINI_IMENU ||
+           mode == BRED_MINI_MAKE_TARGET;
 }
 
 static void bred_mb_on_input_edited(BredEditor* ed) {
@@ -285,6 +287,8 @@ static void bred_mb_on_input_edited(BredEditor* ed) {
         bred_xref_update_candidates(ed);
     } else if (ed->mini_mode == BRED_MINI_IMENU) {
         bred_imenu_update_candidates(ed);
+    } else if (ed->mini_mode == BRED_MINI_MAKE_TARGET) {
+        bred_make_picker_update_candidates(ed);
     } else {
         bred_minibuffer_clear_candidates(ed);
     }
@@ -462,7 +466,8 @@ bool bred_minibuffer_complete(BredEditor* ed) {
         }
     } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE ||
                ed->mini_mode == BRED_MINI_LOAD_FILE || ed->mini_mode == BRED_MINI_DIRED ||
-               ed->mini_mode == BRED_MINI_COMPILE_DIR || ed->mini_mode == BRED_MINI_DBG_LAUNCH) {
+               ed->mini_mode == BRED_MINI_COMPILE_DIR || ed->mini_mode == BRED_MINI_PROJECT_TRANSIENT_DIR ||
+               ed->mini_mode == BRED_MINI_DBG_LAUNCH) {
         bred_mb_complete_paths(ed, pfx);
     }
 
@@ -508,9 +513,10 @@ static void bred_mb_submit(BredEditor* ed) {
     BredMinibufferMode mode = ed->mini_mode;
     char               arg[BRED_PATH_CAP];
     snprintf(arg, sizeof(arg), "%.511s", ed->mini_input);
-    char chosen[BRED_PATH_CAP] = {};
+    size_t saved_cand_index      = ed->mini_cand_index;
+    char   chosen[BRED_PATH_CAP] = {};
     if (mode == BRED_MINI_PROJECT_FIND_FILE && ed->mini_cand_count > 0) {
-        size_t ci = ed->mini_cand_index < ed->mini_cand_count ? ed->mini_cand_index : 0u;
+        size_t ci = saved_cand_index < ed->mini_cand_count ? saved_cand_index : 0u;
         snprintf(chosen, sizeof(chosen), "%.511s", ed->mini_candidates[ci]);
     }
     bred_minibuffer_history_push(ed, mode, arg);
@@ -528,6 +534,12 @@ static void bred_mb_submit(BredEditor* ed) {
     if (mode == BRED_MINI_IMENU) {
         bred_minibuffer_clear_candidates(ed);
         bred_imenu_select_current(ed);
+        return;
+    }
+    if (mode == BRED_MINI_MAKE_TARGET) {
+        bool set_compile = ed->make_picker_set_compile;
+        bred_minibuffer_clear_candidates(ed);
+        bred_make_picker_select_index(ed, saved_cand_index, set_compile);
         return;
     }
 
@@ -593,6 +605,10 @@ static void bred_mb_submit(BredEditor* ed) {
             return;
         }
         bred_project_compile_start(ed, arg, dir[0] ? dir : nullptr);
+    } else if (mode == BRED_MINI_MAKE_VAR) {
+        bred_make_set_var_expr(ed, arg);
+    } else if (mode == BRED_MINI_PROJECT_TRANSIENT_DIR) {
+        bred_project_set_transient_dir(ed, arg);
     } else if (mode == BRED_MINI_ASYNC_SHELL) {
         bred_shell_exec_async(ed, arg, "*async-shell*", nullptr);
     } else if (mode == BRED_MINI_STRING_RECTANGLE) {
@@ -1166,6 +1182,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         bred_uarg_reset(ed);
         bred_minibuffer_clear_candidates(ed);
         bred_project_find_file_clear(ed);
+        bred_make_picker_clear(ed);
         bred_xref_clear_selection(ed);
         if (ed->kmacro_replaying)
             ed->bell_triggered = true;
@@ -1315,6 +1332,23 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
             if (ed->mini_cand_count > 0) {
                 ed->mini_cand_index = (ed->mini_cand_index + 1u) % ed->mini_cand_count;
             }
+            return;
+        }
+    }
+
+    if (ed->mini_mode == BRED_MINI_MAKE_TARGET) {
+        if ((ctrl && input->keys_pressed['t']) || (alt && input->keys_pressed['f'])) {
+            bred_make_picker_cycle_filter(ed);
+            return;
+        }
+        if (alt && input->keys_pressed[KM_KEY_ENTER]) {
+            size_t saved_cand_index = ed->mini_cand_index;
+            ed->mini_mode           = BRED_MINI_NONE;
+            ed->mini_input[0]       = '\0';
+            ed->mini_cursor         = 0;
+            ed->mini_select_all     = false;
+            bred_minibuffer_clear_candidates(ed);
+            bred_make_picker_select_index(ed, saved_cand_index, true);
             return;
         }
     }

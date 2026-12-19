@@ -2,6 +2,7 @@
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_make.h>
 #include <bred/bred_syntax.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -50,6 +51,10 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Compile directory: ";
     case BRED_MINI_CONFIRM_COMPILE_SAVE:
         return "Save modified buffers before compiling? (y/n) ";
+    case BRED_MINI_MAKE_VAR:
+        return "Make var (VAR=value, or VAR= to unset): ";
+    case BRED_MINI_PROJECT_TRANSIENT_DIR:
+        return "Transient project dir: ";
     case BRED_MINI_ASYNC_SHELL:
         return "Async shell command: ";
     case BRED_MINI_STRING_RECTANGLE:
@@ -132,6 +137,16 @@ static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap,
             snprintf(out, cap, "Compile (in %.48s): ", ed->compile_pending_dir);
         else
             snprintf(out, cap, "Compile command: ");
+        break;
+    case BRED_MINI_MAKE_TARGET:
+        if (ed->make_picker_set_compile) {
+            snprintf(out, cap, "Make set-compile [%s] (C-t filter): ", bred_make_filter_label(ed->make_picker_filter));
+        } else {
+            snprintf(out,
+                     cap,
+                     "Make target [%s] (C-t filter, M-RET compile): ",
+                     bred_make_filter_label(ed->make_picker_filter));
+        }
         break;
     case BRED_MINI_CONFIRM_COMPILE_SAVE:
         if (out_show_cursor)
@@ -822,7 +837,7 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
     bred_dbg_sidebar_render(ed, dl, &th);
 
     if ((ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE || ed->mini_mode == BRED_MINI_XREF_SELECT ||
-         ed->mini_mode == BRED_MINI_IMENU) &&
+         ed->mini_mode == BRED_MINI_IMENU || ed->mini_mode == BRED_MINI_MAKE_TARGET) &&
         ed->mini_cand_count > 0) {
         size_t max_rows = 6u;
         size_t rows     = ed->mini_cand_count < max_rows ? ed->mini_cand_count : max_rows;

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_dbg_scheme.h>
+#include <bred/bred_make.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_syntax.h>
@@ -1440,6 +1441,261 @@ static bool bred_scm_set_compile_save_all(
     return true;
 }
 
+static const char* bred_hv_str_or_sym(const KmHostValue* v) {
+    if (!v)
+        return nullptr;
+    if (v->kind == KM_HOST_STRING || v->kind == KM_HOST_SYMBOL)
+        return v->as.string ? v->as.string : "";
+    return nullptr;
+}
+
+static bool bred_scm_parse_make_filter(const char* s, BredMakeFilterMode* out_mode) {
+    if (!s || !out_mode)
+        return false;
+    if (strcmp(s, "all") == 0) {
+        *out_mode = BRED_MAKE_FILTER_ALL;
+        return true;
+    }
+    if (strcmp(s, "phony") == 0) {
+        *out_mode = BRED_MAKE_FILTER_PHONY;
+        return true;
+    }
+    if (strcmp(s, "non-phony") == 0 || strcmp(s, "file") == 0) {
+        *out_mode = BRED_MAKE_FILTER_NON_PHONY;
+        return true;
+    }
+    return false;
+}
+
+static KmHostValue bred_scm_alist_pair(const char* key, KmHostValue val) {
+    return km_host_pair_new(km_host_symbol_dup(key), val);
+}
+
+static bool
+bred_scm_make_targets(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)err;
+    (void)err_cap;
+    const BredEditor*  ed     = ud;
+    BredMakeFilterMode filter = BRED_MAKE_FILTER_ALL;
+    const char*        dir    = nullptr;
+
+    if (argc >= 1) {
+        if ((argv[0].kind == KM_HOST_BOOL && !argv[0].as.boolean) || argv[0].kind == KM_HOST_NIL) {
+            filter = BRED_MAKE_FILTER_ALL;
+        } else {
+            const char* s0 = bred_hv_str_or_sym(&argv[0]);
+            if (s0 && bred_scm_parse_make_filter(s0, &filter)) {
+                /* parsed filter */
+            } else if (argc == 1 && argv[0].kind == KM_HOST_STRING) {
+                dir = s0;
+            }
+        }
+    }
+    if (argc >= 2) {
+        if (argv[1].kind == KM_HOST_STRING) {
+            dir = bred_hv_cstr(&argv[1]);
+        } else if (!((argv[1].kind == KM_HOST_BOOL && !argv[1].as.boolean) || argv[1].kind == KM_HOST_NIL)) {
+            snprintf(err, err_cap, "bred-make-targets expects optional dir string or #f");
+            return false;
+        }
+    }
+
+    char mkfile[BRED_PATH_CAP] = {};
+    char mk_dir[BRED_PATH_CAP] = {};
+    if (!bred_make_find_makefile(ed, dir, mkfile, sizeof(mkfile), mk_dir, sizeof(mk_dir))) {
+        *out = km_host_list_new(0u);
+        return true;
+    }
+
+    BredMakeTargetList targets = {};
+    if (!bred_make_parse_file(mkfile, &targets)) {
+        *out = km_host_list_new(0u);
+        return true;
+    }
+
+    KmHostValue list = km_host_list_new(targets.count);
+    for (size_t i = 0; i < targets.count; ++i) {
+        const BredMakeTarget* t = &targets.items[i];
+        if (filter == BRED_MAKE_FILTER_PHONY && !t->is_phony)
+            continue;
+        if (filter == BRED_MAKE_FILTER_NON_PHONY && t->is_phony)
+            continue;
+        KmHostValue entry = km_host_list_new(3u);
+        km_host_list_push(&entry, bred_scm_alist_pair("name", km_host_string_dup(t->name)));
+        km_host_list_push(&entry, bred_scm_alist_pair("phony", km_host_bool(t->is_phony)));
+        km_host_list_push(&entry, bred_scm_alist_pair("line", km_host_int((int64_t)t->line)));
+        km_host_list_push(&list, entry);
+    }
+    bred_make_target_list_free(&targets);
+    *out = list;
+    return true;
+}
+
+static bool
+bred_scm_make_run(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed     = ud;
+    const char* target = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!target || !*target) {
+        snprintf(err, err_cap, "bred-make-run! expects non-empty target string");
+        return false;
+    }
+    bool set_compile = (argc >= 2) ? bred_hv_truthy(&argv[1]) : false;
+    *out             = km_host_bool(bred_make_run_target(ed, target, set_compile));
+    return true;
+}
+
+static bool bred_scm_make_set_compile(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed     = ud;
+    const char* target = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!target || !*target) {
+        snprintf(err, err_cap, "bred-make-set-compile! expects non-empty target string");
+        return false;
+    }
+    *out = km_host_bool(bred_make_set_compile_target(ed, target));
+    return true;
+}
+
+static bool
+bred_scm_make_set_var(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed = ud;
+    if (argc == 1) {
+        const char* expr = bred_hv_cstr(&argv[0]);
+        if (!expr) {
+            snprintf(err, err_cap, "bred-make-set-var! expects VAR=value string");
+            return false;
+        }
+        *out = km_host_bool(bred_make_set_var_expr(ed, expr));
+        return true;
+    }
+    if (argc >= 2) {
+        const char* name = bred_hv_cstr(&argv[0]);
+        if (!name || !*name) {
+            snprintf(err, err_cap, "bred-make-set-var! expects variable name string");
+            return false;
+        }
+        const char* val = nullptr;
+        if (argv[1].kind == KM_HOST_STRING) {
+            val = bred_hv_cstr(&argv[1]);
+        } else if (!((argv[1].kind == KM_HOST_BOOL && !argv[1].as.boolean) || argv[1].kind == KM_HOST_NIL)) {
+            snprintf(err, err_cap, "bred-make-set-var! expects value string or #f");
+            return false;
+        }
+        *out = km_host_bool(bred_make_set_var(ed, name, val));
+        return true;
+    }
+    snprintf(err, err_cap, "bred-make-set-var! expects (VAR=value) or (name value)");
+    return false;
+}
+
+static bool
+bred_scm_make_clear_vars(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    bred_make_clear_vars(ud);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool
+bred_scm_make_toggle_var(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed   = ud;
+    const char* name = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!name || !*name) {
+        snprintf(err, err_cap, "bred-make-toggle-var! expects variable name string");
+        return false;
+    }
+    if (argc >= 2) {
+        *out = km_host_bool(bred_make_set_var_enabled(ed, name, bred_hv_truthy(&argv[1])));
+    } else {
+        *out = km_host_bool(bred_make_toggle_var(ed, name));
+    }
+    return true;
+}
+
+static bool
+bred_scm_make_vars(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredEditor* ed   = ud;
+    KmHostValue       list = km_host_list_new(ed ? ed->make_var_count : 0u);
+    if (ed) {
+        for (size_t i = 0; i < ed->make_var_count; ++i) {
+            const BredMakeVar* v     = &ed->make_vars[i];
+            KmHostValue        entry = km_host_list_new(3u);
+            km_host_list_push(&entry, bred_scm_alist_pair("name", km_host_string_dup(v->name)));
+            km_host_list_push(&entry, bred_scm_alist_pair("value", km_host_string_dup(v->value)));
+            km_host_list_push(&entry, bred_scm_alist_pair("enabled", km_host_bool(v->enabled)));
+            km_host_list_push(&list, entry);
+        }
+    }
+    *out = list;
+    return true;
+}
+
+static bool
+bred_scm_project_root(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredEditor* ed                  = ud;
+    char              root[BRED_PATH_CAP] = {};
+    if (bred_project_detect_root(ed, root, sizeof(root))) {
+        *out = km_host_string_dup(root);
+    } else {
+        *out = km_host_string_dup("");
+    }
+    return true;
+}
+
+static bool bred_scm_project_transient_dir(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredEditor* ed = ud;
+    *out                 = km_host_string_dup(ed ? ed->transient_project_dir : "");
+    return true;
+}
+
+static bool bred_scm_project_set_transient_dir(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed = ud;
+    if (argc < 1) {
+        snprintf(err, err_cap, "bred-project-set-transient-dir! expects dir string or #f");
+        return false;
+    }
+    if ((argv[0].kind == KM_HOST_BOOL && !argv[0].as.boolean) || argv[0].kind == KM_HOST_NIL) {
+        bred_project_clear_transient_dir(ed);
+        *out = km_host_bool(true);
+        return true;
+    }
+    const char* dir = bred_hv_cstr(&argv[0]);
+    if (!dir) {
+        snprintf(err, err_cap, "bred-project-set-transient-dir! expects dir string or #f");
+        return false;
+    }
+    *out = km_host_bool(bred_project_set_transient_dir(ed, dir));
+    return true;
+}
+
+static bool bred_scm_project_clear_transient_dir(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    bred_project_clear_transient_dir(ud);
+    *out = km_host_bool(true);
+    return true;
+}
+
 static bool bred_host_alloc_dispatch(
     const char* cmd, const char* arg, char** out_owned, char* err_buf, size_t err_cap, void* userdata) {
     BredEditor* ed = userdata;
@@ -1657,6 +1913,28 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/compile-running?", bred_scm_compile_running},
         {"bred-set-compile-save-all!", bred_scm_set_compile_save_all},
         {"bred/set-compile-save-all!", bred_scm_set_compile_save_all},
+        {"bred-make-targets", bred_scm_make_targets},
+        {"bred/make-targets", bred_scm_make_targets},
+        {"bred-make-run!", bred_scm_make_run},
+        {"bred/make-run!", bred_scm_make_run},
+        {"bred-make-set-compile!", bred_scm_make_set_compile},
+        {"bred/make-set-compile!", bred_scm_make_set_compile},
+        {"bred-make-set-var!", bred_scm_make_set_var},
+        {"bred/make-set-var!", bred_scm_make_set_var},
+        {"bred-make-clear-vars!", bred_scm_make_clear_vars},
+        {"bred/make-clear-vars!", bred_scm_make_clear_vars},
+        {"bred-make-toggle-var!", bred_scm_make_toggle_var},
+        {"bred/make-toggle-var!", bred_scm_make_toggle_var},
+        {"bred-make-vars", bred_scm_make_vars},
+        {"bred/make-vars", bred_scm_make_vars},
+        {"bred-project-root", bred_scm_project_root},
+        {"bred/project-root", bred_scm_project_root},
+        {"bred-project-transient-dir", bred_scm_project_transient_dir},
+        {"bred/project-transient-dir", bred_scm_project_transient_dir},
+        {"bred-project-set-transient-dir!", bred_scm_project_set_transient_dir},
+        {"bred/project-set-transient-dir!", bred_scm_project_set_transient_dir},
+        {"bred-project-clear-transient-dir!", bred_scm_project_clear_transient_dir},
+        {"bred/project-clear-transient-dir!", bred_scm_project_clear_transient_dir},
     };
     KmHostNativeEntry lib_entries[sizeof(NATIVES) / sizeof(NATIVES[0])] = {};
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
