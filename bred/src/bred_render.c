@@ -1,5 +1,6 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
+#include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_syntax.h>
 #include <ctype.h>
@@ -59,6 +60,20 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Regex occur: ";
     case BRED_MINI_QREPL_FROM:
         return ed->qrepl_regex ? "Query replace regexp: " : "Query replace: ";
+    case BRED_MINI_DBG_LAUNCH:
+        return "Debug launch (program [args] or target): ";
+    case BRED_MINI_DBG_ATTACH:
+        return "Debug attach PID: ";
+    case BRED_MINI_DBG_BP_COND:
+        return "BP condition (prefix scm: for Scheme): ";
+    case BRED_MINI_DBG_WATCH:
+        return "Watch expr: ";
+    case BRED_MINI_DBG_SCHEME_WATCH:
+        return "Scheme watch expr: ";
+    case BRED_MINI_DBG_EVAL:
+        return "Debug eval (scm: or C expr): ";
+    case BRED_MINI_DBG_MEM_ADDR:
+        return "Memory address expr: ";
     default:
         return "";
     }
@@ -739,6 +754,8 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
         }
     }
     bred_span_list_free(&spans);
+
+    bred_dbg_toolbar_render(ed, dl, &th);
 
     if ((ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE || ed->mini_mode == BRED_MINI_XREF_SELECT ||
          ed->mini_mode == BRED_MINI_IMENU) &&

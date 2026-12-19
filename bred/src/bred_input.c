@@ -1,5 +1,6 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
+#include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
@@ -168,6 +169,9 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
     float my         = input->mouse_y;
     float modeline_h = 22.0f;
     bred_input_font_metrics(ed, nullptr, nullptr, &modeline_h);
+
+    if (bred_dbg_toolbar_handle_mouse(ed, input))
+        return true;
 
     if (ed->mouse_dragging_scrollbar) {
         if (input->mouse_down[KM_MOUSE_LEFT]) {
@@ -386,14 +390,13 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
                         ex = bred_dbg_breakpoint_at_line(ed->dbg, fp, gl + 1u);
                     }
                     if (ex) {
-                        (void)bred_dbg_set_breakpoint_enabled(ed, ex->id, !ex->enabled);
-                        snprintf(ed->echo,
-                                 sizeof(ed->echo),
-                                 "BP #%u %s at %s:%zu (M-x dbg-bp-condition)",
-                                 ex->id,
-                                 ex->enabled ? "enabled" : "disabled",
-                                 buf->name,
-                                 gl + 1u);
+                        ed->dbg_cond_bp_id = ex->id;
+                        char init[BRED_DBG_VALUE_CAP + 8u];
+                        if (ex->is_scheme_cond && ex->condition[0])
+                            snprintf(init, sizeof(init), "scm:%s", ex->condition);
+                        else
+                            snprintf(init, sizeof(init), "%s", ex->condition);
+                        bred_minibuffer_open(ed, BRED_MINI_DBG_BP_COND, init);
                     }
                     return true;
                 }

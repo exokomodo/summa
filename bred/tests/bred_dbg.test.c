@@ -4,6 +4,7 @@
 #include <bred/bred_dbg.h> /* verify include guard */
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
+#include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <komodo/km_engine.h>
 #include <stdio.h>
@@ -331,6 +332,121 @@ static void test_dbg_scheme_watches_and_marshaling(void) {
     }
 }
 
+static void click_at(BredEditor* ed, float x, float y) {
+    KmInputState in     = {0};
+    in.mouse_x          = x;
+    in.mouse_y          = y;
+    in.mouse_pressed[0] = true;
+    in.mouse_down[0]    = true;
+    in.mouse_clicks[0]  = 1u;
+    bred_editor_update(ed, &in);
+}
+
+typedef char* BredOwnedStr;
+
+static void test_dbg_toolbar_hotkeys_and_minibuffer(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env.ok);
+        BredEditor* ed = &env.ed;
+        bred_dbg_use_mock_backend(ed);
+        ed->has_viewport_bounds = true;
+        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
+        bred_editor_ensure_layout(ed);
+
+        /* Before debug session, toolbar is hidden and panes start at y=0 */
+        SUMMA_TEST_ASSERT(ed->panes[0].rect.y == 0.0f);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        bred_editor_ensure_layout(ed);
+
+        /* Auto-shown during active session without overlapping panes */
+        SUMMA_TEST_ASSERT(ed->dbg->toolbar_rect.h > 20.0f);
+        SUMMA_TEST_ASSERT(ed->panes[0].rect.y >= ed->dbg->toolbar_rect.y + ed->dbg->toolbar_rect.h);
+        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_count() == BRED_DBG_BTN_COUNT);
+
+        /* Enabled/disabled gating while STOPPED vs RUNNING */
+        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STEP_OVER));
+        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STOP));
+        ed->dbg->state = BRED_DBG_RUNNING;
+        SUMMA_TEST_ASSERT(!bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STEP_OVER));
+        SUMMA_TEST_ASSERT(!bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STEP_INTO));
+        SUMMA_TEST_ASSERT(!bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STEP_OUT));
+        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_CONTINUE_PAUSE));
+        ed->dbg->state = BRED_DBG_STOPPED;
+
+        /* Mouse hover echo & click hit-testing on Step Over & Toggle Sidebar */
+        KmRect step_r = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_rect(ed, BRED_DBG_BTN_STEP_OVER, &step_r));
+        KmInputState hov = {0};
+        hov.mouse_x      = step_r.x + step_r.w * 0.5f;
+        hov.mouse_y      = step_r.y + step_r.h * 0.5f;
+        bred_editor_update(ed, &hov);
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "Step Over") != nullptr);
+
+        size_t before_line = ed->dbg->frames[0].line;
+        click_at(ed, step_r.x + step_r.w * 0.5f, step_r.y + step_r.h * 0.5f);
+        SUMMA_TEST_ASSERT(ed->dbg->frames[0].line > before_line);
+
+        KmRect sb_r = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_rect(ed, BRED_DBG_BTN_SIDEBAR, &sb_r));
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_visible);
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_rect.w >= 180.0f);
+        click_at(ed, sb_r.x + sb_r.w * 0.5f, sb_r.y + sb_r.h * 0.5f);
+        SUMMA_TEST_ASSERT(!ed->dbg->sidebar_visible);
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_rect.w == 0.0f);
+
+        /* F10 hotkey dispatches dbg-step-over */
+        size_t       line2          = ed->dbg->frames[0].line;
+        KmInputState fk             = {0};
+        fk.keys_pressed[KM_KEY_F10] = true;
+        bred_editor_update(ed, &fk);
+        SUMMA_TEST_ASSERT(ed->dbg->frames[0].line > line2);
+
+        /* Emacs chord C-c d v toggles sidebar */
+        KmInputState c1      = {0};
+        c1.mods              = KM_MOD_CTRL;
+        c1.keys_pressed['c'] = true;
+        bred_editor_update(ed, &c1);
+        KmInputState c2  = {0};
+        c2.text_input[0] = 'd';
+        c2.text_len      = 1u;
+        bred_editor_update(ed, &c2);
+        KmInputState c3  = {0};
+        c3.text_input[0] = 'v';
+        c3.text_len      = 1u;
+        bred_editor_update(ed, &c3);
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_visible);
+
+        /* Minibuffer Scheme watch submission */
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "dbg-add-scheme-watch"));
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_DBG_SCHEME_WATCH, ed->mini_mode);
+        snprintf(ed->mini_input, sizeof(ed->mini_input), "(+ counter 10)");
+        ed->mini_cursor                = strlen(ed->mini_input);
+        KmInputState ent               = {0};
+        ent.keys_pressed[KM_KEY_ENTER] = true;
+        bred_editor_update(ed, &ent);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->watch_count);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_WATCH_SCHEME, ed->dbg->watches[0].kind);
+
+        /* C-h ? help menu includes Debugger section */
+        SUMMA_TEST_SCOPED_VALUE(
+            BredOwnedStr, help, bred_help_build_menu(ed->cmds, ed->cmd_count, ed->binds, ed->bind_count), free) {
+            SUMMA_TEST_ASSERT(help != nullptr);
+            SUMMA_TEST_ASSERT(strstr(help, "## Debugger") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(help, "dbg-step-over") != nullptr);
+        }
+
+        /* Stop button click shuts down session */
+        KmRect stop_r = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_rect(ed, BRED_DBG_BTN_STOP, &stop_r));
+        click_at(ed, stop_r.x + stop_r.w * 0.5f, stop_r.y + stop_r.h * 0.5f);
+        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_dbg", argc, argv);
     SUMMA_TEST_RUN(test_dbg_mock_lifecycle_and_stepping);
@@ -339,5 +455,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_dbg_proc_pipe_roundtrip);
     SUMMA_TEST_RUN(test_dbg_sourcemap_and_gutter_ui);
     SUMMA_TEST_RUN(test_dbg_scheme_watches_and_marshaling);
+    SUMMA_TEST_RUN(test_dbg_toolbar_hotkeys_and_minibuffer);
     return summa_test_end();
 }

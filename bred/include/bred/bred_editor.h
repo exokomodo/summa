@@ -62,6 +62,13 @@ typedef enum {
     BRED_MINI_REG_JUMP,
     BRED_MINI_REG_COPY,
     BRED_MINI_REG_INSERT,
+    BRED_MINI_DBG_LAUNCH,
+    BRED_MINI_DBG_ATTACH,
+    BRED_MINI_DBG_BP_COND,
+    BRED_MINI_DBG_WATCH,
+    BRED_MINI_DBG_SCHEME_WATCH,
+    BRED_MINI_DBG_EVAL,
+    BRED_MINI_DBG_MEM_ADDR,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -214,6 +221,7 @@ typedef struct BredEditor {
     char                   repl_hist_draft[BRED_PATH_CAP];
     struct BredShellState* shells;
     struct BredDbgState*   dbg;
+    uint32_t               dbg_cond_bp_id;
     bool                   windmove_shift_arrows;
 
     char          project_root[BRED_PATH_CAP];
