@@ -54,6 +54,7 @@ Zero external dependencies — only standard C23:
 | `uuid/`        | Zero-dep C23 RFC 9562 UUID (v4, v5, monotonic v7), Crockford Base32 ULID, and Scheme bindings                 |
 | `worker_pool/` | Work-stealing thread pool, strands, cancel tokens, futures/fences, IPC (mq/shm), and Scheme bindings          |
 | `xml/`         | XML 1.0 DOM/SAX parser, entity codec, W3C canonical serializer, and SXML Scheme bindings                      |
+| `yaml/`        | YAML 1.2 Core Schema DOM parser, anchors/aliases, block scalars, multi-doc emitter, and Scheme bindings       |
 | `zip/`         | Zero-dependency PKZIP archive reader and writer (`STORE` + `DEFLATE`)                                         |
 
 ## Applications
