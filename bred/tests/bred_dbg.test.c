@@ -2,6 +2,7 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg.h> /* verify include guard */
+#include <bred/bred_dbg_daybreak.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
@@ -894,6 +895,269 @@ static void test_dbg_sidebar_interactions(void) {
     }
 }
 
+typedef struct {
+    int    step_idx;
+    size_t step_out_calls;
+    size_t step_over_calls;
+    size_t step_into_calls;
+    bool   stay_in_runtime;
+} DbStepMockCtx;
+
+static bool db_step_mock_launch(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLaunchConfig* cfg) {
+    (void)cfg;
+    DbStepMockCtx* mc   = be->ctx;
+    mc->step_idx        = 0;
+    mc->step_out_calls  = 0;
+    mc->step_over_calls = 0;
+    mc->step_into_calls = 0;
+    bred_dbg_notify_stopped(dbg, BRED_DBG_STOP_BREAKPOINT);
+    return true;
+}
+
+static bool db_step_mock_advance(BredDbgBackend* be, BredDbgState* dbg, int kind) {
+    DbStepMockCtx* mc = be->ctx;
+    if (kind == 1)
+        mc->step_over_calls++;
+    else if (kind == 2)
+        mc->step_into_calls++;
+    else if (kind == 3)
+        mc->step_out_calls++;
+    mc->step_idx++;
+    bred_dbg_notify_stopped(dbg, BRED_DBG_STOP_STEP);
+    return true;
+}
+
+static bool db_step_mock_over(BredDbgBackend* be, BredDbgState* dbg) {
+    return db_step_mock_advance(be, dbg, 1);
+}
+static bool db_step_mock_into(BredDbgBackend* be, BredDbgState* dbg) {
+    return db_step_mock_advance(be, dbg, 2);
+}
+static bool db_step_mock_out(BredDbgBackend* be, BredDbgState* dbg) {
+    return db_step_mock_advance(be, dbg, 3);
+}
+
+static bool db_step_mock_stack(BredDbgBackend* be, BredDbgState* dbg, int64_t thread_id) {
+    (void)thread_id;
+    DbStepMockCtx* mc = be->ctx;
+    free(dbg->frames);
+    dbg->frames = calloc(2u, sizeof(BredDbgFrame));
+    if (!dbg->frames)
+        return false;
+    dbg->frame_count = 2u;
+    dbg->frame_cap   = 2u;
+
+    if (mc->stay_in_runtime) {
+        dbg->frames[0] = (BredDbgFrame){.index = 0, .id = 1, .line = 62u};
+        snprintf(dbg->frames[0].func, sizeof(dbg->frames[0].func), "db_list_new");
+        snprintf(
+            dbg->frames[0].raw_file, sizeof(dbg->frames[0].raw_file), "/repo/daybreak/include/daybreak/db_runtime.h");
+        dbg->frames[1] = (BredDbgFrame){.index = 1, .id = 2, .line = 12u};
+        snprintf(dbg->frames[1].func, sizeof(dbg->frames[1].func), "main");
+        snprintf(dbg->frames[1].raw_file, sizeof(dbg->frames[1].raw_file), "/repo/app.day");
+        return true;
+    }
+
+    if (mc->step_idx == 1) {
+        dbg->frames[0] = (BredDbgFrame){.index = 0, .id = 1, .line = 62u};
+        snprintf(dbg->frames[0].func, sizeof(dbg->frames[0].func), "db_list_new");
+        snprintf(
+            dbg->frames[0].raw_file, sizeof(dbg->frames[0].raw_file), "/repo/daybreak/include/daybreak/db_runtime.h");
+        dbg->frames[1] = (BredDbgFrame){.index = 1, .id = 2, .line = 10u};
+        snprintf(dbg->frames[1].func, sizeof(dbg->frames[1].func), "main");
+        snprintf(dbg->frames[1].raw_file, sizeof(dbg->frames[1].raw_file), "/repo/app.day");
+    } else if (mc->step_idx == 2) {
+        dbg->frames[0] = (BredDbgFrame){.index = 0, .id = 1, .line = 80u};
+        snprintf(dbg->frames[0].func, sizeof(dbg->frames[0].func), "summa_string_make");
+        snprintf(dbg->frames[0].raw_file, sizeof(dbg->frames[0].raw_file), "/repo/include/summa/string/string.h");
+        dbg->frames[1] = (BredDbgFrame){.index = 1, .id = 2, .line = 11u};
+        snprintf(dbg->frames[1].func, sizeof(dbg->frames[1].func), "main");
+        snprintf(dbg->frames[1].raw_file, sizeof(dbg->frames[1].raw_file), "/repo/app.day");
+    } else {
+        dbg->frames[0] = (BredDbgFrame){.index = 0, .id = 1, .line = 12u};
+        snprintf(dbg->frames[0].func, sizeof(dbg->frames[0].func), "main");
+        snprintf(dbg->frames[0].raw_file, sizeof(dbg->frames[0].raw_file), "/repo/app.day");
+        dbg->frames[1] = (BredDbgFrame){.index = 1, .id = 2, .line = 1u};
+        snprintf(dbg->frames[1].func, sizeof(dbg->frames[1].func), "start");
+        dbg->frames[1].raw_file[0] = '\0';
+    }
+    return true;
+}
+
+static void db_step_mock_destroy(BredDbgBackend* be) {
+    if (!be)
+        return;
+    free(be->ctx);
+    free(be);
+}
+
+static const BredDbgBackendVTable DB_STEP_MOCK_VT = {
+    .name          = "db-step-mock",
+    .kind          = BRED_DBG_BACKEND_MOCK,
+    .launch        = db_step_mock_launch,
+    .step_over     = db_step_mock_over,
+    .step_into     = db_step_mock_into,
+    .step_out      = db_step_mock_out,
+    .refresh_stack = db_step_mock_stack,
+    .destroy       = db_step_mock_destroy,
+};
+
+static void test_dbg_daybreak_map_parsing_and_formatting(void) {
+    static const char* const DAYMAP_JSON =
+        "{\n"
+        "  \"version\": 1,\n"
+        "  \"entry\": \"/repo/app.day\",\n"
+        "  \"modules\": [\"/repo/helper.day\", \"/repo/app.day\"],\n"
+        "  \"functions\": [\n"
+        "    {\"name\": \"scale_add\", \"file\": \"/repo/helper.day\", \"line\": 3, \"return_type\": \"int\"},\n"
+        "    {\"name\": \"main\", \"file\": \"/repo/app.day\", \"line\": 10, \"return_type\": \"int\"}\n"
+        "  ],\n"
+        "  \"enums\": [\n"
+        "    {\"name\": \"Option\", \"file\": \"/repo/app.day\", \"line\": 1, \"variants\": [\n"
+        "      {\"name\": \"None\", \"c_name\": \"Option_None\", \"value\": 0},\n"
+        "      {\"name\": \"Some\", \"c_name\": \"Option_Some\", \"value\": 100}\n"
+        "    ]},\n"
+        "    {\"name\": \"Color\", \"file\": \"/repo/app.day\", \"line\": 5, \"variants\": [\n"
+        "      {\"name\": \"Red\", \"c_name\": \"Color_Red\", \"value\": 0},\n"
+        "      {\"name\": \"Green\", \"c_name\": \"Color_Green\", \"value\": 1}\n"
+        "    ]}\n"
+        "  ],\n"
+        "  \"structs\": [\n"
+        "    {\"name\": \"Pair\", \"kind\": \"struct\", \"file\": \"/repo/app.day\", \"line\": 8}\n"
+        "  ],\n"
+        "  \"synthetic_prefixes\": [\"db_match_\", \"_db_\", \"__db_\"]\n"
+        "}\n";
+
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(bred_dbg_daybreak_load_map_cstr(ed, DAYMAP_JSON, "/tmp/app.daymap.json"));
+        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_active(ed->dbg));
+        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->daybreak->module_count);
+        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->daybreak->func_count);
+        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->daybreak->enum_count);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->daybreak->struct_count);
+        SUMMA_TEST_ASSERT_EQ(3u, ed->dbg->daybreak->synthetic_prefix_count);
+
+        /* Synthetic temp filtering */
+        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_synthetic_var(ed->dbg->daybreak, "db_match_0"));
+        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_synthetic_var(ed->dbg->daybreak, "_db_tmp"));
+        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_synthetic_var(ed->dbg->daybreak, "__db_res"));
+        SUMMA_TEST_ASSERT(!bred_dbg_daybreak_is_synthetic_var(ed->dbg->daybreak, "total"));
+
+        /* Populate locals with synthetic temps + enums + ccstring + SummaString + array */
+        BredDbgVar* lv = calloc(8u, sizeof(BredDbgVar));
+        SUMMA_TEST_ASSERT(lv != nullptr);
+        snprintf(lv[0].name, sizeof(lv[0].name), "db_match_0");
+        lv[0].children    = calloc(1u, sizeof(BredDbgVar));
+        lv[0].child_count = 1u;
+        snprintf(lv[1].name, sizeof(lv[1].name), "_db_tmp");
+        snprintf(lv[2].name, sizeof(lv[2].name), "__db_res");
+        snprintf(lv[3].name, sizeof(lv[3].name), "opt");
+        snprintf(lv[3].type_name, sizeof(lv[3].type_name), "Option");
+        snprintf(lv[3].raw_val, sizeof(lv[3].raw_val), "100");
+        snprintf(lv[4].name, sizeof(lv[4].name), "col");
+        snprintf(lv[4].type_name, sizeof(lv[4].type_name), "enum Color");
+        snprintf(lv[4].raw_val, sizeof(lv[4].raw_val), "Color_Red");
+        snprintf(lv[5].name, sizeof(lv[5].name), "msg");
+        snprintf(lv[5].type_name, sizeof(lv[5].type_name), "ccstring");
+        snprintf(lv[5].raw_val, sizeof(lv[5].raw_val), "0x100003f90 \"hello\"");
+        snprintf(lv[6].name, sizeof(lv[6].name), "ss");
+        snprintf(lv[6].type_name, sizeof(lv[6].type_name), "SummaString");
+        snprintf(lv[6].raw_val, sizeof(lv[6].raw_val), "{value = 0x100 \"daybreak\", length = 8}");
+        snprintf(lv[7].name, sizeof(lv[7].name), "primes");
+        snprintf(lv[7].type_name, sizeof(lv[7].type_name), "int[3]");
+        snprintf(lv[7].raw_val, sizeof(lv[7].raw_val), "{2, 3, 5}");
+
+        for (size_t i = 0; i < 8u; ++i)
+            bred_dbg_parse_value_meta(&lv[i]);
+        ed->dbg->locals      = lv;
+        ed->dbg->local_count = 8u;
+        ed->dbg->local_cap   = 8u;
+
+        bred_dbg_daybreak_postprocess_locals(ed);
+        SUMMA_TEST_ASSERT_EQ(5u, ed->dbg->local_count);
+        SUMMA_TEST_ASSERT_EQ_STR("opt", ed->dbg->locals[0].name);
+        SUMMA_TEST_ASSERT_EQ_STR("Option.Some", ed->dbg->locals[0].display_val);
+        SUMMA_TEST_ASSERT_EQ_STR("col", ed->dbg->locals[1].name);
+        SUMMA_TEST_ASSERT_EQ_STR("Color.Red", ed->dbg->locals[1].display_val);
+        SUMMA_TEST_ASSERT_EQ_STR("msg", ed->dbg->locals[2].name);
+        SUMMA_TEST_ASSERT_EQ_STR("\"hello\"", ed->dbg->locals[2].display_val);
+        SUMMA_TEST_ASSERT_EQ_STR("ss", ed->dbg->locals[3].name);
+        SUMMA_TEST_ASSERT_EQ_STR("\"daybreak\" (len=8)", ed->dbg->locals[3].display_val);
+        SUMMA_TEST_ASSERT_EQ_STR("primes", ed->dbg->locals[4].name);
+        SUMMA_TEST_ASSERT_EQ_STR("[2, 3, 5]", ed->dbg->locals[4].display_val);
+
+        /* Scheme bindings & printer */
+        char out[256] = {0};
+        char err[256] = {0};
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(import (bred debug))", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(ed, "(dbg/daybreak-active?)", out, sizeof(out), err, sizeof(err)));
+        SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
+            ed, "(dbg/daybreak-enum-name \"Option\" 100)", out, sizeof(out), err, sizeof(err)));
+        SUMMA_TEST_ASSERT_EQ_STR("\"Option.Some\"", out);
+        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
+            ed, "(dbg/daybreak-enum-name \"Color\" \"Color_Green\")", out, sizeof(out), err, sizeof(err)));
+        SUMMA_TEST_ASSERT_EQ_STR("\"Color.Green\"", out);
+        SUMMA_TEST_ASSERT(
+            bred_dbg_eval_scheme_expr(ed,
+                                      "(dbg/define-daybreak-target! \"e1\" \"euler/001.day\" \"daybreak/examples\")",
+                                      out,
+                                      sizeof(out),
+                                      err,
+                                      sizeof(err)));
+        SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->saved_target_count);
+        SUMMA_TEST_ASSERT_EQ_STR("euler/001.day", ed->dbg->saved_targets[0].program);
+        SUMMA_TEST_ASSERT_EQ_STR("daybreak/examples", ed->dbg->saved_targets[0].daybreak_include_dir);
+
+        char pbuf[128] = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_format_with_printer(ed, &ed->dbg->locals[3], pbuf, sizeof(pbuf)));
+        SUMMA_TEST_ASSERT(strstr(pbuf, "daybreak") != nullptr);
+    }
+}
+
+static void test_dbg_daybreak_step_filtering(void) {
+    static const char* const MAP_JSON = "{\"version\":1,\"entry\":\"/repo/app.day\",\"modules\":[\"/repo/app.day\"]}";
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor*   ed  = &env->ed;
+        BredDbgState* dbg = bred_dbg_ensure(ed);
+        SUMMA_TEST_ASSERT(dbg != nullptr);
+
+        BredDbgBackend* be = calloc(1u, sizeof(*be));
+        DbStepMockCtx*  mc = calloc(1u, sizeof(*mc));
+        SUMMA_TEST_ASSERT(be != nullptr && mc != nullptr);
+        be->vt       = &DB_STEP_MOCK_VT;
+        be->ctx      = mc;
+        dbg->backend = be;
+
+        SUMMA_TEST_ASSERT(bred_dbg_daybreak_load_map_cstr(ed, MAP_JSON, "/tmp/app.daymap.json"));
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "/repo/app.day");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, dbg->state);
+
+        /* Step into enters db_runtime.h (step 1) -> summa/string.h (step 2) -> auto step_out back to app.day (step 3)
+         */
+        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
+        SUMMA_TEST_ASSERT_EQ(1u, mc->step_into_calls);
+        SUMMA_TEST_ASSERT_EQ(2u, mc->step_out_calls);
+        SUMMA_TEST_ASSERT(dbg->frame_count > 0u);
+        SUMMA_TEST_ASSERT_EQ_STR("/repo/app.day", dbg->frames[0].raw_file);
+        SUMMA_TEST_ASSERT_EQ(12u, dbg->frames[0].line);
+
+        /* Bounded hop cap prevents infinite loop when trapped in non-.day frames */
+        mc->stay_in_runtime                 = true;
+        mc->step_out_calls                  = 0u;
+        dbg->daybreak->step_filter_max_hops = 4u;
+        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
+        SUMMA_TEST_ASSERT_EQ(4u, mc->step_out_calls);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_DAYBREAK_STEP_NONE, dbg->daybreak->pending_step_op);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_dbg", argc, argv);
     SUMMA_TEST_RUN(test_dbg_mock_lifecycle_and_stepping);
@@ -905,5 +1169,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_dbg_toolbar_hotkeys_and_minibuffer);
     SUMMA_TEST_RUN(test_dbg_sidebar_interactions);
     SUMMA_TEST_RUN(test_dbg_gutter_circle_geometry_and_zoom_clicks);
+    SUMMA_TEST_RUN(test_dbg_daybreak_map_parsing_and_formatting);
+    SUMMA_TEST_RUN(test_dbg_daybreak_step_filtering);
     return summa_test_end();
 }

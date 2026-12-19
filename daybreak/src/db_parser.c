@@ -327,8 +327,9 @@ static DbExpr* db_parse_match_expr(DbParser* p) {
             db_expr_free(ex);
             return nullptr;
         }
-        bool is_def = (cond->kind == DB_EXPR_CALL && strcmp(cond->as.call.callee, "default") == 0 &&
-                       cond->as.call.arg_count == 0);
+        size_t arm_line = cond->line;
+        bool   is_def   = (cond->kind == DB_EXPR_CALL && strcmp(cond->as.call.callee, "default") == 0 &&
+                           cond->as.call.arg_count == 0);
         if (is_def) {
             db_expr_free(cond);
             cond = nullptr;
@@ -372,7 +373,8 @@ static DbExpr* db_parse_match_expr(DbParser* p) {
             ex->as.match.arms = grown;
             cap               = next;
         }
-        ex->as.match.arms[ex->as.match.arm_count++] = (DbMatchArm){.cond = cond, .is_default = is_def, .body = rhs};
+        ex->as.match.arms[ex->as.match.arm_count++] =
+            (DbMatchArm){.cond = cond, .is_default = is_def, .line = arm_line, .body = rhs};
     }
 
     if (!db_expect(p, DB_TOK_KW_END, "expected 'end' to close match")) {
