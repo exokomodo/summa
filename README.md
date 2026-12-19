@@ -44,6 +44,7 @@ Zero external dependencies — only standard C23:
 | `sql/`         | Embedded SQL engine (lexer/parser, B-tree indexes, JOIN/GROUP BY, transactions, CRC-32 WAL, Scheme bindings)  |
 | `string/`      | Reference-tracked growable strings (`SummaString`)                                                            |
 | `tar/`         | POSIX ustar & PAX extended-header `.tar` / `.tar.gz` archive codec, streaming reader, and Scheme bindings     |
+| `template/`    | Mustache/Handlebars-lite HTML-safe template engine (sections, partials, filters, delimiters, Scheme bindings) |
 | `terminal/`    | VT100/ANSI/xterm grid kernel, alt screen, scrollback, UTF-8, TrueColor SGR, `^TerminalSession`                |
 | `test/`        | Minimal unit test runner + scoped cleanup helpers                                                             |
 | `texture/`     | Tileable 23-node procedural PBR texture graph, seamless paint, Cook-Torrance preview, DRON                    |
