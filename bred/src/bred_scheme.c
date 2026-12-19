@@ -4,6 +4,7 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_bagit.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_make.h>
 #include <bred/bred_project.h>
@@ -1653,6 +1654,82 @@ static bool bred_scm_make_set_compile(
 }
 
 static bool
+bred_scm_bagit_status(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed  = ud;
+    const char* dir = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
+    *out            = km_host_bool(bred_bagit_status(ed, (dir && dir[0]) ? dir : nullptr));
+    return true;
+}
+
+static bool
+bred_scm_bagit_refresh(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    *out           = km_host_bool(bred_bagit_refresh(ed));
+    return true;
+}
+
+static bool
+bred_scm_bagit_repo_root(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    *out           = km_host_string_dup((ed && ed->bagit) ? ed->bagit->repo_root : "");
+    return true;
+}
+
+static bool
+bred_scm_bagit_branch(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    *out           = km_host_string_dup((ed && ed->bagit) ? ed->bagit->head_branch : "");
+    return true;
+}
+
+static bool
+bred_scm_bagit_stage_all(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    *out           = km_host_bool(bred_bagit_stage_all(ed));
+    return true;
+}
+
+static bool bred_scm_bagit_unstage_all(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    *out           = km_host_bool(bred_bagit_unstage_all(ed));
+    return true;
+}
+
+static bool
+bred_scm_bagit_running(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    *out           = km_host_bool(bred_bagit_is_running(ed));
+    return true;
+}
+
+static bool
 bred_scm_make_set_var(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     BredEditor* ed = ud;
     if (argc == 1) {
@@ -2020,6 +2097,20 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/make-targets", bred_scm_make_targets},
         {"bred-make-run!", bred_scm_make_run},
         {"bred/make-run!", bred_scm_make_run},
+        {"bred-bagit-status!", bred_scm_bagit_status},
+        {"bred/bagit-status!", bred_scm_bagit_status},
+        {"bred-bagit-refresh!", bred_scm_bagit_refresh},
+        {"bred/bagit-refresh!", bred_scm_bagit_refresh},
+        {"bred-bagit-repo-root", bred_scm_bagit_repo_root},
+        {"bred/bagit-repo-root", bred_scm_bagit_repo_root},
+        {"bred-bagit-branch", bred_scm_bagit_branch},
+        {"bred/bagit-branch", bred_scm_bagit_branch},
+        {"bred-bagit-stage-all!", bred_scm_bagit_stage_all},
+        {"bred/bagit-stage-all!", bred_scm_bagit_stage_all},
+        {"bred-bagit-unstage-all!", bred_scm_bagit_unstage_all},
+        {"bred/bagit-unstage-all!", bred_scm_bagit_unstage_all},
+        {"bred-bagit-running?", bred_scm_bagit_running},
+        {"bred/bagit-running?", bred_scm_bagit_running},
         {"bred-make-set-compile!", bred_scm_make_set_compile},
         {"bred/make-set-compile!", bred_scm_make_set_compile},
         {"bred-make-set-var!", bred_scm_make_set_var},

@@ -4,6 +4,8 @@ load("//:defs.bzl", "SUMMA_COPTS")
 cc_library(
     name = "core",
     srcs = [
+        "src/bred_bagit.c",
+        "src/bred_bagit_ui.c",
         "src/bred_buffer.c",
         "src/bred_dbg.c",
         "src/bred_dbg_dap.c",
@@ -32,6 +34,7 @@ cc_library(
         "src/bred_xref.c",
     ],
     hdrs = [
+        "include/bred/bred_bagit.h",
         "include/bred/bred_buffer.h",
         "include/bred/bred_dbg.h",
         "include/bred/bred_dbg_backends.h",
@@ -97,6 +100,23 @@ cc_binary(
         ":kernel",
         "//komodo:core",
         "//komodo:sdl3",
+    ],
+)
+
+cc_test(
+    name = "bred_bagit_test",
+    srcs = ["tests/bred_bagit.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]) + [
+        "//komodo:tests/data/test_mono.ttf",
+    ],
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
     ],
 )
 

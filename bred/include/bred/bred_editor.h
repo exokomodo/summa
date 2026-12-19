@@ -78,6 +78,19 @@ typedef enum {
     BRED_MINI_MAKE_TARGET,
     BRED_MINI_MAKE_VAR,
     BRED_MINI_PROJECT_TRANSIENT_DIR,
+    BRED_MINI_BAGIT_CONFIRM_DISCARD,
+    BRED_MINI_BAGIT_BRANCH_CHECKOUT,
+    BRED_MINI_BAGIT_BRANCH_CREATE,
+    BRED_MINI_BAGIT_BRANCH_NEW,
+    BRED_MINI_BAGIT_BRANCH_DELETE,
+    BRED_MINI_BAGIT_BRANCH_RENAME,
+    BRED_MINI_BAGIT_STASH_PUSH,
+    BRED_MINI_BAGIT_DIFF_RANGE,
+    BRED_MINI_BAGIT_REBASE,
+    BRED_MINI_BAGIT_MERGE,
+    BRED_MINI_BAGIT_RESET,
+    BRED_MINI_BAGIT_CHERRY_PICK,
+    BRED_MINI_BAGIT_REMOTE_BRANCH,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -244,6 +257,7 @@ typedef struct BredEditor {
     char                   repl_hist_draft[BRED_PATH_CAP];
     struct BredShellState* shells;
     struct BredDbgState*   dbg;
+    struct BredBagitState* bagit;
     uint32_t               dbg_cond_bp_id;
     bool                   windmove_shift_arrows;
 
