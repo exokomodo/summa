@@ -237,9 +237,10 @@ static void test_dbg_sourcemap_and_gutter_ui(void) {
         bred_editor_ensure_layout(ed);
         bred_editor_render(ed, &env->eng);
 
+        float line2_y = ed->panes[0].rect.y + 24.0f;
         km_input_begin_frame(&env->eng.input);
         env->eng.input.mouse_x                      = 8.0f;
-        env->eng.input.mouse_y                      = 24.0f;
+        env->eng.input.mouse_y                      = line2_y;
         env->eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
         bred_editor_update(ed, &env->eng.input);
         const BredDbgBreakpoint* bp = bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 2u);
@@ -248,7 +249,7 @@ static void test_dbg_sourcemap_and_gutter_ui(void) {
 
         km_input_begin_frame(&env->eng.input);
         env->eng.input.mouse_x                      = 8.0f;
-        env->eng.input.mouse_y                      = 24.0f;
+        env->eng.input.mouse_y                      = line2_y;
         env->eng.input.mods                         = KM_MOD_SHIFT;
         env->eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
         bred_editor_update(ed, &env->eng.input);
@@ -362,17 +363,20 @@ static void test_dbg_toolbar_hotkeys_and_minibuffer(void) {
         ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
         bred_editor_ensure_layout(ed);
 
-        /* Before debug session, toolbar is hidden and panes start at y=0 */
-        SUMMA_TEST_ASSERT(ed->panes[0].rect.y == 0.0f);
+        /* Before debug session, toolbar is hidden and panes start right below the tab bar */
+        SUMMA_TEST_ASSERT(ed->dbg->toolbar_rect.h == 0.0f);
+        SUMMA_TEST_ASSERT(ed->tab_bar_rect.y == 0.0f && ed->tab_bar_rect.h > 0.0f);
+        SUMMA_TEST_ASSERT(ed->panes[0].rect.y == ed->tab_bar_rect.y + ed->tab_bar_rect.h);
 
         BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
         snprintf(cfg.program, sizeof(cfg.program), "demo.c");
         SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
         bred_editor_ensure_layout(ed);
 
-        /* Auto-shown during active session without overlapping panes */
+        /* Auto-shown during active session: toolbar -> tab bar -> panes with zero overlap */
         SUMMA_TEST_ASSERT(ed->dbg->toolbar_rect.h > 20.0f);
-        SUMMA_TEST_ASSERT(ed->panes[0].rect.y >= ed->dbg->toolbar_rect.y + ed->dbg->toolbar_rect.h);
+        SUMMA_TEST_ASSERT(ed->tab_bar_rect.y == ed->dbg->toolbar_rect.y + ed->dbg->toolbar_rect.h);
+        SUMMA_TEST_ASSERT(ed->panes[0].rect.y == ed->tab_bar_rect.y + ed->tab_bar_rect.h);
         SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_count() == BRED_DBG_BTN_COUNT);
 
         /* Enabled/disabled gating while STOPPED vs RUNNING */

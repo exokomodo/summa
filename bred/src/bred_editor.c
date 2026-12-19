@@ -231,6 +231,14 @@ void bred_editor_ensure_layout(BredEditor* ed) {
     const float   echo_h = (ttf && ttf->line_height > 20.0f) ? ttf->line_height + 6.0f : 24.0f;
     KmRect        work   = {0};
     bred_dbg_ui_compute_layout(ed, (KmRect){x0, y0, w, h}, echo_h, &work);
+    float tab_h = bred_tab_bar_height(ed);
+    if (tab_h > 0.0f && work.h > tab_h + 40.0f && work.w > 40.0f) {
+        ed->tab_bar_rect = (KmRect){work.x, work.y, work.w, tab_h};
+        work.y += tab_h;
+        work.h -= tab_h;
+    } else {
+        ed->tab_bar_rect = (KmRect){0};
+    }
     bred_split_layout(ed->split_root, work, ed->panes, ed->pane_count);
 }
 
@@ -405,14 +413,64 @@ bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {
     BredPane* ap = bred_editor_active_pane(ed);
     if (!ap)
         return false;
-    ap->buffer_idx  = idx;
-    ap->cursor_line = ed->buffers[idx].cursor_line;
-    ap->cursor_col  = ed->buffers[idx].cursor_col;
-    ap->goal_col    = ed->buffers[idx].goal_col;
-    ap->scroll_line = 0;
-    ap->scroll_col  = 0;
-    ap->mark_active = false;
+    if (ap->buffer_idx != idx && ap->buffer_idx < ed->buffer_count)
+        bred_sync_buf_from_active_pane(ed);
+    ap->buffer_idx            = idx;
+    ap->cursor_line           = ed->buffers[idx].cursor_line;
+    ap->cursor_col            = ed->buffers[idx].cursor_col;
+    ap->goal_col              = ed->buffers[idx].goal_col;
+    ap->scroll_line           = 0;
+    ap->scroll_col            = 0;
+    ap->mark_active           = false;
+    ap->ensure_cursor_visible = true;
     bred_load_pane_into_buf(ed);
+    bred_tab_bar_ensure_active_visible(ed);
+    return true;
+}
+
+bool bred_editor_next_tab(BredEditor* ed) {
+    if (!ed || ed->buffer_count == 0u)
+        return false;
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap)
+        return false;
+    bred_sync_buf_from_active_pane(ed);
+    size_t cur  = ap->buffer_idx < ed->buffer_count ? ap->buffer_idx : 0u;
+    size_t next = (cur + 1u) % ed->buffer_count;
+    if (!bred_editor_switch_to_buffer_idx(ed, next))
+        return false;
+    snprintf(ed->echo, sizeof(ed->echo), "Buffer: %.63s", ed->buffers[next].name);
+    return true;
+}
+
+bool bred_editor_previous_tab(BredEditor* ed) {
+    if (!ed || ed->buffer_count == 0u)
+        return false;
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap)
+        return false;
+    bred_sync_buf_from_active_pane(ed);
+    size_t cur  = ap->buffer_idx < ed->buffer_count ? ap->buffer_idx : 0u;
+    size_t prev = (cur == 0u) ? (ed->buffer_count - 1u) : (cur - 1u);
+    if (!bred_editor_switch_to_buffer_idx(ed, prev))
+        return false;
+    snprintf(ed->echo, sizeof(ed->echo), "Buffer: %.63s", ed->buffers[prev].name);
+    return true;
+}
+
+bool bred_editor_close_tab(BredEditor* ed, size_t idx) {
+    if (!ed || idx >= ed->buffer_count)
+        return false;
+    if (ed->buffers[idx].path[0] != '\0' && ed->buffers[idx].dirty) {
+        ed->confirm_buf_idx = idx;
+        bred_minibuffer_open(ed, BRED_MINI_CONFIRM_KILL, "");
+        return true;
+    }
+    char name[BRED_NAME_CAP];
+    snprintf(name, sizeof(name), "%.63s", ed->buffers[idx].name);
+    if (!bred_editor_kill_buffer(ed, idx))
+        return false;
+    snprintf(ed->echo, sizeof(ed->echo), "Closed tab %.63s", name);
     return true;
 }
 
@@ -430,16 +488,18 @@ bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
             return false;
         ed->buffer_count = 1;
     }
+    size_t fallback = idx < ed->buffer_count ? idx : (ed->buffer_count - 1u);
     for (size_t i = 0; i < ed->pane_count; ++i) {
         BredPane* p = &ed->panes[i];
         if (p->buffer_idx == idx) {
-            p->buffer_idx  = 0;
-            p->cursor_line = 0;
-            p->cursor_col  = 0;
-            p->goal_col    = 0;
-            p->scroll_line = 0;
-            p->scroll_col  = 0;
-            p->mark_active = false;
+            p->buffer_idx            = fallback;
+            p->cursor_line           = ed->buffers[fallback].cursor_line;
+            p->cursor_col            = ed->buffers[fallback].cursor_col;
+            p->goal_col              = ed->buffers[fallback].goal_col;
+            p->scroll_line           = 0;
+            p->scroll_col            = 0;
+            p->mark_active           = false;
+            p->ensure_cursor_visible = true;
         } else if (p->buffer_idx > idx) {
             p->buffer_idx--;
         }
@@ -449,7 +509,10 @@ bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
         ed->help_prev_buffer_idx = 0;
     else if (ed->help_prev_buffer_idx > idx)
         ed->help_prev_buffer_idx--;
+    ed->tab_bar_hover_idx   = BRED_INVALID_IDX;
+    ed->tab_bar_hover_close = false;
     bred_load_pane_into_buf(ed);
+    bred_tab_bar_ensure_active_visible(ed);
     return true;
 }
 
@@ -1488,6 +1551,26 @@ static bool bred_cmd_kill_buffer(BredEditor* ed) {
     bred_minibuffer_open(ed, BRED_MINI_KILL_BUFFER, "");
     return true;
 }
+static bool bred_cmd_next_tab(BredEditor* ed) {
+    return bred_editor_next_tab(ed);
+}
+static bool bred_cmd_previous_tab(BredEditor* ed) {
+    return bred_editor_previous_tab(ed);
+}
+static bool bred_cmd_close_tab(BredEditor* ed) {
+    BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap)
+        return false;
+    return bred_editor_close_tab(ed, ap->buffer_idx);
+}
+static bool bred_cmd_toggle_tab_bar(BredEditor* ed) {
+    if (!ed)
+        return false;
+    ed->show_tab_bar = !ed->show_tab_bar;
+    bred_editor_ensure_layout(ed);
+    snprintf(ed->echo, sizeof(ed->echo), "Tab bar %s", ed->show_tab_bar ? "shown" : "hidden");
+    return true;
+}
 static bool bred_cmd_list_buffers(BredEditor* ed) {
     size_t bidx = bred_editor_find_or_create_buffer(ed, "*buffers*");
     if (bidx == BRED_INVALID_IDX)
@@ -2036,6 +2119,10 @@ static void bred_register_builtins(BredEditor* ed) {
          "End recording if active and replay keyboard macro",
          bred_cmd_kmacro_end_and_call},
         {"switch-to-buffer", "Buffers & Files", "Switch to or create a named buffer", bred_cmd_switch_buffer},
+        {"next-tab", "Buffers & Files", "Cycle forward to the next buffer tab", bred_cmd_next_tab},
+        {"previous-tab", "Buffers & Files", "Cycle backward to the previous buffer tab", bred_cmd_previous_tab},
+        {"close-tab", "Buffers & Files", "Close the active buffer tab", bred_cmd_close_tab},
+        {"toggle-tab-bar", "Buffers & Files", "Show or hide the multi-buffer tab bar", bred_cmd_toggle_tab_bar},
         {"kill-buffer", "Buffers & Files", "Close a buffer by name", bred_cmd_kill_buffer},
         {"list-buffers", "Buffers & Files", "List all open buffers in *buffers*", bred_cmd_list_buffers},
         {"save-buffer", "Buffers & Files", "Save active buffer to disk", bred_cmd_save_buffer},
@@ -2232,6 +2319,8 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-x r t", "string-rectangle"},
         {"C-x C-b", "list-buffers"},
         {"C-x b", "switch-to-buffer"},
+        {"C-Tab", "next-tab"},
+        {"C-S-Tab", "previous-tab"},
         {"C-x k", "kill-buffer"},
         {"Cmd-w", "kill-buffer"},
         {"C-x 0", "delete-window"},
@@ -2310,15 +2399,17 @@ bool bred_editor_init_with_options(BredEditor* ed, KmEngine* engine, const BredI
     if (!ed || !engine)
         return false;
     memset(ed, 0, sizeof(*ed));
-    ed->engine           = engine;
-    ed->dark_theme       = true;
-    ed->show_paren_mode  = true;
-    ed->font_scale       = 2.0f;
-    ed->next_pane_id     = 1;
-    ed->repl_hist_pos    = -1;
-    ed->custom_dark      = bred_theme_default(true);
-    ed->custom_light     = bred_theme_default(false);
-    ed->has_custom_theme = true;
+    ed->engine            = engine;
+    ed->dark_theme        = true;
+    ed->show_paren_mode   = true;
+    ed->show_tab_bar      = true;
+    ed->tab_bar_hover_idx = BRED_INVALID_IDX;
+    ed->font_scale        = 2.0f;
+    ed->next_pane_id      = 1;
+    ed->repl_hist_pos     = -1;
+    ed->custom_dark       = bred_theme_default(true);
+    ed->custom_light      = bred_theme_default(false);
+    ed->has_custom_theme  = true;
     if (opts) {
         ed->no_user_init = opts->no_init;
         if (opts->init_file && opts->init_file[0])
