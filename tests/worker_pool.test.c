@@ -496,7 +496,8 @@ void test_worker_pool_fence_work_stealing(void) {
         NestedParentJob pj        = {.pool = pool, .child_sum = &child_sum};
         SCOPED_FENCE(top_fence) {
             SUMMA_TEST_ASSERT(summa_worker_pool_submit(pool, nested_parent_fn, &pj, top_fence, SUMMA_WP_PRIO_NORMAL));
-            summa_worker_fence_wait_steal(top_fence, pool);
+            /* Caller waits normally so the single pool worker owns nested_parent_fn and must steal all 8 children. */
+            summa_worker_fence_wait(top_fence);
         }
         SUMMA_TEST_ASSERT_EQ_INT(36, atomic_load(&child_sum));
         SummaWorkerPoolStats st = summa_worker_pool_stats(pool);
