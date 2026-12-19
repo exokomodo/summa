@@ -2595,6 +2595,107 @@ bool km_cartridge_eval_with_bindings_bool(KmCartridge*         cart,
     return true;
 }
 
+static KmHostValue km_scm_to_host_val_rich(SummaSchemeValue v, int depth) {
+    if (depth > 6)
+        return km_host_nil();
+    switch (v.type) {
+    case SummaSchemeBooleanType:
+        return km_host_bool(v.value.boolean.value);
+    case SummaSchemeIntegerType:
+        return km_host_int(v.value.integer.value);
+    case SummaSchemeBigIntType:
+    case SummaSchemeRationalType: {
+        double d = 0.0;
+        summa_scheme_number_to_double(&v, &d);
+        return km_host_float(d);
+    }
+    case SummaSchemeFloatingType:
+        return km_host_float(v.value.floating.value);
+    case SummaSchemeStringType:
+        return km_host_string_dup(v.value.string.value ? v.value.string.value->value : "");
+    case SummaSchemeSymbolType:
+        return km_host_symbol_dup(v.value.symbol.value ? v.value.symbol.value->value : "");
+    case SummaSchemeSynIdType:
+        return km_host_symbol_dup((v.value.syn_id && v.value.syn_id->sym) ? v.value.syn_id->sym->value : "");
+    case SummaSchemeCharacterType: {
+        char ch[5];
+        km_utf8_encode(v.value.character.value, ch);
+        return km_host_string_dup(ch);
+    }
+    case SummaSchemeNullType:
+        return km_host_list_new(0u);
+    case SummaSchemePairType: {
+        if (!v.value.pair)
+            return km_host_nil();
+        size_t len = 0u;
+        if (summa_scheme_is_proper_list(&v, &len)) {
+            KmHostValue             lv  = km_host_list_new(len);
+            const SummaSchemeValue* cur = &v;
+            while (cur->type == SummaSchemePairType && cur->value.pair) {
+                km_host_list_push(&lv, km_scm_to_host_val_rich(cur->value.pair->car, depth + 1));
+                cur = &cur->value.pair->cdr;
+            }
+            return lv;
+        }
+        return km_host_pair_new(km_scm_to_host_val_rich(v.value.pair->car, depth + 1),
+                                km_scm_to_host_val_rich(v.value.pair->cdr, depth + 1));
+    }
+    case SummaSchemeVectorType: {
+        SummaList   sl  = v.value.vector.value;
+        size_t      len = sl ? sl->length : 0u;
+        KmHostValue vec = km_host_vector_new(len);
+        for (size_t i = 0; i < len; ++i) {
+            km_host_vector_push(&vec, km_scm_to_host_val_rich(sl->value[i], depth + 1));
+        }
+        return vec;
+    }
+    case SummaSchemeBytevectorType: {
+        SummaSchemeBytevectorData bv = v.value.bytevector.value;
+        return km_host_bytevector_dup(bv ? bv->data : nullptr, bv ? bv->length : 0u);
+    }
+    default:
+        return km_host_nil();
+    }
+}
+
+bool km_cartridge_eval_with_bindings_value(KmCartridge*         cart,
+                                           const KmHostBinding* bindings,
+                                           size_t               binding_count,
+                                           const char*          expr,
+                                           KmHostValue*         out_val,
+                                           char*                out_buf,
+                                           size_t               out_cap,
+                                           char*                err_buf,
+                                           size_t               err_cap) {
+    if (out_val)
+        memset(out_val, 0, sizeof(*out_val));
+    if (!cart || !expr) {
+        km_set_err(err_buf, err_cap, "invalid eval argument");
+        return false;
+    }
+    SummaSchemeEnvironment child = km_make_bound_child_env(cart, bindings, binding_count);
+    if (!child) {
+        km_set_err(err_buf, err_cap, "out of memory creating child env");
+        return false;
+    }
+    SummaSchemeValue res = {};
+    SummaSchemeError err = summa_scheme_eval_cstr(child, expr, &res);
+    summa_scheme_environment_release(child);
+    if (err.had) {
+        km_set_err(err_buf, err_cap, err.message);
+        return false;
+    }
+    if (out_buf && out_cap > 0) {
+        out_buf[0]   = '\0';
+        KmStrAcc acc = {.buf = out_buf, .len = 0, .cap = out_cap};
+        km_format_scm_val_rec(&res, &acc, 0);
+    }
+    if (out_val)
+        *out_val = km_scm_to_host_val_rich(res, 0);
+    summa_scheme_value_free(&res);
+    return true;
+}
+
 bool km_cartridge_call_expr_with_value(KmCartridge*       cart,
                                        const char*        proc_expr,
                                        const KmHostValue* arg,

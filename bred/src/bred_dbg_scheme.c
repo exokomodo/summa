@@ -342,6 +342,356 @@ bool bred_dbg_eval_scheme_predicate(
     return ok;
 }
 
+void bred_dbg_scheme_free_host_val(void* ptr) {
+    if (!ptr)
+        return;
+    KmHostValue* hv = ptr;
+    km_host_value_free(hv);
+    free(hv);
+}
+
+static KmHostValue dbg_scm_host_val_clone(const KmHostValue* src) {
+    if (!src)
+        return km_host_nil();
+    switch (src->kind) {
+    case KM_HOST_BOOL:
+        return km_host_bool(src->as.boolean);
+    case KM_HOST_INT:
+        return km_host_int(src->as.integer);
+    case KM_HOST_UINT64:
+        return km_host_uint64(src->as.uinteger);
+    case KM_HOST_FLOAT:
+        return km_host_float(src->as.floating);
+    case KM_HOST_STRING:
+        return km_host_string_dup(src->as.string ? src->as.string : "");
+    case KM_HOST_SYMBOL:
+        return km_host_symbol_dup(src->as.string ? src->as.string : "");
+    case KM_HOST_PAIR:
+        return km_host_pair_new(dbg_scm_host_val_clone(src->as.pair.car), dbg_scm_host_val_clone(src->as.pair.cdr));
+    case KM_HOST_LIST: {
+        KmHostValue lv = km_host_list_new(src->as.list.count);
+        for (size_t i = 0; i < src->as.list.count; ++i) {
+            km_host_list_push(&lv, dbg_scm_host_val_clone(&src->as.list.items[i]));
+        }
+        return lv;
+    }
+    case KM_HOST_VECTOR: {
+        KmHostValue vec = km_host_vector_new(src->as.list.count);
+        for (size_t i = 0; i < src->as.list.count; ++i) {
+            km_host_vector_push(&vec, dbg_scm_host_val_clone(&src->as.list.items[i]));
+        }
+        return vec;
+    }
+    case KM_HOST_BYTEVECTOR:
+        return km_host_bytevector_dup(src->as.bytes.data, src->as.bytes.len);
+    case KM_HOST_NIL:
+    default:
+        return km_host_nil();
+    }
+}
+
+static bool dbg_scm_is_alist(const KmHostValue* hv) {
+    if (!hv || hv->kind != KM_HOST_LIST || hv->as.list.count == 0u)
+        return false;
+    for (size_t i = 0; i < hv->as.list.count; ++i) {
+        const KmHostValue* it = &hv->as.list.items[i];
+        if (it->kind != KM_HOST_PAIR || !it->as.pair.car ||
+            (it->as.pair.car->kind != KM_HOST_SYMBOL && it->as.pair.car->kind != KM_HOST_STRING)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void dbg_scm_format_host_val(const KmHostValue* hv, char* out, size_t cap, int depth) {
+    if (!out || cap == 0u)
+        return;
+    out[0] = '\0';
+    if (!hv || depth > 4) {
+        snprintf(out, cap, "...");
+        return;
+    }
+    switch (hv->kind) {
+    case KM_HOST_BOOL:
+        snprintf(out, cap, "%s", hv->as.boolean ? "#t" : "#f");
+        break;
+    case KM_HOST_INT:
+        snprintf(out, cap, "%lld", (long long)hv->as.integer);
+        break;
+    case KM_HOST_UINT64:
+        snprintf(out, cap, "%llu", (unsigned long long)hv->as.uinteger);
+        break;
+    case KM_HOST_FLOAT:
+        snprintf(out, cap, "%.6g", hv->as.floating);
+        break;
+    case KM_HOST_STRING:
+        snprintf(out, cap, "\"%.220s\"", hv->as.string ? hv->as.string : "");
+        break;
+    case KM_HOST_SYMBOL:
+        snprintf(out, cap, "%.220s", hv->as.string ? hv->as.string : "");
+        break;
+    case KM_HOST_PAIR: {
+        char a[112] = {0}, b[112] = {0};
+        dbg_scm_format_host_val(hv->as.pair.car, a, sizeof(a), depth + 1);
+        dbg_scm_format_host_val(hv->as.pair.cdr, b, sizeof(b), depth + 1);
+        snprintf(out, cap, "(%.110s . %.110s)", a, b);
+        break;
+    }
+    case KM_HOST_LIST:
+    case KM_HOST_VECTOR: {
+        bool   is_vec = (hv->kind == KM_HOST_VECTOR);
+        size_t w      = 0u;
+        if (is_vec && w + 2u < cap) {
+            out[w++] = '#';
+            out[w++] = '(';
+        } else if (w + 1u < cap) {
+            out[w++] = '(';
+        }
+        size_t shown = hv->as.list.count < 8u ? hv->as.list.count : 8u;
+        for (size_t i = 0; i < shown && w + 8u < cap; ++i) {
+            if (i > 0u)
+                out[w++] = ' ';
+            char elem[64] = {0};
+            dbg_scm_format_host_val(&hv->as.list.items[i], elem, sizeof(elem), depth + 1);
+            size_t el = strlen(elem);
+            if (w + el + 8u >= cap) {
+                memcpy(out + w, "...", 3u);
+                w += 3u;
+                break;
+            }
+            memcpy(out + w, elem, el);
+            w += el;
+        }
+        if (hv->as.list.count > shown && w + 6u < cap) {
+            memcpy(out + w, " ...", 4u);
+            w += 4u;
+        }
+        if (w + 1u < cap)
+            out[w++] = ')';
+        out[w] = '\0';
+        break;
+    }
+    case KM_HOST_BYTEVECTOR: {
+        size_t w = 0u;
+        if (w + 4u < cap) {
+            memcpy(out, "#u8(", 4u);
+            w = 4u;
+        }
+        size_t shown = hv->as.bytes.len < 8u ? hv->as.bytes.len : 8u;
+        for (size_t i = 0; i < shown && w + 8u < cap; ++i) {
+            if (i > 0u)
+                out[w++] = ' ';
+            w += (size_t)snprintf(out + w, cap - w, "%u", (unsigned)hv->as.bytes.data[i]);
+        }
+        if (hv->as.bytes.len > shown && w + 6u < cap) {
+            memcpy(out + w, " ...", 4u);
+            w += 4u;
+        }
+        if (w + 1u < cap)
+            out[w++] = ')';
+        out[w] = '\0';
+        break;
+    }
+    case KM_HOST_NIL:
+    default:
+        snprintf(out, cap, "#<void>");
+        break;
+    }
+}
+
+static void dbg_scm_populate_var_from_host_val(BredDbgVar*        out,
+                                               const char*        name,
+                                               const KmHostValue* hv,
+                                               const char*        formatted_override) {
+    memset(out, 0, sizeof(*out));
+    snprintf(out->name, sizeof(out->name), "%.127s", name ? name : "");
+    snprintf(out->eval_expr, sizeof(out->eval_expr), "%.255s", name ? name : "");
+    if (formatted_override && formatted_override[0]) {
+        snprintf(out->raw_val, sizeof(out->raw_val), "%.255s", formatted_override);
+    } else {
+        dbg_scm_format_host_val(hv, out->raw_val, sizeof(out->raw_val), 0);
+    }
+    if (!hv) {
+        snprintf(out->type_name, sizeof(out->type_name), "scheme");
+        bred_dbg_format_var(out);
+        return;
+    }
+    switch (hv->kind) {
+    case KM_HOST_BOOL:
+        out->val_kind = BRED_DBG_VAL_BOOL;
+        out->scalar.b = hv->as.boolean;
+        snprintf(out->type_name, sizeof(out->type_name), "boolean");
+        break;
+    case KM_HOST_INT:
+        out->val_kind   = BRED_DBG_VAL_INT;
+        out->scalar.i64 = hv->as.integer;
+        snprintf(out->type_name, sizeof(out->type_name), "integer");
+        break;
+    case KM_HOST_UINT64:
+        out->val_kind   = BRED_DBG_VAL_UINT;
+        out->scalar.u64 = hv->as.uinteger;
+        snprintf(out->type_name, sizeof(out->type_name), "uint64");
+        break;
+    case KM_HOST_FLOAT:
+        out->val_kind   = BRED_DBG_VAL_FLOAT;
+        out->scalar.f64 = hv->as.floating;
+        snprintf(out->type_name, sizeof(out->type_name), "flonum");
+        break;
+    case KM_HOST_STRING:
+        out->val_kind = BRED_DBG_VAL_STRING;
+        snprintf(out->type_name, sizeof(out->type_name), "string");
+        break;
+    case KM_HOST_SYMBOL:
+        out->val_kind = BRED_DBG_VAL_UNKNOWN;
+        snprintf(out->type_name, sizeof(out->type_name), "symbol");
+        break;
+    case KM_HOST_PAIR:
+        out->val_kind       = BRED_DBG_VAL_STRUCT;
+        out->has_children   = true;
+        out->total_children = 2u;
+        snprintf(out->type_name, sizeof(out->type_name), "pair");
+        break;
+    case KM_HOST_LIST:
+        if (dbg_scm_is_alist(hv)) {
+            out->val_kind       = BRED_DBG_VAL_STRUCT;
+            out->has_children   = true;
+            out->total_children = hv->as.list.count;
+            snprintf(out->type_name, sizeof(out->type_name), "alist[%zu]", hv->as.list.count);
+        } else {
+            out->val_kind       = BRED_DBG_VAL_ARRAY;
+            out->total_children = hv->as.list.count;
+            out->has_children   = (hv->as.list.count > 0u);
+            snprintf(out->type_name, sizeof(out->type_name), "list[%zu]", hv->as.list.count);
+        }
+        break;
+    case KM_HOST_VECTOR:
+        out->val_kind       = BRED_DBG_VAL_ARRAY;
+        out->total_children = hv->as.list.count;
+        out->has_children   = (hv->as.list.count > 0u);
+        snprintf(out->type_name, sizeof(out->type_name), "vector[%zu]", hv->as.list.count);
+        break;
+    case KM_HOST_BYTEVECTOR:
+        out->val_kind       = BRED_DBG_VAL_ARRAY;
+        out->total_children = hv->as.bytes.len;
+        out->has_children   = (hv->as.bytes.len > 0u);
+        snprintf(out->type_name, sizeof(out->type_name), "bytevector[%zu]", hv->as.bytes.len);
+        break;
+    case KM_HOST_NIL:
+    default:
+        out->val_kind = BRED_DBG_VAL_UNKNOWN;
+        snprintf(out->type_name, sizeof(out->type_name), "scheme");
+        break;
+    }
+    if (out->has_children) {
+        KmHostValue* copy = malloc(sizeof(KmHostValue));
+        if (copy) {
+            *copy                = dbg_scm_host_val_clone(hv);
+            out->is_host_scheme  = true;
+            out->host_scheme_val = copy;
+        }
+    }
+    bred_dbg_format_var(out);
+}
+
+bool bred_dbg_scheme_expand_var(BredEditor* ed, BredDbgVar* var) {
+    if (!var || !var->is_host_scheme || !var->host_scheme_val)
+        return false;
+    const KmHostValue* hv    = var->host_scheme_val;
+    size_t             psize = var->page_size ? var->page_size : bred_dbg_page_size(ed ? ed->dbg : nullptr);
+    if (psize == 0u)
+        psize = BRED_DBG_DEFAULT_PAGE_SIZE;
+
+    if (hv->kind == KM_HOST_PAIR) {
+        BredDbgVar* ch = calloc(2u, sizeof(BredDbgVar));
+        if (!ch)
+            return false;
+        dbg_scm_populate_var_from_host_val(&ch[0], "car", hv->as.pair.car, nullptr);
+        dbg_scm_populate_var_from_host_val(&ch[1], "cdr", hv->as.pair.cdr, nullptr);
+        bred_dbg_var_free_children(var);
+        var->children       = ch;
+        var->child_count    = 2u;
+        var->child_cap      = 2u;
+        var->total_children = 2u;
+        var->page_size      = psize;
+        var->has_more_pages = false;
+        return true;
+    }
+
+    if (hv->kind == KM_HOST_LIST || hv->kind == KM_HOST_VECTOR) {
+        size_t total = hv->as.list.count;
+        if (total == 0u)
+            return false;
+        size_t start = var->page_offset;
+        if (start >= total) {
+            start            = ((total - 1u) / psize) * psize;
+            var->page_offset = start;
+        }
+        size_t end = start + psize;
+        if (end > total)
+            end = total;
+        size_t      n        = end - start;
+        bool        is_alist = dbg_scm_is_alist(hv);
+        BredDbgVar* ch       = calloc(n, sizeof(BredDbgVar));
+        if (!ch)
+            return false;
+        for (size_t k = 0; k < n; ++k) {
+            size_t             idx = start + k;
+            const KmHostValue* it  = &hv->as.list.items[idx];
+            if (is_alist && it->kind == KM_HOST_PAIR && it->as.pair.car && it->as.pair.car->as.string) {
+                dbg_scm_populate_var_from_host_val(&ch[k], it->as.pair.car->as.string, it->as.pair.cdr, nullptr);
+            } else {
+                char nm[32];
+                snprintf(nm, sizeof(nm), "[%zu]", idx);
+                dbg_scm_populate_var_from_host_val(&ch[k], nm, it, nullptr);
+            }
+        }
+        bred_dbg_var_free_children(var);
+        var->children       = ch;
+        var->child_count    = n;
+        var->child_cap      = n;
+        var->total_children = total;
+        var->page_size      = psize;
+        var->has_more_pages = (start + n < total);
+        return true;
+    }
+
+    if (hv->kind == KM_HOST_BYTEVECTOR) {
+        size_t total = hv->as.bytes.len;
+        if (total == 0u)
+            return false;
+        size_t start = var->page_offset;
+        if (start >= total) {
+            start            = ((total - 1u) / psize) * psize;
+            var->page_offset = start;
+        }
+        size_t end = start + psize;
+        if (end > total)
+            end = total;
+        size_t      n  = end - start;
+        BredDbgVar* ch = calloc(n, sizeof(BredDbgVar));
+        if (!ch)
+            return false;
+        for (size_t k = 0; k < n; ++k) {
+            size_t      idx    = start + k;
+            KmHostValue byte_v = km_host_uint64((uint64_t)hv->as.bytes.data[idx]);
+            char        nm[32];
+            snprintf(nm, sizeof(nm), "[%zu]", idx);
+            dbg_scm_populate_var_from_host_val(&ch[k], nm, &byte_v, nullptr);
+            snprintf(ch[k].type_name, sizeof(ch[k].type_name), "uint8");
+        }
+        bred_dbg_var_free_children(var);
+        var->children       = ch;
+        var->child_count    = n;
+        var->child_cap      = n;
+        var->total_children = total;
+        var->page_size      = psize;
+        var->has_more_pages = (start + n < total);
+        return true;
+    }
+
+    return false;
+}
+
 void bred_dbg_eval_scheme_watches(BredEditor* ed) {
     if (!ed || !ed->dbg)
         return;
@@ -351,24 +701,82 @@ void bred_dbg_eval_scheme_watches(BredEditor* ed) {
         if (w->kind != BRED_DBG_WATCH_SCHEME)
             continue;
         snprintf(w->prev_value, sizeof(w->prev_value), "%s", w->value);
+        bred_dbg_var_cleanup(&w->var);
+        memset(&w->var, 0, sizeof(w->var));
         w->has_error    = false;
         w->error_msg[0] = '\0';
         w->changed      = false;
+        snprintf(w->var.name, sizeof(w->var.name), "%.127s", w->expr);
+        snprintf(w->var.eval_expr, sizeof(w->var.eval_expr), "%.255s", w->expr);
+        snprintf(w->var.ui_path, sizeof(w->var.ui_path), "watch:%u", w->id);
         if (dbg->state != BRED_DBG_STOPPED) {
             snprintf(w->value, sizeof(w->value), "<unavailable>");
+            snprintf(w->var.raw_val, sizeof(w->var.raw_val), "<unavailable>");
+            snprintf(w->var.display_val, sizeof(w->var.display_val), "<unavailable>");
             continue;
         }
-        char val[BRED_DBG_VALUE_CAP] = {0};
-        char err[BRED_DBG_MSG_CAP]   = {0};
-        if (bred_dbg_eval_scheme_expr(ed, w->expr, val, sizeof(val), err, sizeof(err))) {
-            snprintf(w->value, sizeof(w->value), "%s", val);
-            snprintf(w->type_name, sizeof(w->type_name), "scheme");
+        char err[BRED_DBG_MSG_CAP] = {0};
+        if (dbg->active_backend_kind == BRED_DBG_BACKEND_SCHEME) {
+            if (bred_dbg_eval_var_native(ed, w->expr, &w->var, err, sizeof(err))) {
+                snprintf(w->var.name, sizeof(w->var.name), "%.127s", w->expr);
+                snprintf(w->var.eval_expr, sizeof(w->var.eval_expr), "%.255s", w->expr);
+                snprintf(w->var.ui_path, sizeof(w->var.ui_path), "watch:%u", w->id);
+                w->var.fmt = w->fmt;
+                bred_dbg_format_var(&w->var);
+                size_t budget = 64u;
+                bred_dbg_restore_vars_state(ed, &w->var, 1u, nullptr, "", 0, &budget);
+                w->fmt = w->var.fmt;
+                snprintf(w->type_name, sizeof(w->type_name), "%s", w->var.type_name);
+                snprintf(
+                    w->value, sizeof(w->value), "%s", w->var.display_val[0] ? w->var.display_val : w->var.raw_val);
+                if (w->prev_value[0] && strcmp(w->prev_value, w->value) != 0)
+                    w->changed = true;
+                w->var.changed = w->changed;
+            } else {
+                w->has_error = true;
+                snprintf(w->error_msg, sizeof(w->error_msg), "%s", err[0] ? err : "scheme error");
+                snprintf(w->value, sizeof(w->value), "<error: %.120s>", w->error_msg);
+                snprintf(w->var.raw_val, sizeof(w->var.raw_val), "%s", w->value);
+                snprintf(w->var.display_val, sizeof(w->var.display_val), "%s", w->value);
+            }
+            continue;
+        }
+        if (!ed->scheme) {
+            w->has_error = true;
+            snprintf(w->error_msg, sizeof(w->error_msg), "no Scheme runtime");
+            snprintf(w->value, sizeof(w->value), "<error: no Scheme runtime>");
+            snprintf(w->var.raw_val, sizeof(w->var.raw_val), "%s", w->value);
+            snprintf(w->var.display_val, sizeof(w->var.display_val), "%s", w->value);
+            continue;
+        }
+        char           val[BRED_DBG_VALUE_CAP] = {0};
+        KmHostValue    hv                      = {0};
+        size_t         bcount                  = 0;
+        KmHostBinding* binds                   = dbg_scm_build_frame_bindings(dbg, &bcount);
+        bool           ok                      = km_cartridge_eval_with_bindings_value(
+            ed->scheme, binds, bcount, w->expr, &hv, val, sizeof(val), err, sizeof(err));
+        dbg_scm_free_bindings(binds, bcount);
+        if (ok) {
+            dbg_scm_populate_var_from_host_val(&w->var, w->expr, &hv, val);
+            km_host_value_free(&hv);
+            snprintf(w->var.ui_path, sizeof(w->var.ui_path), "watch:%u", w->id);
+            w->var.fmt = w->fmt;
+            bred_dbg_format_var(&w->var);
+            size_t budget = 64u;
+            bred_dbg_restore_vars_state(ed, &w->var, 1u, nullptr, "", 0, &budget);
+            w->fmt = w->var.fmt;
+            snprintf(w->type_name, sizeof(w->type_name), "%s", w->var.type_name);
+            snprintf(w->value, sizeof(w->value), "%s", w->var.display_val[0] ? w->var.display_val : w->var.raw_val);
             if (w->prev_value[0] && strcmp(w->prev_value, w->value) != 0)
                 w->changed = true;
+            w->var.changed = w->changed;
         } else {
+            km_host_value_free(&hv);
             w->has_error = true;
             snprintf(w->error_msg, sizeof(w->error_msg), "%s", err[0] ? err : "scheme error");
             snprintf(w->value, sizeof(w->value), "<error: %.120s>", w->error_msg);
+            snprintf(w->var.raw_val, sizeof(w->var.raw_val), "%s", w->value);
+            snprintf(w->var.display_val, sizeof(w->var.display_val), "%s", w->value);
         }
     }
 }
@@ -1006,6 +1414,67 @@ dbg_scm_daybreak_launch(size_t argc, const KmHostValue* argv, KmHostValue* out, 
     return true;
 }
 
+static bool
+dbg_scm_pair_array(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    const char* ptr_expr = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
+    const char* len_expr = (argc >= 2) ? dbg_hv_str(&argv[1]) : nullptr;
+    const char* scope    = (argc >= 3) ? dbg_hv_str(&argv[2]) : "";
+    if (!ptr_expr || !ptr_expr[0] || !len_expr || !len_expr[0]) {
+        snprintf(err, err_cap, "dbg/pair-array! expects (ptr-expr len-expr [scope-func])");
+        return false;
+    }
+    uint32_t id = bred_dbg_pair_array_expr(ud, ptr_expr, len_expr, scope);
+    *out        = km_host_bool(id != 0u);
+    return true;
+}
+
+static bool dbg_scm_pair_array_fields(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    const char* stype  = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
+    const char* pfield = (argc >= 2) ? dbg_hv_str(&argv[1]) : nullptr;
+    const char* lfield = (argc >= 3) ? dbg_hv_str(&argv[2]) : nullptr;
+    if (!stype || !stype[0] || !pfield || !pfield[0] || !lfield || !lfield[0]) {
+        snprintf(err, err_cap, "dbg/pair-array-fields! expects (struct-type ptr-field len-field)");
+        return false;
+    }
+    uint32_t id = bred_dbg_pair_array_fields(ud, stype, pfield, lfield);
+    *out        = km_host_bool(id != 0u);
+    return true;
+}
+
+static bool
+dbg_scm_unpair_array(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    const char* ptr_name = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
+    if (!ptr_name || !ptr_name[0]) {
+        snprintf(err, err_cap, "dbg/unpair-array! expects ptr-name string");
+        return false;
+    }
+    *out = km_host_bool(bred_dbg_unpair_array_by_ptr(ud, ptr_name));
+    return true;
+}
+
+static bool dbg_scm_clear_array_pairs(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    bred_dbg_clear_array_pairs(ud);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool
+dbg_scm_set_page_size(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    if (argc < 1 || argv[0].kind != KM_HOST_INT || argv[0].as.integer <= 0) {
+        snprintf(err, err_cap, "dbg/set-page-size! expects positive integer");
+        return false;
+    }
+    bred_dbg_set_page_size(ud, (size_t)argv[0].as.integer);
+    *out = km_host_int((int64_t)bred_dbg_page_size(((BredEditor*)ud)->dbg));
+    return true;
+}
+
 void bred_dbg_scheme_attach(BredEditor* ed) {
     if (!ed || !ed->scheme)
         return;
@@ -1049,6 +1518,11 @@ void bred_dbg_scheme_attach(BredEditor* ed) {
         {"dbg/daybreak-step-filter!", dbg_scm_daybreak_step_filter},
         {"dbg/daybreak-enum-name", dbg_scm_daybreak_enum_name},
         {"dbg/daybreak-launch!", dbg_scm_daybreak_launch},
+        {"dbg/pair-array!", dbg_scm_pair_array},
+        {"dbg/pair-array-fields!", dbg_scm_pair_array_fields},
+        {"dbg/unpair-array!", dbg_scm_unpair_array},
+        {"dbg/clear-array-pairs!", dbg_scm_clear_array_pairs},
+        {"dbg/set-page-size!", dbg_scm_set_page_size},
     };
     KmHostNativeEntry entries[sizeof(NATIVES) / sizeof(NATIVES[0])] = {};
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {

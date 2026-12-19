@@ -809,38 +809,98 @@ static bool dap_stack(BredDbgBackend* be, BredDbgState* dbg, int64_t thread_id) 
     return true;
 }
 
-static bool
-dap_fetch_vars(BredDapCtx* ctx, BredDbgState* dbg, uint64_t vref, BredDbgVar** out_vars, size_t* out_count) {
+static void dap_synth_child_expr(const BredDbgVar* parent, BredDbgVar* child) {
+    if (!parent || !parent->eval_expr[0] || !child || !child->name[0])
+        return;
+    if (child->name[0] == '[') {
+        snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s)%.64s", parent->eval_expr, child->name);
+    } else if (parent->val_kind == BRED_DBG_VAL_POINTER) {
+        if (child->name[0] == '*')
+            snprintf(child->eval_expr, sizeof(child->eval_expr), "*(%.180s)", parent->eval_expr);
+        else
+            snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s)->%.64s", parent->eval_expr, child->name);
+    } else {
+        snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s).%.64s", parent->eval_expr, child->name);
+    }
+}
+
+static bool dap_fetch_vars_ex(BredDapCtx*       ctx,
+                              BredDbgState*     dbg,
+                              uint64_t          vref,
+                              const BredDbgVar* parent_var,
+                              size_t            start,
+                              size_t            count,
+                              bool              use_range,
+                              BredDbgVar**      out_vars,
+                              size_t*           out_count,
+                              size_t*           out_total) {
     *out_vars  = nullptr;
     *out_count = 0;
+    if (out_total)
+        *out_total = 0u;
     if (vref == 0)
         return true;
     SummaJsonValue args = summa_json_object();
     (void)summa_json_object_set(&args, "variablesReference", summa_json_number((double)vref));
+    if (use_range && count > 0u) {
+        (void)summa_json_object_set(&args, "start", summa_json_number((double)start));
+        (void)summa_json_object_set(&args, "count", summa_json_number((double)count));
+    }
     SummaJsonResult resp = {0};
     if (!dap_request(ctx, dbg, "variables", &args, &resp, 3000))
         return false;
     const SummaJsonValue* body = summa_json_object_get(&resp.value, "body");
     const SummaJsonValue* arr  = summa_json_object_get(body, "variables");
     size_t                n    = summa_json_array_len(arr);
-    if (n > 0) {
-        BredDbgVar* nv = calloc(n, sizeof(BredDbgVar));
-        size_t      nc = 0;
-        for (size_t i = 0; i < n && nv; ++i) {
-            const SummaJsonValue* it   = summa_json_array_get(arr, i);
-            const char*           nm   = dap_json_str(it, "name");
-            const char*           vl   = dap_json_str(it, "value");
-            const char*           ty   = dap_json_str(it, "type");
-            const char*           ev   = dap_json_str(it, "evaluateName");
-            uint64_t              cref = (uint64_t)dap_json_num(it, "variablesReference", 0.0);
+    size_t                lo   = 0u;
+    size_t                hi   = n;
+    if (use_range && count > 0u && n > 0u) {
+        const SummaJsonValue* first_it   = summa_json_array_get(arr, 0u);
+        const char*           first_name = dap_json_str(first_it, "name");
+        bool adapter_ignored_start       = (start > 0u && first_name && strcmp(first_name, "[0]") == 0 && n > start);
+        if (adapter_ignored_start) {
+            if (out_total)
+                *out_total = n;
+            lo = start;
+            hi = start + count;
+            if (hi > n)
+                hi = n;
+        } else if (n > count) {
+            if (out_total)
+                *out_total = n;
+            lo = (start < n) ? start : 0u;
+            hi = lo + count;
+            if (hi > n)
+                hi = n;
+        }
+    }
+    if (hi > lo) {
+        size_t      alloc_n = hi - lo;
+        BredDbgVar* nv      = calloc(alloc_n, sizeof(BredDbgVar));
+        size_t      nc      = 0;
+        for (size_t i = lo; i < hi && nv; ++i) {
+            const SummaJsonValue* it           = summa_json_array_get(arr, i);
+            const char*           nm           = dap_json_str(it, "name");
+            const char*           vl           = dap_json_str(it, "value");
+            const char*           ty           = dap_json_str(it, "type");
+            const char*           ev           = dap_json_str(it, "evaluateName");
+            uint64_t              cref         = (uint64_t)dap_json_num(it, "variablesReference", 0.0);
+            size_t                indexed_vars = (size_t)dap_json_num(it, "indexedVariables", 0.0);
             if (!nm)
                 continue;
             snprintf(nv[nc].name, sizeof(nv[nc].name), "%s", nm);
-            snprintf(nv[nc].eval_expr, sizeof(nv[nc].eval_expr), "%s", ev ? ev : nm);
+            if (ev && ev[0])
+                snprintf(nv[nc].eval_expr, sizeof(nv[nc].eval_expr), "%s", ev);
+            else if (parent_var)
+                dap_synth_child_expr(parent_var, &nv[nc]);
+            else
+                snprintf(nv[nc].eval_expr, sizeof(nv[nc].eval_expr), "%s", nm);
             snprintf(nv[nc].type_name, sizeof(nv[nc].type_name), "%s", ty ? ty : "");
             snprintf(nv[nc].raw_val, sizeof(nv[nc].raw_val), "%s", vl ? vl : "");
             nv[nc].var_ref      = cref;
             nv[nc].has_children = (cref > 0);
+            if (indexed_vars > 0u)
+                nv[nc].total_children = indexed_vars;
             bred_dbg_parse_value_meta(&nv[nc]);
             nc++;
         }
@@ -849,6 +909,11 @@ dap_fetch_vars(BredDapCtx* ctx, BredDbgState* dbg, uint64_t vref, BredDbgVar** o
     }
     summa_json_free(&resp.value);
     return true;
+}
+
+static bool
+dap_fetch_vars(BredDapCtx* ctx, BredDbgState* dbg, uint64_t vref, BredDbgVar** out_vars, size_t* out_count) {
+    return dap_fetch_vars_ex(ctx, dbg, vref, nullptr, 0u, 0u, false, out_vars, out_count, nullptr);
 }
 
 static bool dap_locals(BredDbgBackend* be, BredDbgState* dbg, int64_t frame_id) {
@@ -893,8 +958,66 @@ static bool dap_locals(BredDbgBackend* be, BredDbgState* dbg, int64_t frame_id) 
 static bool dap_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar* var) {
     if (!var || var->var_ref == 0)
         return false;
+    size_t psize = var->page_size ? var->page_size : bred_dbg_page_size(dbg);
+    if (psize == 0u)
+        psize = BRED_DBG_DEFAULT_PAGE_SIZE;
+    bool use_range     = (var->val_kind == BRED_DBG_VAL_ARRAY || var->total_children > psize || var->page_offset > 0u);
+    BredDbgVar* ch     = nullptr;
+    size_t      cc     = 0u;
+    size_t      ftotal = 0u;
+    if (!dap_fetch_vars_ex(be->ctx, dbg, var->var_ref, var, var->page_offset, psize, use_range, &ch, &cc, &ftotal))
+        return false;
     bred_dbg_var_free_children(var);
-    return dap_fetch_vars(be->ctx, dbg, var->var_ref, &var->children, &var->child_count);
+    var->children    = ch;
+    var->child_count = cc;
+    var->child_cap   = cc;
+    var->page_size   = psize;
+    if (ftotal > var->total_children)
+        var->total_children = ftotal;
+    var->has_more_pages = (var->total_children > 0u) ? (var->page_offset + var->child_count < var->total_children)
+                                                     : (use_range && var->child_count >= psize);
+    return true;
+}
+
+static bool dap_eval_var(BredDbgBackend* be,
+                         BredDbgState*   dbg,
+                         int64_t         frame_id,
+                         const char*     expr,
+                         BredDbgVar*     out_var,
+                         char*           out_err,
+                         size_t          err_cap) {
+    BredDapCtx*    ctx  = be->ctx;
+    SummaJsonValue args = summa_json_object();
+    (void)summa_json_object_set(&args, "expression", summa_json_string(expr));
+    (void)summa_json_object_set(&args, "frameId", summa_json_number((double)frame_id));
+    (void)summa_json_object_set(&args, "context", summa_json_string("watch"));
+    SummaJsonResult resp = {0};
+    if (!dap_request(ctx, dbg, "evaluate", &args, &resp, 3000)) {
+        if (out_err && err_cap > 0u)
+            snprintf(out_err, err_cap, "DAP evaluate timeout");
+        return false;
+    }
+    bool ok = dap_json_bool(&resp.value, "success", false);
+    if (ok) {
+        const SummaJsonValue* body         = summa_json_object_get(&resp.value, "body");
+        const char*           res          = dap_json_str(body, "result");
+        const char*           ty           = dap_json_str(body, "type");
+        uint64_t              vref         = (uint64_t)dap_json_num(body, "variablesReference", 0.0);
+        size_t                indexed_vars = (size_t)dap_json_num(body, "indexedVariables", 0.0);
+        snprintf(out_var->raw_val, sizeof(out_var->raw_val), "%s", res ? res : "");
+        snprintf(out_var->type_name, sizeof(out_var->type_name), "%s", ty ? ty : "");
+        out_var->var_ref      = vref;
+        out_var->has_children = (vref > 0u);
+        if (indexed_vars > 0u)
+            out_var->total_children = indexed_vars;
+        bred_dbg_parse_value_meta(out_var);
+    } else {
+        const char* msg = dap_json_str(&resp.value, "message");
+        if (out_err && err_cap > 0u)
+            snprintf(out_err, err_cap, "%s", msg ? msg : "evaluate failed");
+    }
+    summa_json_free(&resp.value);
+    return ok;
 }
 
 static bool dap_eval_expr(BredDbgBackend* be,
@@ -1067,6 +1190,7 @@ static const BredDbgBackendVTable DAP_VT = {
     .refresh_locals    = dap_locals,
     .expand_var        = dap_expand_var,
     .eval_expr         = dap_eval_expr,
+    .eval_var          = dap_eval_var,
     .read_memory       = dap_read_memory,
     .refresh_registers = nullptr,
     .refresh_disasm    = dap_disasm,

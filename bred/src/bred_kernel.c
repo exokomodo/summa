@@ -163,6 +163,22 @@ static bool bred_k_serialize(const void* ptr, char** out_text, size_t* out_len) 
             summa_dron_list_push(&sms, sm);
         }
         summa_dron_map_set(&dm, summa_dron_make_keyword("source_maps"), sms);
+        summa_dron_map_set(
+            &dm, summa_dron_make_keyword("array_page_size"), summa_dron_make_int((int64_t)bred_dbg_page_size(dbg)));
+        SummaDron pairs = summa_dron_make_list();
+        for (size_t i = 0; i < dbg->array_assoc_count; ++i) {
+            const BredDbgArrayAssoc* a  = &dbg->array_assocs[i];
+            SummaDron                am = summa_dron_make_map();
+            summa_dron_map_set(&am,
+                               summa_dron_make_keyword("kind"),
+                               summa_dron_make_string(a->kind == BRED_DBG_ARRAY_ASSOC_TYPE ? "type" : "expr"));
+            summa_dron_map_set(&am, summa_dron_make_keyword("parent_type"), summa_dron_make_string(a->parent_type));
+            summa_dron_map_set(&am, summa_dron_make_keyword("ptr"), summa_dron_make_string(a->ptr_name));
+            summa_dron_map_set(&am, summa_dron_make_keyword("len"), summa_dron_make_string(a->len_name));
+            summa_dron_map_set(&am, summa_dron_make_keyword("scope_func"), summa_dron_make_string(a->scope_func));
+            summa_dron_list_push(&pairs, am);
+        }
+        summa_dron_map_set(&dm, summa_dron_make_keyword("array_pairs"), pairs);
         summa_dron_map_set(&root, summa_dron_make_keyword("debugger"), dm);
     }
     SummaDron            t   = summa_dron_make_tagged("BredSession", root);
@@ -281,6 +297,35 @@ static bool bred_k_deserialize(void* ptr, const char* text, char* err_buf, size_
                             bred_dron_copy_str(summa_dron_map_get_keyword(sm, "local"), local, sizeof(local))) {
                             (void)bred_dbg_sourcemap_add(&st->editor, target, local);
                         }
+                    }
+                }
+
+                const SummaDron* ps = summa_dron_map_get_keyword(dm, "array_page_size");
+                if (ps && ps->type == SummaDronInt && ps->as.integer >= 4 && ps->as.integer <= 256) {
+                    bred_dbg_set_page_size(&st->editor, (size_t)ps->as.integer);
+                }
+
+                const SummaDron* ap = summa_dron_map_get_keyword(dm, "array_pairs");
+                if (ap && ap->type == SummaDronList) {
+                    for (size_t i = 0; i < ap->as.list.len; ++i) {
+                        const SummaDron* am = &ap->as.list.items[i];
+                        if (am->type != SummaDronMap)
+                            continue;
+                        char kind[16]                  = {0};
+                        char ptype[BRED_DBG_SHORT_CAP] = {0};
+                        char ptr[BRED_DBG_VALUE_CAP]   = {0};
+                        char len[BRED_DBG_VALUE_CAP]   = {0};
+                        char scope[BRED_DBG_SHORT_CAP] = {0};
+                        (void)bred_dron_copy_str(summa_dron_map_get_keyword(am, "kind"), kind, sizeof(kind));
+                        (void)bred_dron_copy_str(summa_dron_map_get_keyword(am, "parent_type"), ptype, sizeof(ptype));
+                        if (!bred_dron_copy_str(summa_dron_map_get_keyword(am, "ptr"), ptr, sizeof(ptr)) ||
+                            !bred_dron_copy_str(summa_dron_map_get_keyword(am, "len"), len, sizeof(len)))
+                            continue;
+                        (void)bred_dron_copy_str(summa_dron_map_get_keyword(am, "scope_func"), scope, sizeof(scope));
+                        if (strcmp(kind, "type") == 0 && ptype[0])
+                            (void)bred_dbg_pair_array_fields(&st->editor, ptype, ptr, len);
+                        else
+                            (void)bred_dbg_pair_array_expr(&st->editor, ptr, len, scope);
                     }
                 }
             }

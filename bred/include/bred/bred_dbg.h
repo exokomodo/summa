@@ -19,9 +19,10 @@ struct BredDbgBackend;
 struct BredDbgDaybreakState;
 
 enum {
-    BRED_DBG_SHORT_CAP = 128,
-    BRED_DBG_VALUE_CAP = 256,
-    BRED_DBG_MSG_CAP   = 256,
+    BRED_DBG_SHORT_CAP         = 128,
+    BRED_DBG_VALUE_CAP         = 256,
+    BRED_DBG_MSG_CAP           = 256,
+    BRED_DBG_DEFAULT_PAGE_SIZE = 32,
 };
 
 typedef enum {
@@ -154,7 +155,40 @@ typedef struct BredDbgVar {
     struct BredDbgVar* children;
     size_t             child_count;
     size_t             child_cap;
+    char               ui_path[BRED_DBG_VALUE_CAP];
+    size_t             total_children;
+    size_t             page_offset;
+    size_t             page_size;
+    bool               has_more_pages;
+    bool               is_dyn_array;
+    uint32_t           dyn_assoc_id;
+    char               dyn_len_label[BRED_DBG_SHORT_CAP];
+    bool               is_host_scheme;
+    void*              host_scheme_val;
 } BredDbgVar;
+
+typedef enum {
+    BRED_DBG_ARRAY_ASSOC_EXPR = 0,
+    BRED_DBG_ARRAY_ASSOC_TYPE,
+} BredDbgArrayAssocKind;
+
+typedef struct {
+    uint32_t              id;
+    BredDbgArrayAssocKind kind;
+    char                  parent_type[BRED_DBG_SHORT_CAP];
+    char                  ptr_name[BRED_DBG_VALUE_CAP];
+    char                  len_name[BRED_DBG_VALUE_CAP];
+    char                  scope_func[BRED_DBG_SHORT_CAP];
+} BredDbgArrayAssoc;
+
+typedef struct {
+    char          path[BRED_DBG_VALUE_CAP];
+    bool          expanded;
+    BredDbgFormat fmt;
+    size_t        page_offset;
+    char          last_raw_val[BRED_DBG_VALUE_CAP];
+    bool          has_last_raw_val;
+} BredDbgVarUiEntry;
 
 typedef struct {
     uint32_t         id;
@@ -167,6 +201,7 @@ typedef struct {
     bool             has_error;
     bool             changed;
     BredDbgFormat    fmt;
+    BredDbgVar       var;
 } BredDbgWatch;
 
 typedef struct {
@@ -255,6 +290,13 @@ typedef struct BredDbgBackendVTable {
                       size_t                 type_cap,
                       char*                  out_err,
                       size_t                 err_cap);
+    bool (*eval_var)(struct BredDbgBackend* be,
+                     struct BredDbgState*   dbg,
+                     int64_t                frame_id,
+                     const char*            expr,
+                     BredDbgVar*            out_var,
+                     char*                  out_err,
+                     size_t                 err_cap);
     bool (*read_memory)(struct BredDbgBackend* be,
                         struct BredDbgState*   dbg,
                         const char*            addr_expr,
@@ -385,6 +427,31 @@ typedef struct BredDbgState {
     char**               saved_target_names;
     size_t               saved_target_count;
     size_t               saved_target_cap;
+
+    /* Variable inspection persistence, pagination & dynamic array pairing */
+    size_t             array_page_size;
+    BredDbgVarUiEntry* var_ui;
+    size_t             var_ui_count;
+    size_t             var_ui_cap;
+    BredDbgArrayAssoc* array_assocs;
+    size_t             array_assoc_count;
+    size_t             array_assoc_cap;
+    uint32_t           next_array_assoc_id;
+
+    bool pair_select_active;
+    bool pair_has_ptr;
+    bool pair_has_len;
+    char pair_ptr_expr[BRED_DBG_VALUE_CAP];
+    char pair_ptr_name[BRED_DBG_SHORT_CAP];
+    char pair_ptr_ui_path[BRED_DBG_VALUE_CAP];
+    char pair_ptr_parent_type[BRED_DBG_SHORT_CAP];
+    char pair_ptr_parent_path[BRED_DBG_VALUE_CAP];
+    char pair_len_expr[BRED_DBG_VALUE_CAP];
+    char pair_len_name[BRED_DBG_SHORT_CAP];
+    char pair_len_parent_type[BRED_DBG_SHORT_CAP];
+    char pair_len_parent_path[BRED_DBG_VALUE_CAP];
+
+    char goto_index_var_path[BRED_DBG_VALUE_CAP];
 } BredDbgState;
 
 /* ── Session Lifecycle & API ─────────────────────────────────────────────── */
@@ -424,22 +491,42 @@ const BredDbgBreakpoint* bred_dbg_breakpoint_at_line(const BredDbgState* dbg, co
 void                     bred_dbg_sync_breakpoints(struct BredEditor* ed);
 
 /* Inspection */
-bool bred_dbg_select_thread(struct BredEditor* ed, int64_t thread_id);
-bool bred_dbg_select_frame(struct BredEditor* ed, size_t frame_idx);
-bool bred_dbg_refresh_all(struct BredEditor* ed);
-bool bred_dbg_expand_var(struct BredEditor* ed, BredDbgVar* var);
-bool bred_dbg_toggle_var_expand(struct BredEditor* ed, BredDbgVar* var);
-bool bred_dbg_eval_native(struct BredEditor* ed,
-                          const char*        expr,
-                          char*              out_val,
-                          size_t             val_cap,
-                          char*              out_type,
-                          size_t             type_cap,
-                          char*              out_err,
-                          size_t             err_cap);
-bool bred_dbg_read_memory(struct BredEditor* ed, const char* addr_expr, size_t size);
-bool bred_dbg_refresh_registers(struct BredEditor* ed);
-bool bred_dbg_refresh_disasm(struct BredEditor* ed, uint64_t addr, size_t count);
+bool        bred_dbg_select_thread(struct BredEditor* ed, int64_t thread_id);
+bool        bred_dbg_select_frame(struct BredEditor* ed, size_t frame_idx);
+bool        bred_dbg_refresh_all(struct BredEditor* ed);
+bool        bred_dbg_expand_var(struct BredEditor* ed, BredDbgVar* var);
+bool        bred_dbg_toggle_var_expand(struct BredEditor* ed, BredDbgVar* var);
+size_t      bred_dbg_page_size(const BredDbgState* dbg);
+void        bred_dbg_set_page_size(struct BredEditor* ed, size_t page_size);
+bool        bred_dbg_var_set_page(struct BredEditor* ed, BredDbgVar* var, size_t new_offset);
+bool        bred_dbg_var_next_page(struct BredEditor* ed, BredDbgVar* var);
+bool        bred_dbg_var_prev_page(struct BredEditor* ed, BredDbgVar* var);
+bool        bred_dbg_var_cycle_format(struct BredEditor* ed, BredDbgVar* var);
+BredDbgVar* bred_dbg_find_var_by_path(BredDbgState* dbg, const char* ui_path);
+bool        bred_dbg_eval_var_native(
+    struct BredEditor* ed, const char* expr, BredDbgVar* out_var, char* out_err, size_t err_cap);
+uint32_t
+bred_dbg_pair_array_expr(struct BredEditor* ed, const char* ptr_expr, const char* len_expr, const char* scope_func);
+uint32_t bred_dbg_pair_array_fields(struct BredEditor* ed,
+                                    const char*        parent_type,
+                                    const char*        ptr_field,
+                                    const char*        len_field);
+bool     bred_dbg_unpair_array(struct BredEditor* ed, uint32_t assoc_id);
+bool     bred_dbg_unpair_array_by_ptr(struct BredEditor* ed, const char* ptr_name);
+void     bred_dbg_clear_array_pairs(struct BredEditor* ed);
+void     bred_dbg_pair_select_cancel(struct BredEditor* ed);
+bool     bred_dbg_pair_select_var(struct BredEditor* ed, const BredDbgVar* var, const BredDbgVar* parent);
+bool     bred_dbg_eval_native(struct BredEditor* ed,
+                              const char*        expr,
+                              char*              out_val,
+                              size_t             val_cap,
+                              char*              out_type,
+                              size_t             type_cap,
+                              char*              out_err,
+                              size_t             err_cap);
+bool     bred_dbg_read_memory(struct BredEditor* ed, const char* addr_expr, size_t size);
+bool     bred_dbg_refresh_registers(struct BredEditor* ed);
+bool     bred_dbg_refresh_disasm(struct BredEditor* ed, uint64_t addr, size_t count);
 
 /* Watches */
 uint32_t bred_dbg_add_watch(struct BredEditor* ed, BredDbgWatchKind kind, const char* expr);
@@ -457,13 +544,22 @@ bool bred_dbg_send_console(struct BredEditor* ed, const char* cmd);
 bool bred_dbg_console_handle_key(struct BredEditor* ed, const KmInputState* input);
 
 /* Value classification & formatting */
-void bred_dbg_var_free_children(BredDbgVar* var);
-void bred_dbg_vars_free(BredDbgVar* vars, size_t count);
-void bred_dbg_parse_value_meta(BredDbgVar* var);
-void bred_dbg_format_var(BredDbgVar* var);
-void bred_dbg_set_state(BredDbgState* dbg, BredDbgStateKind st, BredDbgStopReason reason);
-void bred_dbg_notify_stopped(BredDbgState* dbg, BredDbgStopReason reason);
-void bred_dbg_notify_exited(BredDbgState* dbg, int exit_code);
+void   bred_dbg_var_cleanup(BredDbgVar* var);
+void   bred_dbg_var_free_children(BredDbgVar* var);
+void   bred_dbg_vars_free(BredDbgVar* vars, size_t count);
+size_t bred_dbg_parse_array_type_len(const char* type_name);
+void   bred_dbg_parse_value_meta(BredDbgVar* var);
+void   bred_dbg_format_var(BredDbgVar* var);
+void   bred_dbg_restore_vars_state(struct BredEditor* ed,
+                                   BredDbgVar*        vars,
+                                   size_t             count,
+                                   const BredDbgVar*  parent,
+                                   const char*        parent_path,
+                                   int                depth,
+                                   size_t*            expand_budget);
+void   bred_dbg_set_state(BredDbgState* dbg, BredDbgStateKind st, BredDbgStopReason reason);
+void   bred_dbg_notify_stopped(BredDbgState* dbg, BredDbgStopReason reason);
+void   bred_dbg_notify_exited(BredDbgState* dbg, int exit_code);
 void bred_dbg_record_prev_locals(const BredDbgVar* old_vars, size_t old_count, BredDbgVar* new_vars, size_t new_count);
 void bred_dbg_record_prev_regs(const BredDbgRegister* old_regs,
                                size_t                 old_count,
