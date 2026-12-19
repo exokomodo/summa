@@ -29,6 +29,14 @@ bool bred_dbg_jump_to_frame(struct BredEditor* ed, size_t frame_idx);
 bool bred_dbg_buffer_line_role(
     const BredDbgState* dbg, const struct BredBuffer* buf, size_t line_1based, bool* out_is_top, bool* out_is_caller);
 
+/* Return true if line_1based intersects the active frame's S-form span, writing 0-based [start, end) columns. */
+bool bred_dbg_buffer_active_span(const BredDbgState*      dbg,
+                                 const struct BredBuffer* buf,
+                                 size_t                   line_1based,
+                                 size_t*                  out_col_start_0,
+                                 size_t*                  out_col_end_0,
+                                 bool*                    out_is_top);
+
 /* Extract identifier at (line, col) and echo value preview when stopped. */
 bool bred_dbg_preview_at_point(struct BredEditor* ed);
 

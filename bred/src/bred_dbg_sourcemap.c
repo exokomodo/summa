@@ -359,7 +359,51 @@ bool bred_dbg_jump_to_frame(BredEditor* ed, size_t frame_idx) {
         return false;
     }
     (void)bred_dbg_sourcemap_to_local(ed->dbg, ed, fr->raw_file, fr->mapped_file, sizeof(fr->mapped_file));
-    return bred_dbg_jump_to_location(ed, fr->raw_file, fr->line);
+
+    bool ok = false;
+    if (!dbg_sm_file_exists(fr->mapped_file) && !dbg_sm_file_exists(fr->raw_file)) {
+        size_t vidx = bred_editor_find_buffer(ed, fr->raw_file);
+        if (vidx != BRED_INVALID_IDX) {
+            size_t target_pane = dbg_sm_pick_code_pane(ed);
+            ed->active_pane    = target_pane;
+            bred_editor_switch_to_buffer_idx(ed, vidx);
+            BredBuffer* buf = &ed->buffers[vidx];
+            if (buf->line_count > 0) {
+                size_t l0 = fr->line > 0 ? fr->line - 1u : 0u;
+                if (l0 >= buf->line_count)
+                    l0 = buf->line_count - 1u;
+                buf->cursor_line = l0;
+                buf->cursor_col  = 0u;
+                buf->goal_col    = 0u;
+                bred_editor_sync_pane_from_buf(ed);
+                BredPane* ap = bred_editor_active_pane(ed);
+                if (ap) {
+                    size_t half               = ap->visible_lines / 2u;
+                    ap->scroll_line           = l0 > half ? (l0 - half) : 0u;
+                    ap->ensure_cursor_visible = true;
+                }
+            }
+            ok = true;
+        }
+    }
+    if (!ok) {
+        ok = bred_dbg_jump_to_location(ed, fr->raw_file, fr->line);
+    }
+    if (ok && fr->col > 0u) {
+        BredBuffer* buf = bred_editor_active_buffer(ed);
+        BredPane*   ap  = bred_editor_active_pane(ed);
+        if (buf && ap && buf->cursor_line < buf->line_count) {
+            size_t c0 = fr->col - 1u;
+            if (c0 > buf->lines[buf->cursor_line].len)
+                c0 = buf->lines[buf->cursor_line].len;
+            buf->cursor_col           = c0;
+            buf->goal_col             = c0;
+            ap->cursor_col            = c0;
+            ap->goal_col              = c0;
+            ap->ensure_cursor_visible = true;
+        }
+    }
+    return ok;
 }
 
 void bred_dbg_jump_to_active_frame(BredEditor* ed) {
@@ -422,6 +466,50 @@ bool bred_dbg_buffer_line_role(
         }
     }
     return hit;
+}
+
+bool bred_dbg_buffer_active_span(const BredDbgState* dbg,
+                                 const BredBuffer*   buf,
+                                 size_t              line_1based,
+                                 size_t*             out_col_start_0,
+                                 size_t*             out_col_end_0,
+                                 bool*               out_is_top) {
+    if (out_col_start_0)
+        *out_col_start_0 = 0u;
+    if (out_col_end_0)
+        *out_col_end_0 = 0u;
+    if (out_is_top)
+        *out_is_top = false;
+    if (!dbg || !buf || dbg->state != BRED_DBG_STOPPED || dbg->frame_count == 0u || line_1based == 0u)
+        return false;
+    size_t              fi = dbg->active_frame_idx < dbg->frame_count ? dbg->active_frame_idx : 0u;
+    const BredDbgFrame* fr = &dbg->frames[fi];
+    if (fr->col == 0u || fr->line == 0u || fr->end_line == 0u)
+        return false;
+    const char* bpath = buf->path[0] ? buf->path : buf->name;
+    if (!dbg_sm_paths_match(fr->mapped_file, bpath) && !dbg_sm_paths_match(fr->raw_file, bpath))
+        return false;
+    if (line_1based < fr->line || line_1based > fr->end_line)
+        return false;
+    size_t line_idx = line_1based - 1u;
+    if (line_idx >= buf->line_count)
+        return false;
+    size_t line_len = buf->lines[line_idx].len;
+    size_t s        = (line_1based == fr->line) ? (fr->col - 1u) : 0u;
+    size_t e        = (line_1based == fr->end_line && fr->end_col > 1u) ? (fr->end_col - 1u) : line_len;
+    if (s > line_len)
+        s = line_len;
+    if (e > line_len)
+        e = line_len;
+    if (e <= s)
+        return false;
+    if (out_col_start_0)
+        *out_col_start_0 = s;
+    if (out_col_end_0)
+        *out_col_end_0 = e;
+    if (out_is_top)
+        *out_is_top = (fi == 0u);
+    return true;
 }
 
 bool bred_dbg_preview_at_point(BredEditor* ed) {
