@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_editor.h>
+#include <bred/bred_make.h>
 #include <bred/bred_project.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -302,30 +303,57 @@ void bred_editor_set_project_root(BredEditor* ed, const char* root_path) {
     }
 }
 
-bool bred_project_detect_root(const BredEditor* ed, char* out, size_t cap) {
-    if (!out || cap == 0)
-        return false;
-    if (ed && ed->project_root[0] != '\0') {
-        return bred_project_normalize_path(ed->project_root, out, cap);
+static const BredBuffer* bred_active_buffer_const(const BredEditor* ed) {
+    if (!ed || ed->buffer_count == 0)
+        return nullptr;
+    size_t idx = 0;
+    if (ed->pane_count > 0 && ed->active_pane < ed->pane_count &&
+        ed->panes[ed->active_pane].buffer_idx < ed->buffer_count) {
+        idx = ed->panes[ed->active_pane].buffer_idx;
     }
+    return &ed->buffers[idx];
+}
 
-    char start[BRED_PATH_CAP] = {};
-    if (!bred_active_start_dir(ed, start, sizeof(start)))
+static bool bred_buffer_dir(const BredBuffer* buf, char* out, size_t cap) {
+    if (!buf || buf->path[0] == '\0' || !out || cap == 0)
         return false;
+    char norm[BRED_PATH_CAP] = {};
+    if (!bred_project_normalize_path(buf->path, norm, sizeof(norm)))
+        return false;
+    if (buf->kind == BRED_BUF_DIRED || bred_is_dir_path(norm)) {
+        return bred_proj_copy(out, cap, norm);
+    }
+    return bred_parent_dir(norm, out, cap);
+}
+
+bool bred_project_find_marker_root(const char* dir_path, char* out, size_t cap) {
+    if (!dir_path || !*dir_path || !out || cap == 0)
+        return false;
+    out[0] = '\0';
+
+    char cur[BRED_PATH_CAP] = {};
+    if (!bred_project_normalize_path(dir_path, cur, sizeof(cur)))
+        return false;
+    struct stat st = {};
+    if (stat(cur, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        char parent[BRED_PATH_CAP] = {};
+        if (!bred_parent_dir(cur, parent, sizeof(parent)))
+            return false;
+        bred_proj_copy(cur, sizeof(cur), parent);
+    }
 
     static const char* const MARKERS[] = {
         ".git",
         "MODULE.bazel",
         "WORKSPACE.bazel",
         "WORKSPACE",
+        "GNUmakefile",
+        "makefile",
         "Makefile",
         "Cargo.toml",
         "package.json",
         ".bred-project",
     };
-
-    char cur[BRED_PATH_CAP] = {};
-    bred_proj_copy(cur, sizeof(cur), start);
 
     for (;;) {
         for (size_t i = 0; i < sizeof(MARKERS) / sizeof(MARKERS[0]); ++i) {
@@ -341,7 +369,123 @@ bool bred_project_detect_root(const BredEditor* ed, char* out, size_t cap) {
             break;
         bred_proj_copy(cur, sizeof(cur), next);
     }
+    return false;
+}
 
+bool bred_project_set_transient_dir(BredEditor* ed, const char* dir_path) {
+    if (!ed)
+        return false;
+    if (!dir_path || !*dir_path) {
+        bred_project_clear_transient_dir(ed);
+        return true;
+    }
+    char norm[BRED_PATH_CAP] = {};
+    if (!bred_project_normalize_path(dir_path, norm, sizeof(norm))) {
+        snprintf(ed->echo, sizeof(ed->echo), "Invalid directory path");
+        ed->bell_triggered = true;
+        return false;
+    }
+    struct stat st = {};
+    if (stat(norm, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        char parent[BRED_PATH_CAP] = {};
+        if (!bred_parent_dir(norm, parent, sizeof(parent))) {
+            snprintf(ed->echo, sizeof(ed->echo), "Invalid directory path");
+            ed->bell_triggered = true;
+            return false;
+        }
+        bred_proj_copy(norm, sizeof(norm), parent);
+    }
+    if (!bred_is_dir_path(norm)) {
+        snprintf(ed->echo, sizeof(ed->echo), "Not a directory: %.180s", norm);
+        ed->bell_triggered = true;
+        return false;
+    }
+    bred_proj_copy(ed->transient_project_dir, sizeof(ed->transient_project_dir), norm);
+    snprintf(ed->echo, sizeof(ed->echo), "Transient project dir: %.180s", norm);
+    return true;
+}
+
+void bred_project_clear_transient_dir(BredEditor* ed) {
+    if (!ed)
+        return;
+    char old_dir[BRED_PATH_CAP] = {};
+    bred_proj_copy(old_dir, sizeof(old_dir), ed->transient_project_dir);
+    ed->transient_project_dir[0] = '\0';
+
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        BredBuffer* b = &ed->buffers[i];
+        if (b->project_dir[0] == '\0')
+            continue;
+        bool own_marker                 = false;
+        char buf_dir[BRED_PATH_CAP]     = {};
+        char marker_root[BRED_PATH_CAP] = {};
+        if (b->path[0] != '\0' && bred_buffer_dir(b, buf_dir, sizeof(buf_dir)) &&
+            bred_project_find_marker_root(buf_dir, marker_root, sizeof(marker_root)) &&
+            strcmp(marker_root, b->project_dir) == 0) {
+            own_marker = true;
+        }
+        if (!own_marker &&
+            (b->kind != BRED_BUF_DIRED || (old_dir[0] != '\0' && strcmp(b->project_dir, old_dir) == 0))) {
+            b->project_dir[0] = '\0';
+        }
+    }
+    snprintf(ed->echo, sizeof(ed->echo), "Cleared transient project directory");
+}
+
+void bred_project_on_buffer_opened(BredEditor* ed, BredBuffer* buf) {
+    if (!ed || !buf || buf->path[0] == '\0')
+        return;
+    char buf_dir[BRED_PATH_CAP] = {};
+    if (!bred_buffer_dir(buf, buf_dir, sizeof(buf_dir)))
+        return;
+    char marker_root[BRED_PATH_CAP] = {};
+    if (bred_project_find_marker_root(buf_dir, marker_root, sizeof(marker_root))) {
+        bred_proj_copy(buf->project_dir, sizeof(buf->project_dir), marker_root);
+        if (ed->transient_project_dir[0] == '\0') {
+            bred_proj_copy(ed->transient_project_dir, sizeof(ed->transient_project_dir), marker_root);
+        }
+    } else if (ed->transient_project_dir[0] != '\0') {
+        bred_proj_copy(buf->project_dir, sizeof(buf->project_dir), ed->transient_project_dir);
+    } else {
+        buf->project_dir[0] = '\0';
+    }
+}
+
+bool bred_project_detect_root(const BredEditor* ed, char* out, size_t cap) {
+    if (!out || cap == 0)
+        return false;
+    /* 1. Hard project root */
+    if (ed && ed->project_root[0] != '\0') {
+        return bred_project_normalize_path(ed->project_root, out, cap);
+    }
+
+    /* 2. Active buffer's own distinct project root */
+    const BredBuffer* buf = bred_active_buffer_const(ed);
+    if (buf && buf->path[0] != '\0') {
+        char buf_dir[BRED_PATH_CAP]     = {};
+        char marker_root[BRED_PATH_CAP] = {};
+        if (bred_buffer_dir(buf, buf_dir, sizeof(buf_dir)) &&
+            bred_project_find_marker_root(buf_dir, marker_root, sizeof(marker_root))) {
+            return bred_proj_copy(out, cap, marker_root);
+        }
+    }
+
+    /* 3. Buffer / transient project dir */
+    if (buf && buf->project_dir[0] != '\0') {
+        return bred_project_normalize_path(buf->project_dir, out, cap);
+    }
+    if (ed && ed->transient_project_dir[0] != '\0') {
+        return bred_project_normalize_path(ed->transient_project_dir, out, cap);
+    }
+
+    /* 4. Active dir fallback */
+    char start[BRED_PATH_CAP] = {};
+    if (!bred_active_start_dir(ed, start, sizeof(start)))
+        return false;
+    char marker_root[BRED_PATH_CAP] = {};
+    if (bred_project_find_marker_root(start, marker_root, sizeof(marker_root))) {
+        return bred_proj_copy(out, cap, marker_root);
+    }
     return bred_proj_copy(out, cap, start);
 }
 
@@ -535,6 +679,9 @@ size_t bred_dired_open(BredEditor* ed, const char* dir_path) {
         ed->bell_triggered = true;
         return BRED_INVALID_IDX;
     }
+
+    bred_proj_copy(buf->project_dir, sizeof(buf->project_dir), norm);
+    bred_proj_copy(ed->transient_project_dir, sizeof(ed->transient_project_dir), norm);
 
     buf->cursor_line = (size_t)BRED_DIRED_HEADER_LINES;
     buf->cursor_col  = 0;
@@ -1928,7 +2075,10 @@ bool bred_project_compile_is_running(const struct BredEditor* ed) {
     return ed && ed->compile_proc && ed->compile_proc->running;
 }
 
-bool bred_project_compile_start(struct BredEditor* ed, const char* command, const char* dir_override) {
+bool bred_project_compile_start_ex(struct BredEditor* ed,
+                                   const char*        command,
+                                   const char*        dir_override,
+                                   bool               record_as_compile_cmd) {
     if (!ed || !command || !*command) {
         if (ed) {
             snprintf(ed->echo, sizeof(ed->echo), "Compile command is empty");
@@ -2008,9 +2158,11 @@ bool bred_project_compile_start(struct BredEditor* ed, const char* command, cons
     close(out_pipe[1]);
     bred_compile_set_nonblock_cloexec(out_pipe[0]);
 
-    bred_proj_copy(ed->last_compile_cmd, sizeof(ed->last_compile_cmd), cmd_copy);
-    bred_proj_copy(ed->last_compile_dir, sizeof(ed->last_compile_dir), work_dir);
-    bred_minibuffer_history_push(ed, BRED_MINI_COMPILE, cmd_copy);
+    if (record_as_compile_cmd) {
+        bred_proj_copy(ed->last_compile_cmd, sizeof(ed->last_compile_cmd), cmd_copy);
+        bred_proj_copy(ed->last_compile_dir, sizeof(ed->last_compile_dir), work_dir);
+        bred_minibuffer_history_push(ed, BRED_MINI_COMPILE, cmd_copy);
+    }
     bred_error_locs_clear(ed);
     bred_proj_copy(ed->error_base_dir, sizeof(ed->error_base_dir), work_dir);
     ed->last_compile_status = -1;
@@ -2056,8 +2208,12 @@ bool bred_project_compile_start(struct BredEditor* ed, const char* command, cons
 
     bred_editor_switch_to_buffer_idx(ed, cidx);
     bred_editor_sync_pane_from_buf(ed);
-    snprintf(ed->echo, sizeof(ed->echo), "Compiling: %.180s", cmd_copy);
+    snprintf(ed->echo, sizeof(ed->echo), "%s: %.180s", record_as_compile_cmd ? "Compiling" : "Running task", cmd_copy);
     return true;
+}
+
+bool bred_project_compile_start(struct BredEditor* ed, const char* command, const char* dir_override) {
+    return bred_project_compile_start_ex(ed, command, dir_override, true);
 }
 
 bool bred_project_compile_poll(struct BredEditor* ed) {
@@ -2656,6 +2812,7 @@ bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* 
 void bred_project_free(struct BredEditor* ed) {
     if (!ed)
         return;
+    bred_make_free(ed);
     bred_compile_stop_silent(ed);
     if (ed->compile_proc) {
         free(ed->compile_proc->line_buf.buf);

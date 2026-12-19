@@ -66,6 +66,7 @@ typedef struct {
 typedef struct BredBuffer {
     char            name[BRED_NAME_CAP];
     char            path[BRED_PATH_CAP];
+    char            project_dir[BRED_PATH_CAP];
     BredMajorMode   mode;
     BredBufferKind  kind;
     BredDiredEntry* dired_entries;

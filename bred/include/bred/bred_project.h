@@ -31,7 +31,11 @@ typedef struct {
 bool bred_project_normalize_path(const char* in, char* out, size_t cap);
 bool bred_project_path_join(const char* base, const char* rel, char* out, size_t cap);
 bool bred_project_detect_root(const struct BredEditor* ed, char* out, size_t cap);
+bool bred_project_find_marker_root(const char* dir_path, char* out, size_t cap);
 void bred_editor_set_project_root(struct BredEditor* ed, const char* root_path);
+bool bred_project_set_transient_dir(struct BredEditor* ed, const char* dir_path);
+void bred_project_clear_transient_dir(struct BredEditor* ed);
+void bred_project_on_buffer_opened(struct BredEditor* ed, BredBuffer* buf);
 
 size_t bred_dired_open(struct BredEditor* ed, const char* dir_path);
 bool   bred_dired_refresh(struct BredEditor* ed, BredBuffer* buf);
@@ -61,6 +65,10 @@ size_t bred_project_expand_capture(const char*   line_text,
                                    char*         out,
                                    size_t        cap);
 bool   bred_project_set_compile_command(struct BredEditor* ed, const char* command, const char* dir_override);
+bool   bred_project_compile_start_ex(struct BredEditor* ed,
+                                     const char*        command,
+                                     const char*        dir_override,
+                                     bool               record_as_compile_cmd);
 bool   bred_project_compile_start(struct BredEditor* ed, const char* command, const char* dir_override);
 bool   bred_project_compile_poll(struct BredEditor* ed);
 bool   bred_project_compile_wait(struct BredEditor* ed, uint32_t timeout_ms);

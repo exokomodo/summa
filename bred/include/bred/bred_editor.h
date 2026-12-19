@@ -9,6 +9,7 @@
 #include <bred/bred_ergo.h>
 #include <bred/bred_keymap.h>
 #include <bred/bred_macro.h>
+#include <bred/bred_make.h>
 #include <bred/bred_project.h>
 #include <bred/bred_split.h>
 #include <bred/bred_syntax.h>
@@ -71,6 +72,9 @@ typedef enum {
     BRED_MINI_DBG_SCHEME_WATCH,
     BRED_MINI_DBG_EVAL,
     BRED_MINI_DBG_MEM_ADDR,
+    BRED_MINI_MAKE_TARGET,
+    BRED_MINI_MAKE_VAR,
+    BRED_MINI_PROJECT_TRANSIENT_DIR,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -227,6 +231,18 @@ typedef struct BredEditor {
     bool                   windmove_shift_arrows;
 
     char                    project_root[BRED_PATH_CAP];
+    char                    transient_project_dir[BRED_PATH_CAP];
+    BredMakeVar*            make_vars;
+    size_t                  make_var_count;
+    size_t                  make_var_cap;
+    BredMakeTargetList      make_picker_targets;
+    size_t*                 make_picker_filtered;
+    size_t                  make_picker_filtered_count;
+    size_t                  make_picker_filtered_cap;
+    BredMakeFilterMode      make_picker_filter;
+    bool                    make_picker_set_compile;
+    char                    make_picker_dir[BRED_PATH_CAP];
+    char                    make_picker_file[BRED_PATH_CAP];
     char                    project_active_root[BRED_PATH_CAP];
     char**                  project_files;
     size_t                  project_file_count;
