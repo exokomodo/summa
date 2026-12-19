@@ -16,6 +16,7 @@
 struct BredEditor;
 struct BredDbgState;
 struct BredDbgBackend;
+struct BredDbgDaybreakState;
 
 enum {
     BRED_DBG_SHORT_CAP = 128,
@@ -82,6 +83,8 @@ typedef struct {
     char               cwd[BRED_PATH_CAP];
     char               backend_exe[BRED_PATH_CAP];
     char               env[BRED_PATH_CAP];
+    char               daybreak_map[BRED_PATH_CAP];
+    char               daybreak_include_dir[BRED_PATH_CAP];
     BredDbgBackendKind backend;
     int64_t            attach_pid;
     bool               stop_on_entry;
@@ -366,8 +369,9 @@ typedef struct BredDbgState {
     bool              last_hover_valid;
 
     /* Optional Scheme bridge state (opaque; owned by bred_dbg_scheme.c) */
-    BredDbgSchemeState* scheme_state;
-    void*               host_editor; /* BredEditor* */
+    BredDbgSchemeState*          scheme_state;
+    struct BredDbgDaybreakState* daybreak;
+    void*                        host_editor; /* BredEditor* */
 
     /* Launch config target presets */
     BredDbgLaunchConfig* saved_targets;

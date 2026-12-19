@@ -27,6 +27,7 @@ typedef struct {
 typedef struct {
     DbExpr* cond; /* nullptr for (default) */
     bool    is_default;
+    size_t  line;
     DbStmt* body; /* block or single EXPR statement */
 } DbMatchArm;
 

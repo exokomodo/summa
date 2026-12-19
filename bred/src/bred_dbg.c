@@ -5,6 +5,7 @@
 
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_backends.h>
+#include <bred/bred_dbg_daybreak.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_editor.h>
 #include <ctype.h>
@@ -473,6 +474,7 @@ void bred_dbg_free(BredEditor* ed) {
     }
     free(dbg->saved_target_names);
     free(dbg->saved_targets);
+    bred_dbg_daybreak_free(dbg);
     bred_dbg_scheme_free(dbg);
     free(dbg);
     ed->dbg = nullptr;
@@ -663,16 +665,24 @@ bool bred_dbg_launch(BredEditor* ed, const BredDbgLaunchConfig* cfg) {
     BredDbgState* dbg = bred_dbg_ensure(ed);
     if (!dbg)
         return false;
-    dbg->launch_cfg = *cfg;
-    if (!bred_dbg_prepare_backend(dbg, cfg)) {
+    BredDbgLaunchConfig eff_cfg = *cfg;
+    dbg->launch_cfg             = *cfg;
+    if (!bred_dbg_daybreak_on_launch(ed, cfg, &eff_cfg)) {
+        bred_dbg_set_state(dbg, BRED_DBG_ERROR, BRED_DBG_STOP_NONE);
+        snprintf(ed->echo, sizeof(ed->echo), "Debugger launch failed: %.180s", dbg->last_error);
+        return false;
+    }
+    if (!bred_dbg_prepare_backend(dbg, &eff_cfg)) {
+        bred_dbg_daybreak_cleanup_temp(dbg);
         snprintf(ed->echo, sizeof(ed->echo), "Debugger error: %.200s", dbg->last_error);
         return false;
     }
     dbg->toolbar_visible = true;
     dbg->sidebar_visible = true;
     bred_dbg_set_state(dbg, BRED_DBG_LAUNCHING, BRED_DBG_STOP_NONE);
-    bool ok = dbg->backend->vt->launch && dbg->backend->vt->launch(dbg->backend, dbg, cfg);
+    bool ok = dbg->backend->vt->launch && dbg->backend->vt->launch(dbg->backend, dbg, &eff_cfg);
     if (!ok) {
+        bred_dbg_daybreak_cleanup_temp(dbg);
         if (!dbg->last_error[0])
             snprintf(dbg->last_error, sizeof(dbg->last_error), "launch failed");
         bred_dbg_set_state(dbg, BRED_DBG_ERROR, BRED_DBG_STOP_NONE);
@@ -711,8 +721,10 @@ bool bred_dbg_stop(BredEditor* ed) {
     if (!ed || !ed->dbg)
         return false;
     BredDbgState* dbg = ed->dbg;
+    bred_dbg_daybreak_cancel_step(dbg);
     if (dbg->backend && dbg->backend->vt && dbg->backend->vt->stop)
         dbg->backend->vt->stop(dbg->backend, dbg);
+    bred_dbg_daybreak_cleanup_temp(dbg);
     bred_dbg_set_state(dbg, BRED_DBG_IDLE, BRED_DBG_STOP_NONE);
     bred_dbg_clear_lists_for_stop(dbg);
     snprintf(ed->echo, sizeof(ed->echo), "Debugger stopped");
@@ -742,6 +754,7 @@ bool bred_dbg_continue(BredEditor* ed) {
         return false;
     if (ed->dbg->state != BRED_DBG_STOPPED)
         return false;
+    bred_dbg_daybreak_cancel_step(ed->dbg);
     bool ok = ed->dbg->backend->vt->cont(ed->dbg->backend, ed->dbg);
     if (ok && ed->dbg->state == BRED_DBG_STOPPED)
         (void)bred_dbg_refresh_all(ed);
@@ -764,9 +777,12 @@ bool bred_dbg_step_over(BredEditor* ed) {
         return false;
     if (ed->dbg->state != BRED_DBG_STOPPED)
         return false;
+    bred_dbg_daybreak_begin_step(ed->dbg, BRED_DBG_DAYBREAK_STEP_OVER);
     bool ok = ed->dbg->backend->vt->step_over(ed->dbg->backend, ed->dbg);
-    if (ok && ed->dbg->state == BRED_DBG_STOPPED)
+    if (ok && ed->dbg->state == BRED_DBG_STOPPED) {
         (void)bred_dbg_refresh_all(ed);
+        (void)bred_dbg_daybreak_handle_stop(ed);
+    }
     return ok;
 }
 
@@ -775,9 +791,12 @@ bool bred_dbg_step_into(BredEditor* ed) {
         return false;
     if (ed->dbg->state != BRED_DBG_STOPPED)
         return false;
+    bred_dbg_daybreak_begin_step(ed->dbg, BRED_DBG_DAYBREAK_STEP_INTO);
     bool ok = ed->dbg->backend->vt->step_into(ed->dbg->backend, ed->dbg);
-    if (ok && ed->dbg->state == BRED_DBG_STOPPED)
+    if (ok && ed->dbg->state == BRED_DBG_STOPPED) {
         (void)bred_dbg_refresh_all(ed);
+        (void)bred_dbg_daybreak_handle_stop(ed);
+    }
     return ok;
 }
 
@@ -786,9 +805,12 @@ bool bred_dbg_step_out(BredEditor* ed) {
         return false;
     if (ed->dbg->state != BRED_DBG_STOPPED)
         return false;
+    bred_dbg_daybreak_begin_step(ed->dbg, BRED_DBG_DAYBREAK_STEP_OUT);
     bool ok = ed->dbg->backend->vt->step_out(ed->dbg->backend, ed->dbg);
-    if (ok && ed->dbg->state == BRED_DBG_STOPPED)
+    if (ok && ed->dbg->state == BRED_DBG_STOPPED) {
         (void)bred_dbg_refresh_all(ed);
+        (void)bred_dbg_daybreak_handle_stop(ed);
+    }
     return ok;
 }
 
@@ -803,6 +825,8 @@ bool bred_dbg_poll(BredEditor* ed) {
     if (dbg->pending_scheme_refresh && dbg->state == BRED_DBG_STOPPED) {
         dbg->pending_scheme_refresh = false;
         (void)bred_dbg_refresh_all(ed);
+        if (bred_dbg_daybreak_handle_stop(ed))
+            return true;
         if (dbg->pending_bp_cond_check) {
             dbg->pending_bp_cond_check = false;
             if (dbg->frame_count > 0) {
@@ -871,6 +895,7 @@ uint32_t bred_dbg_add_breakpoint(BredEditor* ed, const char* file, size_t line, 
     if (cond && cond[0])
         snprintf(bp.condition, sizeof(bp.condition), "%.255s", cond);
     dbg->bps[dbg->bp_count++] = bp;
+    bred_dbg_daybreak_sync_breakpoint_paths(dbg);
     bred_dbg_sync_breakpoints(ed);
     return bp.id;
 }
@@ -974,6 +999,7 @@ bool bred_dbg_refresh_all(BredEditor* ed) {
     int64_t frame_id = (dbg->frame_count > 0) ? dbg->frames[dbg->active_frame_idx].id : 0;
     if (vt->refresh_locals)
         (void)vt->refresh_locals(dbg->backend, dbg, frame_id);
+    bred_dbg_daybreak_postprocess_locals(ed);
     if (dbg->sidebar_tab == BRED_DBG_TAB_REGS && vt->refresh_registers)
         (void)vt->refresh_registers(dbg->backend, dbg);
     if (dbg->sidebar_tab == BRED_DBG_TAB_DISASM && vt->refresh_disasm && dbg->frame_count > 0)
@@ -998,6 +1024,7 @@ bool bred_dbg_select_frame(BredEditor* ed, size_t frame_idx) {
     if (dbg->backend && dbg->backend->vt && dbg->backend->vt->refresh_locals) {
         (void)dbg->backend->vt->refresh_locals(dbg->backend, dbg, dbg->frames[frame_idx].id);
     }
+    bred_dbg_daybreak_postprocess_locals(ed);
     bred_dbg_refresh_watches(ed);
     bred_dbg_jump_to_active_frame(ed);
     return true;
@@ -1178,7 +1205,13 @@ void bred_dbg_refresh_watches(BredEditor* ed) {
                 bred_dbg_parse_value_meta(&tmp);
                 snprintf(w->value, sizeof(w->value), "%s", tmp.display_val);
             } else {
-                snprintf(w->value, sizeof(w->value), "%s", val);
+                char dbfmt[BRED_DBG_VALUE_CAP];
+                if (w->fmt == BRED_DBG_FMT_AUTO &&
+                    bred_dbg_daybreak_format_watch(ed, w->expr, type, val, dbfmt, sizeof(dbfmt))) {
+                    snprintf(w->value, sizeof(w->value), "%s", dbfmt);
+                } else {
+                    snprintf(w->value, sizeof(w->value), "%s", val);
+                }
             }
             if (w->prev_value[0] && strcmp(w->prev_value, w->value) != 0)
                 w->changed = true;

@@ -9,3 +9,9 @@ cc_library(
     linkopts = ["-lm", "-ldl", "-pthread"],
     visibility = ["//visibility:public"],
 )
+
+filegroup(
+    name = "summa_headers",
+    srcs = glob(["include/summa/**/*.h"]),
+    visibility = ["//visibility:public"],
+)
