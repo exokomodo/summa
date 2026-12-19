@@ -5,6 +5,7 @@
 
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_backends.h>
+#include <bred/bred_dbg_scheme.h>
 #include <bred/bred_editor.h>
 #include <ctype.h>
 #include <inttypes.h>
@@ -472,6 +473,7 @@ void bred_dbg_free(BredEditor* ed) {
     }
     free(dbg->saved_target_names);
     free(dbg->saved_targets);
+    bred_dbg_scheme_free(dbg);
     free(dbg);
     ed->dbg = nullptr;
 }
@@ -801,6 +803,24 @@ bool bred_dbg_poll(BredEditor* ed) {
     if (dbg->pending_scheme_refresh && dbg->state == BRED_DBG_STOPPED) {
         dbg->pending_scheme_refresh = false;
         (void)bred_dbg_refresh_all(ed);
+        if (dbg->pending_bp_cond_check) {
+            dbg->pending_bp_cond_check = false;
+            if (dbg->frame_count > 0) {
+                const BredDbgFrame*      top = &dbg->frames[0];
+                const BredDbgBreakpoint* bp  = bred_dbg_breakpoint_at_line(
+                    dbg, top->mapped_file[0] ? top->mapped_file : top->raw_file, top->line);
+                if (bp && bp->is_scheme_cond && bp->condition[0]) {
+                    bool cond_hit  = true;
+                    char cerr[128] = {0};
+                    if (bred_dbg_eval_scheme_predicate(ed, bp->condition, &cond_hit, cerr, sizeof(cerr)) &&
+                        !cond_hit) {
+                        (void)bred_dbg_continue(ed);
+                        return true;
+                    }
+                }
+            }
+        }
+        bred_dbg_run_stop_hooks(ed);
         changed = true;
     }
     if (dbg->pending_jump_source && dbg->auto_jump_on_stop && dbg->state == BRED_DBG_STOPPED) {
@@ -1168,6 +1188,7 @@ void bred_dbg_refresh_watches(BredEditor* ed) {
             snprintf(w->value, sizeof(w->value), "<error: %.120s>", w->error_msg);
         }
     }
+    bred_dbg_eval_scheme_watches(ed);
 }
 
 /* ── *dbg-console* & *dbg-output* Buffers ────────────────────────────────── */

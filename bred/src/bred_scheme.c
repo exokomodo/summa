@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_dbg_scheme.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_syntax.h>
@@ -1545,6 +1546,7 @@ void bred_scheme_attach(BredEditor* ed) {
     const char* core_parts[2] = {"bred", "core"};
     km_cartridge_register_library(
         ed->scheme, core_parts, 2u, lib_entries, sizeof(lib_entries) / sizeof(lib_entries[0]));
+    bred_dbg_scheme_attach(ed);
 }
 
 void bred_scheme_free(BredEditor* ed) {

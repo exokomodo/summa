@@ -2,6 +2,7 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg.h> /* verify include guard */
+#include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_editor.h>
 #include <komodo/km_engine.h>
@@ -261,6 +262,75 @@ static void test_dbg_sourcemap_and_gutter_ui(void) {
     }
 }
 
+static void test_dbg_scheme_watches_and_marshaling(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env.ok);
+        BredEditor* ed = &env.ed;
+        bred_dbg_use_mock_backend(ed);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+
+        /* Direct frame local binding inside Scheme watch expression */
+        uint32_t w1 = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* vx vy)");
+        SUMMA_TEST_ASSERT(w1 != 0u);
+        SUMMA_TEST_ASSERT(!ed->dbg->watches[0].has_error);
+        SUMMA_TEST_ASSERT(strcmp(ed->dbg->watches[0].value, "12") == 0 ||
+                          strcmp(ed->dbg->watches[0].value, "12.0") == 0);
+
+        /* Step updates Scheme watch automatically (vx becomes 4.0 after continue) */
+        (void)bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr);
+        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
+        SUMMA_TEST_ASSERT(ed->dbg->watches[0].changed);
+        SUMMA_TEST_ASSERT(strcmp(ed->dbg->watches[0].value, "16") == 0 ||
+                          strcmp(ed->dbg->watches[0].value, "16.0") == 0);
+
+        /* Struct alist marshaling + (bred debug) dbg/field */
+        char out[256] = {0};
+        char err[256] = {0};
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(import (bred debug))", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(ed, "(dbg/field pos 'y)", out, sizeof(out), err, sizeof(err)));
+        SUMMA_TEST_ASSERT(strcmp(out, "4") == 0 || strcmp(out, "4.0") == 0);
+
+        /* Keyword collision safety: local named `do` must NOT shadow Scheme `do`, while `$do` resolves to 99 */
+        SUMMA_TEST_ASSERT(bred_dbg_is_scheme_keyword("do"));
+        SUMMA_TEST_ASSERT(bred_dbg_is_scheme_keyword("if"));
+        SUMMA_TEST_ASSERT(!bred_dbg_is_scheme_keyword("vx"));
+        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
+            ed, "(+ $do (do ((i 0 (+ i 1))) ((= i 3) i)))", out, sizeof(out), err, sizeof(err)));
+        SUMMA_TEST_ASSERT_EQ_STR("102", out);
+
+        /* Error isolation: broken watch records error without affecting valid watches */
+        uint32_t wbad = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(undefined-symbol 1 2)");
+        SUMMA_TEST_ASSERT(wbad != 0u);
+        SUMMA_TEST_ASSERT(ed->dbg->watches[1].has_error);
+        SUMMA_TEST_ASSERT(strstr(ed->dbg->watches[1].value, "<error:") != nullptr);
+        SUMMA_TEST_ASSERT(!ed->dbg->watches[0].has_error);
+
+        /* Custom type pretty-printer (nakst/gf gf_hooks equivalent) */
+        SUMMA_TEST_ASSERT(bred_dbg_register_printer(
+            ed, "Vec2", "(lambda (v) (string-append \"V(\" (number->string (dbg/field v 'x)) \")\"))"));
+        char pbuf[128] = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_format_with_printer(ed, &ed->dbg->locals[3], pbuf, sizeof(pbuf)));
+        SUMMA_TEST_ASSERT(strstr(pbuf, "V(4") != nullptr);
+
+        /* Pointer marshaling + predicate eval */
+        BredDbgVar ptr = {0};
+        snprintf(ptr.name, sizeof(ptr.name), "p");
+        snprintf(ptr.type_name, sizeof(ptr.type_name), "int *");
+        snprintf(ptr.raw_val, sizeof(ptr.raw_val), "0x1234");
+        bred_dbg_parse_value_meta(&ptr);
+        KmHostValue hv = bred_dbg_var_to_host_value(&ptr, 1);
+        SUMMA_TEST_ASSERT_EQ(KM_HOST_LIST, hv.kind);
+        km_host_value_free(&hv);
+
+        bool pred = false;
+        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_predicate(ed, "(> counter 5)", &pred, err, sizeof(err)));
+        SUMMA_TEST_ASSERT(pred);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_dbg", argc, argv);
     SUMMA_TEST_RUN(test_dbg_mock_lifecycle_and_stepping);
@@ -268,5 +338,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_dbg_var_meta_and_format);
     SUMMA_TEST_RUN(test_dbg_proc_pipe_roundtrip);
     SUMMA_TEST_RUN(test_dbg_sourcemap_and_gutter_ui);
+    SUMMA_TEST_RUN(test_dbg_scheme_watches_and_marshaling);
     return summa_test_end();
 }
