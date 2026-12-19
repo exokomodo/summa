@@ -844,7 +844,8 @@ static void bred_mb_submit(BredEditor* ed) {
                 memcpy(stype, first, tlen);
                 stype[tlen] = '\0';
                 uint32_t id = bred_dbg_pair_array_fields(ed, stype, col + 1, sp);
-                snprintf(ed->echo, sizeof(ed->echo), "Paired %s.%s with %s (rule #%u)", stype, col + 1, sp, id);
+                snprintf(
+                    ed->echo, sizeof(ed->echo), "Paired %.64s.%.64s with %.64s (rule #%u)", stype, col + 1, sp, id);
             } else {
                 uint32_t id = bred_dbg_pair_array_expr(ed, first, sp, "");
                 snprintf(ed->echo, sizeof(ed->echo), "Paired %.100s with %.100s (rule #%u)", first, sp, id);

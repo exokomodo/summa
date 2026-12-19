@@ -1780,7 +1780,7 @@ bool bred_dbg_pair_select_var(BredEditor* ed, const BredDbgVar* var, const BredD
                 e->page_offset = 0u;
             }
             id = bred_dbg_pair_array_fields(ed, ptype, pname, lname);
-            snprintf(ed->echo, sizeof(ed->echo), "Paired %s.%s with %s (rule #%u)", ptype, pname, lname, id);
+            snprintf(ed->echo, sizeof(ed->echo), "Paired %.64s.%.64s with %.64s (rule #%u)", ptype, pname, lname, id);
         } else {
             char pexpr[BRED_DBG_VALUE_CAP];
             char lexpr[BRED_DBG_VALUE_CAP];
