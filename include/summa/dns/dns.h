@@ -1,6 +1,16 @@
 #ifndef SUMMA_DNS_H
 #define SUMMA_DNS_H
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 /*
  * summa/dns/dns.h — Zero-dependency C23 RFC 1035/3596/2782/6891 DNS wire codec,
  *                   UDP/TCP stub resolver with TC->TCP fallback, and
