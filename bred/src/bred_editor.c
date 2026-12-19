@@ -1,6 +1,7 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_make.h>
 #include <terminal/terminal_kernel.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
@@ -1287,8 +1288,10 @@ bool bred_editor_open_term(BredEditor* ed) {
     buf->mode       = BRED_MODE_FUNDAMENTAL;
     buf->read_only  = false;
     if (!buf->term) {
-        buf->term =
-            terminal_kernel_create_embedded(80u, 24u, nullptr, ed->project_root[0] ? ed->project_root : nullptr);
+        const char* term_dir = ed->project_root[0]
+                                   ? ed->project_root
+                                   : (ed->transient_project_dir[0] ? ed->transient_project_dir : nullptr);
+        buf->term            = terminal_kernel_create_embedded(80u, 24u, nullptr, term_dir);
     }
     bred_editor_switch_to_buffer_idx(ed, idx);
     snprintf(ed->echo, sizeof(ed->echo), "Opened embedded *terminal* (C-x escapes to bred)");
@@ -1577,6 +1580,8 @@ static bool bred_cmd_dired(BredEditor* ed) {
         }
     } else if (ed->project_root[0]) {
         bred_project_normalize_path(ed->project_root, initial, sizeof(initial));
+    } else if (ed->transient_project_dir[0]) {
+        bred_project_normalize_path(ed->transient_project_dir, initial, sizeof(initial));
     } else {
         bred_project_normalize_path(".", initial, sizeof(initial));
     }
@@ -1623,6 +1628,43 @@ static bool bred_cmd_recompile(BredEditor* ed) {
 static bool bred_cmd_compile_kill(BredEditor* ed) {
     return bred_project_compile_kill(ed);
 }
+static bool bred_cmd_make_run(BredEditor* ed) {
+    return bred_make_picker_open(ed, BRED_MAKE_FILTER_ALL, false);
+}
+static bool bred_cmd_make_run_phony(BredEditor* ed) {
+    return bred_make_picker_open(ed, BRED_MAKE_FILTER_PHONY, false);
+}
+static bool bred_cmd_make_run_non_phony(BredEditor* ed) {
+    return bred_make_picker_open(ed, BRED_MAKE_FILTER_NON_PHONY, false);
+}
+static bool bred_cmd_make_set_compile(BredEditor* ed) {
+    return bred_make_picker_open(ed, BRED_MAKE_FILTER_ALL, true);
+}
+static bool bred_cmd_make_set_var(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_MAKE_VAR, "");
+    return true;
+}
+static bool bred_cmd_make_clear_vars(BredEditor* ed) {
+    bred_make_clear_vars(ed);
+    return true;
+}
+static bool bred_cmd_make_list_vars(BredEditor* ed) {
+    return bred_make_list_vars(ed);
+}
+static bool bred_cmd_project_set_transient_dir(BredEditor* ed) {
+    char init_dir[BRED_PATH_CAP] = {};
+    if (ed->transient_project_dir[0]) {
+        bred_project_normalize_path(ed->transient_project_dir, init_dir, sizeof(init_dir));
+    } else if (!bred_project_detect_root(ed, init_dir, sizeof(init_dir))) {
+        bred_project_normalize_path(".", init_dir, sizeof(init_dir));
+    }
+    bred_minibuffer_open(ed, BRED_MINI_PROJECT_TRANSIENT_DIR, init_dir);
+    return true;
+}
+static bool bred_cmd_project_clear_transient_dir(BredEditor* ed) {
+    bred_project_clear_transient_dir(ed);
+    return true;
+}
 static bool bred_cmd_next_error(BredEditor* ed) {
     return bred_project_next_error(ed);
 }
@@ -1664,6 +1706,7 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     memset(ed->pending_strokes, 0, sizeof(ed->pending_strokes));
     bred_uarg_reset(ed);
     bred_project_find_file_clear(ed);
+    bred_make_picker_clear(ed);
     bred_xref_clear_selection(ed);
     bred_dabbrev_reset(ed);
     bred_kmacro_abort_recording(ed);
@@ -2040,6 +2083,30 @@ static void bred_register_builtins(BredEditor* ed) {
          "Project & Build",
          "Interrupt and kill running *compilation* process group",
          bred_cmd_compile_kill},
+        {"make-run", "Project & Build", "Pick and run a Makefile target as a task", bred_cmd_make_run},
+        {"make-run-phony", "Project & Build", "Pick and run a .PHONY Makefile target", bred_cmd_make_run_phony},
+        {"make-run-non-phony",
+         "Project & Build",
+         "Pick and run a non-phony (file) Makefile target",
+         bred_cmd_make_run_non_phony},
+        {"make-set-compile",
+         "Project & Build",
+         "Pick a Makefile target as the active compile command",
+         bred_cmd_make_set_compile},
+        {"make-set-var",
+         "Project & Build",
+         "Set or unset a Make variable override (VAR=value or VAR=)",
+         bred_cmd_make_set_var},
+        {"make-clear-vars", "Project & Build", "Clear all Make variable overrides", bred_cmd_make_clear_vars},
+        {"make-list-vars", "Project & Build", "List configured Make variable overrides", bred_cmd_make_list_vars},
+        {"project-set-transient-dir",
+         "Project & Build",
+         "Set soft transient project directory for buffers",
+         bred_cmd_project_set_transient_dir},
+        {"project-clear-transient-dir",
+         "Project & Build",
+         "Clear soft transient project directory",
+         bred_cmd_project_clear_transient_dir},
         {"shell", "Project & Build", "Open interactive non-blocking *shell* buffer", bred_cmd_shell},
         {"term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
         {"ansi-term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
@@ -2245,6 +2312,9 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-c C-k", "compile-kill"},
         {"C-c c", "recompile"},
         {"C-c C", "compile"},
+        {"C-c m r", "make-run"},
+        {"C-c m c", "make-set-compile"},
+        {"C-c m v", "make-set-var"},
         {"C-c t", "term"},
         {"M-g g", "goto-line"},
         {"M-x", "execute-extended-command"},
@@ -2502,6 +2572,10 @@ size_t bred_editor_find_or_create_buffer(BredEditor* ed, const char* name) {
     if (!bred_buffer_init(&ed->buffers[idx], name))
         return BRED_INVALID_IDX;
     ed->buffers[idx].mode = bred_mode_detect(name, nullptr);
+    if (ed->transient_project_dir[0] != '\0' && name[0] != '*') {
+        snprintf(
+            ed->buffers[idx].project_dir, sizeof(ed->buffers[idx].project_dir), "%.511s", ed->transient_project_dir);
+    }
     ed->buffer_count++;
     return idx;
 }
@@ -2514,6 +2588,9 @@ size_t bred_editor_open_file(BredEditor* ed, const char* path) {
         return bred_dired_open(ed, path);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (strcmp(ed->buffers[i].path, path) == 0) {
+            if (ed->buffers[i].project_dir[0] == '\0') {
+                bred_project_on_buffer_opened(ed, &ed->buffers[i]);
+            }
             bred_editor_switch_to_buffer_idx(ed, i);
             return i;
         }
@@ -2533,6 +2610,7 @@ size_t bred_editor_open_file(BredEditor* ed, const char* path) {
     } else {
         snprintf(ed->echo, sizeof(ed->echo), "Opened %.200s", path);
     }
+    bred_project_on_buffer_opened(ed, &ed->buffers[idx]);
     bred_editor_switch_to_buffer_idx(ed, idx);
     bred_scheme_run_hooks(ed, BRED_HOOK_FIND_FILE);
     bred_scheme_run_hooks(ed, BRED_HOOK_MODE);
