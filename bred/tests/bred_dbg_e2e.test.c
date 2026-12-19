@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_dbg.h>
+#include <bred/bred_dbg_daybreak.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
@@ -416,6 +417,317 @@ static void test_e2e_debug_config_scm(void) {
     unlink(cfg_path);
 }
 
+static bool e2e_poll_until_done_or_stopped(BredEditor* ed, int max_ms) {
+    int elapsed = 0;
+    while (elapsed < max_ms) {
+        (void)bred_dbg_poll(ed);
+        if (ed->dbg && (ed->dbg->state == BRED_DBG_STOPPED || ed->dbg->state == BRED_DBG_EXITED ||
+                        ed->dbg->state == BRED_DBG_ERROR))
+            return true;
+        e2e_sleep_ms(20);
+        elapsed += 20;
+    }
+    return false;
+}
+
+static bool e2e_file_exists_exec(const char* path) {
+    struct stat st = {0};
+    return path && path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+static bool e2e_ends_with(const char* s, const char* suffix) {
+    if (!s || !suffix)
+        return false;
+    size_t sl = strlen(s);
+    size_t xl = strlen(suffix);
+    return sl >= xl && strcmp(s + (sl - xl), suffix) == 0;
+}
+
+static const char* e2e_find_daybreak_exe(void) {
+    if (e2e_file_exists_exec("daybreak/daybreak"))
+        return "daybreak/daybreak";
+    if (e2e_file_exists_exec("bazel-bin/daybreak/daybreak"))
+        return "bazel-bin/daybreak/daybreak";
+    return nullptr;
+}
+
+static bool e2e_find_var(const BredDbgState* dbg, const char* name, const BredDbgVar** out) {
+    if (!dbg || !name)
+        return false;
+    for (size_t i = 0; i < dbg->local_count; ++i) {
+        if (strcmp(dbg->locals[i].name, name) == 0) {
+            if (out)
+                *out = &dbg->locals[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_e2e_daybreak_multi_module_debugging(void) {
+    char               dbg_exe[BRED_PATH_CAP] = {0};
+    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
+    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
+        printf("    (skip: no host gdb/lldb backend available)\n");
+        return;
+    }
+    const char* db_exe = e2e_find_daybreak_exe();
+    if (!db_exe) {
+        printf("    (skip: daybreak binary not found)\n");
+        return;
+    }
+    char cc_exe[BRED_PATH_CAP] = {0};
+    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
+        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
+        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
+        printf("    (skip: no host C compiler available)\n");
+        return;
+    }
+
+    char helper_path[BRED_PATH_CAP];
+    char app_path[BRED_PATH_CAP];
+    char c_path[BRED_PATH_CAP];
+    char bin_path[BRED_PATH_CAP];
+    char map_path[BRED_PATH_CAP + 16u];
+    long pid = (long)getpid();
+    snprintf(helper_path, sizeof(helper_path), "%.400s/db_e2e_helper_%ld.day", e2e_tmpdir(), pid);
+    snprintf(app_path, sizeof(app_path), "%.400s/db_e2e_app_%ld.day", e2e_tmpdir(), pid);
+    snprintf(c_path, sizeof(c_path), "%.400s/db_e2e_app_%ld.c", e2e_tmpdir(), pid);
+    snprintf(bin_path, sizeof(bin_path), "%.400s/db_e2e_app_%ld", e2e_tmpdir(), pid);
+    snprintf(map_path, sizeof(map_path), "%s.daymap.json", bin_path);
+
+    static const char* const HELPER_DAY = "fun scale_add (x: int factor: int bonus: int) int do\n"
+                                          "  let scaled: int <- (mul x factor)\n"
+                                          "  (add scaled bonus)\n"
+                                          "end\n";
+
+    char app_src[1024];
+    snprintf(app_src,
+             sizeof(app_src),
+             "import \"db_e2e_helper_%ld.day\"\n"
+             "\n"
+             "type Mode enum is\n"
+             "  Idle <- 0\n"
+             "  Active <- 7\n"
+             "end\n"
+             "\n"
+             "fun main () int do\n"
+             "  let mode: Mode <- #Mode.Active\n"
+             "  let xs <- (db_list_new)\n"
+             "  (db_list_push xs 4)\n"
+             "  let first: int <- (cast int (db_list_get xs 0))\n"
+             "  let ans: int <- (scale_add first 10 2)\n"
+             "  (db_list_free xs)\n"
+             "  match\n"
+             "    (and (eq ans 42) (eq mode 7)) => 0\n"
+             "    (default) => 1\n"
+             "  end\n"
+             "end\n",
+             pid);
+
+    SUMMA_TEST_ASSERT(e2e_write_file(helper_path, HELPER_DAY));
+    SUMMA_TEST_ASSERT(e2e_write_file(app_path, app_src));
+
+    const char* const db_argv[] = {
+        db_exe,
+        "emit",
+        "-g",
+        "--debug-map",
+        map_path,
+        "-I",
+        e2e_tmpdir(),
+        app_path,
+        "-o",
+        c_path,
+        nullptr,
+    };
+    SUMMA_TEST_ASSERT(e2e_run_ok(db_argv));
+
+    const char* const cc_argv[] = {
+        cc_exe,
+        "-std=c2x",
+        "-g",
+        "-O0",
+        "-Idaybreak/include",
+        "-Iinclude",
+        "-o",
+        bin_path,
+        c_path,
+        "-lm",
+        nullptr,
+    };
+    SUMMA_TEST_ASSERT(e2e_run_ok(cc_argv));
+
+    SCOPED_E2E_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+
+        /* Breakpoint directly on line 10 of app.day: `let xs <- (db_list_new)` */
+        uint32_t bp_id = bred_dbg_add_breakpoint(ed, app_path, 10u, nullptr);
+        SUMMA_TEST_ASSERT(bp_id != 0u);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
+        snprintf(cfg.program, sizeof(cfg.program), "%s", bin_path);
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_active(ed->dbg));
+
+        if (ed->dbg->state != BRED_DBG_STOPPED) {
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+        }
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        bred_dbg_jump_to_active_frame(ed);
+
+        /* Must stop directly in app.day line 10, never generated .c or db_runtime.h */
+        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
+        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
+        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "db_e2e_app_") != nullptr);
+        SUMMA_TEST_ASSERT_EQ(10u, ed->dbg->frames[0].line);
+        const BredBuffer* ab = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(ab != nullptr && e2e_ends_with(ab->path, ".day"));
+
+        /* Enum local formats cleanly as Mode.Active */
+        const BredDbgVar* mode_var = nullptr;
+        SUMMA_TEST_ASSERT(e2e_find_var(ed->dbg, "mode", &mode_var));
+        if (mode_var) {
+            SUMMA_TEST_ASSERT_EQ_STR("Mode.Active", mode_var->display_val);
+        }
+
+        /* Step Into on (db_list_new) must skip db_runtime.h and stay in app.day */
+        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
+        if (ed->dbg->state != BRED_DBG_STOPPED) {
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
+        }
+        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
+        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
+        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "db_runtime.h") == nullptr);
+
+        /* Step over until we reach line 13: `let ans: int <- (scale_add first 10 2)` */
+        for (int i = 0; i < 6 && ed->dbg->state == BRED_DBG_STOPPED && ed->dbg->frames[0].line < 13u; ++i) {
+            SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
+            if (ed->dbg->state != BRED_DBG_STOPPED) {
+                SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
+            }
+            SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
+        }
+        SUMMA_TEST_ASSERT_EQ(13u, ed->dbg->frames[0].line);
+
+        /* Step Into scale_add -> lands directly in imported helper.day */
+        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
+        if (ed->dbg->state != BRED_DBG_STOPPED) {
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
+        }
+        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
+        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
+        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "db_e2e_helper_") != nullptr);
+
+        const BredDbgVar* x_var = nullptr;
+        SUMMA_TEST_ASSERT(e2e_find_var(ed->dbg, "x", &x_var));
+        if (x_var)
+            SUMMA_TEST_ASSERT_EQ_STR("4", x_var->display_val);
+
+        uint32_t ws = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* x factor)");
+        SUMMA_TEST_ASSERT(ws != 0u);
+        bred_dbg_refresh_watches(ed);
+        SUMMA_TEST_ASSERT(!ed->dbg->watches[0].has_error);
+        SUMMA_TEST_ASSERT_EQ_STR("40", ed->dbg->watches[0].value);
+
+        /* Step Out returns to app.day */
+        SUMMA_TEST_ASSERT(bred_dbg_step_out(ed));
+        if (ed->dbg->state != BRED_DBG_STOPPED) {
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
+        }
+        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
+        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "db_e2e_app_") != nullptr);
+
+        /* Continue exits cleanly with code 0 */
+        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
+        if (ed->dbg->state != BRED_DBG_EXITED) {
+            (void)e2e_poll_until_done_or_stopped(ed, 10000);
+        }
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_EXITED, ed->dbg->state);
+        SUMMA_TEST_ASSERT_EQ(0, ed->dbg->exit_code);
+
+        (void)bred_dbg_stop(ed);
+    }
+
+    unlink(helper_path);
+    unlink(app_path);
+    unlink(c_path);
+    unlink(bin_path);
+    unlink(map_path);
+    char dsym[BRED_PATH_CAP + 8u];
+    snprintf(dsym, sizeof(dsym), "%s.dSYM", bin_path);
+    const char* const rm_argv[] = {"rm", "-rf", dsym, nullptr};
+    (void)e2e_run_ok(rm_argv);
+}
+
+static void test_e2e_daybreak_direct_day_launch(void) {
+    char               dbg_exe[BRED_PATH_CAP] = {0};
+    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
+    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
+        printf("    (skip: no host gdb/lldb backend available)\n");
+        return;
+    }
+    if (!e2e_find_daybreak_exe()) {
+        printf("    (skip: daybreak binary not found)\n");
+        return;
+    }
+    char cc_exe[BRED_PATH_CAP] = {0};
+    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
+        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
+        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
+        printf("    (skip: no host C compiler available)\n");
+        return;
+    }
+
+    SCOPED_E2E_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+
+        /* Breakpoint on line 8 of euler/001.day: `let threes: int <- (partial_sum limit n)` */
+        uint32_t bp_id = bred_dbg_add_breakpoint(ed, "daybreak/examples/euler/001.day", 8u, nullptr);
+        SUMMA_TEST_ASSERT(bp_id != 0u);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
+        snprintf(cfg.program, sizeof(cfg.program), "daybreak/examples/euler/001.day");
+        snprintf(cfg.daybreak_include_dir, sizeof(cfg.daybreak_include_dir), "daybreak/examples");
+
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_active(ed->dbg));
+        SUMMA_TEST_ASSERT(ed->dbg->daybreak->owns_temp_artifacts);
+        char saved_temp_bin[BRED_PATH_CAP];
+        snprintf(saved_temp_bin, sizeof(saved_temp_bin), "%s", ed->dbg->daybreak->temp_bin_path);
+
+        if (ed->dbg->state != BRED_DBG_STOPPED) {
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+        }
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
+        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "001.day") != nullptr);
+        SUMMA_TEST_ASSERT_EQ(8u, ed->dbg->frames[0].line);
+
+        /* Step into partial_sum in imported helpers.day */
+        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
+        if (ed->dbg->state != BRED_DBG_STOPPED) {
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
+        }
+        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
+        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "helpers.day") != nullptr);
+        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
+
+        const BredDbgVar* scale_var = nullptr;
+        SUMMA_TEST_ASSERT(e2e_find_var(ed->dbg, "scale", &scale_var));
+        if (scale_var)
+            SUMMA_TEST_ASSERT_EQ_STR("3", scale_var->display_val);
+
+        (void)bred_dbg_stop(ed);
+        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
+        /* Temp binary cleaned up on stop */
+        struct stat st = {0};
+        SUMMA_TEST_ASSERT(stat(saved_temp_bin, &st) != 0);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_dbg_e2e", argc, argv);
     SUMMA_TEST_RUN(test_e2e_live_host_debugger);
@@ -423,5 +735,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_e2e_dron_persistence_roundtrip);
     SUMMA_TEST_RUN(test_e2e_mcp_tools_roundtrip);
     SUMMA_TEST_RUN(test_e2e_debug_config_scm);
+    SUMMA_TEST_RUN(test_e2e_daybreak_multi_module_debugging);
+    SUMMA_TEST_RUN(test_e2e_daybreak_direct_day_launch);
     return summa_test_end();
 }

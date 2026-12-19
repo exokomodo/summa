@@ -1,6 +1,18 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("//:defs.bzl", "SUMMA_COPTS")
 
+filegroup(
+    name = "runtime_headers",
+    srcs = ["include/daybreak/db_runtime.h"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "example_sources",
+    srcs = glob(["examples/**/*.day"]),
+    visibility = ["//visibility:public"],
+)
+
 cc_library(
     name = "runtime",
     hdrs = ["include/daybreak/db_runtime.h"],
@@ -41,7 +53,10 @@ cc_test(
     name = "daybreak_test",
     srcs = ["tests/daybreak.test.c"],
     copts = SUMMA_COPTS,
-    data = glob(["examples/**/*.day"]),
+    data = glob(["examples/**/*.day"]) + [
+        ":runtime_headers",
+        "//:summa_headers",
+    ],
     deps = [
         ":core",
         "//:summa",
@@ -81,4 +96,36 @@ _DAYBREAK_PROGRAMS = {
         ),
     ]
     for name, src in _DAYBREAK_PROGRAMS.items()
+]
+
+_DAYBREAK_DEBUG_PROGRAMS = {
+    "euler_001": "examples/euler/001.day",
+    "enum": "examples/enum.day",
+    "match": "examples/match.day",
+}
+
+[
+    [
+        genrule(
+            name = "gen_debug_" + name,
+            srcs = glob(["examples/**/*.day"]),
+            outs = [
+                name + "_debug_generated.c",
+                name + "_debug.daymap.json",
+            ],
+            cmd = "$(location :daybreak) emit -g --debug-map $(location " + name + "_debug.daymap.json) -I daybreak/examples $(location " + src + ") -o $(location " + name + "_debug_generated.c)",
+            tools = [":daybreak"],
+        ),
+        cc_test(
+            name = "prog_debug_" + name,
+            srcs = [name + "_debug_generated.c"],
+            copts = SUMMA_COPTS,
+            linkopts = ["-lm"],
+            deps = [
+                ":runtime",
+                "//:summa",
+            ],
+        ),
+    ]
+    for name, src in _DAYBREAK_DEBUG_PROGRAMS.items()
 ]
