@@ -838,8 +838,8 @@ static void test_dbg_sidebar_interactions(void) {
             SUMMA_TEST_ASSERT(draw_list_contains_text(dl, "[SCM]"));
         }
 
-        /* Delete watch 0 (now row 9: 0=LOCALS, 1..5 locals, 6..7 pos children, 8=WATCH, 9=watch0) */
-        click_at(ed, sb.x + sb.w - 12.0f, by + 9.0f * rowh + 10.0f);
+        /* Delete watch 0 (now row 13: 0=LOCALS, 1..9 locals, 10..11 pos children, 12=WATCH, 13=watch0) */
+        click_at(ed, sb.x + sb.w - 12.0f, by + 13.0f * rowh + 10.0f);
         SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->watch_count);
         SUMMA_TEST_ASSERT_EQ(BRED_DBG_WATCH_SCHEME, ed->dbg->watches[0].kind);
 
@@ -847,15 +847,16 @@ static void test_dbg_sidebar_interactions(void) {
         click_at(ed, sb.x + 20.0f, by + 4.0f * rowh + 10.0f);
         SUMMA_TEST_ASSERT(!ed->dbg->locals[3].expanded);
 
-        /* Rows: 0=LOCALS, 1..5 locals, 6=WATCH, 7=watch0, 8=CALL STACK, 9=thread, 10=frame0, 11=frame1, 12=BPS, 13=bp0
+        /* Rows: 0=LOCALS, 1..9 locals, 10=WATCH, 11=watch0, 12=CALL STACK, 13=thread, 14=frame0, 15=frame1, 16=BPS,
+         * 17=bp0
          */
-        /* 4. Click BP checkbox on row 13 to toggle enabled */
+        /* 4. Click BP checkbox on row 17 to toggle enabled */
         SUMMA_TEST_ASSERT(ed->dbg->bps[0].enabled);
-        click_at(ed, sb.x + 12.0f, by + 13.0f * rowh + 10.0f);
+        click_at(ed, sb.x + 12.0f, by + 17.0f * rowh + 10.0f);
         SUMMA_TEST_ASSERT(!ed->dbg->bps[0].enabled);
 
-        /* 5. Click stack frame #1 (row 11) -> switches active frame & locals */
-        click_at(ed, sb.x + 24.0f, by + 11.0f * rowh + 10.0f);
+        /* 5. Click stack frame #1 (row 15) -> switches active frame & locals */
+        click_at(ed, sb.x + 24.0f, by + 15.0f * rowh + 10.0f);
         SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->active_frame_idx);
         SUMMA_TEST_ASSERT_EQ_STR("argc", ed->dbg->locals[0].name);
 
@@ -1351,6 +1352,338 @@ static void test_dbg_scheme_backend_cond_bp_inline_stop_restart(void) {
     }
 }
 
+static void test_dbg_persistent_expansion_across_steps(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        bred_dbg_use_mock_backend(ed);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+
+        BredDbgVar* pos = (BredDbgVar*)find_local(ed->dbg, "pos");
+        SUMMA_TEST_ASSERT(pos != nullptr && pos->has_children);
+        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, pos));
+        SUMMA_TEST_ASSERT(pos->expanded && pos->children_loaded);
+        SUMMA_TEST_ASSERT_EQ(2u, pos->child_count);
+        char prev_x[BRED_DBG_VALUE_CAP];
+        snprintf(prev_x, sizeof(prev_x), "%s", pos->children[0].raw_val);
+
+        /* Cycle format on nested child pos.x and confirm persistence */
+        SUMMA_TEST_ASSERT(bred_dbg_var_cycle_format(ed, &pos->children[0]));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_FMT_HEX, pos->children[0].fmt);
+
+        /* Step over preserves expansion & format on nested child pos.x */
+        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
+        pos = (BredDbgVar*)find_local(ed->dbg, "pos");
+        SUMMA_TEST_ASSERT(pos != nullptr);
+        SUMMA_TEST_ASSERT(pos->expanded);
+        SUMMA_TEST_ASSERT(pos->children_loaded);
+        SUMMA_TEST_ASSERT_EQ(2u, pos->child_count);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_FMT_HEX, pos->children[0].fmt);
+
+        /* Continue to breakpoint mutates velocity_x: pos stays expanded and pos.x marked changed */
+        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr) != 0u);
+        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
+        pos = (BredDbgVar*)find_local(ed->dbg, "pos");
+        SUMMA_TEST_ASSERT(pos != nullptr);
+        SUMMA_TEST_ASSERT(pos->expanded);
+        SUMMA_TEST_ASSERT(pos->children_loaded);
+        SUMMA_TEST_ASSERT_EQ(2u, pos->child_count);
+        SUMMA_TEST_ASSERT(strcmp(prev_x, pos->children[0].raw_val) != 0);
+        SUMMA_TEST_ASSERT(pos->children[0].changed);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_FMT_HEX, pos->children[0].fmt);
+
+        /* Switch away to frame 1 and back to frame 0: pos still stays expanded */
+        SUMMA_TEST_ASSERT(bred_dbg_select_frame(ed, 1u));
+        SUMMA_TEST_ASSERT(bred_dbg_select_frame(ed, 0u));
+        pos = (BredDbgVar*)find_local(ed->dbg, "pos");
+        SUMMA_TEST_ASSERT(pos != nullptr && pos->expanded && pos->child_count == 2u);
+
+        /* Collapse pos and step: stays collapsed */
+        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, pos));
+        SUMMA_TEST_ASSERT(!pos->expanded);
+        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
+        pos = (BredDbgVar*)find_local(ed->dbg, "pos");
+        SUMMA_TEST_ASSERT(pos != nullptr && !pos->expanded);
+    }
+}
+
+static void test_dbg_expandable_watches_and_host_scheme_watches(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        bred_dbg_use_mock_backend(ed);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        ed->dbg->sidebar_visible = true;
+        bred_editor_ensure_layout(ed);
+
+        /* Native struct watch expands & persists across steps */
+        uint32_t wid_pos = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "pos");
+        SUMMA_TEST_ASSERT(wid_pos != 0u);
+        BredDbgWatch* wp = &ed->dbg->watches[0];
+        SUMMA_TEST_ASSERT(wp->var.has_children);
+        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wp->var));
+        SUMMA_TEST_ASSERT(wp->var.expanded && wp->var.child_count == 2u);
+
+        SUMMA_TEST_SCOPED_VALUE(BredOwnedDrawList, dl, make_draw_list(), free_draw_list) {
+            BredTheme th = bred_theme_default(true);
+            bred_dbg_sidebar_render(ed, dl, &th);
+            SUMMA_TEST_ASSERT(draw_list_contains_text(dl, "x:"));
+            SUMMA_TEST_ASSERT(draw_list_contains_text(dl, "y:"));
+        }
+
+        char prev_wx[BRED_DBG_VALUE_CAP];
+        snprintf(prev_wx, sizeof(prev_wx), "%s", wp->var.children[0].raw_val);
+        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
+        wp = &ed->dbg->watches[0];
+        SUMMA_TEST_ASSERT(wp->var.expanded && wp->var.children_loaded && wp->var.child_count == 2u);
+        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr) != 0u);
+        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
+        wp = &ed->dbg->watches[0];
+        SUMMA_TEST_ASSERT(wp->var.expanded && wp->var.children_loaded && wp->var.child_count == 2u);
+        SUMMA_TEST_ASSERT(strcmp(prev_wx, wp->var.children[0].raw_val) != 0);
+        SUMMA_TEST_ASSERT(wp->var.children[0].changed);
+
+        /* Host Scheme watch: alist expands as struct */
+        uint32_t wid_alist = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "'((a . 1) (b . 2))");
+        SUMMA_TEST_ASSERT(wid_alist != 0u);
+        BredDbgWatch* wa = &ed->dbg->watches[1];
+        SUMMA_TEST_ASSERT(!wa->has_error);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_STRUCT, wa->var.val_kind);
+        SUMMA_TEST_ASSERT(wa->var.has_children);
+        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wa->var));
+        SUMMA_TEST_ASSERT_EQ(2u, wa->var.child_count);
+        SUMMA_TEST_ASSERT_EQ_STR("a", wa->var.children[0].name);
+        SUMMA_TEST_ASSERT_EQ_STR("1", wa->var.children[0].display_val);
+        SUMMA_TEST_ASSERT_EQ_STR("b", wa->var.children[1].name);
+        SUMMA_TEST_ASSERT_EQ_STR("2", wa->var.children[1].display_val);
+
+        /* Host Scheme watch: 70-element vector expands with pagination */
+        uint32_t wid_vec = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(make-vector 70 42)");
+        SUMMA_TEST_ASSERT(wid_vec != 0u);
+        BredDbgWatch* wv = &ed->dbg->watches[2];
+        SUMMA_TEST_ASSERT(!wv->has_error);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_ARRAY, wv->var.val_kind);
+        SUMMA_TEST_ASSERT_EQ(70u, wv->var.total_children);
+        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wv->var));
+        SUMMA_TEST_ASSERT_EQ(32u, wv->var.child_count);
+        SUMMA_TEST_ASSERT(wv->var.has_more_pages);
+        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, &wv->var));
+        SUMMA_TEST_ASSERT_EQ(32u, wv->var.page_offset);
+        SUMMA_TEST_ASSERT_EQ(32u, wv->var.child_count);
+        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, &wv->var));
+        SUMMA_TEST_ASSERT_EQ(64u, wv->var.page_offset);
+        SUMMA_TEST_ASSERT_EQ(6u, wv->var.child_count);
+        SUMMA_TEST_ASSERT(!wv->var.has_more_pages);
+
+        /* Removing watches cleans up cleanly */
+        SUMMA_TEST_ASSERT(bred_dbg_remove_watch(ed, wid_vec));
+        SUMMA_TEST_ASSERT(bred_dbg_remove_watch(ed, wid_alist));
+        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->watch_count);
+    }
+}
+
+static void test_dbg_array_pagination_mock_and_scheme(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        bred_dbg_use_mock_backend(ed);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+
+        /* Mock fixed array samples[150] */
+        BredDbgVar* samples = (BredDbgVar*)find_local(ed->dbg, "samples");
+        SUMMA_TEST_ASSERT(samples != nullptr && samples->has_children);
+        SUMMA_TEST_ASSERT_EQ(150u, samples->total_children);
+        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, samples));
+        SUMMA_TEST_ASSERT_EQ(32u, samples->child_count);
+        SUMMA_TEST_ASSERT(samples->has_more_pages);
+        SUMMA_TEST_ASSERT_EQ_STR("[0]", samples->children[0].name);
+        SUMMA_TEST_ASSERT_EQ_STR("[31]", samples->children[31].name);
+
+        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, samples));
+        SUMMA_TEST_ASSERT_EQ(32u, samples->page_offset);
+        SUMMA_TEST_ASSERT_EQ_STR("[32]", samples->children[0].name);
+        char prev32[BRED_DBG_VALUE_CAP];
+        snprintf(prev32, sizeof(prev32), "%s", samples->children[0].raw_val);
+
+        /* Step preserves page_offset=32 and highlights mutated element [32] */
+        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
+        samples = (BredDbgVar*)find_local(ed->dbg, "samples");
+        SUMMA_TEST_ASSERT(samples != nullptr && samples->expanded);
+        SUMMA_TEST_ASSERT_EQ(32u, samples->page_offset);
+        SUMMA_TEST_ASSERT(strcmp(prev32, samples->children[0].raw_val) != 0);
+        SUMMA_TEST_ASSERT(samples->children[0].changed);
+
+        /* Jump to index 140 -> last partial page of 10 items */
+        SUMMA_TEST_ASSERT(bred_dbg_var_set_page(ed, samples, 140u));
+        SUMMA_TEST_ASSERT_EQ(140u, samples->page_offset);
+        SUMMA_TEST_ASSERT_EQ(10u, samples->child_count);
+        SUMMA_TEST_ASSERT(!samples->has_more_pages);
+        SUMMA_TEST_ASSERT_EQ_STR("[149]", samples->children[9].name);
+
+        SUMMA_TEST_ASSERT(bred_dbg_var_prev_page(ed, samples));
+        SUMMA_TEST_ASSERT_EQ(108u, samples->page_offset);
+        SUMMA_TEST_ASSERT_EQ(32u, samples->child_count);
+        SUMMA_TEST_ASSERT(samples->has_more_pages);
+
+        /* Change global page size to 16 */
+        bred_dbg_set_page_size(ed, 16u);
+        SUMMA_TEST_ASSERT_EQ(16u, bred_dbg_page_size(ed->dbg));
+        SUMMA_TEST_ASSERT(bred_dbg_stop(ed));
+
+        /* Scheme backend: 100-element list, vector, and bytevector (no 64 cap) */
+        bred_dbg_set_page_size(ed, 32u);
+        const char* src = "(define (make-seq n acc)\n"
+                          "  (if (< n 0) acc (make-seq (- n 1) (cons n acc))))\n"
+                          "(let* ((big-list (make-seq 99 '()))\n"
+                          "       (big-vec  (list->vector big-list))\n"
+                          "       (big-bv   (make-bytevector 100 0)))\n"
+                          "  (bytevector-u8-set! big-bv 0 5)\n"
+                          "  (bytevector-u8-set! big-bv 99 99)\n"
+                          "  (+ (car big-list) (vector-ref big-vec 99) (bytevector-u8-ref big-bv 99)))\n";
+        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "*big-scm*", 8u, nullptr) != 0u);
+        SUMMA_TEST_ASSERT(bred_dbg_launch_scheme_source(ed, "*big-scm*", src, false));
+        SUMMA_TEST_ASSERT(poll_until_state(ed, BRED_DBG_STOPPED, 2000));
+
+        const char* names[3] = {"big-list", "big-vec", "big-bv"};
+        for (int k = 0; k < 3; ++k) {
+            BredDbgVar* v = (BredDbgVar*)find_local(ed->dbg, names[k]);
+            SUMMA_TEST_ASSERT(v != nullptr && v->has_children);
+            SUMMA_TEST_ASSERT_EQ(100u, v->total_children);
+            SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, v));
+            SUMMA_TEST_ASSERT_EQ(32u, v->child_count);
+            SUMMA_TEST_ASSERT(v->has_more_pages);
+            SUMMA_TEST_ASSERT_EQ_STR("[0]", v->children[0].name);
+            SUMMA_TEST_ASSERT_EQ_STR("[31]", v->children[31].name);
+            if (k == 2) {
+                SUMMA_TEST_ASSERT_EQ_STR("5", v->children[0].display_val);
+                SUMMA_TEST_ASSERT_EQ_STR("0", v->children[31].display_val);
+            } else {
+                SUMMA_TEST_ASSERT_EQ_STR("31", v->children[31].display_val);
+            }
+            SUMMA_TEST_ASSERT(bred_dbg_var_set_page(ed, v, 96u));
+            SUMMA_TEST_ASSERT_EQ(96u, v->page_offset);
+            SUMMA_TEST_ASSERT_EQ(4u, v->child_count);
+            SUMMA_TEST_ASSERT(!v->has_more_pages);
+            SUMMA_TEST_ASSERT_EQ_STR("[99]", v->children[3].name);
+            SUMMA_TEST_ASSERT_EQ_STR("99", v->children[3].display_val);
+        }
+
+        /* Target Scheme watch returns an expandable paginated vector */
+        uint32_t wid = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(vector-copy big-vec 0 80)");
+        SUMMA_TEST_ASSERT(wid != 0u);
+        BredDbgWatch* sw = &ed->dbg->watches[ed->dbg->watch_count - 1u];
+        SUMMA_TEST_ASSERT(!sw->has_error);
+        SUMMA_TEST_ASSERT_EQ(80u, sw->var.total_children);
+        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &sw->var));
+        SUMMA_TEST_ASSERT_EQ(32u, sw->var.child_count);
+        SUMMA_TEST_ASSERT(sw->var.has_more_pages);
+        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, &sw->var));
+        SUMMA_TEST_ASSERT_EQ(32u, sw->var.page_offset);
+        SUMMA_TEST_ASSERT_EQ_STR("32", sw->var.children[0].display_val);
+
+        SUMMA_TEST_ASSERT(bred_dbg_stop(ed));
+    }
+}
+
+static void test_dbg_dynamic_array_pointer_int_pairing(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        bred_dbg_use_mock_backend(ed);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+
+        /* Interactive two-step pairing in reverse order: integer first, pointer second */
+        BredDbgVar* dyn_len = (BredDbgVar*)find_local(ed->dbg, "dyn_len");
+        BredDbgVar* dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
+        SUMMA_TEST_ASSERT(dyn_len != nullptr && dyn_buf != nullptr);
+        SUMMA_TEST_ASSERT(bred_dbg_pair_select_var(ed, dyn_len, nullptr));
+        SUMMA_TEST_ASSERT(ed->dbg->pair_select_active && ed->dbg->pair_has_len && !ed->dbg->pair_has_ptr);
+        SUMMA_TEST_ASSERT(bred_dbg_pair_select_var(ed, dyn_buf, nullptr));
+        SUMMA_TEST_ASSERT(!ed->dbg->pair_select_active);
+
+        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
+        SUMMA_TEST_ASSERT(dyn_buf != nullptr && dyn_buf->is_dyn_array);
+        SUMMA_TEST_ASSERT_EQ(75u, dyn_buf->total_children);
+        SUMMA_TEST_ASSERT(dyn_buf->expanded);
+        SUMMA_TEST_ASSERT_EQ(32u, dyn_buf->child_count);
+        SUMMA_TEST_ASSERT(dyn_buf->has_more_pages);
+        SUMMA_TEST_ASSERT_EQ_STR("[0]", dyn_buf->children[0].name);
+        SUMMA_TEST_ASSERT_EQ_STR("1001", dyn_buf->children[0].display_val);
+
+        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, dyn_buf));
+        SUMMA_TEST_ASSERT_EQ(32u, dyn_buf->page_offset);
+        SUMMA_TEST_ASSERT_EQ_STR("[32]", dyn_buf->children[0].name);
+        SUMMA_TEST_ASSERT(bred_dbg_var_set_page(ed, dyn_buf, 64u));
+        SUMMA_TEST_ASSERT_EQ(11u, dyn_buf->child_count);
+        SUMMA_TEST_ASSERT(!dyn_buf->has_more_pages);
+        SUMMA_TEST_ASSERT_EQ_STR("[74]", dyn_buf->children[10].name);
+
+        /* Step preserves pairing, expansion, page, and updates element values */
+        char prev74[BRED_DBG_VALUE_CAP];
+        snprintf(prev74, sizeof(prev74), "%s", dyn_buf->children[10].raw_val);
+        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
+        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
+        SUMMA_TEST_ASSERT(dyn_buf != nullptr && dyn_buf->is_dyn_array && dyn_buf->expanded);
+        SUMMA_TEST_ASSERT_EQ(64u, dyn_buf->page_offset);
+        SUMMA_TEST_ASSERT(strcmp(prev74, dyn_buf->children[10].raw_val) != 0);
+        SUMMA_TEST_ASSERT(dyn_buf->children[10].changed);
+
+        /* Unpair cleanly */
+        SUMMA_TEST_ASSERT(bred_dbg_unpair_array(ed, dyn_buf->dyn_assoc_id));
+        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
+        SUMMA_TEST_ASSERT(dyn_buf != nullptr && !dyn_buf->is_dyn_array);
+        SUMMA_TEST_ASSERT(strstr(dyn_buf->display_val, "[len=") == nullptr);
+        SUMMA_TEST_ASSERT_EQ(0u, dyn_buf->child_count);
+
+        /* Pair sibling struct fields pkt.data + pkt.count -> type rule applies to watch pkt too */
+        BredDbgVar* pkt = (BredDbgVar*)find_local(ed->dbg, "pkt");
+        SUMMA_TEST_ASSERT(pkt != nullptr && bred_dbg_toggle_var_expand(ed, pkt));
+        SUMMA_TEST_ASSERT_EQ(2u, pkt->child_count);
+        SUMMA_TEST_ASSERT(bred_dbg_pair_select_var(ed, &pkt->children[0], pkt));
+        SUMMA_TEST_ASSERT(bred_dbg_pair_select_var(ed, &pkt->children[1], pkt));
+        pkt = (BredDbgVar*)find_local(ed->dbg, "pkt");
+        SUMMA_TEST_ASSERT(pkt != nullptr && pkt->expanded && pkt->children[0].is_dyn_array);
+        SUMMA_TEST_ASSERT_EQ(40u, pkt->children[0].total_children);
+        SUMMA_TEST_ASSERT(pkt->children[0].expanded);
+        SUMMA_TEST_ASSERT_EQ(32u, pkt->children[0].child_count);
+        SUMMA_TEST_ASSERT(pkt->children[0].has_more_pages);
+
+        uint32_t wpkt_id = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "pkt");
+        SUMMA_TEST_ASSERT(wpkt_id != 0u);
+        BredDbgWatch* wpkt = &ed->dbg->watches[ed->dbg->watch_count - 1u];
+        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wpkt->var));
+        SUMMA_TEST_ASSERT_EQ(2u, wpkt->var.child_count);
+        SUMMA_TEST_ASSERT(wpkt->var.children[0].is_dyn_array);
+        SUMMA_TEST_ASSERT_EQ(40u, wpkt->var.children[0].total_children);
+
+        /* Scheme API smoke check */
+        char out[128] = {0}, err[128] = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
+            ed, "(dbg/pair-array! \"dyn_buf\" \"dyn_len\")", out, sizeof(out), err, sizeof(err)));
+        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
+        SUMMA_TEST_ASSERT(dyn_buf != nullptr && dyn_buf->is_dyn_array);
+        SUMMA_TEST_ASSERT(
+            bred_dbg_eval_scheme_expr(ed, "(dbg/unpair-array! \"dyn_buf\")", out, sizeof(out), err, sizeof(err)));
+        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
+        SUMMA_TEST_ASSERT(dyn_buf != nullptr && !dyn_buf->is_dyn_array);
+        SUMMA_TEST_ASSERT(
+            bred_dbg_eval_scheme_expr(ed, "(dbg/set-page-size! 16)", out, sizeof(out), err, sizeof(err)));
+        SUMMA_TEST_ASSERT_EQ(16u, bred_dbg_page_size(ed->dbg));
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_dbg", argc, argv);
     SUMMA_TEST_RUN(test_dbg_mock_lifecycle_and_stepping);
@@ -1366,5 +1699,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_dbg_daybreak_step_filtering);
     SUMMA_TEST_RUN(test_dbg_scheme_backend_file_stepping_and_spans);
     SUMMA_TEST_RUN(test_dbg_scheme_backend_cond_bp_inline_stop_restart);
+    SUMMA_TEST_RUN(test_dbg_persistent_expansion_across_steps);
+    SUMMA_TEST_RUN(test_dbg_expandable_watches_and_host_scheme_watches);
+    SUMMA_TEST_RUN(test_dbg_array_pagination_mock_and_scheme);
+    SUMMA_TEST_RUN(test_dbg_dynamic_array_pointer_int_pairing);
     return summa_test_end();
 }

@@ -21,6 +21,8 @@ void bred_dbg_scheme_attach(struct BredEditor* ed);
 void bred_dbg_scheme_free(BredDbgState* dbg);
 
 void bred_dbg_eval_scheme_watches(struct BredEditor* ed);
+void bred_dbg_scheme_free_host_val(void* hv);
+bool bred_dbg_scheme_expand_var(struct BredEditor* ed, BredDbgVar* var);
 bool bred_dbg_eval_scheme_expr(
     struct BredEditor* ed, const char* expr, char* out_val, size_t val_cap, char* out_err, size_t err_cap);
 bool bred_dbg_eval_scheme_predicate(

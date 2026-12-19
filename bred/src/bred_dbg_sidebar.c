@@ -15,7 +15,9 @@ static const float SB_PAD_X = 6.0f;
 
 typedef enum {
     SB_ROW_SEC_LOCALS = 0,
+    SB_ROW_PAIR_BANNER,
     SB_ROW_VAR,
+    SB_ROW_VAR_PAGER,
     SB_ROW_SEC_WATCH,
     SB_ROW_WATCH,
     SB_ROW_SEC_STACK,
@@ -35,6 +37,7 @@ typedef struct {
     int         depth;
     size_t      index;
     BredDbgVar* var;
+    BredDbgVar* parent;
     uint32_t    id;
     char        label[192];
 } SbRow;
@@ -64,14 +67,32 @@ static void sb_rows_push(SbRowList* list, SbRow row) {
     list->items[list->count++] = row;
 }
 
-static void sb_collect_vars(SbRowList* list, BredDbgVar* vars, size_t count, int depth) {
+static void sb_collect_var_children(SbRowList* list, const BredDbgState* dbg, BredDbgVar* parent, int depth) {
+    if (!parent || depth > 6)
+        return;
+    size_t psize = bred_dbg_page_size(dbg);
+    if (parent->page_offset > 0u || parent->has_more_pages || parent->total_children > psize) {
+        sb_rows_push(list, (SbRow){.kind = SB_ROW_VAR_PAGER, .depth = depth, .var = parent, .parent = parent});
+    }
+    if (!parent->children || parent->child_count == 0u)
+        return;
+    for (size_t i = 0; i < parent->child_count; ++i) {
+        BredDbgVar* c = &parent->children[i];
+        sb_rows_push(list, (SbRow){.kind = SB_ROW_VAR, .depth = depth, .index = i, .var = c, .parent = parent});
+        if (c->expanded) {
+            sb_collect_var_children(list, dbg, c, depth + 1);
+        }
+    }
+}
+
+static void sb_collect_vars(SbRowList* list, const BredDbgState* dbg, BredDbgVar* vars, size_t count, int depth) {
     if (depth > 6)
         return;
     for (size_t i = 0; i < count; ++i) {
         BredDbgVar* v = &vars[i];
-        sb_rows_push(list, (SbRow){.kind = SB_ROW_VAR, .depth = depth, .index = i, .var = v});
-        if (v->expanded && v->child_count > 0 && v->children) {
-            sb_collect_vars(list, v->children, v->child_count, depth + 1);
+        sb_rows_push(list, (SbRow){.kind = SB_ROW_VAR, .depth = depth, .index = i, .var = v, .parent = nullptr});
+        if (v->expanded) {
+            sb_collect_var_children(list, dbg, v, depth + 1);
         }
     }
 }
@@ -81,12 +102,15 @@ static void sb_build_rows(BredDbgState* dbg, SbRowList* out) {
         return;
     switch (dbg->sidebar_tab) {
     case BRED_DBG_TAB_INSPECT:
+        if (dbg->pair_select_active) {
+            sb_rows_push(out, (SbRow){.kind = SB_ROW_PAIR_BANNER});
+        }
         sb_rows_push(out, (SbRow){.kind = SB_ROW_SEC_LOCALS});
         if (dbg->sec_open_locals) {
             if (dbg->local_count == 0) {
                 sb_rows_push(out, (SbRow){.kind = SB_ROW_EMPTY, .label = "(no locals)"});
             } else {
-                sb_collect_vars(out, dbg->locals, dbg->local_count, 0);
+                sb_collect_vars(out, dbg, dbg->locals, dbg->local_count, 0);
             }
         }
         sb_rows_push(out, (SbRow){.kind = SB_ROW_SEC_WATCH});
@@ -95,7 +119,17 @@ static void sb_build_rows(BredDbgState* dbg, SbRowList* out) {
                 sb_rows_push(out, (SbRow){.kind = SB_ROW_EMPTY, .label = "(no watches)"});
             } else {
                 for (size_t i = 0; i < dbg->watch_count; ++i) {
-                    sb_rows_push(out, (SbRow){.kind = SB_ROW_WATCH, .index = i, .id = dbg->watches[i].id});
+                    BredDbgWatch* w = &dbg->watches[i];
+                    sb_rows_push(out,
+                                 (SbRow){.kind   = SB_ROW_WATCH,
+                                         .depth  = 0,
+                                         .index  = i,
+                                         .var    = &w->var,
+                                         .parent = nullptr,
+                                         .id     = w->id});
+                    if (!w->has_error && w->var.expanded) {
+                        sb_collect_var_children(out, dbg, &w->var, 1);
+                    }
                 }
             }
         }
@@ -332,9 +366,54 @@ void bred_dbg_sidebar_render(BredEditor* ed, KmDrawList* dl, const BredTheme* th
             }
             break;
         }
+        case SB_ROW_PAIR_BANNER: {
+            km_draw_rect(dl, rr, th->modeline_inactive_bg);
+            km_draw_rect(dl, (KmRect){rr.x, rr.y + rr.h - 1.0f, rr.w, 1.0f}, th->accent);
+            char banner[256];
+            if (dbg->pair_has_ptr)
+                snprintf(banner, sizeof(banner), "Pair: ptr=%.80s -> pick int", dbg->pair_ptr_name);
+            else
+                snprintf(banner, sizeof(banner), "Pair: len=%.80s -> pick ptr", dbg->pair_len_name);
+            km_draw_push_clip(dl, (KmRect){rr.x, rr.y, rr.w > 36.0f ? (rr.w - 36.0f) : rr.w, rr.h});
+            sb_draw_text(ed, dl, banner, rr.x + SB_PAD_X, texty, th->accent);
+            km_draw_pop_clip(dl);
+            KmRect br_esc = {0};
+            if (sb_row_btn_rect(rr, 28.0f, 4.0f, &br_esc))
+                sb_draw_mini_btn(ed, dl, br_esc, "Esc", th, th->fg, fh);
+            break;
+        }
+        case SB_ROW_VAR_PAGER: {
+            const BredDbgVar* v      = r->var;
+            float             indent = SB_PAD_X + (float)r->depth * 12.0f;
+            size_t            start  = v ? v->page_offset : 0u;
+            size_t            cnt    = v ? v->child_count : 0u;
+            size_t            end    = (cnt > 0u) ? (start + cnt - 1u) : start;
+            char              plbl[128];
+            if (cnt == 0u)
+                snprintf(plbl, sizeof(plbl), "[empty]");
+            else if (v && v->total_children > 0u)
+                snprintf(plbl, sizeof(plbl), "[%zu..%zu / %zu]", start, end, v->total_children);
+            else if (v && v->has_more_pages)
+                snprintf(plbl, sizeof(plbl), "[%zu..%zu+]", start, end);
+            else
+                snprintf(plbl, sizeof(plbl), "[%zu..%zu]", start, end);
+            km_draw_push_clip(dl, (KmRect){rr.x, rr.y, rr.w > 54.0f ? (rr.w - 54.0f) : rr.w, rr.h});
+            sb_draw_text(ed, dl, plbl, rr.x + indent, texty, th->accent);
+            km_draw_pop_clip(dl);
+            KmRect br_prev = {0}, br_next = {0};
+            bool   can_prev = (v && v->page_offset > 0u);
+            bool   can_next = (v && v->has_more_pages);
+            if (sb_row_btn_rect(rr, 20.0f, 4.0f, &br_next))
+                sb_draw_mini_btn(ed, dl, br_next, ">", th, can_next ? th->accent : th->gutter_fg, fh);
+            if (sb_row_btn_rect(rr, 20.0f, 27.0f, &br_prev))
+                sb_draw_mini_btn(ed, dl, br_prev, "<", th, can_prev ? th->accent : th->gutter_fg, fh);
+            break;
+        }
         case SB_ROW_VAR: {
             const BredDbgVar* v      = r->var;
             float             indent = SB_PAD_X + (float)r->depth * 12.0f;
+            bool              is_ptr = (v->val_kind == BRED_DBG_VAL_POINTER);
+            bool              is_int = (v->val_kind == BRED_DBG_VAL_INT || v->val_kind == BRED_DBG_VAL_UINT);
             char              pbuf[BRED_DBG_VALUE_CAP];
             const char*       val_s = v->display_val[0] ? v->display_val : v->raw_val;
             if (v->fmt == BRED_DBG_FMT_AUTO && bred_dbg_format_with_printer(ed, v, pbuf, sizeof(pbuf)))
@@ -345,38 +424,81 @@ void bred_dbg_sidebar_render(BredEditor* ed, KmDrawList* dl, const BredTheme* th
                 snprintf(line, sizeof(line), "%c %.120s: %.240s (%.120s)", mark, v->name, val_s, v->type_name);
             else
                 snprintf(line, sizeof(line), "%c %.120s: %.240s", mark, v->name, val_s);
-            km_draw_push_clip(dl, (KmRect){rr.x, rr.y, rr.w > 54.0f ? (rr.w - 54.0f) : rr.w, rr.h});
+            bool  want_pair_ptr = (dbg->pair_select_active && !dbg->pair_has_ptr && is_ptr);
+            bool  want_pair_len = (dbg->pair_select_active && !dbg->pair_has_len && is_int);
+            float reserve       = (want_pair_ptr || want_pair_len) ? 42.0f : (is_ptr ? 78.0f : 54.0f);
+            km_draw_push_clip(dl, (KmRect){rr.x, rr.y, rr.w > reserve ? (rr.w - reserve) : rr.w, rr.h});
             sb_draw_text(ed, dl, line, rr.x + indent, texty, v->changed ? th->dbg_changed_fg : th->fg);
             km_draw_pop_clip(dl);
-            KmRect br_w = {0}, br_f = {0};
-            if (sb_row_btn_rect(rr, 24.0f, 4.0f, &br_w))
-                sb_draw_mini_btn(ed, dl, br_w, "+W", th, th->fg, fh);
-            if (sb_row_btn_rect(rr, 20.0f, 31.0f, &br_f))
-                sb_draw_mini_btn(ed, dl, br_f, sb_fmt_tag(v->fmt), th, th->gutter_fg, fh);
+            if (want_pair_ptr || want_pair_len) {
+                KmRect br_p = {0};
+                if (sb_row_btn_rect(rr, 34.0f, 4.0f, &br_p))
+                    sb_draw_mini_btn(ed, dl, br_p, want_pair_ptr ? "ptr" : "len", th, th->accent, fh);
+            } else {
+                KmRect br_w = {0}, br_f = {0}, br_a = {0};
+                if (sb_row_btn_rect(rr, 24.0f, 4.0f, &br_w))
+                    sb_draw_mini_btn(ed, dl, br_w, "+W", th, th->fg, fh);
+                if (sb_row_btn_rect(rr, 20.0f, 31.0f, &br_f))
+                    sb_draw_mini_btn(ed, dl, br_f, sb_fmt_tag(v->fmt), th, th->gutter_fg, fh);
+                if (is_ptr && sb_row_btn_rect(rr, 20.0f, 54.0f, &br_a))
+                    sb_draw_mini_btn(ed, dl, br_a, "[]", th, v->is_dyn_array ? th->accent : th->gutter_fg, fh);
+            }
             break;
         }
         case SB_ROW_WATCH: {
             const BredDbgWatch* w      = &dbg->watches[r->index];
+            const BredDbgVar*   v      = &w->var;
             bool                is_scm = (w->kind == BRED_DBG_WATCH_SCHEME);
-            char                line[640];
+            bool                is_ptr = (!w->has_error && v->val_kind == BRED_DBG_VAL_POINTER);
+            bool is_int = (!w->has_error && (v->val_kind == BRED_DBG_VAL_INT || v->val_kind == BRED_DBG_VAL_UINT));
+            char mark   = (!w->has_error && v->has_children) ? (v->expanded ? 'v' : '>') : ' ';
+            char pbuf[BRED_DBG_VALUE_CAP];
+            const char* val_s = w->value;
+            if (!w->has_error) {
+                val_s = v->display_val[0] ? v->display_val : w->value;
+                if (v->fmt == BRED_DBG_FMT_AUTO && bred_dbg_format_with_printer(ed, v, pbuf, sizeof(pbuf)))
+                    val_s = pbuf;
+            }
+            char line[640];
             if (w->has_error)
                 snprintf(line,
                          sizeof(line),
-                         "%s%.240s = %.240s",
+                         "%c %s%.220s: %.220s",
+                         mark,
                          is_scm ? "[SCM] " : "",
                          w->expr,
                          w->error_msg[0] ? w->error_msg : w->value);
+            else if (w->type_name[0])
+                snprintf(line,
+                         sizeof(line),
+                         "%c %s%.200s: %.220s (%.100s)",
+                         mark,
+                         is_scm ? "[SCM] " : "",
+                         w->expr,
+                         val_s,
+                         w->type_name);
             else
-                snprintf(line, sizeof(line), "%s%.240s = %.240s", is_scm ? "[SCM] " : "", w->expr, w->value);
-            KmColor col = w->has_error ? th->diag_error_fg : (w->changed ? th->dbg_changed_fg : th->fg);
-            km_draw_push_clip(dl, (KmRect){rr.x, rr.y, rr.w > 50.0f ? (rr.w - 50.0f) : rr.w, rr.h});
+                snprintf(line, sizeof(line), "%c %s%.220s: %.220s", mark, is_scm ? "[SCM] " : "", w->expr, val_s);
+            KmColor col           = w->has_error ? th->diag_error_fg : (w->changed ? th->dbg_changed_fg : th->fg);
+            bool    want_pair_ptr = (dbg->pair_select_active && !dbg->pair_has_ptr && is_ptr);
+            bool    want_pair_len = (dbg->pair_select_active && !dbg->pair_has_len && is_int);
+            float   reserve       = (want_pair_ptr || want_pair_len) ? 42.0f : (is_ptr ? 72.0f : 50.0f);
+            km_draw_push_clip(dl, (KmRect){rr.x, rr.y, rr.w > reserve ? (rr.w - reserve) : rr.w, rr.h});
             sb_draw_text(ed, dl, line, rr.x + SB_PAD_X, texty, col);
             km_draw_pop_clip(dl);
-            KmRect br_x = {0}, br_f = {0};
-            if (sb_row_btn_rect(rr, 18.0f, 4.0f, &br_x))
-                sb_draw_mini_btn(ed, dl, br_x, "x", th, th->diag_error_fg, fh);
-            if (!is_scm && sb_row_btn_rect(rr, 20.0f, 25.0f, &br_f))
-                sb_draw_mini_btn(ed, dl, br_f, sb_fmt_tag(w->fmt), th, th->gutter_fg, fh);
+            if (want_pair_ptr || want_pair_len) {
+                KmRect br_p = {0};
+                if (sb_row_btn_rect(rr, 34.0f, 4.0f, &br_p))
+                    sb_draw_mini_btn(ed, dl, br_p, want_pair_ptr ? "ptr" : "len", th, th->accent, fh);
+            } else {
+                KmRect br_x = {0}, br_f = {0}, br_a = {0};
+                if (sb_row_btn_rect(rr, 18.0f, 4.0f, &br_x))
+                    sb_draw_mini_btn(ed, dl, br_x, "x", th, th->diag_error_fg, fh);
+                if (!w->has_error && sb_row_btn_rect(rr, 20.0f, 25.0f, &br_f))
+                    sb_draw_mini_btn(ed, dl, br_f, sb_fmt_tag(w->fmt), th, th->gutter_fg, fh);
+                if (is_ptr && sb_row_btn_rect(rr, 20.0f, 48.0f, &br_a))
+                    sb_draw_mini_btn(ed, dl, br_a, "[]", th, v->is_dyn_array ? th->accent : th->gutter_fg, fh);
+            }
             break;
         }
         case SB_ROW_THREAD: {
@@ -522,9 +644,23 @@ static void sb_activate_row(BredEditor* ed, const SbRow* r) {
     case SB_ROW_SEC_BPS:
         dbg->sec_open_bps = !dbg->sec_open_bps;
         break;
+    case SB_ROW_PAIR_BANNER:
+        bred_dbg_pair_select_cancel(ed);
+        snprintf(ed->echo, sizeof(ed->echo), "Array pairing canceled");
+        break;
     case SB_ROW_VAR:
         if (r->var)
             (void)bred_dbg_toggle_var_expand(ed, r->var);
+        break;
+    case SB_ROW_WATCH:
+        if (r->index < dbg->watch_count && !dbg->watches[r->index].has_error)
+            (void)bred_dbg_toggle_var_expand(ed, &dbg->watches[r->index].var);
+        break;
+    case SB_ROW_VAR_PAGER:
+        if (r->var) {
+            snprintf(dbg->goto_index_var_path, sizeof(dbg->goto_index_var_path), "%.255s", r->var->ui_path);
+            bred_minibuffer_open(ed, BRED_MINI_DBG_GOTO_INDEX, "");
+        }
         break;
     case SB_ROW_THREAD:
         if (dbg->thread_count > 1u) {
@@ -666,8 +802,35 @@ bool bred_dbg_sidebar_handle_mouse(BredEditor* ed, const KmInputState* input) {
                 sb_rows_free(&rows);
                 return true;
             }
+        } else if (r->kind == SB_ROW_PAIR_BANNER) {
+            KmRect br_esc = {0};
+            if (sb_row_btn_rect(rr, 28.0f, 4.0f, &br_esc) && km_rect_contains(br_esc, mx, my)) {
+                bred_dbg_pair_select_cancel(ed);
+                snprintf(ed->echo, sizeof(ed->echo), "Array pairing canceled");
+                sb_rows_free(&rows);
+                return true;
+            }
+        } else if (r->kind == SB_ROW_VAR_PAGER && r->var) {
+            KmRect br_prev = {0}, br_next = {0};
+            if (sb_row_btn_rect(rr, 20.0f, 4.0f, &br_next) && km_rect_contains(br_next, mx, my)) {
+                (void)bred_dbg_var_next_page(ed, r->var);
+                sb_rows_free(&rows);
+                return true;
+            }
+            if (sb_row_btn_rect(rr, 20.0f, 27.0f, &br_prev) && km_rect_contains(br_prev, mx, my)) {
+                (void)bred_dbg_var_prev_page(ed, r->var);
+                sb_rows_free(&rows);
+                return true;
+            }
         } else if (r->kind == SB_ROW_VAR && r->var) {
-            KmRect br_w = {0}, br_f = {0};
+            bool is_ptr = (r->var->val_kind == BRED_DBG_VAL_POINTER);
+            bool is_int = (r->var->val_kind == BRED_DBG_VAL_INT || r->var->val_kind == BRED_DBG_VAL_UINT);
+            if (dbg->pair_select_active && ((!dbg->pair_has_ptr && is_ptr) || (!dbg->pair_has_len && is_int))) {
+                (void)bred_dbg_pair_select_var(ed, r->var, r->parent);
+                sb_rows_free(&rows);
+                return true;
+            }
+            KmRect br_w = {0}, br_f = {0}, br_a = {0};
             if (sb_row_btn_rect(rr, 24.0f, 4.0f, &br_w) && km_rect_contains(br_w, mx, my)) {
                 const char* expr = r->var->eval_expr[0] ? r->var->eval_expr : r->var->name;
                 (void)bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, expr);
@@ -675,21 +838,44 @@ bool bred_dbg_sidebar_handle_mouse(BredEditor* ed, const KmInputState* input) {
                 return true;
             }
             if (sb_row_btn_rect(rr, 20.0f, 31.0f, &br_f) && km_rect_contains(br_f, mx, my)) {
-                r->var->fmt = bred_dbg_format_cycle(r->var->fmt);
-                bred_dbg_format_var(r->var);
+                (void)bred_dbg_var_cycle_format(ed, r->var);
+                sb_rows_free(&rows);
+                return true;
+            }
+            if (is_ptr && sb_row_btn_rect(rr, 20.0f, 54.0f, &br_a) && km_rect_contains(br_a, mx, my)) {
+                if (r->var->is_dyn_array)
+                    (void)bred_dbg_unpair_array(ed, r->var->dyn_assoc_id);
+                else
+                    (void)bred_dbg_pair_select_var(ed, r->var, r->parent);
                 sb_rows_free(&rows);
                 return true;
             }
         } else if (r->kind == SB_ROW_WATCH && r->index < dbg->watch_count) {
-            KmRect br_x = {0}, br_f = {0};
+            BredDbgWatch* w      = &dbg->watches[r->index];
+            bool          is_ptr = (!w->has_error && w->var.val_kind == BRED_DBG_VAL_POINTER);
+            bool          is_int =
+                (!w->has_error && (w->var.val_kind == BRED_DBG_VAL_INT || w->var.val_kind == BRED_DBG_VAL_UINT));
+            if (dbg->pair_select_active && ((!dbg->pair_has_ptr && is_ptr) || (!dbg->pair_has_len && is_int))) {
+                (void)bred_dbg_pair_select_var(ed, &w->var, nullptr);
+                sb_rows_free(&rows);
+                return true;
+            }
+            KmRect br_x = {0}, br_f = {0}, br_a = {0};
             if (sb_row_btn_rect(rr, 18.0f, 4.0f, &br_x) && km_rect_contains(br_x, mx, my)) {
                 (void)bred_dbg_remove_watch(ed, r->id);
                 sb_rows_free(&rows);
                 return true;
             }
-            if (dbg->watches[r->index].kind == BRED_DBG_WATCH_NATIVE && sb_row_btn_rect(rr, 20.0f, 25.0f, &br_f) &&
-                km_rect_contains(br_f, mx, my)) {
+            if (!w->has_error && sb_row_btn_rect(rr, 20.0f, 25.0f, &br_f) && km_rect_contains(br_f, mx, my)) {
                 (void)bred_dbg_cycle_watch_format(ed, r->id);
+                sb_rows_free(&rows);
+                return true;
+            }
+            if (is_ptr && sb_row_btn_rect(rr, 20.0f, 48.0f, &br_a) && km_rect_contains(br_a, mx, my)) {
+                if (w->var.is_dyn_array)
+                    (void)bred_dbg_unpair_array(ed, w->var.dyn_assoc_id);
+                else
+                    (void)bred_dbg_pair_select_var(ed, &w->var, nullptr);
                 sb_rows_free(&rows);
                 return true;
             }
@@ -730,6 +916,11 @@ bool bred_dbg_sidebar_handle_key(BredEditor* ed, const KmInputState* input) {
 
     bool ctrl = (input->mods & KM_MOD_CTRL) != 0u;
     if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {
+        if (dbg->pair_select_active) {
+            bred_dbg_pair_select_cancel(ed);
+            snprintf(ed->echo, sizeof(ed->echo), "Array pairing canceled");
+            return true;
+        }
         dbg->sidebar_focused = false;
         snprintf(ed->echo, sizeof(ed->echo), "Editor focused");
         return true;
@@ -772,15 +963,55 @@ bool bred_dbg_sidebar_handle_key(BredEditor* ed, const KmInputState* input) {
         handled = true;
     } else if (input->keys_pressed[KM_KEY_ENTER] || input->keys_pressed[KM_KEY_TAB] || ch == ' ') {
         if (dbg->sidebar_selected_row >= 0 && (size_t)dbg->sidebar_selected_row < rows.count) {
-            sb_activate_row(ed, &rows.items[dbg->sidebar_selected_row]);
+            const SbRow* r = &rows.items[dbg->sidebar_selected_row];
+            if (dbg->pair_select_active &&
+                (r->kind == SB_ROW_VAR ||
+                 (r->kind == SB_ROW_WATCH && r->index < dbg->watch_count && !dbg->watches[r->index].has_error))) {
+                (void)bred_dbg_pair_select_var(ed, r->var, r->parent);
+            } else {
+                sb_activate_row(ed, r);
+            }
+        }
+        handled = true;
+    } else if (ch == 'a') {
+        if (dbg->sidebar_selected_row >= 0 && (size_t)dbg->sidebar_selected_row < rows.count) {
+            const SbRow* r = &rows.items[dbg->sidebar_selected_row];
+            if (r->kind == SB_ROW_VAR && r->var) {
+                (void)bred_dbg_pair_select_var(ed, r->var, r->parent);
+            } else if (r->kind == SB_ROW_WATCH && r->index < dbg->watch_count && !dbg->watches[r->index].has_error) {
+                (void)bred_dbg_pair_select_var(ed, &dbg->watches[r->index].var, nullptr);
+            }
+        }
+        handled = true;
+    } else if (ch == 'u' || ch == 'A') {
+        if (dbg->sidebar_selected_row >= 0 && (size_t)dbg->sidebar_selected_row < rows.count) {
+            const SbRow* r = &rows.items[dbg->sidebar_selected_row];
+            if (r->var && r->var->is_dyn_array) {
+                (void)bred_dbg_unpair_array(ed, r->var->dyn_assoc_id);
+            }
+        }
+        handled = true;
+    } else if (input->keys_pressed[KM_KEY_LEFT] || ch == '[') {
+        if (dbg->sidebar_selected_row >= 0 && (size_t)dbg->sidebar_selected_row < rows.count) {
+            const SbRow* r = &rows.items[dbg->sidebar_selected_row];
+            if ((r->kind == SB_ROW_VAR_PAGER || r->kind == SB_ROW_VAR || r->kind == SB_ROW_WATCH) && r->var) {
+                (void)bred_dbg_var_prev_page(ed, r->var);
+            }
+        }
+        handled = true;
+    } else if (input->keys_pressed[KM_KEY_RIGHT] || ch == ']') {
+        if (dbg->sidebar_selected_row >= 0 && (size_t)dbg->sidebar_selected_row < rows.count) {
+            const SbRow* r = &rows.items[dbg->sidebar_selected_row];
+            if ((r->kind == SB_ROW_VAR_PAGER || r->kind == SB_ROW_VAR || r->kind == SB_ROW_WATCH) && r->var) {
+                (void)bred_dbg_var_next_page(ed, r->var);
+            }
         }
         handled = true;
     } else if (ch == '/') {
         if (dbg->sidebar_selected_row >= 0 && (size_t)dbg->sidebar_selected_row < rows.count) {
             const SbRow* r = &rows.items[dbg->sidebar_selected_row];
             if (r->kind == SB_ROW_VAR && r->var) {
-                r->var->fmt = bred_dbg_format_cycle(r->var->fmt);
-                bred_dbg_format_var(r->var);
+                (void)bred_dbg_var_cycle_format(ed, r->var);
             } else if (r->kind == SB_ROW_WATCH) {
                 (void)bred_dbg_cycle_watch_format(ed, r->id);
             }

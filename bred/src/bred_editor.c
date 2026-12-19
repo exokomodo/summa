@@ -2056,6 +2056,28 @@ static bool bred_cmd_dbg_load_config(BredEditor* ed) {
     }
     return true;
 }
+static bool bred_cmd_dbg_pair_array(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_DBG_PAIR_ARRAY, "");
+    return true;
+}
+static bool bred_cmd_dbg_unpair_array(BredEditor* ed) {
+    if (ed->dbg && ed->dbg->array_assoc_count > 0u) {
+        uint32_t last_id = ed->dbg->array_assocs[ed->dbg->array_assoc_count - 1u].id;
+        return bred_dbg_unpair_array(ed, last_id);
+    }
+    snprintf(ed->echo, sizeof(ed->echo), "No dynamic array associations");
+    return false;
+}
+static bool bred_cmd_dbg_clear_array_pairs(BredEditor* ed) {
+    bred_dbg_clear_array_pairs(ed);
+    return true;
+}
+static bool bred_cmd_dbg_set_page_size(BredEditor* ed) {
+    char init[32];
+    snprintf(init, sizeof(init), "%zu", bred_dbg_page_size(ed->dbg));
+    bred_minibuffer_open(ed, BRED_MINI_DBG_PAGE_SIZE, init);
+    return true;
+}
 
 static void bred_register_builtins(BredEditor* ed) {
     struct Reg {
@@ -2300,6 +2322,13 @@ static void bred_register_builtins(BredEditor* ed) {
         {"dbg-mem-view", "Debugger", "Inspect target memory at address", bred_cmd_dbg_mem_view},
         {"dbg-focus-sidebar", "Debugger", "Show and focus debugger sidebar", bred_cmd_dbg_focus_sidebar},
         {"dbg-load-config", "Debugger", "Load .bred-debug.scm launch config", bred_cmd_dbg_load_config},
+        {"dbg-pair-array",
+         "Debugger",
+         "Associate pointer and integer length as dynamic array",
+         bred_cmd_dbg_pair_array},
+        {"dbg-unpair-array", "Debugger", "Remove last dynamic array association", bred_cmd_dbg_unpair_array},
+        {"dbg-clear-array-pairs", "Debugger", "Clear all dynamic array associations", bred_cmd_dbg_clear_array_pairs},
+        {"dbg-set-page-size", "Debugger", "Set array pagination page size (4-256)", bred_cmd_dbg_set_page_size},
         {"keyboard-quit", "Help", "Cancel current prefix or minibuffer action", bred_cmd_keyboard_quit},
     };
     for (size_t i = 0; i < sizeof(REGS) / sizeof(REGS[0]); ++i) {

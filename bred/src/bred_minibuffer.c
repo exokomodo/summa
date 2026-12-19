@@ -816,6 +816,65 @@ static void bred_mb_submit(BredEditor* ed) {
         } else {
             snprintf(ed->echo, sizeof(ed->echo), "Memory read failed for %.120s", arg);
         }
+    } else if (mode == BRED_MINI_DBG_PAIR_ARRAY && arg[0]) {
+        const char* p = arg;
+        while (*p && isspace((unsigned char)*p))
+            p++;
+        const char* sp = p;
+        while (*sp && !isspace((unsigned char)*sp))
+            sp++;
+        size_t plen = (size_t)(sp - p);
+        while (*sp && isspace((unsigned char)*sp))
+            sp++;
+        if (plen == 0u || !*sp) {
+            snprintf(ed->echo, sizeof(ed->echo), "Expected: <ptr_expr> <len_expr> (or <Type:ptr_field> <len_field>)");
+            ed->bell_triggered = true;
+        } else {
+            char first[BRED_DBG_VALUE_CAP];
+            if (plen >= sizeof(first))
+                plen = sizeof(first) - 1u;
+            memcpy(first, p, plen);
+            first[plen]     = '\0';
+            const char* col = strchr(first, ':');
+            if (col && col != first && col[1]) {
+                char   stype[BRED_DBG_SHORT_CAP];
+                size_t tlen = (size_t)(col - first);
+                if (tlen >= sizeof(stype))
+                    tlen = sizeof(stype) - 1u;
+                memcpy(stype, first, tlen);
+                stype[tlen] = '\0';
+                uint32_t id = bred_dbg_pair_array_fields(ed, stype, col + 1, sp);
+                snprintf(
+                    ed->echo, sizeof(ed->echo), "Paired %.64s.%.64s with %.64s (rule #%u)", stype, col + 1, sp, id);
+            } else {
+                uint32_t id = bred_dbg_pair_array_expr(ed, first, sp, "");
+                snprintf(ed->echo, sizeof(ed->echo), "Paired %.100s with %.100s (rule #%u)", first, sp, id);
+            }
+        }
+    } else if (mode == BRED_MINI_DBG_GOTO_INDEX && arg[0]) {
+        BredDbgState* dbg = bred_dbg_ensure(ed);
+        char*         end = nullptr;
+        long long     idx = strtoll(arg, &end, 10);
+        if (!dbg || !end || end == arg || idx < 0) {
+            snprintf(ed->echo, sizeof(ed->echo), "Invalid array index: %.120s", arg);
+            ed->bell_triggered = true;
+        } else {
+            BredDbgVar* v = bred_dbg_find_var_by_path(dbg, dbg->goto_index_var_path);
+            if (v && bred_dbg_var_set_page(ed, v, (size_t)idx)) {
+                snprintf(ed->echo, sizeof(ed->echo), "Showing %.100s from [%zu]", v->name, v->page_offset);
+            } else {
+                snprintf(ed->echo, sizeof(ed->echo), "Could not jump to index %lld", idx);
+            }
+        }
+    } else if (mode == BRED_MINI_DBG_PAGE_SIZE && arg[0]) {
+        char*     end = nullptr;
+        long long sz  = strtoll(arg, &end, 10);
+        if (!end || end == arg || sz <= 0) {
+            snprintf(ed->echo, sizeof(ed->echo), "Invalid page size: %.120s", arg);
+            ed->bell_triggered = true;
+        } else {
+            bred_dbg_set_page_size(ed, (size_t)sz);
+        }
     }
 }
 

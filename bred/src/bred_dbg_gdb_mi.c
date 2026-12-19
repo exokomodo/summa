@@ -707,6 +707,23 @@ static bool mi_locals(BredDbgBackend* be, BredDbgState* dbg, int64_t frame_id) {
     return true;
 }
 
+static void mi_synth_child_expr(const BredDbgVar* parent, BredDbgVar* child) {
+    if (!parent || !parent->eval_expr[0] || !child || !child->name[0])
+        return;
+    if (child->name[0] == '[') {
+        snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s)%.64s", parent->eval_expr, child->name);
+    } else if (isdigit((unsigned char)child->name[0]) && parent->val_kind == BRED_DBG_VAL_ARRAY) {
+        snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s)[%.64s]", parent->eval_expr, child->name);
+    } else if (parent->val_kind == BRED_DBG_VAL_POINTER) {
+        if (child->name[0] == '*')
+            snprintf(child->eval_expr, sizeof(child->eval_expr), "*(%.180s)", parent->eval_expr);
+        else
+            snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s)->%.64s", parent->eval_expr, child->name);
+    } else {
+        snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s).%.64s", parent->eval_expr, child->name);
+    }
+}
+
 static bool mi_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar* var) {
     BredMiCtx*   ctx = be->ctx;
     BredMiRecord res = {0};
@@ -723,12 +740,24 @@ static bool mi_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar* var
         bred_mi_record_free(&res);
         return false;
     }
-    char owned[128];
+    const char* nchild_s = bred_mi_get_str(res.results, "numchild");
+    size_t      nchild   = nchild_s ? (size_t)strtoull(nchild_s, nullptr, 10) : 0u;
+    char        owned[128];
     snprintf(owned, sizeof(owned), "%s", vname);
     var->var_ref = mi_register_varobj(ctx, owned);
     bred_mi_record_free(&res);
 
-    snprintf(cmd, sizeof(cmd), "-var-list-children --all-values %s", owned);
+    size_t psize = var->page_size ? var->page_size : bred_dbg_page_size(dbg);
+    if (psize == 0u)
+        psize = BRED_DBG_DEFAULT_PAGE_SIZE;
+    if (nchild > 0u && (var->val_kind == BRED_DBG_VAL_ARRAY || nchild > var->total_children))
+        var->total_children = nchild;
+    size_t start     = var->page_offset;
+    bool   use_range = (var->val_kind == BRED_DBG_VAL_ARRAY || var->total_children > psize || start > 0u);
+    if (use_range)
+        snprintf(cmd, sizeof(cmd), "-var-list-children --all-values %s %zu %zu", owned, start, start + psize);
+    else
+        snprintf(cmd, sizeof(cmd), "-var-list-children --all-values %s", owned);
     if (!mi_send_and_wait(ctx, dbg, cmd, &res, 3000))
         return false;
     const BredMiValue* ch = bred_mi_get(res.results, "children");
@@ -736,21 +765,33 @@ static bool mi_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar* var
         bred_dbg_var_free_children(var);
         var->children    = calloc(ch->pair_count, sizeof(BredDbgVar));
         var->child_count = 0;
+        var->child_cap   = ch->pair_count;
         for (size_t i = 0; i < ch->pair_count && var->children; ++i) {
             const BredMiValue* c  = ch->pairs[i].val;
             const char*        ex = bred_mi_get_str(c, "exp");
             const char*        vl = bred_mi_get_str(c, "value");
             const char*        ty = bred_mi_get_str(c, "type");
+            const char*        cn = bred_mi_get_str(c, "numchild");
             if (!ex)
                 continue;
             BredDbgVar* dst = &var->children[var->child_count++];
             snprintf(dst->name, sizeof(dst->name), "%s", ex);
-            snprintf(dst->eval_expr, sizeof(dst->eval_expr), "(%.180s).%.64s", var->eval_expr, ex);
+            mi_synth_child_expr(var, dst);
             snprintf(dst->type_name, sizeof(dst->type_name), "%s", ty ? ty : "");
             snprintf(dst->raw_val, sizeof(dst->raw_val), "%s", vl ? vl : "");
+            if (cn) {
+                size_t cnum = (size_t)strtoull(cn, nullptr, 10);
+                if (cnum > 0u) {
+                    dst->has_children   = true;
+                    dst->total_children = cnum;
+                }
+            }
             bred_dbg_parse_value_meta(dst);
         }
     }
+    var->page_size      = psize;
+    var->has_more_pages = (var->total_children > 0u) ? (start + var->child_count < var->total_children)
+                                                     : (use_range && var->child_count >= psize);
     bred_mi_record_free(&res);
     return true;
 }
@@ -786,6 +827,47 @@ static bool mi_eval_expr(BredDbgBackend* be,
     snprintf(out_err, err_cap, "%s", msg ? msg : "gdb evaluation failed");
     bred_mi_record_free(&res);
     return false;
+}
+
+static bool mi_eval_var(BredDbgBackend* be,
+                        BredDbgState*   dbg,
+                        int64_t         frame_id,
+                        const char*     expr,
+                        BredDbgVar*     out_var,
+                        char*           out_err,
+                        size_t          err_cap) {
+    BredMiCtx*   ctx = be->ctx;
+    BredMiRecord res = {0};
+    (void)frame_id;
+    char cmd[BRED_PATH_CAP + 64u];
+    snprintf(cmd, sizeof(cmd), "-var-create - * %s", expr);
+    if (mi_send_and_wait(ctx, dbg, cmd, &res, 3000) && strcmp(res.rec_class, "done") == 0) {
+        const char* val      = bred_mi_get_str(res.results, "value");
+        const char* ty       = bred_mi_get_str(res.results, "type");
+        const char* vname    = bred_mi_get_str(res.results, "name");
+        const char* nchild_s = bred_mi_get_str(res.results, "numchild");
+        size_t      nchild   = nchild_s ? (size_t)strtoull(nchild_s, nullptr, 10) : 0u;
+        snprintf(out_var->raw_val, sizeof(out_var->raw_val), "%s", val ? val : "");
+        snprintf(out_var->type_name, sizeof(out_var->type_name), "%s", ty ? ty : "");
+        if (vname)
+            out_var->var_ref = mi_register_varobj(ctx, vname);
+        if (nchild > 0u) {
+            out_var->has_children   = true;
+            out_var->total_children = nchild;
+        }
+        bred_dbg_parse_value_meta(out_var);
+        bred_mi_record_free(&res);
+        return true;
+    }
+    bred_mi_record_free(&res);
+    char val[BRED_DBG_VALUE_CAP]  = {0};
+    char type[BRED_DBG_SHORT_CAP] = {0};
+    if (!mi_eval_expr(be, dbg, frame_id, expr, val, sizeof(val), type, sizeof(type), out_err, err_cap))
+        return false;
+    snprintf(out_var->raw_val, sizeof(out_var->raw_val), "%s", val);
+    snprintf(out_var->type_name, sizeof(out_var->type_name), "%s", type);
+    bred_dbg_parse_value_meta(out_var);
+    return true;
 }
 
 static bool
@@ -935,6 +1017,7 @@ static const BredDbgBackendVTable GDB_MI_VT = {
     .refresh_locals    = mi_locals,
     .expand_var        = mi_expand_var,
     .eval_expr         = mi_eval_expr,
+    .eval_var          = mi_eval_var,
     .read_memory       = mi_read_memory,
     .refresh_registers = mi_registers,
     .refresh_disasm    = mi_disasm,

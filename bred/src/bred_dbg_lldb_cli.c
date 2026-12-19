@@ -644,38 +644,84 @@ static bool lldb_locals(BredDbgBackend* be, BredDbgState* dbg, int64_t frame_id)
     return true;
 }
 
+static void lldb_synth_child_expr(const BredDbgVar* parent, BredDbgVar* child) {
+    if (!parent || !parent->eval_expr[0] || !child || !child->name[0])
+        return;
+    if (child->name[0] == '[') {
+        snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s)%.64s", parent->eval_expr, child->name);
+    } else if (parent->val_kind == BRED_DBG_VAL_POINTER) {
+        if (child->name[0] == '*')
+            snprintf(child->eval_expr, sizeof(child->eval_expr), "*(%.180s)", parent->eval_expr);
+        else
+            snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s)->%.64s", parent->eval_expr, child->name);
+    } else {
+        snprintf(child->eval_expr, sizeof(child->eval_expr), "(%.180s).%.64s", parent->eval_expr, child->name);
+    }
+}
+
 static bool lldb_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar* var) {
     if (!var || !var->eval_expr[0])
         return false;
     char cmd[BRED_DBG_VALUE_CAP + 64u];
     snprintf(cmd, sizeof(cmd), "frame variable --depth 1 %s", var->eval_expr);
-    char* out = lldb_run_cmd(be->ctx, dbg, cmd, 3000);
-    if (!out)
-        return false;
+    char*       out    = lldb_run_cmd(be->ctx, dbg, cmd, 3000);
     BredDbgVar* parsed = nullptr;
     size_t      pc     = 0;
-    bool        ok     = bred_lldb_parse_vars(out, &parsed, &pc);
-    free(out);
+    bool        ok     = false;
+    if (out) {
+        ok = bred_lldb_parse_vars(out, &parsed, &pc);
+        free(out);
+    }
+    if (!ok || pc <= 1u) {
+        bred_dbg_vars_free(parsed, pc);
+        parsed = nullptr;
+        pc     = 0u;
+        snprintf(cmd, sizeof(cmd), "expression --depth 1 -- %s", var->eval_expr);
+        out = lldb_run_cmd(be->ctx, dbg, cmd, 3000);
+        if (!out)
+            return false;
+        ok = bred_lldb_parse_vars(out, &parsed, &pc);
+        free(out);
+    }
     if (!ok || pc <= 1u) {
         bred_dbg_vars_free(parsed, pc);
         return false;
     }
     /* First entry is the parent variable itself; subsequent entries are direct children. */
-    bred_dbg_var_free_children(var);
-    size_t      child_n = pc - 1u;
+    size_t total = pc - 1u;
+    size_t psize = var->page_size ? var->page_size : bred_dbg_page_size(dbg);
+    if (psize == 0u)
+        psize = BRED_DBG_DEFAULT_PAGE_SIZE;
+    size_t start = var->page_offset;
+    if (start >= total) {
+        start            = ((total - 1u) / psize) * psize;
+        var->page_offset = start;
+    }
+    size_t end = start + psize;
+    if (end > total)
+        end = total;
+    size_t      child_n = end - start;
     BredDbgVar* ch      = calloc(child_n, sizeof(BredDbgVar));
     if (!ch) {
         bred_dbg_vars_free(parsed, pc);
         return false;
     }
     for (size_t i = 0; i < child_n; ++i) {
-        ch[i] = parsed[i + 1u];
-        snprintf(ch[i].eval_expr, sizeof(ch[i].eval_expr), "(%.180s).%.64s", var->eval_expr, ch[i].name);
+        ch[i] = parsed[1u + start + i];
+        lldb_synth_child_expr(var, &ch[i]);
+    }
+    for (size_t i = 0; i < pc; ++i) {
+        if (i < 1u + start || i >= 1u + end)
+            bred_dbg_var_cleanup(&parsed[i]);
     }
     free(parsed);
-    var->children    = ch;
-    var->child_count = child_n;
-    var->child_cap   = child_n;
+    bred_dbg_var_free_children(var);
+    var->children       = ch;
+    var->child_count    = child_n;
+    var->child_cap      = child_n;
+    var->total_children = total;
+    var->page_size      = psize;
+    var->has_more_pages = (start + child_n < total);
     return true;
 }
 
@@ -713,6 +759,23 @@ static bool lldb_eval_expr(BredDbgBackend* be,
         snprintf(out_val, val_cap, "%.240s", out);
     }
     free(out);
+    return true;
+}
+
+static bool lldb_eval_var(BredDbgBackend* be,
+                          BredDbgState*   dbg,
+                          int64_t         frame_id,
+                          const char*     expr,
+                          BredDbgVar*     out_var,
+                          char*           out_err,
+                          size_t          err_cap) {
+    char val[BRED_DBG_VALUE_CAP]  = {0};
+    char type[BRED_DBG_SHORT_CAP] = {0};
+    if (!lldb_eval_expr(be, dbg, frame_id, expr, val, sizeof(val), type, sizeof(type), out_err, err_cap))
+        return false;
+    snprintf(out_var->raw_val, sizeof(out_var->raw_val), "%s", val);
+    snprintf(out_var->type_name, sizeof(out_var->type_name), "%s", type);
+    bred_dbg_parse_value_meta(out_var);
     return true;
 }
 
@@ -826,6 +889,7 @@ static const BredDbgBackendVTable LLDB_CLI_VT = {
     .refresh_locals    = lldb_locals,
     .expand_var        = lldb_expand_var,
     .eval_expr         = lldb_eval_expr,
+    .eval_var          = lldb_eval_var,
     .read_memory       = lldb_read_memory,
     .refresh_registers = lldb_registers,
     .refresh_disasm    = lldb_disasm,

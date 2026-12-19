@@ -83,6 +83,12 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Debug eval (scm: or C expr): ";
     case BRED_MINI_DBG_MEM_ADDR:
         return "Memory address expr: ";
+    case BRED_MINI_DBG_PAIR_ARRAY:
+        return "Pair dynamic array (ptr len): ";
+    case BRED_MINI_DBG_GOTO_INDEX:
+        return "Jump to array index: ";
+    case BRED_MINI_DBG_PAGE_SIZE:
+        return "Array page size (4-256): ";
     default:
         return "";
     }

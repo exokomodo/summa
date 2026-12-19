@@ -32,6 +32,11 @@
           dbg/daybreak-step-filter!
           dbg/daybreak-enum-name
           dbg/daybreak-launch!
+          dbg/pair-array!
+          dbg/pair-array-fields!
+          dbg/unpair-array!
+          dbg/clear-array-pairs!
+          dbg/set-page-size!
           dbg/field
           dbg/ptr-addr
           dbg/ptr-null?
