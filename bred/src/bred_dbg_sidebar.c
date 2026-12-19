@@ -719,6 +719,8 @@ bool bred_dbg_sidebar_handle_key(BredEditor* ed, const KmInputState* input) {
         if (input->keys_pressed[fk])
             return false;
     }
+    if ((input->mods & KM_MOD_CTRL) != 0u && input->keys_pressed[KM_KEY_TAB])
+        return false;
 
     bool ctrl = (input->mods & KM_MOD_CTRL) != 0u;
     if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {

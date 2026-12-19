@@ -1062,6 +1062,47 @@ bred_scm_kill_buffer(size_t argc, const KmHostValue* argv, KmHostValue* out, cha
 }
 
 static bool
+bred_scm_next_tab(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    *out = km_host_bool(bred_editor_next_tab(ud));
+    return true;
+}
+
+static bool
+bred_scm_previous_tab(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    *out = km_host_bool(bred_editor_previous_tab(ud));
+    return true;
+}
+
+static bool
+bred_scm_close_tab(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed  = ud;
+    size_t      idx = BRED_INVALID_IDX;
+    if (argc >= 1 && argv[0].kind == KM_HOST_STRING) {
+        idx = bred_editor_find_buffer(ed, bred_hv_cstr(&argv[0]));
+    } else if (argc >= 1 && (argv[0].kind == KM_HOST_INT || argv[0].kind == KM_HOST_FLOAT)) {
+        int64_t raw = -1;
+        if (bred_hv_int(&argv[0], &raw) && raw >= 0 && (size_t)raw < ed->buffer_count)
+            idx = (size_t)raw;
+    } else {
+        BredPane* ap = bred_editor_active_pane(ed);
+        idx          = ap ? ap->buffer_idx : 0u;
+    }
+    bool ok = (idx != BRED_INVALID_IDX) && bred_editor_close_tab(ed, idx);
+    *out    = km_host_bool(ok);
+    return true;
+}
+
+static bool
 bred_scm_find_file(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     BredEditor* ed   = ud;
     const char* path = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
@@ -1516,6 +1557,9 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/switch-buffer!", bred_scm_switch_buffer},
         {"bred/create-buffer!", bred_scm_create_buffer},
         {"bred/kill-buffer!", bred_scm_kill_buffer},
+        {"bred/next-tab!", bred_scm_next_tab},
+        {"bred/previous-tab!", bred_scm_previous_tab},
+        {"bred/close-tab!", bred_scm_close_tab},
         {"bred/find-file!", bred_scm_find_file},
         {"bred/save-buffer!", bred_scm_save_buffer},
         {"bred/split!", bred_scm_split},

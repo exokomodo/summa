@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_buffer.h>
+#include <bred/bred_dbg.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_project.h>
 #include <bred/bred_shell.h>
@@ -3288,6 +3289,328 @@ static void test_bred_embedded_terminal(void) {
     km_engine_free(&eng);
 }
 
+typedef struct {
+    KmEngine   eng;
+    BredEditor ed;
+    bool       ok;
+} BredTabTestEnv;
+
+typedef BredTabTestEnv* BredTabTestEnvPtr;
+
+static BredTabTestEnvPtr make_tab_test_env(uint32_t w, uint32_t h) {
+    BredTabTestEnvPtr env = calloc(1u, sizeof(*env));
+    if (!env)
+        return nullptr;
+    if (!km_engine_init(&env->eng, w, h, 1u)) {
+        free(env);
+        return nullptr;
+    }
+    BredInitOptions opts = {.no_init = true};
+    if (!bred_editor_init_with_options(&env->ed, &env->eng, &opts)) {
+        km_engine_free(&env->eng);
+        free(env);
+        return nullptr;
+    }
+    env->ok = true;
+    return env;
+}
+
+static void free_tab_test_env(BredTabTestEnvPtr env) {
+    if (!env)
+        return;
+    if (env->ok)
+        bred_editor_free(&env->ed);
+    km_engine_free(&env->eng);
+    free(env);
+}
+
+#define SCOPED_BRED_TAB_ENV(var, w, h) \
+    SUMMA_TEST_SCOPED_VALUE(BredTabTestEnvPtr, var, make_tab_test_env((w), (h)), free_tab_test_env)
+
+typedef KmDrawList* BredTabDrawListPtr;
+
+static BredTabDrawListPtr make_tab_draw_list(void) {
+    KmDrawList* dl = calloc(1u, sizeof(*dl));
+    if (dl)
+        km_draw_init(dl);
+    return dl;
+}
+
+static void free_tab_draw_list(BredTabDrawListPtr dl) {
+    if (!dl)
+        return;
+    km_draw_free(dl);
+    free(dl);
+}
+
+#define SCOPED_BRED_DRAW_LIST(var) \
+    SUMMA_TEST_SCOPED_VALUE(BredTabDrawListPtr, var, make_tab_draw_list(), free_tab_draw_list)
+
+static bool tab_test_draw_list_has_text(const KmDrawList* dl, const char* needle) {
+    for (size_t i = 0u; i < dl->count; ++i) {
+        if (dl->cmds[i].kind == KM_CMD_TEXT) {
+            const char* txt = km_draw_cmd_text_ptr(dl, &dl->cmds[i]);
+            if (txt && strstr(txt, needle) != nullptr)
+                return true;
+        }
+    }
+    return false;
+}
+
+static void tab_test_send_key(BredEditor* ed, int key, uint32_t mods) {
+    KmInputState in      = {0};
+    in.mods              = mods;
+    in.keys_pressed[key] = true;
+    in.keys_down[key]    = true;
+    bred_editor_update(ed, &in);
+}
+
+static void tab_test_click(BredEditor* ed, float x, float y, int button) {
+    KmInputState in          = {0};
+    in.mouse_x               = x;
+    in.mouse_y               = y;
+    in.mouse_pressed[button] = true;
+    in.mouse_down[button]    = true;
+    in.mouse_clicks[button]  = 1u;
+    bred_editor_update(ed, &in);
+}
+
+static void test_multi_buffer_tab_bar_and_navigation(void) {
+    SCOPED_BRED_TAB_ENV(env, 600u, 400u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+
+        /* 1. Tab rendering bounds, badges, non-overlapping rects, and non-zero viewport origin */
+        size_t alpha_idx = bred_editor_find_or_create_buffer(ed, "alpha.c");
+        SUMMA_TEST_ASSERT(alpha_idx != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(&ed->buffers[alpha_idx], "line0\nline1\nline2 hello\nline3\n"));
+        ed->buffers[alpha_idx].dirty = true;
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, alpha_idx));
+
+        SCOPED_BRED_DRAW_LIST(dl) {
+            SUMMA_TEST_ASSERT(dl != nullptr);
+            KmRect vp = {10.0f, 20.0f, 600.0f, 400.0f};
+            bred_editor_render_to_list(ed, &env->eng, dl, vp);
+
+            KmRect bar = {0};
+            SUMMA_TEST_ASSERT(bred_tab_bar_rect(ed, &bar));
+            SUMMA_TEST_ASSERT(bar.x == 10.0f && bar.y == 20.0f && bar.w == 600.0f && bar.h >= 24.0f);
+            SUMMA_TEST_ASSERT(ed->panes[0].rect.y == bar.y + bar.h);
+
+            float prev_right = bar.x;
+            for (size_t i = 0u; i < ed->buffer_count; ++i) {
+                BredTabRect tr = {0};
+                SUMMA_TEST_ASSERT(bred_tab_bar_item_rect(ed, i, &tr));
+                SUMMA_TEST_ASSERT(tr.visible);
+                SUMMA_TEST_ASSERT(tr.rect.x >= prev_right - 0.01f);
+                SUMMA_TEST_ASSERT(tr.rect.y >= bar.y && tr.rect.y + tr.rect.h <= bar.y + bar.h + 0.01f);
+                SUMMA_TEST_ASSERT(tr.close_rect.x >= tr.rect.x &&
+                                  tr.close_rect.x + tr.close_rect.w <= tr.rect.x + tr.rect.w + 0.01f);
+                SUMMA_TEST_ASSERT(tr.close_rect.y >= tr.rect.y &&
+                                  tr.close_rect.y + tr.close_rect.h <= tr.rect.y + tr.rect.h + 0.01f);
+                prev_right = tr.rect.x + tr.rect.w;
+                if (i == alpha_idx) {
+                    SUMMA_TEST_ASSERT(tr.active);
+                    SUMMA_TEST_ASSERT(tr.modified);
+                } else {
+                    SUMMA_TEST_ASSERT(!tr.active);
+                }
+            }
+            SUMMA_TEST_ASSERT(tab_test_draw_list_has_text(dl, "*scratch*"));
+            SUMMA_TEST_ASSERT(tab_test_draw_list_has_text(dl, "*messages*"));
+            SUMMA_TEST_ASSERT(tab_test_draw_list_has_text(dl, "alpha.c"));
+            SUMMA_TEST_ASSERT(tab_test_draw_list_has_text(dl, "*"));
+        }
+
+        /* 2. Keymap parsing & C-Tab / C-S-Tab cycling (including read-only *messages* and BRED_BUF_TERM) */
+        BredKeyStroke st_next = {0};
+        BredKeyStroke st_prev = {0};
+        SUMMA_TEST_ASSERT(bred_key_parse_stroke("C-Tab", &st_next));
+        SUMMA_TEST_ASSERT_EQ(KM_KEY_TAB, st_next.key);
+        SUMMA_TEST_ASSERT_EQ(KM_MOD_CTRL, st_next.mods);
+        SUMMA_TEST_ASSERT(bred_key_parse_stroke("C-S-Tab", &st_prev));
+        SUMMA_TEST_ASSERT_EQ(KM_KEY_TAB, st_prev.key);
+        SUMMA_TEST_ASSERT_EQ(KM_MOD_CTRL | KM_MOD_SHIFT, st_prev.mods);
+        SUMMA_TEST_ASSERT_EQ_STR("next-tab",
+                                 bred_keymap_lookup_single(ed->binds, ed->bind_count, KM_KEY_TAB, KM_MOD_CTRL));
+        SUMMA_TEST_ASSERT_EQ_STR(
+            "previous-tab",
+            bred_keymap_lookup_single(ed->binds, ed->bind_count, KM_KEY_TAB, KM_MOD_CTRL | KM_MOD_SHIFT));
+        SUMMA_TEST_ASSERT_EQ_STR("indent-for-tab-command",
+                                 bred_keymap_lookup_single(ed->binds, ed->bind_count, KM_KEY_TAB, 0u));
+
+        /* Start at *scratch* (0), cycle forward through *messages* (1, read-only), alpha.c (2), wrap to 0 */
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, 0u));
+        tab_test_send_key(ed, KM_KEY_TAB, KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT_EQ_STR("*messages*", bred_editor_active_buffer(ed)->name);
+        SUMMA_TEST_ASSERT(bred_editor_active_buffer(ed)->read_only);
+        tab_test_send_key(ed, KM_KEY_TAB, KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT_EQ_STR("alpha.c", bred_editor_active_buffer(ed)->name);
+        tab_test_send_key(ed, KM_KEY_TAB, KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT_EQ_STR("*scratch*", bred_editor_active_buffer(ed)->name);
+
+        /* Cycle backward wraps around to alpha.c -> *messages* -> *scratch* */
+        tab_test_send_key(ed, KM_KEY_TAB, KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("alpha.c", bred_editor_active_buffer(ed)->name);
+        tab_test_send_key(ed, KM_KEY_TAB, KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("*messages*", bred_editor_active_buffer(ed)->name);
+
+        /* C-Tab and C-S-Tab escape BRED_BUF_TERM; close-tab closes *terminal* cleanly */
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "term"));
+        SUMMA_TEST_ASSERT_EQ(BRED_BUF_TERM, bred_editor_active_buffer(ed)->kind);
+        tab_test_send_key(ed, KM_KEY_TAB, KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT_EQ_STR("*scratch*", bred_editor_active_buffer(ed)->name);
+        tab_test_send_key(ed, KM_KEY_TAB, KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("*terminal*", bred_editor_active_buffer(ed)->name);
+        tab_test_send_key(ed, KM_KEY_TAB, KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("alpha.c", bred_editor_active_buffer(ed)->name);
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, bred_editor_find_buffer(ed, "*terminal*")));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "close-tab"));
+        SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_buffer(ed, "*terminal*"));
+
+        /* 3. Scheme bindings: bred/next-tab!, bred/previous-tab!, bred/close-tab! */
+        char out[128] = {0};
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, 0u));
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(bred/next-tab!)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT_EQ_STR("*messages*", bred_editor_active_buffer(ed)->name);
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(bred/previous-tab!)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT_EQ_STR("*scratch*", bred_editor_active_buffer(ed)->name);
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(bred/create-buffer! \"scm-tab\")", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(bred/switch-buffer! \"scm-tab\")", out, sizeof(out)));
+        SUMMA_TEST_ASSERT_EQ_STR("scm-tab", bred_editor_active_buffer(ed)->name);
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(bred/close-tab!)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_buffer(ed, "scm-tab"));
+
+        /* 4. Mouse left-click switching, close button X closing, middle-click closing, dirty confirm */
+        ed->has_viewport_bounds = true;
+        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 600.0f, 400.0f};
+        size_t beta_idx         = bred_editor_find_or_create_buffer(ed, "beta.c");
+        size_t gamma_idx        = bred_editor_find_or_create_buffer(ed, "gamma.c");
+        SUMMA_TEST_ASSERT(beta_idx != BRED_INVALID_IDX && gamma_idx != BRED_INVALID_IDX);
+        bred_editor_ensure_layout(ed);
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, 0u));
+
+        BredTabRect beta_tr = {0};
+        SUMMA_TEST_ASSERT(bred_tab_bar_item_rect(ed, beta_idx, &beta_tr));
+        tab_test_click(ed, beta_tr.rect.x + 16.0f, beta_tr.rect.y + beta_tr.rect.h * 0.5f, KM_MOUSE_LEFT);
+        SUMMA_TEST_ASSERT_EQ_STR("beta.c", bred_editor_active_buffer(ed)->name);
+
+        /* Left-click close X on beta.c */
+        SUMMA_TEST_ASSERT(bred_tab_bar_item_rect(ed, beta_idx, &beta_tr));
+        tab_test_click(ed,
+                       beta_tr.close_rect.x + beta_tr.close_rect.w * 0.5f,
+                       beta_tr.close_rect.y + beta_tr.close_rect.h * 0.5f,
+                       KM_MOUSE_LEFT);
+        SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_buffer(ed, "beta.c"));
+
+        /* Middle-click closes gamma.c */
+        gamma_idx = bred_editor_find_buffer(ed, "gamma.c");
+        SUMMA_TEST_ASSERT(gamma_idx != BRED_INVALID_IDX);
+        BredTabRect gamma_tr = {0};
+        SUMMA_TEST_ASSERT(bred_tab_bar_item_rect(ed, gamma_idx, &gamma_tr));
+        tab_test_click(ed, gamma_tr.rect.x + 16.0f, gamma_tr.rect.y + gamma_tr.rect.h * 0.5f, KM_MOUSE_MIDDLE);
+        SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_buffer(ed, "gamma.c"));
+
+        /* Dirty file-backed buffer prompts BRED_MINI_CONFIRM_KILL on close and closes on 'y' */
+        size_t file_idx = bred_editor_find_or_create_buffer(ed, "unsaved.c");
+        SUMMA_TEST_ASSERT(file_idx != BRED_INVALID_IDX);
+        snprintf(ed->buffers[file_idx].path, sizeof(ed->buffers[file_idx].path), "/tmp/bred_unsaved_tab_test.c");
+        ed->buffers[file_idx].dirty = true;
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, file_idx));
+        BredTabRect file_tr = {0};
+        SUMMA_TEST_ASSERT(bred_tab_bar_item_rect(ed, file_idx, &file_tr));
+        SUMMA_TEST_ASSERT(file_tr.visible && file_tr.close_rect.w > 0.0f);
+        tab_test_click(ed,
+                       file_tr.close_rect.x + file_tr.close_rect.w * 0.5f,
+                       file_tr.close_rect.y + file_tr.close_rect.h * 0.5f,
+                       KM_MOUSE_LEFT);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_CONFIRM_KILL, ed->mini_mode);
+        SUMMA_TEST_ASSERT(bred_editor_find_buffer(ed, "unsaved.c") != BRED_INVALID_IDX);
+        KmInputState confirm_y  = {0};
+        confirm_y.text_input[0] = 'y';
+        confirm_y.text_len      = 1u;
+        bred_editor_update(ed, &confirm_y);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+        SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_buffer(ed, "unsaved.c"));
+
+        /* 5. Mouse-to-line & gutter click alignment with tab bar present */
+        alpha_idx = bred_editor_find_buffer(ed, "alpha.c");
+        SUMMA_TEST_ASSERT(alpha_idx != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, alpha_idx));
+        ed->buffers[alpha_idx].dirty = false;
+        bred_dbg_use_mock_backend(ed);
+        ed->panes[0].scroll_line = 0u;
+        ed->panes[0].scroll_col  = 0u;
+        SCOPED_BRED_DRAW_LIST(dl_align) {
+            bred_editor_render_to_list(ed, &env->eng, dl_align, ed->viewport_bounds);
+        }
+        KmRect bar_align = {0};
+        SUMMA_TEST_ASSERT(bred_tab_bar_rect(ed, &bar_align));
+        SUMMA_TEST_ASSERT(ed->panes[0].rect.y == bar_align.y + bar_align.h);
+
+        /* Click line 2, col 4 inside pane text area */
+        float text_x = ed->panes[0].rect.x + ed->panes[0].gutter_w + 8.0f;
+        float text_y = ed->panes[0].rect.y + 4.0f;
+        tab_test_click(ed, text_x + 4.0f * 12.0f, text_y + 2.0f * 18.0f + 6.0f, KM_MOUSE_LEFT);
+        SUMMA_TEST_ASSERT_EQ(2u, ed->panes[0].cursor_line);
+        SUMMA_TEST_ASSERT_EQ(4u, ed->panes[0].cursor_col);
+
+        /* Click gutter on line 3 (1-based) -> breakpoint lands on exact line 3 */
+        tab_test_click(ed, ed->panes[0].rect.x + 8.0f, text_y + 2.0f * 18.0f + 6.0f, KM_MOUSE_LEFT);
+        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "alpha.c", 3u) != nullptr);
+
+        /* Clicking the tab bar does not move pane cursor or toggle breakpoints */
+        size_t bp_before = ed->dbg->bp_count;
+        tab_test_click(ed, bar_align.x + bar_align.w - 10.0f, bar_align.y + bar_align.h * 0.5f, KM_MOUSE_LEFT);
+        SUMMA_TEST_ASSERT_EQ(2u, ed->panes[0].cursor_line);
+        SUMMA_TEST_ASSERT_EQ(4u, ed->panes[0].cursor_col);
+        SUMMA_TEST_ASSERT_EQ(bp_before, ed->dbg->bp_count);
+
+        /* 6. Overflow horizontal scrolling & truncation across 16 long-named buffers */
+        for (int i = 0; i < 16; ++i) {
+            char bname[BRED_NAME_CAP];
+            snprintf(bname, sizeof(bname), "very_long_source_module_name_%02d.c", i);
+            SUMMA_TEST_ASSERT(bred_editor_find_or_create_buffer(ed, bname) != BRED_INVALID_IDX);
+        }
+        size_t last_idx = ed->buffer_count - 1u;
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, last_idx));
+        bred_editor_ensure_layout(ed);
+
+        KmRect left_btn  = {0};
+        KmRect right_btn = {0};
+        SUMMA_TEST_ASSERT(bred_tab_bar_scroll_buttons(ed, &left_btn, &right_btn));
+        SUMMA_TEST_ASSERT(ed->tab_bar_scroll_x > 0.0f);
+
+        BredTabRect last_tr = {0};
+        SUMMA_TEST_ASSERT(bred_tab_bar_item_rect(ed, last_idx, &last_tr));
+        SUMMA_TEST_ASSERT(last_tr.visible);
+        SUMMA_TEST_ASSERT(last_tr.rect.w <= 200.01f);
+        SUMMA_TEST_ASSERT(last_tr.rect.x >= left_btn.x + left_btn.w - 0.01f);
+        SUMMA_TEST_ASSERT(last_tr.rect.x + last_tr.rect.w <= right_btn.x + 0.01f);
+
+        SCOPED_BRED_DRAW_LIST(dl_ovf) {
+            bred_editor_render_to_list(ed, &env->eng, dl_ovf, ed->viewport_bounds);
+            SUMMA_TEST_ASSERT(tab_test_draw_list_has_text(dl_ovf, "..."));
+        }
+
+        /* Clicking left scroll button and wheel scrolling shift tab_bar_scroll_x without scrolling the pane */
+        float  scroll_before      = ed->tab_bar_scroll_x;
+        size_t pane_scroll_before = ed->panes[0].scroll_line;
+        tab_test_click(ed, left_btn.x + left_btn.w * 0.5f, left_btn.y + left_btn.h * 0.5f, KM_MOUSE_LEFT);
+        SUMMA_TEST_ASSERT(ed->tab_bar_scroll_x < scroll_before);
+        SUMMA_TEST_ASSERT_EQ(pane_scroll_before, ed->panes[0].scroll_line);
+
+        float        scroll_after_btn = ed->tab_bar_scroll_x;
+        KmInputState wheel            = {0};
+        wheel.mouse_x                 = bar_align.x + bar_align.w * 0.5f;
+        wheel.mouse_y                 = bar_align.y + bar_align.h * 0.5f;
+        wheel.scroll_y                = -1.0f;
+        bred_editor_update(ed, &wheel);
+        SUMMA_TEST_ASSERT(ed->tab_bar_scroll_x > scroll_after_btn);
+        SUMMA_TEST_ASSERT_EQ(pane_scroll_before, ed->panes[0].scroll_line);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -3320,5 +3643,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_regex_isearch_query_replace_and_project_grep);
     SUMMA_TEST_RUN(test_incremental_syntax_cache_and_nested_states);
     SUMMA_TEST_RUN(test_bred_embedded_terminal);
+    SUMMA_TEST_RUN(test_multi_buffer_tab_bar_and_navigation);
     return summa_test_end();
 }
