@@ -13,6 +13,11 @@
 #include <string.h>
 #include <summa/spirv/spirv.h>
 
+#if defined(__APPLE__)
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+
 typedef struct {
     float x, y;
     float u, v;
@@ -1073,6 +1078,74 @@ KmWindow* km_window_open(const char* title, uint32_t width, uint32_t height, cha
 void km_window_set_title(KmWindow* win, const char* title) {
     if (win && win->window && title)
         SDL_SetWindowTitle(win->window, title);
+}
+
+#if defined(__APPLE__)
+static void km_macos_unbind_menu_close_equiv(id menu, int depth) {
+    if (!menu || depth >= 4)
+        return;
+    typedef id (*KmObjcSendId)(id, SEL);
+    typedef long (*KmObjcSendCount)(id, SEL);
+    typedef id (*KmObjcSendIdx)(id, SEL, long);
+    typedef SEL (*KmObjcSendSel)(id, SEL);
+    typedef const char* (*KmObjcSendCStr)(id, SEL);
+    typedef void (*KmObjcSendSetId)(id, SEL, id);
+    typedef id (*KmObjcSendClassStr)(Class, SEL, const char*);
+
+    SEL sel_item_array    = sel_registerName("itemArray");
+    SEL sel_count         = sel_registerName("count");
+    SEL sel_obj_at        = sel_registerName("objectAtIndex:");
+    SEL sel_action        = sel_registerName("action");
+    SEL sel_perform_close = sel_registerName("performClose:");
+    SEL sel_key_equiv     = sel_registerName("keyEquivalent");
+    SEL sel_set_key_equiv = sel_registerName("setKeyEquivalent:");
+    SEL sel_utf8          = sel_registerName("UTF8String");
+    SEL sel_submenu       = sel_registerName("submenu");
+    SEL sel_str_utf8      = sel_registerName("stringWithUTF8String:");
+
+    Class ns_string_cls = objc_getClass("NSString");
+    id    empty_str =
+        ns_string_cls ? ((KmObjcSendClassStr)(void (*)(void))objc_msgSend)(ns_string_cls, sel_str_utf8, "") : nil;
+
+    id items = ((KmObjcSendId)(void (*)(void))objc_msgSend)(menu, sel_item_array);
+    if (!items)
+        return;
+    long n = ((KmObjcSendCount)(void (*)(void))objc_msgSend)(items, sel_count);
+    for (long i = 0; i < n; ++i) {
+        id item = ((KmObjcSendIdx)(void (*)(void))objc_msgSend)(items, sel_obj_at, i);
+        if (!item)
+            continue;
+        SEL         act  = ((KmObjcSendSel)(void (*)(void))objc_msgSend)(item, sel_action);
+        id          keq  = ((KmObjcSendId)(void (*)(void))objc_msgSend)(item, sel_key_equiv);
+        const char* utf8 = keq ? ((KmObjcSendCStr)(void (*)(void))objc_msgSend)(keq, sel_utf8) : nullptr;
+        if (empty_str && (act == sel_perform_close || (utf8 && strcmp(utf8, "w") == 0))) {
+            ((KmObjcSendSetId)(void (*)(void))objc_msgSend)(item, sel_set_key_equiv, empty_str);
+        }
+        id sub = ((KmObjcSendId)(void (*)(void))objc_msgSend)(item, sel_submenu);
+        if (sub) {
+            km_macos_unbind_menu_close_equiv(sub, depth + 1);
+        }
+    }
+}
+#endif
+
+void km_window_unbind_cmd_w(KmWindow* win) {
+    (void)win;
+#if defined(__APPLE__)
+    typedef id (*KmObjcSendClass)(Class, SEL);
+    typedef id (*KmObjcSendId)(id, SEL);
+
+    Class ns_app_cls = objc_getClass("NSApplication");
+    if (!ns_app_cls)
+        return;
+    id app = ((KmObjcSendClass)(void (*)(void))objc_msgSend)(ns_app_cls, sel_registerName("sharedApplication"));
+    if (!app)
+        return;
+    id main_menu = ((KmObjcSendId)(void (*)(void))objc_msgSend)(app, sel_registerName("mainMenu"));
+    if (main_menu) {
+        km_macos_unbind_menu_close_equiv(main_menu, 0);
+    }
+#endif
 }
 
 void km_window_close(KmWindow* win) {

@@ -202,6 +202,7 @@ int main(int argc, char** argv) {
             exit_code = 1;
         } else {
             km_sdl3_attach_clipboard(&engine);
+            km_window_unbind_cmd_w(win);
             if (!bitmap_font) {
                 if (font_path) {
                     if (bred_editor_load_font(&ed, &engine, font_path, font_size)) {

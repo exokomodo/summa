@@ -3039,7 +3039,7 @@ static void test_os_shortcuts_selection_and_minibuffer_clipboard(void) {
     SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
     SUMMA_TEST_ASSERT_EQ(5u, ed.panes[0].cursor_col);
 
-    /* Cmd-f, Cmd-o, Cmd-p, Cmd-w prompt open & cancel */
+    /* Cmd-f, Cmd-o, Cmd-p prompt open & cancel */
     send_key_step(&eng, &ed, 'f', KM_MOD_GUI);
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_ISEARCH_FWD, ed.mini_mode);
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
@@ -3053,9 +3053,72 @@ static void test_os_shortcuts_selection_and_minibuffer_clipboard(void) {
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_PROJECT_FIND_FILE, ed.mini_mode);
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
 
+    /* Cmd-w closes active buffer without quitting app (clean, dirty confirm, last buffer, *terminal*) */
+    char saved_name[BRED_NAME_CAP];
+    snprintf(saved_name, sizeof(saved_name), "%.63s", bred_editor_active_buffer(&ed)->name);
+    size_t clean_idx = bred_editor_find_or_create_buffer(&ed, "cmdw-clean");
+    SUMMA_TEST_ASSERT(clean_idx != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(&ed, clean_idx));
+    size_t count_before_clean = ed.buffer_count;
     send_key_step(&eng, &ed, 'w', KM_MOD_GUI);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_KILL_BUFFER, ed.mini_mode);
+    SUMMA_TEST_ASSERT(!ed.quit_requested);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(count_before_clean - 1u, ed.buffer_count);
+    SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_buffer(&ed, "cmdw-clean"));
+
+    /* Switch back to file-backed buffer, dirty it, verify Cmd-w prompts & respects cancel/confirm */
+    size_t saved_idx = bred_editor_find_buffer(&ed, saved_name);
+    SUMMA_TEST_ASSERT(saved_idx != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(&ed, saved_idx));
+    buf        = bred_editor_active_buffer(&ed);
+    buf->dirty = true;
+    send_key_step(&eng, &ed, 'w', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(!ed.quit_requested);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_CONFIRM_KILL, ed.mini_mode);
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(bred_editor_find_buffer(&ed, saved_name) != BRED_INVALID_IDX);
+    send_key_step(&eng, &ed, 'w', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_CONFIRM_KILL, ed.mini_mode);
+    send_key_step(&eng, &ed, 'y', 0);
+    SUMMA_TEST_ASSERT(!ed.quit_requested);
+    SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_buffer(&ed, saved_name));
+
+    /* Cmd-w escapes BRED_BUF_TERM and closes *terminal* without quitting */
+    {
+        const char* orig_shell = getenv("SHELL");
+        char        shell_copy[256];
+        bool        had_shell = (orig_shell && orig_shell[0]);
+        if (had_shell) {
+            snprintf(shell_copy, sizeof(shell_copy), "%.255s", orig_shell);
+        }
+        setenv("SHELL", "/bin/sh", 1);
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "term"));
+        if (had_shell) {
+            setenv("SHELL", shell_copy, 1);
+        } else {
+            unsetenv("SHELL");
+        }
+        SUMMA_TEST_ASSERT_EQ(BRED_BUF_TERM, bred_editor_active_buffer(&ed)->kind);
+        send_key_step(&eng, &ed, 'w', KM_MOD_GUI);
+        SUMMA_TEST_ASSERT(!ed.quit_requested);
+        SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, bred_editor_find_buffer(&ed, "*terminal*"));
+    }
+
+    /* Closing down to the very last buffer replaces it with *scratch* and does not quit */
+    while (ed.buffer_count > 1u) {
+        SUMMA_TEST_ASSERT(bred_editor_kill_buffer(&ed, ed.buffer_count - 1u));
+    }
+    SUMMA_TEST_ASSERT_EQ(1u, ed.buffer_count);
+    send_key_step(&eng, &ed, 'w', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(!ed.quit_requested);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.buffer_count);
+    SUMMA_TEST_ASSERT_EQ_STR("*scratch*", bred_editor_active_buffer(&ed)->name);
+
+    /* Restore tmp_file buffer for remaining minibuffer / isearch checks */
+    SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, tmp_file) != BRED_INVALID_IDX);
+    buf = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(buf != nullptr);
 
     /* Minibuffer Cmd-v, Cmd-c, Cmd-a, Cmd-x, Cmd-Left, Cmd-Right in M-x */
     send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
