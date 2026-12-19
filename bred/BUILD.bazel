@@ -11,6 +11,7 @@ cc_library(
         "src/bred_dbg_lldb_cli.c",
         "src/bred_dbg_proc.c",
         "src/bred_dbg_scheme.c",
+        "src/bred_dbg_sidebar.c",
         "src/bred_dbg_sourcemap.c",
         "src/bred_dbg_toolbar.c",
         "src/bred_editor.c",

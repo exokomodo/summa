@@ -172,6 +172,8 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
 
     if (bred_dbg_toolbar_handle_mouse(ed, input))
         return true;
+    if (bred_dbg_sidebar_handle_mouse(ed, input))
+        return true;
 
     if (ed->mouse_dragging_scrollbar) {
         if (input->mouse_down[KM_MOUSE_LEFT]) {
@@ -216,6 +218,8 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
 
         size_t p_idx = bred_pane_at_pos(ed, mx, my);
         if (p_idx != BRED_INVALID_IDX) {
+            if (ed->dbg)
+                ed->dbg->sidebar_focused = false;
             bred_editor_sync_buf_from_pane(ed);
             ed->active_pane = p_idx;
             ed->has_prefix  = false;
@@ -622,6 +626,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (bred_repl_handle_key(ed, input))
         return;
     if (bred_shell_handle_key(ed, input))
+        return;
+    if (bred_dbg_sidebar_handle_key(ed, input))
         return;
     if (bred_dbg_console_handle_key(ed, input))
         return;

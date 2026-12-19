@@ -447,6 +447,159 @@ static void test_dbg_toolbar_hotkeys_and_minibuffer(void) {
     }
 }
 
+typedef KmDrawList* BredOwnedDrawList;
+
+static BredOwnedDrawList make_draw_list(void) {
+    KmDrawList* dl = calloc(1u, sizeof(*dl));
+    if (dl)
+        km_draw_init(dl);
+    return dl;
+}
+
+static void free_draw_list(KmDrawList* dl) {
+    if (!dl)
+        return;
+    km_draw_free(dl);
+    free(dl);
+}
+
+static bool draw_list_contains_text(const KmDrawList* dl, const char* needle) {
+    for (size_t i = 0; i < dl->count; ++i) {
+        if (dl->cmds[i].kind == KM_CMD_TEXT) {
+            const char* txt = km_draw_cmd_text_ptr(dl, &dl->cmds[i]);
+            if (txt && strstr(txt, needle) != nullptr)
+                return true;
+        }
+    }
+    return false;
+}
+
+static void test_dbg_sidebar_interactions(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env.ok);
+        BredEditor* ed = &env.ed;
+        bred_dbg_use_mock_backend(ed);
+        ed->has_viewport_bounds = true;
+        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
+
+        (void)bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr);
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        bred_editor_ensure_layout(ed);
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_visible);
+
+        KmRect sb   = ed->dbg->sidebar_rect;
+        float  tabh = 24.0f;
+        float  rowh = 20.0f;
+        float  by   = sb.y + tabh;
+
+        /* 1. Divider resize drag */
+        KmRect       div    = ed->dbg->sidebar_divider_rect;
+        KmInputState dn     = {0};
+        dn.mouse_x          = div.x + div.w * 0.5f;
+        dn.mouse_y          = div.y + 40.0f;
+        dn.mouse_pressed[0] = true;
+        dn.mouse_down[0]    = true;
+        bred_editor_update(ed, &dn);
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_dragging_divider);
+        KmInputState mv  = {0};
+        mv.mouse_x       = 960.0f - 384.0f; /* 0.40 ratio */
+        mv.mouse_y       = div.y + 40.0f;
+        mv.mouse_down[0] = true;
+        bred_editor_update(ed, &mv);
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_ratio > 0.38f && ed->dbg->sidebar_ratio < 0.42f);
+        KmInputState up = {0};
+        up.mouse_x      = mv.mouse_x;
+        up.mouse_y      = mv.mouse_y;
+        bred_editor_update(ed, &up);
+        SUMMA_TEST_ASSERT(!ed->dbg->sidebar_dragging_divider);
+
+        sb = ed->dbg->sidebar_rect;
+
+        /* 2. Click `pos` row (row 4) to expand struct children */
+        SUMMA_TEST_ASSERT(!ed->dbg->locals[3].expanded);
+        click_at(ed, sb.x + 20.0f, by + 4.0f * rowh + 10.0f);
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_focused);
+        SUMMA_TEST_ASSERT(ed->dbg->locals[3].expanded);
+        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->locals[3].child_count);
+
+        /* 3. Promote `counter` (row 1) to watch via [+W] button */
+        click_at(ed, sb.x + sb.w - 14.0f, by + 1.0f * rowh + 10.0f);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->watch_count);
+        SUMMA_TEST_ASSERT_EQ_STR("counter", ed->dbg->watches[0].expr);
+
+        /* Add a Scheme watch and verify [SCM] renders */
+        (void)bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* vx vy)");
+        SUMMA_TEST_SCOPED_VALUE(BredOwnedDrawList, dl, make_draw_list(), free_draw_list) {
+            SUMMA_TEST_ASSERT(dl != nullptr);
+            bred_editor_render_to_list(ed, &env.eng, dl, ed->viewport_bounds);
+            SUMMA_TEST_ASSERT(draw_list_contains_text(dl, "[SCM]"));
+        }
+
+        /* Delete watch 0 (now row 9: 0=LOCALS, 1..5 locals, 6..7 pos children, 8=WATCH, 9=watch0) */
+        click_at(ed, sb.x + sb.w - 12.0f, by + 9.0f * rowh + 10.0f);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->watch_count);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_WATCH_SCHEME, ed->dbg->watches[0].kind);
+
+        /* Collapse `pos` so row indices are compact again */
+        click_at(ed, sb.x + 20.0f, by + 4.0f * rowh + 10.0f);
+        SUMMA_TEST_ASSERT(!ed->dbg->locals[3].expanded);
+
+        /* Rows: 0=LOCALS, 1..5 locals, 6=WATCH, 7=watch0, 8=CALL STACK, 9=thread, 10=frame0, 11=frame1, 12=BPS, 13=bp0
+         */
+        /* 4. Click BP checkbox on row 13 to toggle enabled */
+        SUMMA_TEST_ASSERT(ed->dbg->bps[0].enabled);
+        click_at(ed, sb.x + 12.0f, by + 13.0f * rowh + 10.0f);
+        SUMMA_TEST_ASSERT(!ed->dbg->bps[0].enabled);
+
+        /* 5. Click stack frame #1 (row 11) -> switches active frame & locals */
+        click_at(ed, sb.x + 24.0f, by + 11.0f * rowh + 10.0f);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->active_frame_idx);
+        SUMMA_TEST_ASSERT_EQ_STR("argc", ed->dbg->locals[0].name);
+
+        /* 6. Switch tabs: Regs, Mem, Disasm */
+        float tw = sb.w / 5.0f;
+        click_at(ed, sb.x + tw * 1.5f, sb.y + tabh * 0.5f);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_TAB_REGS, ed->dbg->sidebar_tab);
+        SUMMA_TEST_ASSERT(ed->dbg->reg_count > 0u);
+        click_at(ed, sb.x + tw * 2.5f, sb.y + tabh * 0.5f);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_TAB_MEM, ed->dbg->sidebar_tab);
+        click_at(ed, sb.x + tw * 3.5f, sb.y + tabh * 0.5f);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_TAB_DISASM, ed->dbg->sidebar_tab);
+        SUMMA_TEST_ASSERT(ed->dbg->disasm_count > 0u);
+
+        /* 7. Mouse wheel scroll in Disasm */
+        KmInputState wh = {0};
+        wh.mouse_x      = sb.x + 40.0f;
+        wh.mouse_y      = by + 40.0f;
+        wh.scroll_y     = -1.0f;
+        bred_editor_update(ed, &wh);
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_scroll_y >= 0.0f);
+
+        /* 8. Keyboard nav + F10 passthrough + ESC unfocus */
+        ed->dbg->sidebar_focused      = true;
+        ed->dbg->sidebar_tab          = BRED_DBG_TAB_INSPECT;
+        ed->dbg->sidebar_selected_row = 0;
+        KmInputState kd               = {0};
+        kd.keys_pressed[KM_KEY_DOWN]  = true;
+        bred_editor_update(ed, &kd);
+        SUMMA_TEST_ASSERT_EQ(1, ed->dbg->sidebar_selected_row);
+
+        size_t       fline           = ed->dbg->frames[0].line;
+        KmInputState f10             = {0};
+        f10.keys_pressed[KM_KEY_F10] = true;
+        bred_editor_update(ed, &f10);
+        SUMMA_TEST_ASSERT(ed->dbg->frames[0].line > fline);
+        SUMMA_TEST_ASSERT(ed->dbg->sidebar_focused);
+
+        KmInputState esc                = {0};
+        esc.keys_pressed[KM_KEY_ESCAPE] = true;
+        bred_editor_update(ed, &esc);
+        SUMMA_TEST_ASSERT(!ed->dbg->sidebar_focused);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_dbg", argc, argv);
     SUMMA_TEST_RUN(test_dbg_mock_lifecycle_and_stepping);
@@ -456,5 +609,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_dbg_sourcemap_and_gutter_ui);
     SUMMA_TEST_RUN(test_dbg_scheme_watches_and_marshaling);
     SUMMA_TEST_RUN(test_dbg_toolbar_hotkeys_and_minibuffer);
+    SUMMA_TEST_RUN(test_dbg_sidebar_interactions);
     return summa_test_end();
 }

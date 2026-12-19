@@ -756,6 +756,7 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
     bred_span_list_free(&spans);
 
     bred_dbg_toolbar_render(ed, dl, &th);
+    bred_dbg_sidebar_render(ed, dl, &th);
 
     if ((ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE || ed->mini_mode == BRED_MINI_XREF_SELECT ||
          ed->mini_mode == BRED_MINI_IMENU) &&
