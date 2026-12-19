@@ -3,6 +3,7 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_dbg_daybreak.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_editor.h>
@@ -203,7 +204,7 @@ KmHostValue bred_dbg_var_to_host_value(const BredDbgVar* var, int max_depth) {
     case BRED_DBG_VAL_FLOAT:
         return km_host_float(var->scalar.f64);
     case BRED_DBG_VAL_STRING: {
-        char* unq = dbg_scm_unquote_cstr(var->raw_val);
+        char* unq = dbg_scm_unquote_cstr(var->display_val[0] ? var->display_val : var->raw_val);
         return km_host_string_take(unq ? unq : dbg_scm_strdup(""));
     }
     case BRED_DBG_VAL_POINTER: {
@@ -243,7 +244,7 @@ KmHostValue bred_dbg_var_to_host_value(const BredDbgVar* var, int max_depth) {
     }
     case BRED_DBG_VAL_UNKNOWN:
     default:
-        return km_host_string_dup(var->raw_val);
+        return km_host_string_dup(var->display_val[0] ? var->display_val : var->raw_val);
     }
 }
 
@@ -859,6 +860,137 @@ dbg_scm_define_target(size_t argc, const KmHostValue* argv, KmHostValue* out, ch
     return true;
 }
 
+static bool dbg_scm_load_daybreak_map(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    const char* path = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
+    if (!path || !path[0]) {
+        snprintf(err, err_cap, "dbg/load-daybreak-map! expects path string");
+        return false;
+    }
+    *out = km_host_bool(bred_dbg_daybreak_load_map(ud, path));
+    return true;
+}
+
+static bool dbg_scm_define_daybreak_target(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed   = ud;
+    const char* name = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
+    const char* prog = (argc >= 2) ? dbg_hv_str(&argv[1]) : nullptr;
+    if (!name || !name[0] || !prog || !prog[0]) {
+        snprintf(
+            err, err_cap, "dbg/define-daybreak-target! expects (name program [include-dir [map-path [backend]]])");
+        return false;
+    }
+    BredDbgState* dbg = bred_dbg_ensure(ed);
+    if (!dbg)
+        return false;
+    BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
+    snprintf(cfg.program, sizeof(cfg.program), "%.511s", prog);
+    if (argc >= 3 && dbg_hv_str(&argv[2]))
+        snprintf(cfg.daybreak_include_dir, sizeof(cfg.daybreak_include_dir), "%.511s", dbg_hv_str(&argv[2]));
+    if (argc >= 4 && dbg_hv_str(&argv[3]))
+        snprintf(cfg.daybreak_map, sizeof(cfg.daybreak_map), "%.511s", dbg_hv_str(&argv[3]));
+    if (argc >= 5 && dbg_hv_str(&argv[4]))
+        (void)bred_dbg_backend_from_name(dbg_hv_str(&argv[4]), &cfg.backend);
+
+    for (size_t i = 0; i < dbg->saved_target_count; ++i) {
+        if (strcmp(dbg->saved_target_names[i], name) == 0) {
+            dbg->saved_targets[i] = cfg;
+            *out                  = km_host_bool(true);
+            return true;
+        }
+    }
+    if (dbg->saved_target_count == dbg->saved_target_cap) {
+        size_t               next = dbg->saved_target_cap ? dbg->saved_target_cap * 2u : 4u;
+        BredDbgLaunchConfig* gt   = realloc(dbg->saved_targets, next * sizeof(*gt));
+        char**               gn   = realloc(dbg->saved_target_names, next * sizeof(char*));
+        if (!gt || !gn) {
+            free(gt);
+            free(gn);
+            return false;
+        }
+        dbg->saved_targets      = gt;
+        dbg->saved_target_names = gn;
+        dbg->saved_target_cap   = next;
+    }
+    dbg->saved_target_names[dbg->saved_target_count] = dbg_scm_strdup(name);
+    dbg->saved_targets[dbg->saved_target_count]      = cfg;
+    dbg->saved_target_count++;
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool
+dbg_scm_daybreak_active(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    *out           = km_host_bool(ed->dbg && bred_dbg_daybreak_is_active(ed->dbg));
+    return true;
+}
+
+static bool dbg_scm_daybreak_step_filter(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    if (argc < 1 || argv[0].kind != KM_HOST_BOOL) {
+        snprintf(err, err_cap, "dbg/daybreak-step-filter! expects boolean");
+        return false;
+    }
+    *out = km_host_bool(bred_dbg_daybreak_set_step_filter(ud, argv[0].as.boolean));
+    return true;
+}
+
+static bool dbg_scm_daybreak_enum_name(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed    = ud;
+    const char* ename = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
+    if (!ename || argc < 2) {
+        snprintf(err, err_cap, "dbg/daybreak-enum-name expects (enum-name value)");
+        return false;
+    }
+    if (!ed->dbg || !ed->dbg->daybreak) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    char formatted[BRED_DBG_SHORT_CAP] = {0};
+    if (argv[1].kind == KM_HOST_INT) {
+        if (bred_dbg_daybreak_lookup_enum_int(
+                ed->dbg->daybreak, ename, argv[1].as.integer, formatted, sizeof(formatted))) {
+            *out = km_host_string_dup(formatted);
+            return true;
+        }
+    } else if (dbg_hv_str(&argv[1])) {
+        if (bred_dbg_daybreak_format_enum(
+                ed->dbg->daybreak, ename, dbg_hv_str(&argv[1]), formatted, sizeof(formatted))) {
+            *out = km_host_string_dup(formatted);
+            return true;
+        }
+    }
+    *out = km_host_bool(false);
+    return true;
+}
+
+static bool
+dbg_scm_daybreak_launch(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed   = ud;
+    const char* prog = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
+    if (!prog || !prog[0]) {
+        snprintf(err, err_cap, "dbg/daybreak-launch! expects program path");
+        return false;
+    }
+    BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
+    snprintf(cfg.program, sizeof(cfg.program), "%.511s", prog);
+    if (argc >= 2 && dbg_hv_str(&argv[1]))
+        snprintf(cfg.daybreak_include_dir, sizeof(cfg.daybreak_include_dir), "%.511s", dbg_hv_str(&argv[1]));
+    if (argc >= 3 && dbg_hv_str(&argv[2]))
+        snprintf(cfg.daybreak_map, sizeof(cfg.daybreak_map), "%.511s", dbg_hv_str(&argv[2]));
+    if (argc >= 4 && dbg_hv_str(&argv[3]))
+        (void)bred_dbg_backend_from_name(dbg_hv_str(&argv[3]), &cfg.backend);
+    *out = km_host_bool(bred_dbg_launch(ed, &cfg));
+    return true;
+}
+
 void bred_dbg_scheme_attach(BredEditor* ed) {
     if (!ed || !ed->scheme)
         return;
@@ -896,6 +1028,12 @@ void bred_dbg_scheme_attach(BredEditor* ed) {
         {"bred/dbg-add-source-map!", dbg_scm_add_smap},
         {"bred/dbg-clear-source-maps!", dbg_scm_clear_smap},
         {"dbg/define-target!", dbg_scm_define_target},
+        {"dbg/load-daybreak-map!", dbg_scm_load_daybreak_map},
+        {"dbg/define-daybreak-target!", dbg_scm_define_daybreak_target},
+        {"dbg/daybreak-active?", dbg_scm_daybreak_active},
+        {"dbg/daybreak-step-filter!", dbg_scm_daybreak_step_filter},
+        {"dbg/daybreak-enum-name", dbg_scm_daybreak_enum_name},
+        {"dbg/daybreak-launch!", dbg_scm_daybreak_launch},
     };
     KmHostNativeEntry entries[sizeof(NATIVES) / sizeof(NATIVES[0])] = {};
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {

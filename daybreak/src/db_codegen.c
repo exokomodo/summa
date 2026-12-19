@@ -1,3 +1,9 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#define _XOPEN_SOURCE 700
+#define _POSIX_C_SOURCE 200809L
+
 #include <daybreak/db_codegen.h>
 #include <daybreak/db_parser.h>
 #include <stdio.h>
@@ -58,6 +64,87 @@ static char* db_cg_strdup(const char* s) {
         return nullptr;
     memcpy(p, s, n + 1u);
     return p;
+}
+
+static void db_buf_append_size(DbBuf* b, size_t val) {
+    char tmp[32];
+    int  n = snprintf(tmp, sizeof(tmp), "%zu", val);
+    if (n > 0)
+        db_buf_append_n(b, tmp, (size_t)n);
+}
+
+static void db_buf_append_i64(DbBuf* b, long long val) {
+    char tmp[32];
+    int  n = snprintf(tmp, sizeof(tmp), "%lld", val);
+    if (n > 0)
+        db_buf_append_n(b, tmp, (size_t)n);
+}
+
+static void db_buf_append_c_escaped(DbBuf* b, const char* s) {
+    if (!s)
+        return;
+    for (const char* p = s; *p; ++p) {
+        if (*p == '\\' || *p == '"') {
+            db_buf_append_n(b, "\\", 1u);
+            db_buf_append_n(b, p, 1u);
+        } else {
+            db_buf_append_n(b, p, 1u);
+        }
+    }
+}
+
+static void db_buf_append_json_str(DbBuf* b, const char* s) {
+    db_buf_append_n(b, "\"", 1u);
+    if (s) {
+        for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+            unsigned char c = *p;
+            switch (c) {
+            case '"':
+                db_buf_append(b, "\\\"");
+                break;
+            case '\\':
+                db_buf_append(b, "\\\\");
+                break;
+            case '\b':
+                db_buf_append(b, "\\b");
+                break;
+            case '\f':
+                db_buf_append(b, "\\f");
+                break;
+            case '\n':
+                db_buf_append(b, "\\n");
+                break;
+            case '\r':
+                db_buf_append(b, "\\r");
+                break;
+            case '\t':
+                db_buf_append(b, "\\t");
+                break;
+            default:
+                if (c < 0x20u) {
+                    char esc[8];
+                    int  n = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)c);
+                    if (n > 0)
+                        db_buf_append_n(b, esc, (size_t)n);
+                } else {
+                    db_buf_append_n(b, (const char*)p, 1u);
+                }
+                break;
+            }
+        }
+    }
+    db_buf_append_n(b, "\"", 1u);
+}
+
+static char* db_canonicalize_path(const char* path) {
+    if (!path || !path[0])
+        return db_cg_strdup("<memory>");
+    if (strcmp(path, "<memory>") == 0)
+        return db_cg_strdup(path);
+    char* resolved = realpath(path, nullptr);
+    if (resolved)
+        return resolved;
+    return db_cg_strdup(path);
 }
 
 /* ── Module Loader ───────────────────────────────────────────────────────── */
@@ -181,11 +268,17 @@ static bool db_load_program_recursive(DbModuleSet* ms, DbProgram prog, const cha
         const DbDecl* d = prog.decls[i];
         if (d->kind != DB_DECL_IMPORT)
             continue;
-        char* resolved = db_resolve_import_path(ms, dir, d->as.path);
-        if (!resolved) {
+        char* raw_resolved = db_resolve_import_path(ms, dir, d->as.path);
+        if (!raw_resolved) {
             if (ms->err_buf && ms->err_cap > 0) {
                 snprintf(ms->err_buf, ms->err_cap, "unable to resolve import: %.200s", d->as.path);
             }
+            db_program_free(&prog);
+            return false;
+        }
+        char* resolved = db_canonicalize_path(raw_resolved);
+        free(raw_resolved);
+        if (!resolved) {
             db_program_free(&prog);
             return false;
         }
@@ -576,8 +669,30 @@ static void db_emit_expr(const DbExpr* ex, DbBuf* out) {
     }
 }
 
-static void
-db_emit_stmt(DbTypeEnv* env, const DbStmt* st, int depth, bool tail_return, const char* assign_target, DbBuf* out);
+typedef struct {
+    bool        emit_line_directives;
+    const char* current_file;
+} DbEmitCtx;
+
+static void db_emit_line_directive(const DbEmitCtx* ctx, size_t line, DbBuf* out) {
+    if (!ctx || !ctx->emit_line_directives || !ctx->current_file || !ctx->current_file[0])
+        return;
+    if (line == 0u)
+        line = 1u;
+    db_buf_append(out, "#line ");
+    db_buf_append_size(out, line);
+    db_buf_append(out, " \"");
+    db_buf_append_c_escaped(out, ctx->current_file);
+    db_buf_append(out, "\"\n");
+}
+
+static void db_emit_stmt(const DbEmitCtx* ctx,
+                         DbTypeEnv*       env,
+                         const DbStmt*    st,
+                         int              depth,
+                         bool             tail_return,
+                         const char*      assign_target,
+                         DbBuf*           out);
 
 static void db_emit_cond_expr(const DbExpr* cond, DbBuf* out) {
     DbBuf tmp = {0};
@@ -605,10 +720,16 @@ static void db_emit_cond_expr(const DbExpr* cond, DbBuf* out) {
     db_buf_free(&tmp);
 }
 
-static void db_emit_match_stmt(
-    DbTypeEnv* env, const DbExpr* m, int depth, bool tail_return, const char* assign_target, DbBuf* out) {
+static void db_emit_match_stmt(const DbEmitCtx* ctx,
+                               DbTypeEnv*       env,
+                               const DbExpr*    m,
+                               int              depth,
+                               bool             tail_return,
+                               const char*      assign_target,
+                               DbBuf*           out) {
     for (size_t i = 0; i < m->as.match.arm_count; ++i) {
         const DbMatchArm* arm = &m->as.match.arms[i];
+        db_emit_line_directive(ctx, arm->line ? arm->line : m->line, out);
         db_buf_indent(out, depth);
         if (i == 0) {
             if (arm->is_default)
@@ -627,7 +748,7 @@ static void db_emit_match_stmt(
                 db_buf_append(out, ") {\n");
             }
         }
-        db_emit_stmt(env, arm->body, depth + 1, tail_return, assign_target, out);
+        db_emit_stmt(ctx, env, arm->body, depth + 1, tail_return, assign_target, out);
         db_buf_indent(out, depth);
         db_buf_append(out, "}\n");
     }
@@ -644,8 +765,13 @@ static bool db_is_builtin_pure_call(const char* fn) {
     return false;
 }
 
-static void
-db_emit_stmt(DbTypeEnv* env, const DbStmt* st, int depth, bool tail_return, const char* assign_target, DbBuf* out) {
+static void db_emit_stmt(const DbEmitCtx* ctx,
+                         DbTypeEnv*       env,
+                         const DbStmt*    st,
+                         int              depth,
+                         bool             tail_return,
+                         const char*      assign_target,
+                         DbBuf*           out) {
     if (!st)
         return;
     switch (st->kind) {
@@ -653,6 +779,7 @@ db_emit_stmt(DbTypeEnv* env, const DbStmt* st, int depth, bool tail_return, cons
         char* ctype =
             st->as.bind.type ? db_type_expr_to_cstr(st->as.bind.type) : db_infer_expr_ctype(env, st->as.bind.value);
         db_sym_put(&env->locals, &env->local_count, &env->local_cap, st->as.bind.name, ctype);
+        db_emit_line_directive(ctx, st->line, out);
         if (st->as.bind.value->kind == DB_EXPR_ARRAY_LIT) {
             db_buf_indent(out, depth);
             db_buf_append(out, ctype);
@@ -667,7 +794,7 @@ db_emit_stmt(DbTypeEnv* env, const DbStmt* st, int depth, bool tail_return, cons
             db_buf_append(out, " ");
             db_buf_append(out, st->as.bind.name);
             db_buf_append(out, ";\n");
-            db_emit_match_stmt(env, st->as.bind.value, depth, false, st->as.bind.name, out);
+            db_emit_match_stmt(ctx, env, st->as.bind.value, depth, false, st->as.bind.name, out);
         } else {
             db_buf_indent(out, depth);
             db_buf_append(out, ctype);
@@ -682,8 +809,9 @@ db_emit_stmt(DbTypeEnv* env, const DbStmt* st, int depth, bool tail_return, cons
     }
     case DB_STMT_SET:
         if (st->as.set.value->kind == DB_EXPR_MATCH) {
-            db_emit_match_stmt(env, st->as.set.value, depth, false, st->as.set.target, out);
+            db_emit_match_stmt(ctx, env, st->as.set.value, depth, false, st->as.set.target, out);
         } else {
+            db_emit_line_directive(ctx, st->line, out);
             db_buf_indent(out, depth);
             db_buf_append(out, st->as.set.target);
             db_buf_append(out, " = ");
@@ -692,6 +820,7 @@ db_emit_stmt(DbTypeEnv* env, const DbStmt* st, int depth, bool tail_return, cons
         }
         break;
     case DB_STMT_RETURN:
+        db_emit_line_directive(ctx, st->line, out);
         db_buf_indent(out, depth);
         db_buf_append(out, "return ");
         db_emit_expr(st->as.expr, out);
@@ -699,19 +828,22 @@ db_emit_stmt(DbTypeEnv* env, const DbStmt* st, int depth, bool tail_return, cons
         break;
     case DB_STMT_EXPR:
         if (st->as.expr->kind == DB_EXPR_MATCH) {
-            db_emit_match_stmt(env, st->as.expr, depth, tail_return, assign_target, out);
+            db_emit_match_stmt(ctx, env, st->as.expr, depth, tail_return, assign_target, out);
         } else if (tail_return) {
+            db_emit_line_directive(ctx, st->line, out);
             db_buf_indent(out, depth);
             db_buf_append(out, "return ");
             db_emit_expr(st->as.expr, out);
             db_buf_append(out, ";\n");
         } else if (assign_target) {
+            db_emit_line_directive(ctx, st->line, out);
             db_buf_indent(out, depth);
             db_buf_append(out, assign_target);
             db_buf_append(out, " = ");
             db_emit_expr(st->as.expr, out);
             db_buf_append(out, ";\n");
         } else {
+            db_emit_line_directive(ctx, st->line, out);
             db_buf_indent(out, depth);
             bool pure_expr =
                 (st->as.expr->kind != DB_EXPR_CALL) || db_is_builtin_pure_call(st->as.expr->as.call.callee);
@@ -726,7 +858,8 @@ db_emit_stmt(DbTypeEnv* env, const DbStmt* st, int depth, bool tail_return, cons
     case DB_STMT_BLOCK:
         for (size_t i = 0; i < st->as.block.count; ++i) {
             bool is_last = (i + 1u == st->as.block.count);
-            db_emit_stmt(env,
+            db_emit_stmt(ctx,
+                         env,
                          st->as.block.items[i],
                          depth,
                          is_last ? tail_return : false,
@@ -737,8 +870,12 @@ db_emit_stmt(DbTypeEnv* env, const DbStmt* st, int depth, bool tail_return, cons
     }
 }
 
-static void db_emit_modules(const DbModuleSet* ms, DbBuf* out) {
+static void db_emit_modules(const DbModuleSet* ms, const DbCompileOptions* opts, DbBuf* out) {
     DbTypeEnv env = {0};
+    DbEmitCtx ctx = {
+        .emit_line_directives = opts ? opts->emit_line_directives : false,
+        .current_file         = nullptr,
+    };
 
     db_buf_append(out, "/* Generated by Daybreak (exokomodo/summa) */\n");
     db_buf_append(out, "#define DAYBREAK_RUNTIME_IMPLEMENTATION\n");
@@ -798,10 +935,12 @@ static void db_emit_modules(const DbModuleSet* ms, DbBuf* out) {
 
     /* Emit enums & struct/union definitions */
     for (size_t m = 0; m < ms->count; ++m) {
+        ctx.current_file   = ms->modules[m].path;
         const DbProgram* p = &ms->modules[m].prog;
         for (size_t i = 0; i < p->count; ++i) {
             const DbDecl* d = p->decls[i];
             if (d->kind == DB_DECL_ENUM) {
+                db_emit_line_directive(&ctx, d->line, out);
                 db_buf_append(out, "typedef enum {\n");
                 for (size_t v = 0; v < d->as.enum_decl.variant_count; ++v) {
                     db_buf_append(out, "    ");
@@ -818,6 +957,7 @@ static void db_emit_modules(const DbModuleSet* ms, DbBuf* out) {
                 db_buf_append(out, d->as.enum_decl.name);
                 db_buf_append(out, ";\n\n");
             } else if (d->kind == DB_DECL_STRUCT || d->kind == DB_DECL_UNION) {
+                db_emit_line_directive(&ctx, d->line, out);
                 db_buf_append(out, d->kind == DB_DECL_STRUCT ? "struct " : "union ");
                 db_buf_append(out, d->as.record.name);
                 db_buf_append(out, " {\n");
@@ -835,6 +975,7 @@ static void db_emit_modules(const DbModuleSet* ms, DbBuf* out) {
 
     /* Emit top-level bindings */
     for (size_t m = 0; m < ms->count; ++m) {
+        ctx.current_file   = ms->modules[m].path;
         const DbProgram* p = &ms->modules[m].prog;
         for (size_t i = 0; i < p->count; ++i) {
             const DbDecl* d = p->decls[i];
@@ -843,6 +984,7 @@ static void db_emit_modules(const DbModuleSet* ms, DbBuf* out) {
             char* ctype =
                 d->as.bind.type ? db_type_expr_to_cstr(d->as.bind.type) : db_infer_expr_ctype(&env, d->as.bind.value);
             db_sym_put(&env.globals, &env.global_count, &env.global_cap, d->as.bind.name, ctype);
+            db_emit_line_directive(&ctx, d->line, out);
             db_buf_append(out, "static ");
             db_buf_append(out, ctype);
             db_buf_append(out, " ");
@@ -884,6 +1026,7 @@ static void db_emit_modules(const DbModuleSet* ms, DbBuf* out) {
 
     /* Emit function definitions */
     for (size_t m = 0; m < ms->count; ++m) {
+        ctx.current_file   = ms->modules[m].path;
         const DbProgram* p = &ms->modules[m].prog;
         for (size_t i = 0; i < p->count; ++i) {
             const DbDecl* d = p->decls[i];
@@ -896,6 +1039,7 @@ static void db_emit_modules(const DbModuleSet* ms, DbBuf* out) {
             env.local_count = 0;
             char* rt        = db_type_expr_to_cstr(d->as.fun.ret_type);
             bool  is_void   = (strcmp(rt, "void") == 0);
+            db_emit_line_directive(&ctx, d->line, out);
             db_buf_append(out, rt);
             free(rt);
             db_buf_append(out, " ");
@@ -916,7 +1060,7 @@ static void db_emit_modules(const DbModuleSet* ms, DbBuf* out) {
                 }
             }
             db_buf_append(out, ") {\n");
-            db_emit_stmt(&env, d->as.fun.body, 1, !is_void, nullptr, out);
+            db_emit_stmt(&ctx, &env, d->as.fun.body, 1, !is_void, nullptr, out);
             db_buf_append(out, "}\n\n");
         }
     }
@@ -924,19 +1068,166 @@ static void db_emit_modules(const DbModuleSet* ms, DbBuf* out) {
     db_type_env_free(&env);
 }
 
-bool db_compile_cstr_to_cstr(const char*        source,
-                             const char*        base_dir,
-                             const char* const* search_dirs,
-                             size_t             search_dir_count,
-                             char**             out_c_source,
-                             size_t*            out_len,
-                             char*              err_buf,
-                             size_t             err_cap) {
+static void db_emit_debug_map_json(const DbModuleSet* ms, DbBuf* out) {
+    db_buf_append(out, "{\n");
+    db_buf_append(out, "  \"version\": 1,\n");
+    db_buf_append(out, "  \"entry\": ");
+    db_buf_append_json_str(out, ms->count > 0 ? ms->modules[ms->count - 1u].path : "");
+    db_buf_append(out, ",\n");
+
+    db_buf_append(out, "  \"modules\": [\n");
+    for (size_t m = 0; m < ms->count; ++m) {
+        if (m > 0)
+            db_buf_append(out, ",\n");
+        db_buf_append(out, "    ");
+        db_buf_append_json_str(out, ms->modules[m].path);
+    }
+    db_buf_append(out, "\n  ],\n");
+
+    db_buf_append(out, "  \"functions\": [\n");
+    bool first_fn = true;
+    for (size_t m = 0; m < ms->count; ++m) {
+        const DbProgram* p = &ms->modules[m].prog;
+        for (size_t i = 0; i < p->count; ++i) {
+            const DbDecl* d = p->decls[i];
+            if (d->kind != DB_DECL_FUN)
+                continue;
+            if (!first_fn)
+                db_buf_append(out, ",\n");
+            first_fn = false;
+            char* rt = db_type_expr_to_cstr(d->as.fun.ret_type);
+            db_buf_append(out, "    {\n      \"name\": ");
+            db_buf_append_json_str(out, d->as.fun.name);
+            db_buf_append(out, ",\n      \"file\": ");
+            db_buf_append_json_str(out, ms->modules[m].path);
+            db_buf_append(out, ",\n      \"line\": ");
+            db_buf_append_size(out, d->line);
+            db_buf_append(out, ",\n      \"return_type\": ");
+            db_buf_append_json_str(out, rt);
+            free(rt);
+            db_buf_append(out, ",\n      \"params\": [");
+            for (size_t k = 0; k < d->as.fun.param_count; ++k) {
+                if (k > 0)
+                    db_buf_append(out, ", ");
+                char* pt = db_type_expr_to_cstr(d->as.fun.params[k].type);
+                db_buf_append(out, "{\"name\": ");
+                db_buf_append_json_str(out, d->as.fun.params[k].name);
+                db_buf_append(out, ", \"type\": ");
+                db_buf_append_json_str(out, pt);
+                db_buf_append(out, "}");
+                free(pt);
+            }
+            db_buf_append(out, "]\n    }");
+        }
+    }
+    db_buf_append(out, "\n  ],\n");
+
+    db_buf_append(out, "  \"enums\": [\n");
+    bool first_en = true;
+    for (size_t m = 0; m < ms->count; ++m) {
+        const DbProgram* p = &ms->modules[m].prog;
+        for (size_t i = 0; i < p->count; ++i) {
+            const DbDecl* d = p->decls[i];
+            if (d->kind != DB_DECL_ENUM)
+                continue;
+            if (!first_en)
+                db_buf_append(out, ",\n");
+            first_en = false;
+            db_buf_append(out, "    {\n      \"name\": ");
+            db_buf_append_json_str(out, d->as.enum_decl.name);
+            db_buf_append(out, ",\n      \"file\": ");
+            db_buf_append_json_str(out, ms->modules[m].path);
+            db_buf_append(out, ",\n      \"line\": ");
+            db_buf_append_size(out, d->line);
+            db_buf_append(out, ",\n      \"variants\": [\n");
+            long long next_val = 0;
+            for (size_t v = 0; v < d->as.enum_decl.variant_count; ++v) {
+                const DbEnumVariant* var = &d->as.enum_decl.variants[v];
+                long long            val = next_val;
+                if (var->has_value && var->value && var->value->kind == DB_EXPR_INT && var->value->as.literal) {
+                    val = strtoll(var->value->as.literal, nullptr, 0);
+                }
+                next_val = val + 1;
+                if (v > 0)
+                    db_buf_append(out, ",\n");
+                DbBuf cname = {0};
+                db_buf_append(&cname, d->as.enum_decl.name);
+                db_buf_append(&cname, "_");
+                db_buf_append(&cname, var->name);
+                db_buf_append(out, "        {\"name\": ");
+                db_buf_append_json_str(out, var->name);
+                db_buf_append(out, ", \"c_name\": ");
+                db_buf_append_json_str(out, cname.data ? cname.data : "");
+                db_buf_append(out, ", \"value\": ");
+                db_buf_append_i64(out, val);
+                db_buf_append(out, "}");
+                db_buf_free(&cname);
+            }
+            db_buf_append(out, "\n      ]\n    }");
+        }
+    }
+    db_buf_append(out, "\n  ],\n");
+
+    db_buf_append(out, "  \"structs\": [\n");
+    bool first_st = true;
+    for (size_t m = 0; m < ms->count; ++m) {
+        const DbProgram* p = &ms->modules[m].prog;
+        for (size_t i = 0; i < p->count; ++i) {
+            const DbDecl* d = p->decls[i];
+            if (d->kind != DB_DECL_STRUCT && d->kind != DB_DECL_UNION)
+                continue;
+            if (!first_st)
+                db_buf_append(out, ",\n");
+            first_st = false;
+            db_buf_append(out, "    {\n      \"name\": ");
+            db_buf_append_json_str(out, d->as.record.name);
+            db_buf_append(out, ",\n      \"kind\": ");
+            db_buf_append_json_str(out, d->kind == DB_DECL_STRUCT ? "struct" : "union");
+            db_buf_append(out, ",\n      \"file\": ");
+            db_buf_append_json_str(out, ms->modules[m].path);
+            db_buf_append(out, ",\n      \"line\": ");
+            db_buf_append_size(out, d->line);
+            db_buf_append(out, ",\n      \"fields\": [");
+            for (size_t f = 0; f < d->as.record.field_count; ++f) {
+                if (f > 0)
+                    db_buf_append(out, ", ");
+                char* ft = db_type_expr_to_cstr(d->as.record.fields[f].type);
+                db_buf_append(out, "{\"name\": ");
+                db_buf_append_json_str(out, d->as.record.fields[f].name);
+                db_buf_append(out, ", \"type\": ");
+                db_buf_append_json_str(out, ft);
+                db_buf_append(out, "}");
+                free(ft);
+            }
+            db_buf_append(out, "]\n    }");
+        }
+    }
+    db_buf_append(out, "\n  ],\n");
+
+    db_buf_append(out, "  \"synthetic_prefixes\": [\"db_match_\", \"_db_\", \"__db_\"]\n");
+    db_buf_append(out, "}\n");
+}
+
+bool db_compile_cstr_to_cstr_ex(const char*             source,
+                                const char*             base_dir,
+                                const char* const*      search_dirs,
+                                size_t                  search_dir_count,
+                                const DbCompileOptions* opts,
+                                char**                  out_c_source,
+                                size_t*                 out_len,
+                                char**                  out_debug_map_json,
+                                size_t*                 out_debug_map_len,
+                                char*                   err_buf,
+                                size_t                  err_cap) {
     if (!source || !out_c_source)
         return false;
     *out_c_source = nullptr;
     if (out_len)
         *out_len = 0;
+    if (out_debug_map_json)
+        *out_debug_map_json = nullptr;
+    if (out_debug_map_len)
+        *out_debug_map_len = 0;
 
     DbProgram prog = {0};
     if (!db_parse_cstr(source, &prog, err_buf, err_cap))
@@ -948,16 +1239,31 @@ bool db_compile_cstr_to_cstr(const char*        source,
         .err_buf          = err_buf,
         .err_cap          = err_cap,
     };
-    if (!db_load_program_recursive(&ms, prog, "<memory>", base_dir ? base_dir : ".")) {
+    const char* raw_name = (opts && opts->source_name && opts->source_name[0]) ? opts->source_name : "<memory>";
+    char*       key_path = db_canonicalize_path(raw_name);
+    if (!key_path) {
+        db_program_free(&prog);
+        if (err_buf && err_cap > 0)
+            snprintf(err_buf, err_cap, "out of memory resolving entry path");
+        return false;
+    }
+    bool loaded = db_load_program_recursive(&ms, prog, key_path, base_dir ? base_dir : ".");
+    free(key_path);
+    if (!loaded) {
         db_module_set_free(&ms);
         return false;
     }
 
     DbBuf out = {0};
-    db_emit_modules(&ms, &out);
+    db_emit_modules(&ms, opts, &out);
+    DbBuf map_buf = {0};
+    if (out_debug_map_json) {
+        db_emit_debug_map_json(&ms, &map_buf);
+    }
     db_module_set_free(&ms);
-    if (out.oom) {
+    if (out.oom || map_buf.oom) {
         db_buf_free(&out);
+        db_buf_free(&map_buf);
         if (err_buf && err_cap > 0)
             snprintf(err_buf, err_cap, "out of memory generating C23");
         return false;
@@ -965,7 +1271,74 @@ bool db_compile_cstr_to_cstr(const char*        source,
     *out_c_source = out.data ? out.data : db_cg_strdup("");
     if (out_len)
         *out_len = out.len;
+    if (out_debug_map_json) {
+        *out_debug_map_json = map_buf.data ? map_buf.data : db_cg_strdup("");
+        if (out_debug_map_len)
+            *out_debug_map_len = map_buf.len;
+    }
     return true;
+}
+
+bool db_compile_file_to_cstr_ex(const char*             entry_path,
+                                const char* const*      search_dirs,
+                                size_t                  search_dir_count,
+                                const DbCompileOptions* opts,
+                                char**                  out_c_source,
+                                size_t*                 out_len,
+                                char**                  out_debug_map_json,
+                                size_t*                 out_debug_map_len,
+                                char*                   err_buf,
+                                size_t                  err_cap) {
+    if (!entry_path || !out_c_source)
+        return false;
+    char* src = db_read_file_alloc(entry_path);
+    if (!src) {
+        if (err_buf && err_cap > 0)
+            snprintf(err_buf, err_cap, "failed to open file: %.200s", entry_path);
+        return false;
+    }
+    char*            canon_entry = db_canonicalize_path(entry_path);
+    char*            dir         = db_dir_of(canon_entry ? canon_entry : entry_path);
+    DbCompileOptions local_opts  = opts ? *opts : (DbCompileOptions){0};
+    if (!local_opts.source_name || !local_opts.source_name[0]) {
+        local_opts.source_name = canon_entry ? canon_entry : entry_path;
+    }
+    bool ok = db_compile_cstr_to_cstr_ex(src,
+                                         dir,
+                                         search_dirs,
+                                         search_dir_count,
+                                         &local_opts,
+                                         out_c_source,
+                                         out_len,
+                                         out_debug_map_json,
+                                         out_debug_map_len,
+                                         err_buf,
+                                         err_cap);
+    free(dir);
+    free(canon_entry);
+    free(src);
+    return ok;
+}
+
+bool db_compile_cstr_to_cstr(const char*        source,
+                             const char*        base_dir,
+                             const char* const* search_dirs,
+                             size_t             search_dir_count,
+                             char**             out_c_source,
+                             size_t*            out_len,
+                             char*              err_buf,
+                             size_t             err_cap) {
+    return db_compile_cstr_to_cstr_ex(source,
+                                      base_dir,
+                                      search_dirs,
+                                      search_dir_count,
+                                      nullptr,
+                                      out_c_source,
+                                      out_len,
+                                      nullptr,
+                                      nullptr,
+                                      err_buf,
+                                      err_cap);
 }
 
 bool db_compile_file_to_cstr(const char*        entry_path,
@@ -975,18 +1348,6 @@ bool db_compile_file_to_cstr(const char*        entry_path,
                              size_t*            out_len,
                              char*              err_buf,
                              size_t             err_cap) {
-    if (!entry_path || !out_c_source)
-        return false;
-    char* src = db_read_file_alloc(entry_path);
-    if (!src) {
-        if (err_buf && err_cap > 0)
-            snprintf(err_buf, err_cap, "failed to open file: %.200s", entry_path);
-        return false;
-    }
-    char* dir = db_dir_of(entry_path);
-    bool  ok =
-        db_compile_cstr_to_cstr(src, dir, search_dirs, search_dir_count, out_c_source, out_len, err_buf, err_cap);
-    free(dir);
-    free(src);
-    return ok;
+    return db_compile_file_to_cstr_ex(
+        entry_path, search_dirs, search_dir_count, nullptr, out_c_source, out_len, nullptr, nullptr, err_buf, err_cap);
 }

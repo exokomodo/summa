@@ -26,6 +26,12 @@
           dbg/add-source-map!
           dbg/clear-source-maps!
           dbg/define-target!
+          dbg/load-daybreak-map!
+          dbg/define-daybreak-target!
+          dbg/daybreak-active?
+          dbg/daybreak-step-filter!
+          dbg/daybreak-enum-name
+          dbg/daybreak-launch!
           dbg/field
           dbg/ptr-addr
           dbg/ptr-null?
