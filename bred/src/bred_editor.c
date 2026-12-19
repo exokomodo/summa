@@ -1777,7 +1777,7 @@ static bool bred_cmd_dbg_continue(BredEditor* ed) {
     if (dbg->state == BRED_DBG_RUNNING)
         return bred_dbg_pause(ed);
     if (dbg->launch_cfg.program[0] != '\0')
-        return bred_dbg_launch(ed, &dbg->launch_cfg);
+        return bred_dbg_restart(ed);
     bred_minibuffer_open(ed, BRED_MINI_DBG_LAUNCH, "");
     return true;
 }
