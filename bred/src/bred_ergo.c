@@ -94,7 +94,7 @@ static void bred_et_appendf(BredErgoText* tb, const char* fmt, ...) {
 /* ── Dynamic Abbreviation Expansion (M-/) ──────────────────────────────────── */
 
 static bool bred_dabbrev_word_char(BredMajorMode mode, unsigned char ch) {
-    if (mode == BRED_MODE_SCHEME) {
+    if (mode == BRED_MODE_SCHEME || mode == BRED_MODE_CLOJURE) {
         return ch > ' ' && ch != '(' && ch != ')' && ch != '[' && ch != ']' && ch != '{' && ch != '}' && ch != '"' &&
                ch != ';' && ch != '\'' && ch != '`' && ch != ',';
     }
@@ -990,7 +990,12 @@ bool bred_indent_for_tab(BredEditor* ed) {
     size_t bcol    = buf->cursor_col;
     size_t bllen   = buf->lines[bline].len;
 
-    if (buf->mode != BRED_MODE_C && buf->mode != BRED_MODE_SCHEME) {
+    bool is_lisp   = (buf->mode == BRED_MODE_SCHEME || buf->mode == BRED_MODE_CLOJURE);
+    bool is_cbrace = (buf->mode == BRED_MODE_C || buf->mode == BRED_MODE_RUST || buf->mode == BRED_MODE_GO ||
+                      buf->mode == BRED_MODE_TYPESCRIPT || buf->mode == BRED_MODE_JAVASCRIPT ||
+                      buf->mode == BRED_MODE_CSS || buf->mode == BRED_MODE_JSON);
+
+    if (!is_cbrace && !is_lisp) {
         bool ok = bred_buffer_insert_text(buf, "  ", 2u, true);
         bred_editor_sync_pane_from_buf(ed);
         bred_editor_adjust_other_panes(ed, buf_idx, blines, bline, bcol, bllen);
@@ -1002,12 +1007,12 @@ bool bred_indent_for_tab(BredEditor* ed) {
     if (has_reg && l1 > l0 && c1 == 0)
         l1--;
 
-    size_t c_step = (buf->mode == BRED_MODE_C) ? bred_detect_c_indent_step(buf) : 2u;
+    size_t c_step = is_cbrace ? bred_detect_c_indent_step(buf) : 2u;
 
     bred_buffer_undo_begin_group(buf);
     for (size_t li = l0; li <= l1 && li < buf->line_count; ++li) {
-        size_t indent = (buf->mode == BRED_MODE_C) ? bred_compute_c_line_indent(buf, li, c_step)
-                                                   : bred_compute_scheme_line_indent(buf, li);
+        size_t indent =
+            is_cbrace ? bred_compute_c_line_indent(buf, li, c_step) : bred_compute_scheme_line_indent(buf, li);
         bred_apply_line_indent(buf, li, indent, !has_reg && li == bline);
     }
     bred_buffer_undo_end_group(buf);
