@@ -8,17 +8,6 @@
 #include <stdio.h>
 #include <terminal/terminal_kernel.h>
 
-static int bred_input_digit_count(size_t n) {
-    int d = 0;
-    if (n == 0)
-        return 1;
-    while (n > 0) {
-        d++;
-        n /= 10u;
-    }
-    return d;
-}
-
 static bool bred_rect_contains(KmRect r, float x, float y) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
@@ -33,31 +22,18 @@ static size_t bred_pane_at_pos(const BredEditor* ed, float x, float y) {
 
 static void
 bred_input_font_metrics(const BredEditor* ed, float* out_char_w, float* out_line_h, float* out_modeline_h) {
-    float         scale = (ed && ed->font_scale > 0.5f) ? ed->font_scale : 2.0f;
-    const KmFont* ttf =
-        (ed && ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
-    float char_w = ttf ? km_font_measure_text(&ed->engine->fonts, ed->font_id, " ").x : (6.0f * scale);
-    if (ttf && char_w < 4.0f)
-        char_w = 8.0f;
-    float line_h     = ttf ? (ttf->line_height > 4.0f ? ttf->line_height + 2.0f : 18.0f) : (9.0f * scale);
-    float modeline_h = line_h > 20.0f ? line_h + 4.0f : 22.0f;
+    BredGutterMetrics gm = bred_editor_gutter_metrics(ed, nullptr);
     if (out_char_w)
-        *out_char_w = char_w;
+        *out_char_w = gm.char_w;
     if (out_line_h)
-        *out_line_h = line_h;
+        *out_line_h = gm.line_h;
     if (out_modeline_h)
-        *out_modeline_h = modeline_h;
+        *out_modeline_h = gm.modeline_h;
 }
 
 static float bred_pane_gutter_w(const BredEditor* ed, const BredPane* pane, const BredBuffer* buf) {
-    if (pane->gutter_w > 0.0f)
-        return pane->gutter_w;
-    float char_w = 12.0f;
-    bred_input_font_metrics(ed, &char_w, nullptr, nullptr);
-    int digits = bred_input_digit_count(buf ? buf->line_count : 1u);
-    if (digits < 3)
-        digits = 3;
-    return (float)(digits + 2) * char_w;
+    (void)pane;
+    return bred_editor_gutter_metrics(ed, buf).gutter_w;
 }
 
 static size_t bred_pane_vis_lines_est(const BredEditor* ed, const BredPane* pane) {
