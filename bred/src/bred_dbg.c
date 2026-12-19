@@ -12,27 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ── Weak/Optional hooks overridden in later modules ─────────────────────── */
-
-#if defined(__GNUC__) || defined(__clang__)
-#define BRED_DBG_WEAK __attribute__((weak))
-#else
-#define BRED_DBG_WEAK
-#endif
-
-BRED_DBG_WEAK void bred_dbg_on_buffer_lines_changed(
-    BredEditor* ed, const char* path, size_t before_lines, size_t before_line, size_t after_lines) {
-    (void)ed;
-    (void)path;
-    (void)before_lines;
-    (void)before_line;
-    (void)after_lines;
-}
-
-BRED_DBG_WEAK void bred_dbg_jump_to_active_frame(BredEditor* ed) {
-    (void)ed;
-}
-
 /* ── String & Memory Helpers ─────────────────────────────────────────────── */
 
 static char* bred_dbg_strdup(const char* s) {

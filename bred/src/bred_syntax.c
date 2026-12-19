@@ -1174,6 +1174,13 @@ BredTheme bred_theme_default(bool dark) {
             .diag_warn_bg         = km_color_rgba(248, 196, 84, 28),
             .diag_info_fg         = km_color_rgb(96, 192, 255),
             .diag_info_bg         = km_color_rgba(96, 192, 255, 24),
+            .dbg_bp_fg            = km_color_rgb(236, 78, 88),
+            .dbg_bp_disabled_fg   = km_color_rgb(122, 130, 148),
+            .dbg_bp_cond_fg       = km_color_rgb(245, 184, 72),
+            .dbg_pc_bg            = km_color_rgba(72, 136, 78, 72),
+            .dbg_pc_fg            = km_color_rgb(112, 224, 128),
+            .dbg_frame_bg         = km_color_rgba(92, 148, 220, 48),
+            .dbg_changed_fg       = km_color_rgb(255, 196, 92),
         };
     }
     return (BredTheme){
@@ -1212,6 +1219,13 @@ BredTheme bred_theme_default(bool dark) {
         .diag_warn_bg         = km_color_rgba(214, 152, 24, 26),
         .diag_info_fg         = km_color_rgb(32, 118, 212),
         .diag_info_bg         = km_color_rgba(48, 128, 224, 22),
+        .dbg_bp_fg            = km_color_rgb(212, 48, 56),
+        .dbg_bp_disabled_fg   = km_color_rgb(138, 146, 160),
+        .dbg_bp_cond_fg       = km_color_rgb(196, 124, 12),
+        .dbg_pc_bg            = km_color_rgba(88, 188, 98, 60),
+        .dbg_pc_fg            = km_color_rgb(32, 132, 48),
+        .dbg_frame_bg         = km_color_rgba(52, 112, 198, 40),
+        .dbg_changed_fg       = km_color_rgb(192, 108, 12),
     };
 }
 

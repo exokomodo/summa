@@ -560,6 +560,13 @@ static bool bred_apply_theme_slot(BredTheme* th, const char* slot, KmColor col) 
         {"diag-warn-bg", offsetof(BredTheme, diag_warn_bg)},
         {"diag-info-fg", offsetof(BredTheme, diag_info_fg)},
         {"diag-info-bg", offsetof(BredTheme, diag_info_bg)},
+        {"dbg-bp-fg", offsetof(BredTheme, dbg_bp_fg)},
+        {"dbg-bp-disabled-fg", offsetof(BredTheme, dbg_bp_disabled_fg)},
+        {"dbg-bp-cond-fg", offsetof(BredTheme, dbg_bp_cond_fg)},
+        {"dbg-pc-bg", offsetof(BredTheme, dbg_pc_bg)},
+        {"dbg-pc-fg", offsetof(BredTheme, dbg_pc_fg)},
+        {"dbg-frame-bg", offsetof(BredTheme, dbg_frame_bg)},
+        {"dbg-changed-fg", offsetof(BredTheme, dbg_changed_fg)},
     };
     for (size_t i = 0; i < sizeof(SLOTS) / sizeof(SLOTS[0]); ++i) {
         if (strcmp(SLOTS[i].name, slot) == 0) {

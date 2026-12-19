@@ -114,6 +114,14 @@ typedef struct {
     KmColor diag_warn_bg;
     KmColor diag_info_fg;
     KmColor diag_info_bg;
+
+    KmColor dbg_bp_fg;
+    KmColor dbg_bp_disabled_fg;
+    KmColor dbg_bp_cond_fg;
+    KmColor dbg_pc_bg;
+    KmColor dbg_pc_fg;
+    KmColor dbg_frame_bg;
+    KmColor dbg_changed_fg;
 } BredTheme;
 
 BredMajorMode bred_mode_detect(const char* name, const char* path);

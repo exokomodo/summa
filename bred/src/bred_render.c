@@ -1,3 +1,5 @@
+#include <bred/bred_dbg.h>
+#include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_syntax.h>
 #include <ctype.h>
@@ -470,11 +472,28 @@ static void bred_render_pane(
         }
 
         if (!ed->soft_wrap) {
-            float ly = text_area.y + 4.0f + (float)vis_row * line_h;
+            float                    ly           = text_area.y + 4.0f + (float)vis_row * line_h;
+            bool                     is_pc_top    = false;
+            bool                     is_pc_caller = false;
+            const BredDbgBreakpoint* dbg_bp =
+                ed->dbg ? bred_dbg_breakpoint_at_line(ed->dbg, buf->path[0] ? buf->path : buf->name, line_idx + 1u)
+                        : nullptr;
+            if (ed->dbg) {
+                (void)bred_dbg_buffer_line_role(ed->dbg, buf, line_idx + 1u, &is_pc_top, &is_pc_caller);
+            }
             if (diag) {
                 km_draw_rect(
                     dl, (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h}, diag_bg);
                 km_draw_rect(dl, (KmRect){text_area.x, ly - 1.0f, 3.0f, line_h}, diag_fg);
+            }
+            if (is_pc_top) {
+                km_draw_rect(dl,
+                             (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
+                             th->dbg_pc_bg);
+            } else if (is_pc_caller) {
+                km_draw_rect(dl,
+                             (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
+                             th->dbg_frame_bg);
             }
             if (active && line_idx == pane->cursor_line) {
                 km_draw_rect(dl,
@@ -484,6 +503,27 @@ static void bred_render_pane(
             char lnum[32];
             snprintf(lnum, sizeof(lnum), "%*zu", digits, line_idx + 1u);
             bred_draw_str(ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, diag ? diag_fg : th->gutter_fg);
+            if (dbg_bp) {
+                float   bx = text_area.x + 6.0f;
+                float   by = ly + glyph_h * 0.5f;
+                float   br = glyph_h * 0.30f;
+                KmColor bc = !dbg_bp->enabled ? th->dbg_bp_disabled_fg
+                                              : (dbg_bp->condition[0]
+                                                     ? th->dbg_bp_cond_fg
+                                                     : (dbg_bp->verified ? th->dbg_bp_fg : th->dbg_bp_disabled_fg));
+                if (br < 3.0f)
+                    br = 3.0f;
+                if (dbg_bp->enabled)
+                    km_draw_circle(dl, bx, by, br, bc);
+                else
+                    km_draw_circle_lines(dl, bx, by, br, 1.5f, bc);
+            }
+            if (is_pc_top || is_pc_caller) {
+                float   ax = text_area.x + gutter_w - 8.0f;
+                float   ay = ly + glyph_h * 0.5f;
+                KmColor ac = is_pc_top ? th->dbg_pc_fg : th->accent;
+                km_draw_triangle(dl, ax - 4.0f, ay - 4.0f, ax + 3.0f, ay, ax - 4.0f, ay + 4.0f, ac);
+            }
             if (diag) {
                 bred_draw_str(ed, dl, diag_mark, text_area.x + ((float)digits + 0.75f) * char_w, ly, scale, diag_fg);
             }
@@ -528,12 +568,30 @@ static void bred_render_pane(
                 chunks++;
             }
             for (size_t ch = 0; ch < chunks && vis_row < visible_lines; ++ch) {
-                float ly = text_area.y + 4.0f + (float)vis_row * line_h;
+                float                    ly           = text_area.y + 4.0f + (float)vis_row * line_h;
+                bool                     is_pc_top    = false;
+                bool                     is_pc_caller = false;
+                const BredDbgBreakpoint* dbg_bp =
+                    (ch == 0 && ed->dbg)
+                        ? bred_dbg_breakpoint_at_line(ed->dbg, buf->path[0] ? buf->path : buf->name, line_idx + 1u)
+                        : nullptr;
+                if (ed->dbg) {
+                    (void)bred_dbg_buffer_line_role(ed->dbg, buf, line_idx + 1u, &is_pc_top, &is_pc_caller);
+                }
                 if (diag) {
                     km_draw_rect(dl,
                                  (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
                                  diag_bg);
                     km_draw_rect(dl, (KmRect){text_area.x, ly - 1.0f, 3.0f, line_h}, diag_fg);
+                }
+                if (is_pc_top) {
+                    km_draw_rect(dl,
+                                 (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
+                                 th->dbg_pc_bg);
+                } else if (is_pc_caller) {
+                    km_draw_rect(dl,
+                                 (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
+                                 th->dbg_frame_bg);
                 }
                 if (active && line_idx == pane->cursor_line) {
                     km_draw_rect(dl,
@@ -545,6 +603,28 @@ static void bred_render_pane(
                     snprintf(lnum, sizeof(lnum), "%*zu", digits, line_idx + 1u);
                     bred_draw_str(
                         ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, diag ? diag_fg : th->gutter_fg);
+                    if (dbg_bp) {
+                        float   bx = text_area.x + 6.0f;
+                        float   by = ly + glyph_h * 0.5f;
+                        float   br = glyph_h * 0.30f;
+                        KmColor bc =
+                            !dbg_bp->enabled
+                                ? th->dbg_bp_disabled_fg
+                                : (dbg_bp->condition[0] ? th->dbg_bp_cond_fg
+                                                        : (dbg_bp->verified ? th->dbg_bp_fg : th->dbg_bp_disabled_fg));
+                        if (br < 3.0f)
+                            br = 3.0f;
+                        if (dbg_bp->enabled)
+                            km_draw_circle(dl, bx, by, br, bc);
+                        else
+                            km_draw_circle_lines(dl, bx, by, br, 1.5f, bc);
+                    }
+                    if (is_pc_top || is_pc_caller) {
+                        float   ax = text_area.x + gutter_w - 8.0f;
+                        float   ay = ly + glyph_h * 0.5f;
+                        KmColor ac = is_pc_top ? th->dbg_pc_fg : th->accent;
+                        km_draw_triangle(dl, ax - 4.0f, ay - 4.0f, ax + 3.0f, ay, ax - 4.0f, ay + 4.0f, ac);
+                    }
                     if (diag) {
                         bred_draw_str(
                             ed, dl, diag_mark, text_area.x + ((float)digits + 0.75f) * char_w, ly, scale, diag_fg);

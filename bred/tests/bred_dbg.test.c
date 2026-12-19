@@ -2,6 +2,7 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg.h> /* verify include guard */
+#include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_editor.h>
 #include <komodo/km_engine.h>
 #include <stdio.h>
@@ -195,11 +196,77 @@ static void test_dbg_proc_pipe_roundtrip(void) {
     }
 }
 
+static void test_dbg_sourcemap_and_gutter_ui(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env.ok);
+        BredEditor* ed = &env.ed;
+        bred_dbg_use_mock_backend(ed);
+
+        /* Bidirectional explicit prefix rewrite rule */
+        SUMMA_TEST_ASSERT(bred_dbg_sourcemap_add(ed, "/build/docker/src", "/workspace/src"));
+        char mapped[BRED_PATH_CAP] = {0};
+        SUMMA_TEST_ASSERT(
+            bred_dbg_sourcemap_to_local(ed->dbg, ed, "/build/docker/src/main.c", mapped, sizeof(mapped)));
+        SUMMA_TEST_ASSERT_EQ_STR("/workspace/src/main.c", mapped);
+
+        char remote[BRED_PATH_CAP] = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_sourcemap_to_remote(ed->dbg, "/workspace/src/main.c", remote, sizeof(remote)));
+        SUMMA_TEST_ASSERT_EQ_STR("/build/docker/src/main.c", remote);
+
+        /* Bazel execroot strip */
+        bred_editor_set_project_root(ed, "/workspace");
+        SUMMA_TEST_ASSERT(bred_dbg_sourcemap_to_local(
+            ed->dbg, ed, "/root/.cache/bazel/execroot/_main/bred/main.c", mapped, sizeof(mapped)));
+        SUMMA_TEST_ASSERT(strstr(mapped, "bred/main.c") != nullptr);
+
+        /* Gutter left-click toggles BP, Shift-click disables it */
+        size_t bidx = bred_editor_find_or_create_buffer(ed, "demo.c");
+        bred_buffer_set_text(&ed->buffers[bidx], "int a = 1;\nint b = 2;\nint c = 3;\n");
+        bred_editor_switch_to_buffer_idx(ed, bidx);
+        bred_editor_ensure_layout(ed);
+        bred_editor_render(ed, &env.eng);
+
+        km_input_begin_frame(&env.eng.input);
+        env.eng.input.mouse_x                      = 8.0f;
+        env.eng.input.mouse_y                      = 24.0f;
+        env.eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
+        bred_editor_update(ed, &env.eng.input);
+        const BredDbgBreakpoint* bp = bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 2u);
+        SUMMA_TEST_ASSERT(bp != nullptr);
+        SUMMA_TEST_ASSERT(bp->enabled);
+
+        km_input_begin_frame(&env.eng.input);
+        env.eng.input.mouse_x                      = 8.0f;
+        env.eng.input.mouse_y                      = 24.0f;
+        env.eng.input.mods                         = KM_MOD_SHIFT;
+        env.eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
+        bred_editor_update(ed, &env.eng.input);
+        bp = bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 2u);
+        SUMMA_TEST_ASSERT(bp != nullptr);
+        SUMMA_TEST_ASSERT(!bp->enabled);
+
+        /* PC line highlight + theme slots + render */
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        bool is_top    = false;
+        bool is_caller = false;
+        SUMMA_TEST_ASSERT(bred_dbg_buffer_line_role(ed->dbg, &ed->buffers[bidx], 12u, &is_top, &is_caller));
+        SUMMA_TEST_ASSERT(is_top);
+        bred_editor_render(ed, &env.eng);
+
+        /* Line edit delta shifts breakpoints below edit line */
+        bred_dbg_on_buffer_lines_changed(ed, "demo.c", 3u, 0u, 5u);
+        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 4u) != nullptr);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_dbg", argc, argv);
     SUMMA_TEST_RUN(test_dbg_mock_lifecycle_and_stepping);
     SUMMA_TEST_RUN(test_dbg_console_and_output_buffers);
     SUMMA_TEST_RUN(test_dbg_var_meta_and_format);
     SUMMA_TEST_RUN(test_dbg_proc_pipe_roundtrip);
+    SUMMA_TEST_RUN(test_dbg_sourcemap_and_gutter_ui);
     return summa_test_end();
 }

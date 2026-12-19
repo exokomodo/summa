@@ -2442,4 +2442,8 @@ void bred_editor_finish_edit_step(BredEditor* ed,
     }
     bred_sync_active_pane_from_buf(ed);
     bred_adjust_other_panes(ed, before_buf_idx, before_lines, before_line, before_col, before_line_len);
+    if (ed->dbg && before_buf_idx < ed->buffer_count && ed->buffers[before_buf_idx].line_count != before_lines) {
+        const BredBuffer* b = &ed->buffers[before_buf_idx];
+        bred_dbg_on_buffer_lines_changed(ed, b->path[0] ? b->path : b->name, before_lines, before_line, b->line_count);
+    }
 }
