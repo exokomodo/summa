@@ -55,6 +55,7 @@ Zero external dependencies — only standard C23:
 | `spitball/`    | 3D rigid-body physics (15-axis SAT, GJK/EPA, swept CCD, 4-wide SIMD solver, BVH, joints/limits/motors)        |
 | `spitflat/`    | Zero-dep 2D rigid-body physics engine (BVH, SAT, swept CCD, warm-started PGS, joints/limits/motors)           |
 | `sql/`         | Embedded SQL engine (lexer/parser, B-tree indexes, JOIN/GROUP BY, transactions, CRC-32 WAL, Scheme bindings)  |
+| `stats/`       | Descriptive & streaming statistics (Welford/Pebay, quantiles, Pearson/Spearman, OLS, histograms, and Scheme)  |
 | `string/`      | Reference-tracked growable strings (`SummaString`)                                                            |
 | `tar/`         | POSIX ustar & PAX extended-header `.tar` / `.tar.gz` archive codec, streaming reader, and Scheme bindings     |
 | `template/`    | Mustache/Handlebars-lite HTML-safe template engine (sections, partials, filters, delimiters, Scheme bindings) |
