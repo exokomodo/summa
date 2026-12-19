@@ -102,6 +102,15 @@ typedef struct {
     size_t count;
 } BredMiniHistory;
 
+typedef struct {
+    size_t buf_idx;
+    KmRect rect;       /* visible tab hit/draw rect clipped to tab strip */
+    KmRect close_rect; /* visible close button rect clipped to tab strip */
+    bool   active;     /* matches active pane's buffer */
+    bool   modified;   /* buffer has unsaved edits */
+    bool   visible;    /* intersects visible tab strip */
+} BredTabRect;
+
 typedef struct BredEditor {
     BredBuffer*    buffers;
     size_t         buffer_count;
@@ -114,6 +123,11 @@ typedef struct BredEditor {
     BredSplitNode* split_root;
     bool           has_viewport_bounds;
     KmRect         viewport_bounds;
+    bool           show_tab_bar;
+    KmRect         tab_bar_rect;
+    float          tab_bar_scroll_x;
+    size_t         tab_bar_hover_idx;
+    bool           tab_bar_hover_close;
 
     size_t synced_buf_idx;
     size_t synced_cursor_line;
@@ -338,6 +352,15 @@ size_t      bred_editor_find_or_create_buffer(BredEditor* ed, const char* name);
 size_t      bred_editor_find_buffer(const BredEditor* ed, const char* name);
 bool        bred_editor_kill_buffer(BredEditor* ed, size_t idx);
 bool        bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx);
+float       bred_tab_bar_height(const BredEditor* ed);
+bool        bred_tab_bar_rect(const BredEditor* ed, KmRect* out_rect);
+bool        bred_tab_bar_item_rect(const BredEditor* ed, size_t buf_idx, BredTabRect* out_tab);
+bool        bred_tab_bar_scroll_buttons(const BredEditor* ed, KmRect* out_left_btn, KmRect* out_right_btn);
+void        bred_tab_bar_scroll_by(BredEditor* ed, float delta_x);
+void        bred_tab_bar_ensure_active_visible(BredEditor* ed);
+bool        bred_editor_next_tab(BredEditor* ed);
+bool        bred_editor_previous_tab(BredEditor* ed);
+bool        bred_editor_close_tab(BredEditor* ed, size_t idx);
 BredBuffer* bred_editor_active_buffer(BredEditor* ed);
 BredPane*   bred_editor_active_pane(BredEditor* ed);
 
