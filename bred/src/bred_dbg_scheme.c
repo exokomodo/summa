@@ -299,6 +299,11 @@ bool bred_dbg_eval_scheme_expr(
         out_val[0] = '\0';
     if (out_err && err_cap > 0)
         out_err[0] = '\0';
+    if (ed && ed->dbg && ed->dbg->active_backend_kind == BRED_DBG_BACKEND_SCHEME &&
+        ed->dbg->state == BRED_DBG_STOPPED && expr && expr[0]) {
+        char tbuf[BRED_DBG_SHORT_CAP] = {0};
+        return bred_dbg_eval_native(ed, expr, out_val, val_cap, tbuf, sizeof(tbuf), out_err, err_cap);
+    }
     if (!ed || !ed->scheme || !expr || !expr[0]) {
         if (out_err && err_cap > 0)
             snprintf(out_err, err_cap, "no Scheme runtime or empty expression");
@@ -317,6 +322,16 @@ bool bred_dbg_eval_scheme_predicate(
         *out_truthy = false;
     if (out_err && err_cap > 0)
         out_err[0] = '\0';
+    if (ed && ed->dbg && ed->dbg->active_backend_kind == BRED_DBG_BACKEND_SCHEME &&
+        ed->dbg->state == BRED_DBG_STOPPED && expr && expr[0]) {
+        char vbuf[BRED_DBG_VALUE_CAP] = {0};
+        char tbuf[BRED_DBG_SHORT_CAP] = {0};
+        if (!bred_dbg_eval_native(ed, expr, vbuf, sizeof(vbuf), tbuf, sizeof(tbuf), out_err, err_cap))
+            return false;
+        if (out_truthy)
+            *out_truthy = (strcmp(vbuf, "#f") != 0 && strcmp(vbuf, "#false") != 0);
+        return true;
+    }
     if (!ed || !ed->scheme || !expr || !expr[0])
         return false;
     size_t         bcount = 0;

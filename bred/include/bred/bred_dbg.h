@@ -48,6 +48,7 @@ typedef enum {
     BRED_DBG_BACKEND_GDB_MI,
     BRED_DBG_BACKEND_DAP,
     BRED_DBG_BACKEND_LLDB_CLI,
+    BRED_DBG_BACKEND_SCHEME,
     BRED_DBG_BACKEND_MOCK,
 } BredDbgBackendKind;
 
@@ -85,6 +86,7 @@ typedef struct {
     BredDbgBackendKind backend;
     int64_t            attach_pid;
     bool               stop_on_entry;
+    const char*        inline_source;
 } BredDbgLaunchConfig;
 
 typedef struct {
@@ -102,6 +104,10 @@ typedef struct {
     char     mapped_file[BRED_PATH_CAP];
     size_t   line;
     size_t   col;
+    size_t   end_line;
+    size_t   end_col;
+    bool     is_tail;
+    uint32_t tail_count;
     uint64_t addr;
 } BredDbgFrame;
 
@@ -112,6 +118,7 @@ typedef struct {
     char     remote_file[BRED_PATH_CAP];
     char     func[BRED_DBG_SHORT_CAP];
     size_t   line;
+    size_t   col;
     char     condition[BRED_DBG_VALUE_CAP];
     bool     is_scheme_cond;
     uint32_t hit_count;
@@ -403,10 +410,12 @@ bool               bred_dbg_step_out(struct BredEditor* ed);
 
 /* Breakpoints */
 uint32_t bred_dbg_add_breakpoint(struct BredEditor* ed, const char* file, size_t line, const char* cond);
-bool     bred_dbg_remove_breakpoint(struct BredEditor* ed, uint32_t bp_id);
-bool     bred_dbg_toggle_breakpoint(struct BredEditor* ed, const char* file, size_t line);
-bool     bred_dbg_set_breakpoint_enabled(struct BredEditor* ed, uint32_t bp_id, bool enabled);
-bool     bred_dbg_set_breakpoint_condition(struct BredEditor* ed, uint32_t bp_id, const char* cond, bool is_scheme);
+uint32_t
+bred_dbg_add_breakpoint_col(struct BredEditor* ed, const char* file, size_t line, size_t col, const char* cond);
+bool bred_dbg_remove_breakpoint(struct BredEditor* ed, uint32_t bp_id);
+bool bred_dbg_toggle_breakpoint(struct BredEditor* ed, const char* file, size_t line);
+bool bred_dbg_set_breakpoint_enabled(struct BredEditor* ed, uint32_t bp_id, bool enabled);
+bool bred_dbg_set_breakpoint_condition(struct BredEditor* ed, uint32_t bp_id, const char* cond, bool is_scheme);
 const BredDbgBreakpoint* bred_dbg_breakpoint_at_line(const BredDbgState* dbg, const char* path, size_t line_1based);
 void                     bred_dbg_sync_breakpoints(struct BredEditor* ed);
 

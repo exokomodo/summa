@@ -34,6 +34,150 @@ void       summa_array_set_at(SummaArray arr, size_t index, void* element);
 void summa_array_init_with_capacity(SummaArray arr, size_t element_size, size_t capacity);
 void summa_array_dispose(SummaArray arr);
 
+#include <summa/macros/macros.h>
+
+#define SUMMA_ARRAY_DEFAULT_CAPACITY 8
+
+#define SUMMA_ARRAY_GENERATE_TYPE_DEF(NewType, NewTypeNameForFunctions, ValueType) \
+    typedef struct {                                                               \
+        ValueType* value;                                                          \
+        size_t     length;                                                         \
+        size_t     capacity;                                                       \
+        size_t     element_size;                                                   \
+    } SUMMA_TOKEN_CONCAT2(NewType, _t);                                            \
+    typedef SUMMA_TOKEN_CONCAT2(NewType, _t) * NewType;
+
+#define SUMMA_ARRAY_GENERATE_TYPE_DECL(NewType, NewTypeNameForFunctions, ValueType)                                  \
+    void    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _init_with_capacity)(NewType arr, size_t capacity); \
+    NewType SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make_with_capacity)(size_t capacity);              \
+    NewType SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make)(ValueType * elements, size_t num_elements);  \
+    NewType SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make_empty)(void);                                 \
+    void    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _dispose)(NewType arr);                             \
+    void    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _reserve)(NewType arr, size_t capacity);            \
+    void    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _clear)(NewType arr);                               \
+    void    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _copy)(NewType dest, NewType src);                  \
+    void    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _free)(NewType arr);                                \
+    void    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _push)(NewType arr, ValueType * element);           \
+    bool    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _contains)(NewType arr, ValueType * element);       \
+    void    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _remove_at)(NewType arr, size_t index);             \
+    bool    SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _index_of)(                                         \
+        NewType arr, ValueType * element, size_t* out_index);                                                        \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _set_at)(NewType arr, size_t index, ValueType* element);
+
+#define SUMMA_ARRAY_GENERATE_TYPE_IMPL(NewType, NewTypeNameForFunctions, ValueType)                                  \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _init_with_capacity)(NewType arr, size_t capacity) {   \
+        arr->value        = capacity > 0 ? malloc(sizeof(ValueType) * capacity) : nullptr;                           \
+        arr->capacity     = capacity;                                                                                \
+        arr->length       = 0;                                                                                       \
+        arr->element_size = sizeof(ValueType);                                                                       \
+    }                                                                                                                \
+    NewType SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make_with_capacity)(size_t capacity) {             \
+        NewType array = malloc(sizeof(SUMMA_TOKEN_CONCAT2(NewType, _t)));                                            \
+        SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _init_with_capacity)(array, capacity);                  \
+        return array;                                                                                                \
+    }                                                                                                                \
+    NewType SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make)(ValueType * elements, size_t num_elements) { \
+        NewType array = malloc(sizeof(SUMMA_TOKEN_CONCAT2(NewType, _t)));                                            \
+        array->value  = num_elements > 0 ? calloc(num_elements, sizeof(ValueType)) : nullptr;                        \
+        if (num_elements > 0) {                                                                                      \
+            memcpy(array->value, elements, num_elements * sizeof(ValueType));                                        \
+        }                                                                                                            \
+        array->capacity     = num_elements;                                                                          \
+        array->length       = num_elements;                                                                          \
+        array->element_size = sizeof(ValueType);                                                                     \
+        return array;                                                                                                \
+    }                                                                                                                \
+    NewType SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make_empty)(void) {                                \
+        return SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make_with_capacity)(                            \
+            SUMMA_ARRAY_DEFAULT_CAPACITY);                                                                           \
+    }                                                                                                                \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _dispose)(NewType arr) {                               \
+        free(arr->value);                                                                                            \
+        arr->value    = nullptr;                                                                                     \
+        arr->capacity = 0;                                                                                           \
+        arr->length   = 0;                                                                                           \
+    }                                                                                                                \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _reserve)(NewType arr, size_t capacity) {              \
+        if (capacity <= arr->capacity) {                                                                             \
+            return;                                                                                                  \
+        }                                                                                                            \
+        arr->value    = realloc(arr->value, capacity * sizeof(ValueType));                                           \
+        arr->capacity = capacity;                                                                                    \
+    }                                                                                                                \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _clear)(NewType arr) {                                 \
+        arr->length = 0;                                                                                             \
+    }                                                                                                                \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _copy)(NewType dest, NewType src) {                    \
+        if (dest == src) {                                                                                           \
+            return;                                                                                                  \
+        }                                                                                                            \
+        size_t len = src->length;                                                                                    \
+        if (dest->capacity < len) {                                                                                  \
+            dest->value    = realloc(dest->value, sizeof(ValueType) * (len + 1));                                    \
+            dest->capacity = len + 1;                                                                                \
+        }                                                                                                            \
+        if (len > 0) {                                                                                               \
+            memcpy(dest->value, src->value, sizeof(ValueType) * len);                                                \
+        }                                                                                                            \
+        dest->length = len;                                                                                          \
+    }                                                                                                                \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _free)(NewType arr) {                                  \
+        free(arr->value);                                                                                            \
+        free(arr);                                                                                                   \
+    }                                                                                                                \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _push)(NewType arr, ValueType * element) {             \
+        if (arr->capacity == 0) {                                                                                    \
+            arr->capacity = SUMMA_ARRAY_DEFAULT_CAPACITY;                                                            \
+            arr->value    = realloc(arr->value, arr->capacity * sizeof(ValueType));                                  \
+        } else if (arr->length >= arr->capacity) {                                                                   \
+            arr->capacity *= 2;                                                                                      \
+            arr->value = realloc(arr->value, arr->capacity * sizeof(ValueType));                                     \
+        }                                                                                                            \
+        memcpy(&arr->value[arr->length], element, sizeof(ValueType));                                                \
+        arr->length++;                                                                                               \
+    }                                                                                                                \
+    bool SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _contains)(NewType arr, ValueType * element) {         \
+        for (size_t i = 0; i < arr->length; i++) {                                                                   \
+            if (memcmp(&arr->value[i], element, sizeof(ValueType)) == 0) {                                           \
+                return true;                                                                                         \
+            }                                                                                                        \
+        }                                                                                                            \
+        return false;                                                                                                \
+    }                                                                                                                \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _remove_at)(NewType arr, size_t index) {               \
+        if (index >= arr->length) {                                                                                  \
+            return;                                                                                                  \
+        }                                                                                                            \
+        size_t tail_count = arr->length - index - 1;                                                                 \
+        if (tail_count > 0) {                                                                                        \
+            memmove(&arr->value[index], &arr->value[index + 1], tail_count * sizeof(ValueType));                     \
+        }                                                                                                            \
+        arr->length--;                                                                                               \
+    }                                                                                                                \
+    bool SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _index_of)(                                            \
+        NewType arr, ValueType * element, size_t* out_index) {                                                       \
+        for (size_t i = 0; i < arr->length; i++) {                                                                   \
+            if (memcmp(&arr->value[i], element, sizeof(ValueType)) == 0) {                                           \
+                if (out_index) {                                                                                     \
+                    *out_index = i;                                                                                  \
+                }                                                                                                    \
+                return true;                                                                                         \
+            }                                                                                                        \
+        }                                                                                                            \
+        return false;                                                                                                \
+    }                                                                                                                \
+    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _set_at)(                                              \
+        NewType arr, size_t index, ValueType* element) {                                                             \
+        if (index >= arr->length) {                                                                                  \
+            return;                                                                                                  \
+        }                                                                                                            \
+        memcpy(&arr->value[index], element, sizeof(ValueType));                                                      \
+    }
+
+#define SUMMA_ARRAY_GENERATE_TYPE(NewType, NewTypeNameForFunctions, ValueType) \
+    SUMMA_ARRAY_GENERATE_TYPE_DEF(NewType, NewTypeNameForFunctions, ValueType) \
+    SUMMA_ARRAY_GENERATE_TYPE_IMPL(NewType, NewTypeNameForFunctions, ValueType)
+
 #endif
 
 #ifdef SUMMA_ARRAY_IMPLEMENTATION
@@ -42,8 +186,6 @@ void summa_array_dispose(SummaArray arr);
 
 #include <stdlib.h>
 #include <string.h>
-
-#define SUMMA_ARRAY_DEFAULT_CAPACITY 8
 
 SummaArray summa_array_make(const void* elements, size_t num_elements, size_t element_size) {
     SummaArray array = malloc(sizeof(SummaArray_t));
@@ -205,129 +347,5 @@ void summa_array_set_at(SummaArray arr, size_t index, void* element) {
     memcpy((char*)arr->elements + (index * arr->element_size), element, arr->element_size);
 }
 
-#include <summa/macros/macros.h>
-
-#define SUMMA_ARRAY_GENERATE_TYPE_DEF(NewType, NewTypeNameForFunctions, ValueType) \
-    typedef struct {                                                               \
-        ValueType* value;                                                          \
-        size_t     length;                                                         \
-        size_t     capacity;                                                       \
-        size_t     element_size;                                                   \
-    } SUMMA_TOKEN_CONCAT2(NewType, _t);                                            \
-    typedef SUMMA_TOKEN_CONCAT2(NewType, _t) * NewType;
-
-#define SUMMA_ARRAY_GENERATE_TYPE_IMPL(NewType, NewTypeNameForFunctions, ValueType)                                  \
-    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _init_with_capacity)(NewType arr, size_t capacity) {   \
-        arr->value        = capacity > 0 ? malloc(sizeof(ValueType) * capacity) : nullptr;                           \
-        arr->capacity     = capacity;                                                                                \
-        arr->length       = 0;                                                                                       \
-        arr->element_size = sizeof(ValueType);                                                                       \
-    }                                                                                                                \
-    NewType SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make_with_capacity)(size_t capacity) {             \
-        NewType array = malloc(sizeof(SUMMA_TOKEN_CONCAT2(NewType, _t)));                                            \
-        SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _init_with_capacity)(array, capacity);                  \
-        return array;                                                                                                \
-    }                                                                                                                \
-    NewType SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make)(ValueType * elements, size_t num_elements) { \
-        NewType array = malloc(sizeof(SUMMA_TOKEN_CONCAT2(NewType, _t)));                                            \
-        array->value  = num_elements > 0 ? calloc(num_elements, sizeof(ValueType)) : nullptr;                        \
-        if (num_elements > 0) {                                                                                      \
-            memcpy(array->value, elements, num_elements * sizeof(ValueType));                                        \
-        }                                                                                                            \
-        array->capacity     = num_elements;                                                                          \
-        array->length       = num_elements;                                                                          \
-        array->element_size = sizeof(ValueType);                                                                     \
-        return array;                                                                                                \
-    }                                                                                                                \
-    NewType SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make_empty)(void) {                                \
-        return SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _make_with_capacity)(                            \
-            SUMMA_ARRAY_DEFAULT_CAPACITY);                                                                           \
-    }                                                                                                                \
-    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _dispose)(NewType arr) {                               \
-        free(arr->value);                                                                                            \
-        arr->value    = nullptr;                                                                                     \
-        arr->capacity = 0;                                                                                           \
-        arr->length   = 0;                                                                                           \
-    }                                                                                                                \
-    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _reserve)(NewType arr, size_t capacity) {              \
-        if (capacity <= arr->capacity) {                                                                             \
-            return;                                                                                                  \
-        }                                                                                                            \
-        arr->value    = realloc(arr->value, capacity * sizeof(ValueType));                                           \
-        arr->capacity = capacity;                                                                                    \
-    }                                                                                                                \
-    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _clear)(NewType arr) {                                 \
-        arr->length = 0;                                                                                             \
-    }                                                                                                                \
-    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _copy)(NewType dest, NewType src) {                    \
-        if (dest == src) {                                                                                           \
-            return;                                                                                                  \
-        }                                                                                                            \
-        size_t len = src->length;                                                                                    \
-        if (dest->capacity < len) {                                                                                  \
-            dest->value    = realloc(dest->value, sizeof(ValueType) * (len + 1));                                    \
-            dest->capacity = len + 1;                                                                                \
-        }                                                                                                            \
-        if (len > 0) {                                                                                               \
-            memcpy(dest->value, src->value, sizeof(ValueType) * len);                                                \
-        }                                                                                                            \
-        dest->length = len;                                                                                          \
-    }                                                                                                                \
-    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _free)(NewType arr) {                                  \
-        free(arr->value);                                                                                            \
-        free(arr);                                                                                                   \
-    }                                                                                                                \
-    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _push)(NewType arr, ValueType * element) {             \
-        if (arr->capacity == 0) {                                                                                    \
-            arr->capacity = SUMMA_ARRAY_DEFAULT_CAPACITY;                                                            \
-            arr->value    = realloc(arr->value, arr->capacity * sizeof(ValueType));                                  \
-        } else if (arr->length >= arr->capacity) {                                                                   \
-            arr->capacity *= 2;                                                                                      \
-            arr->value = realloc(arr->value, arr->capacity * sizeof(ValueType));                                     \
-        }                                                                                                            \
-        memcpy(&arr->value[arr->length], element, sizeof(ValueType));                                                \
-        arr->length++;                                                                                               \
-    }                                                                                                                \
-    bool SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _contains)(NewType arr, ValueType * element) {         \
-        for (size_t i = 0; i < arr->length; i++) {                                                                   \
-            if (memcmp(&arr->value[i], element, sizeof(ValueType)) == 0) {                                           \
-                return true;                                                                                         \
-            }                                                                                                        \
-        }                                                                                                            \
-        return false;                                                                                                \
-    }                                                                                                                \
-    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _remove_at)(NewType arr, size_t index) {               \
-        if (index >= arr->length) {                                                                                  \
-            return;                                                                                                  \
-        }                                                                                                            \
-        size_t tail_count = arr->length - index - 1;                                                                 \
-        if (tail_count > 0) {                                                                                        \
-            memmove(&arr->value[index], &arr->value[index + 1], tail_count * sizeof(ValueType));                     \
-        }                                                                                                            \
-        arr->length--;                                                                                               \
-    }                                                                                                                \
-    bool SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _index_of)(                                            \
-        NewType arr, ValueType * element, size_t* out_index) {                                                       \
-        for (size_t i = 0; i < arr->length; i++) {                                                                   \
-            if (memcmp(&arr->value[i], element, sizeof(ValueType)) == 0) {                                           \
-                if (out_index) {                                                                                     \
-                    *out_index = i;                                                                                  \
-                }                                                                                                    \
-                return true;                                                                                         \
-            }                                                                                                        \
-        }                                                                                                            \
-        return false;                                                                                                \
-    }                                                                                                                \
-    void SUMMA_TOKEN_CONCAT3(summa_, NewTypeNameForFunctions, _set_at)(                                              \
-        NewType arr, size_t index, ValueType* element) {                                                             \
-        if (index >= arr->length) {                                                                                  \
-            return;                                                                                                  \
-        }                                                                                                            \
-        memcpy(&arr->value[index], element, sizeof(ValueType));                                                      \
-    }
-
-#define SUMMA_ARRAY_GENERATE_TYPE(NewType, NewTypeNameForFunctions, ValueType) \
-    SUMMA_ARRAY_GENERATE_TYPE_DEF(NewType, NewTypeNameForFunctions, ValueType) \
-    SUMMA_ARRAY_GENERATE_TYPE_IMPL(NewType, NewTypeNameForFunctions, ValueType)
 #endif /* SUMMA_ARRAY_IMPLEMENTATION_ONCE */
 #endif /* SUMMA_ARRAY_IMPLEMENTATION */

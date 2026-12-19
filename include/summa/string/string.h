@@ -1,7 +1,6 @@
 #ifndef SUMMA_STRING_H
 #define SUMMA_STRING_H
 
-#define SUMMA_ARRAY_IMPLEMENTATION
 #include <summa/array/array.h>
 
 SUMMA_ARRAY_GENERATE_TYPE_DEF(SummaString, string, char)
@@ -52,6 +51,11 @@ int summa_string_cmp(SummaString left, SummaString right);
 #ifdef SUMMA_STRING_IMPLEMENTATION
 #ifndef SUMMA_STRING_IMPLEMENTATION_ONCE
 #define SUMMA_STRING_IMPLEMENTATION_ONCE
+
+#ifndef SUMMA_ARRAY_IMPLEMENTATION
+#define SUMMA_ARRAY_IMPLEMENTATION
+#endif
+#include <summa/array/array.h>
 
 #include <stdlib.h>
 #include <string.h>
