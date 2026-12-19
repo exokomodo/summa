@@ -1334,6 +1334,112 @@ static bool bred_scm_prompt_regex_occur(
     return true;
 }
 
+static bool bred_scm_set_compile_command(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed  = ud;
+    const char* cmd = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!cmd || !*cmd) {
+        snprintf(err, err_cap, "bred-set-compile-command! expects non-empty command string");
+        return false;
+    }
+    const char* dir = nullptr;
+    if (argc >= 2) {
+        if (argv[1].kind == KM_HOST_STRING) {
+            dir = bred_hv_cstr(&argv[1]);
+        } else if (!(argv[1].kind == KM_HOST_BOOL && !argv[1].as.boolean) && argv[1].kind != KM_HOST_NIL) {
+            snprintf(err, err_cap, "bred-set-compile-command! expects optional dir string or #f");
+            return false;
+        }
+    }
+    *out = km_host_bool(bred_project_set_compile_command(ed, cmd, dir));
+    return true;
+}
+
+static bool
+bred_scm_compile(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed  = ud;
+    const char* cmd = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!cmd || !*cmd) {
+        snprintf(err, err_cap, "bred-compile! expects non-empty command string");
+        return false;
+    }
+    const char* dir = nullptr;
+    if (argc >= 2) {
+        if (argv[1].kind == KM_HOST_STRING) {
+            dir = bred_hv_cstr(&argv[1]);
+        } else if (!(argv[1].kind == KM_HOST_BOOL && !argv[1].as.boolean) && argv[1].kind != KM_HOST_NIL) {
+            snprintf(err, err_cap, "bred-compile! expects optional dir string or #f");
+            return false;
+        }
+    }
+    *out = km_host_bool(bred_project_compile_start(ed, cmd, dir));
+    return true;
+}
+
+static bool
+bred_scm_recompile(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    *out = km_host_bool(bred_project_recompile(ud));
+    return true;
+}
+
+static bool
+bred_scm_compile_kill(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    *out = km_host_bool(bred_project_compile_kill(ud));
+    return true;
+}
+
+static bool
+bred_scm_compile_command(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredEditor* ed = ud;
+    *out                 = km_host_string_dup(ed ? ed->last_compile_cmd : "");
+    return true;
+}
+
+static bool
+bred_scm_compile_dir(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredEditor* ed = ud;
+    *out                 = km_host_string_dup(ed ? ed->last_compile_dir : "");
+    return true;
+}
+
+static bool
+bred_scm_compile_running(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    *out = km_host_bool(bred_project_compile_is_running(ud));
+    return true;
+}
+
+static bool bred_scm_set_compile_save_all(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed = ud;
+    if (argc < 1) {
+        snprintf(err, err_cap, "bred-set-compile-save-all! expects boolean flag");
+        return false;
+    }
+    ed->compile_save_all = bred_hv_truthy(&argv[0]);
+    *out                 = km_host_bool(true);
+    return true;
+}
+
 static bool bred_host_alloc_dispatch(
     const char* cmd, const char* arg, char** out_owned, char* err_buf, size_t err_cap, void* userdata) {
     BredEditor* ed = userdata;
@@ -1535,6 +1641,22 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/run-hooks!", bred_scm_run_hooks},
         {"bred/show-occur!", bred_scm_show_occur},
         {"bred/prompt-regex-occur!", bred_scm_prompt_regex_occur},
+        {"bred-set-compile-command!", bred_scm_set_compile_command},
+        {"bred/set-compile-command!", bred_scm_set_compile_command},
+        {"bred-compile!", bred_scm_compile},
+        {"bred/compile!", bred_scm_compile},
+        {"bred-recompile!", bred_scm_recompile},
+        {"bred/recompile!", bred_scm_recompile},
+        {"bred-compile-kill!", bred_scm_compile_kill},
+        {"bred/compile-kill!", bred_scm_compile_kill},
+        {"bred-compile-command", bred_scm_compile_command},
+        {"bred/compile-command", bred_scm_compile_command},
+        {"bred-compile-dir", bred_scm_compile_dir},
+        {"bred/compile-dir", bred_scm_compile_dir},
+        {"bred-compile-running?", bred_scm_compile_running},
+        {"bred/compile-running?", bred_scm_compile_running},
+        {"bred-set-compile-save-all!", bred_scm_set_compile_save_all},
+        {"bred/set-compile-save-all!", bred_scm_set_compile_save_all},
     };
     KmHostNativeEntry lib_entries[sizeof(NATIVES) / sizeof(NATIVES[0])] = {};
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {

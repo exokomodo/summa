@@ -52,6 +52,8 @@ typedef enum {
     BRED_MINI_GREP,
     BRED_MINI_GREP_REGEXP,
     BRED_MINI_COMPILE,
+    BRED_MINI_COMPILE_DIR,
+    BRED_MINI_CONFIRM_COMPILE_SAVE,
     BRED_MINI_ASYNC_SHELL,
     BRED_MINI_STRING_RECTANGLE,
     BRED_MINI_XREF_SELECT,
@@ -224,22 +226,27 @@ typedef struct BredEditor {
     uint32_t               dbg_cond_bp_id;
     bool                   windmove_shift_arrows;
 
-    char          project_root[BRED_PATH_CAP];
-    char          project_active_root[BRED_PATH_CAP];
-    char**        project_files;
-    size_t        project_file_count;
-    char          dired_action_dir[BRED_PATH_CAP];
-    char          dired_delete_path[BRED_PATH_CAP];
-    bool          dired_delete_is_dir;
-    char          last_grep_query[BRED_PATH_CAP];
-    char          last_compile_cmd[BRED_PATH_CAP];
-    char          last_compile_dir[BRED_PATH_CAP];
-    int           last_compile_status;
-    BredErrorLoc* error_locs;
-    size_t        error_loc_count;
-    size_t        error_loc_cap;
-    size_t        error_loc_next;
-    char          error_base_dir[BRED_PATH_CAP];
+    char                    project_root[BRED_PATH_CAP];
+    char                    project_active_root[BRED_PATH_CAP];
+    char**                  project_files;
+    size_t                  project_file_count;
+    char                    dired_action_dir[BRED_PATH_CAP];
+    char                    dired_delete_path[BRED_PATH_CAP];
+    bool                    dired_delete_is_dir;
+    char                    last_grep_query[BRED_PATH_CAP];
+    char                    last_compile_cmd[BRED_PATH_CAP];
+    char                    last_compile_dir[BRED_PATH_CAP];
+    int                     last_compile_status;
+    char                    compile_pending_cmd[BRED_PATH_CAP];
+    char                    compile_pending_dir[BRED_PATH_CAP];
+    bool                    compile_save_all;
+    bool                    compile_prompt_save;
+    struct BredCompileProc* compile_proc;
+    BredErrorLoc*           error_locs;
+    size_t                  error_loc_count;
+    size_t                  error_loc_cap;
+    size_t                  error_loc_next;
+    char                    error_base_dir[BRED_PATH_CAP];
 
     bool            kmacro_recording;
     bool            kmacro_replaying;
@@ -362,6 +369,7 @@ bool bred_editor_open_term(BredEditor* ed);
 void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl, KmRect bounds);
 
 void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* initial);
+void bred_minibuffer_history_push(BredEditor* ed, BredMinibufferMode mode, const char* entry);
 bool bred_minibuffer_push_candidate(BredEditor* ed, const char* s);
 bool bred_minibuffer_complete(BredEditor* ed);
 void bred_minibuffer_clear_candidates(BredEditor* ed);

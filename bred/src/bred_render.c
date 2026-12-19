@@ -46,6 +46,10 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Grep regexp (project): ";
     case BRED_MINI_COMPILE:
         return "Compile command: ";
+    case BRED_MINI_COMPILE_DIR:
+        return "Compile directory: ";
+    case BRED_MINI_CONFIRM_COMPILE_SAVE:
+        return "Save modified buffers before compiling? (y/n) ";
     case BRED_MINI_ASYNC_SHELL:
         return "Async shell command: ";
     case BRED_MINI_STRING_RECTANGLE:
@@ -122,6 +126,17 @@ static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap,
         if (out_show_cursor)
             *out_show_cursor = false;
         snprintf(out, cap, "Delete %.96s? (y/n) ", ed->dired_delete_path);
+        break;
+    case BRED_MINI_COMPILE:
+        if (ed->compile_pending_dir[0])
+            snprintf(out, cap, "Compile (in %.48s): ", ed->compile_pending_dir);
+        else
+            snprintf(out, cap, "Compile command: ");
+        break;
+    case BRED_MINI_CONFIRM_COMPILE_SAVE:
+        if (out_show_cursor)
+            *out_show_cursor = false;
+        snprintf(out, cap, "Save modified buffers before compiling? (y/n) ");
         break;
     case BRED_MINI_REG_POINT:
         if (out_show_cursor)
@@ -715,7 +730,11 @@ draw_modeline:;
              buf->name,
              pane->cursor_line + 1u,
              pane->cursor_col,
-             buf->kind == BRED_BUF_TERM ? "Term" : bred_mode_name(buf->mode),
+             buf->kind == BRED_BUF_TERM
+                 ? "Term"
+                 : (buf->kind == BRED_BUF_COMPILE
+                        ? (bred_project_compile_is_running(ed) ? "Compilation:run" : "Compilation")
+                        : bred_mode_name(buf->mode)),
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
     km_draw_pop_clip(dl);
