@@ -169,7 +169,10 @@ bool summa_term_pty_resize(SummaTermPty* pty, uint32_t cols, uint32_t rows) {
 ptrdiff_t summa_term_pty_write(SummaTermPty* pty, const void* data, size_t len) {
     if (!pty || pty->master_fd < 0 || !data || len == 0u)
         return -1;
-    return (ptrdiff_t)write(pty->master_fd, data, len);
+    ssize_t n = write(pty->master_fd, data, len);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+        return 0;
+    return (ptrdiff_t)n;
 }
 
 ptrdiff_t summa_term_pty_read(SummaTermPty* pty, void* out, size_t cap) {

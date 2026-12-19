@@ -6,6 +6,7 @@
 #include <bred/bred_shell.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <terminal/terminal_kernel.h>
 
 static bool bred_rect_contains(KmRect r, float x, float y) {
@@ -226,6 +227,11 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
             ed->last_click_y    = my;
 
             if (buf && in_text) {
+                if (buf->kind == BRED_BUF_TERM) {
+                    ed->mouse_dragging_text = false;
+                    bred_editor_load_pane_cursor(ed);
+                    return false;
+                }
                 float gutter_w = bred_pane_gutter_w(ed, p, buf);
                 if (mx < p->rect.x + gutter_w && buf->kind == BRED_BUF_NORMAL) {
                     size_t      gl = 0;
@@ -611,7 +617,25 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
         bool allow_bred = ed->has_prefix || (ctrl && input->keys_pressed['x']) || (alt && input->keys_pressed['x']);
         if (!allow_bred && !mouse_consumed) {
+            bool shift       = (input->mods & KM_MOD_SHIFT) != 0;
+            bool key_v       = input->keys_pressed['v'] || input->keys_pressed['V'];
+            bool want_paste  = ((gui && !ctrl && !alt) || (ctrl && shift && !gui && !alt)) && key_v;
+            bool synced_clip = false;
+            if (want_paste && ed->engine && ed->engine->clipboard_get) {
+                char* clip = km_engine_clipboard_get(ed->engine);
+                terminal_kernel_set_clipboard_snapshot(buf->term, clip);
+                free(clip);
+                synced_clip = true;
+            }
             terminal_kernel_handle_input(buf->term, input);
+            if (synced_clip)
+                terminal_kernel_set_clipboard_snapshot(buf->term, nullptr);
+            char* copied = terminal_kernel_take_clipboard_copy(buf->term);
+            if (copied) {
+                if (ed->engine)
+                    km_engine_clipboard_set(ed->engine, copied);
+                free(copied);
+            }
             terminal_kernel_pump(buf->term);
             return;
         }

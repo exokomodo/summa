@@ -35,6 +35,8 @@ bool           terminal_kernel_pump_and_render(TerminalKernelState* st,
 bool           terminal_kernel_send_bytes(TerminalKernelState* st, const char* data, size_t len);
 bool           terminal_kernel_resize(TerminalKernelState* st, uint32_t cols, uint32_t rows);
 size_t         terminal_kernel_read_screen_text(const TerminalKernelState* st, char* out, size_t cap);
+bool           terminal_kernel_set_clipboard_snapshot(TerminalKernelState* st, const char* text);
+char*          terminal_kernel_take_clipboard_copy(TerminalKernelState* st);
 SummaTerminal* terminal_kernel_state(TerminalKernelState* st);
 
 bool terminal_kernel_register_scheme(KmCartridge* cart, void* state_or_null, char* err_buf, size_t err_cap);

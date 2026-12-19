@@ -82,6 +82,7 @@ typedef struct {
     uint32_t alt_saved_cy;
     bool     cursor_visible;
     bool     app_cursor_keys;
+    bool     bracketed_paste;
     bool     wrap_pending;
 
     uint32_t scroll_top;
@@ -717,6 +718,8 @@ static void summa_term__dispatch_csi(SummaTerminal* t, char ch) {
                     t->app_cursor_keys = set;
                 } else if (p == 25) {
                     t->cursor_visible = set;
+                } else if (p == 2004) {
+                    t->bracketed_paste = set;
                 } else if (p == 1049 || p == 1047 || p == 47) {
                     if (set && !t->using_alt) {
                         if (p == 1049) {
@@ -815,6 +818,7 @@ void summa_terminal_feed(SummaTerminal* t, const char* bytes, size_t len) {
                     t->cursor_y = t->saved_cy;
                 } else if (c == 'c') {
                     summa_terminal_clear(t, true);
+                    t->bracketed_paste = false;
                 }
                 t->parse_state = SUMMA_TERM_PARSE_NORMAL;
             }
