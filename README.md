@@ -22,6 +22,7 @@ Zero external dependencies — only standard C23:
 | `diff/`        | Myers & Patience line diff, unified diff/patch codec (forward & reverse), 3-way merge, and Scheme bindings    |
 | `dns/`         | RFC 1035/3596/2782/6891 DNS wire codec, UDP/TCP stub resolver, resolv.conf, and Scheme bindings               |
 | `dron/`        | S-expression DRON text & binary (`v1`) codec                                                                  |
+| `fuzzy/`       | Optimal DP fuzzy matcher/ranker, Levenshtein/Damerau, Jaro-Winkler, trigram similarity, and Scheme bindings   |
 | `glob/`        | Polynomial-time glob matcher (doublestar, classes), brace/range expander, `.gitignore`, and Scheme bindings   |
 | `graph/`       | BFS/DFS, Dijkstra/A*/Bellman-Ford, toposort, Tarjan SCC, Kruskal MST, Graphviz DOT, and Scheme bindings       |
 | `hash_map/`    | Open-addressed hash maps                                                                                      |
