@@ -307,7 +307,22 @@ static void bred_draw_line_slice(const BredEditor*   ed,
                                  bool                draw_cursor,
                                  bool                active,
                                  size_t              cursor_col,
+                                 bool                has_dbg_span,
+                                 size_t              dbg_col0,
+                                 size_t              dbg_col1,
+                                 bool                dbg_span_top,
                                  const SummaRegex*   search_re) {
+    if (has_dbg_span && dbg_col1 > dbg_col0) {
+        size_t ds = dbg_col0 < col_start ? col_start : dbg_col0;
+        size_t de = dbg_col1 > col_end ? col_end : dbg_col1;
+        if (de > ds) {
+            float   x0  = bred_col_x(ed, line, col_start, ds, text_x, char_w);
+            float   x1  = bred_col_x(ed, line, col_start, de, text_x, char_w);
+            KmColor sbg = dbg_span_top ? km_color_lerp(th->dbg_pc_bg, th->dbg_pc_fg, 0.35f) : th->dbg_frame_bg;
+            km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, sbg);
+            km_draw_rect(dl, (KmRect){x0, ly + glyph_h, x1 - x0, 1.5f}, dbg_span_top ? th->dbg_pc_fg : th->accent);
+        }
+    }
     if (has_region && line_idx >= rl0 && line_idx <= rl1) {
         size_t sel_s = (line_idx == rl0) ? rc0 : 0u;
         size_t sel_e = (line_idx == rl1) ? rc1 : (line->len + 1u);
@@ -634,10 +649,15 @@ static void bred_render_pane(
                                          diag_mark,
                                          diag_fg);
 
-            size_t col_start   = pane->scroll_col;
-            size_t col_end     = col_start + visible_cols + 1u;
-            bool   draw_cursor = (line_idx == pane->cursor_line && pane->cursor_col >= col_start &&
-                                  pane->cursor_col <= col_start + visible_cols);
+            size_t dbg_col0     = 0u;
+            size_t dbg_col1     = 0u;
+            bool   dbg_span_top = false;
+            bool   has_dbg_span = ed->dbg && bred_dbg_buffer_active_span(
+                                                 ed->dbg, buf, line_idx + 1u, &dbg_col0, &dbg_col1, &dbg_span_top);
+            size_t col_start    = pane->scroll_col;
+            size_t col_end      = col_start + visible_cols + 1u;
+            bool   draw_cursor  = (line_idx == pane->cursor_line && pane->cursor_col >= col_start &&
+                                   pane->cursor_col <= col_start + visible_cols);
             bred_draw_line_slice(ed,
                                  dl,
                                  th,
@@ -665,6 +685,10 @@ static void bred_render_pane(
                                  draw_cursor,
                                  active,
                                  pane->cursor_col,
+                                 has_dbg_span,
+                                 dbg_col0,
+                                 dbg_col1,
+                                 dbg_span_top,
                                  search_re);
             vis_row++;
         } else {
@@ -719,11 +743,16 @@ static void bred_render_pane(
                                                  diag_mark,
                                                  diag_fg);
                 }
-                size_t col_start   = ch * visible_cols;
-                size_t col_end     = col_start + visible_cols;
-                bool   is_last     = (ch + 1u == chunks);
-                bool   draw_cursor = (line_idx == pane->cursor_line && pane->cursor_col >= col_start &&
-                                      (pane->cursor_col < col_end || (is_last && pane->cursor_col == col_end)));
+                size_t dbg_col0     = 0u;
+                size_t dbg_col1     = 0u;
+                bool   dbg_span_top = false;
+                bool   has_dbg_span = ed->dbg && bred_dbg_buffer_active_span(
+                                                     ed->dbg, buf, line_idx + 1u, &dbg_col0, &dbg_col1, &dbg_span_top);
+                size_t col_start    = ch * visible_cols;
+                size_t col_end      = col_start + visible_cols;
+                bool   is_last      = (ch + 1u == chunks);
+                bool   draw_cursor  = (line_idx == pane->cursor_line && pane->cursor_col >= col_start &&
+                                       (pane->cursor_col < col_end || (is_last && pane->cursor_col == col_end)));
                 bred_draw_line_slice(ed,
                                      dl,
                                      th,
@@ -751,6 +780,10 @@ static void bred_render_pane(
                                      draw_cursor,
                                      active,
                                      pane->cursor_col,
+                                     has_dbg_span,
+                                     dbg_col0,
+                                     dbg_col1,
+                                     dbg_span_top,
                                      search_re);
                 vis_row++;
             }

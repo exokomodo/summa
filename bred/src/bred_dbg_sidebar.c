@@ -403,14 +403,20 @@ void bred_dbg_sidebar_render(BredEditor* ed, KmDrawList* dl, const BredTheme* th
             if (act)
                 km_draw_rect(dl, rr, th->dbg_frame_bg);
             const char* file = sb_basename(f->mapped_file[0] ? f->mapped_file : f->raw_file);
-            char        line[320];
-            snprintf(line,
-                     sizeof(line),
-                     "#%zu %.100s() %.160s:%zu",
-                     f->index,
-                     f->func[0] ? f->func : "?",
-                     file[0] ? file : "?",
-                     f->line);
+            char        loc[208];
+            if (f->col > 0u)
+                snprintf(loc, sizeof(loc), "%.160s:%zu:%zu", file[0] ? file : "?", f->line, f->col);
+            else
+                snprintf(loc, sizeof(loc), "%.160s:%zu", file[0] ? file : "?", f->line);
+            char tail_tag[32] = {0};
+            if (f->is_tail) {
+                if (f->tail_count > 1u)
+                    snprintf(tail_tag, sizeof(tail_tag), " [tail x%u]", f->tail_count);
+                else
+                    snprintf(tail_tag, sizeof(tail_tag), " [tail]");
+            }
+            char line[384];
+            snprintf(line, sizeof(line), "#%zu %.80s() %s%s", f->index, f->func[0] ? f->func : "?", loc, tail_tag);
             sb_draw_text(ed, dl, line, rr.x + SB_PAD_X, texty, act ? th->dbg_pc_fg : th->fg);
             break;
         }
