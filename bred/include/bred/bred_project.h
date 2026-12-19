@@ -51,18 +51,28 @@ bool bred_project_grep(struct BredEditor* ed, const char* query, const char* roo
 bool bred_project_grep_regexp(struct BredEditor* ed, const char* pattern, const char* root_override);
 bool bred_project_query_replace_regexp(
     struct BredEditor* ed, const char* pattern, const char* replacement, bool* out_bad_regex, size_t* out_replaced);
-size_t              bred_project_expand_capture(const char*   line_text,
-                                                size_t        mstart,
-                                                size_t        mend,
-                                                const size_t* gstarts,
-                                                const size_t* gends,
-                                                uint32_t      gcount,
-                                                const char*   tpl,
-                                                char*         out,
-                                                size_t        cap);
-bool                bred_project_compile(struct BredEditor* ed, const char* command, const char* dir_override);
-bool                bred_project_next_error(struct BredEditor* ed);
-bool                bred_project_jump_at_point(struct BredEditor* ed);
+size_t bred_project_expand_capture(const char*   line_text,
+                                   size_t        mstart,
+                                   size_t        mend,
+                                   const size_t* gstarts,
+                                   const size_t* gends,
+                                   uint32_t      gcount,
+                                   const char*   tpl,
+                                   char*         out,
+                                   size_t        cap);
+bool   bred_project_set_compile_command(struct BredEditor* ed, const char* command, const char* dir_override);
+bool   bred_project_compile_start(struct BredEditor* ed, const char* command, const char* dir_override);
+bool   bred_project_compile_poll(struct BredEditor* ed);
+bool   bred_project_compile_wait(struct BredEditor* ed, uint32_t timeout_ms);
+bool   bred_project_compile_kill(struct BredEditor* ed);
+bool   bred_project_compile_is_running(const struct BredEditor* ed);
+bool   bred_project_compile(struct BredEditor* ed, const char* command, const char* dir_override);
+bool   bred_project_recompile(struct BredEditor* ed);
+bool   bred_project_has_modified_buffers(const struct BredEditor* ed);
+size_t bred_project_save_modified_buffers(struct BredEditor* ed);
+void   bred_project_on_buffer_killed(struct BredEditor* ed, size_t killed_idx);
+bool   bred_project_next_error(struct BredEditor* ed);
+bool   bred_project_jump_at_point(struct BredEditor* ed);
 const BredErrorLoc* bred_diagnostic_at_line(const struct BredEditor* ed, const BredBuffer* buf, size_t line_0based);
 bool                bred_project_echo_diagnostic_at_point(struct BredEditor* ed);
 bool                bred_project_next_error_in_file(struct BredEditor* ed);
