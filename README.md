@@ -12,6 +12,7 @@ Zero external dependencies — only standard C23:
 | `arena/`       | Chained growing arena, scratch checkpoints, and O(1) fixed-size pool allocator                                |
 | `array/`       | Generic dynamic arrays (`SummaArray`, typed macro generators)                                                 |
 | `bigint/`      | Arbitrary-precision signed integers                                                                           |
+| `bloom/`       | Bloom/Counting Bloom filters, HyperLogLog, Count-Min Sketch, Reservoir sampling, and Scheme bindings          |
 | `cbor/`        | Strict RFC 8949 deterministic CBOR encoder/decoder, binary16/32/64, diagnostic notation, and Scheme bindings  |
 | `cli/`         | Declarative CLI option, positional, subcommand, and `--help` parser                                           |
 | `cron/`        | 5/6-field cron parser (`L`, `#`, macros, POSIX DOM/DOW), calendar jumper, ISO-8601 UTC, and Scheme bindings   |
