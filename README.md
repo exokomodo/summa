@@ -12,6 +12,7 @@ Zero external dependencies — only standard C23:
 | `arena/`       | Chained growing arena, scratch checkpoints, and O(1) fixed-size pool allocator                                |
 | `array/`       | Generic dynamic arrays (`SummaArray`, typed macro generators)                                                 |
 | `bigint/`      | Arbitrary-precision signed integers                                                                           |
+| `cbor/`        | Strict RFC 8949 deterministic CBOR encoder/decoder, binary16/32/64, diagnostic notation, and Scheme bindings  |
 | `cli/`         | Declarative CLI option, positional, subcommand, and `--help` parser                                           |
 | `crypto/`      | SHA-1/256/512, HMAC, HKDF, ChaCha20-Poly1305, X25519/Ed25519, CSPRNG, X.509, TLS 1.3, and Scheme bindings     |
 | `csv/`         | RFC 4180 streaming & DOM CSV/TSV parser, header lookup, formula-safe writer, and Scheme bindings              |
