@@ -38,6 +38,7 @@ Zero external dependencies — only standard C23:
 | `ref_count/`   | Intrusive atomic/non-atomic reference counting                                                                |
 | `regex/`       | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine                                        |
 | `scheme/`      | R7RS-small + R7RS-large Scheme interpreter, NaN-boxed bytecode VM, optional ARM64/x86-64 JIT, and native FFI  |
+| `semver/`      | Strict SemVer 2.0.0 parser, precedence comparator, bump/sort, npm-style ranges, and Scheme bindings           |
 | `sfx/`         | Procedural SFX synthesizer (FM/subtractive/noise, ADSR, SVF, delay), `^SfxPatch` DRON & WAV                   |
 | `spirv/`       | Direct Scheme S-expression to SPIR-V 1.3 binary + Metal MSL                                                   |
 | `spitball/`    | 3D rigid-body physics (15-axis SAT, GJK/EPA, swept CCD, 4-wide SIMD solver, BVH, joints/limits/motors)        |
