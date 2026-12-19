@@ -7,6 +7,7 @@
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <komodo/km_engine.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -483,6 +484,283 @@ static bool draw_list_contains_text(const KmDrawList* dl, const char* needle) {
     return false;
 }
 
+static size_t
+count_wrapped_chunks_for_line(const BredEditor* ed, const BredPane* pane, const BredBuffer* buf, size_t li) {
+    if (!ed->soft_wrap || li >= buf->line_count)
+        return 1u;
+    size_t visible_cols = pane->visible_cols;
+    if (visible_cols == 0u) {
+        BredGutterMetrics gm     = bred_editor_gutter_metrics(ed, buf);
+        float             text_w = pane->rect.w - gm.gutter_w - 8.0f - 6.0f - 4.0f;
+        visible_cols             = text_w >= gm.char_w ? (size_t)(text_w / gm.char_w) : 1u;
+    }
+    size_t len = buf->lines[li].len;
+    return len == 0u ? 1u : ((len + visible_cols - 1u) / visible_cols);
+}
+
+static void assert_single_bp_circle_invariants(
+    const KmDrawCmd* circle, float pane_x, float lnum_x, float expected_ly, float line_h) {
+    float cx           = circle->as.circle.cx;
+    float cy           = circle->as.circle.cy;
+    float radius       = circle->as.circle.radius;
+    float circle_left  = cx - radius;
+    float circle_right = cx + radius;
+    float border_right = pane_x + 1.0f;
+
+    SUMMA_TEST_ASSERT(circle_left > border_right);
+    SUMMA_TEST_ASSERT(circle_left >= pane_x + 5.0f - 0.01f);
+    SUMMA_TEST_ASSERT(circle_right < lnum_x);
+    SUMMA_TEST_ASSERT(lnum_x - circle_right >= 4.0f - 0.01f);
+    SUMMA_TEST_ASSERT(fabsf((circle_left - border_right) - (lnum_x - circle_right)) < 0.01f);
+    if (!circle->as.circle.filled) {
+        float outer_r = radius + circle->as.circle.thickness * 0.5f;
+        SUMMA_TEST_ASSERT(cx - outer_r > border_right);
+        SUMMA_TEST_ASSERT(cx + outer_r < lnum_x);
+    }
+    SUMMA_TEST_ASSERT(cy - radius >= expected_ly);
+    SUMMA_TEST_ASSERT(cy + radius <= expected_ly + line_h);
+}
+
+static void assert_gutter_circle_invariants(BredEditor* ed,
+                                            KmEngine*   eng,
+                                            size_t      pane_idx,
+                                            size_t      scroll_line,
+                                            size_t      enabled_line_1b,
+                                            size_t      disabled_line_1b,
+                                            size_t      expected_enabled_chunks) {
+    BredPane*         pane      = &ed->panes[pane_idx];
+    const BredBuffer* buf       = &ed->buffers[pane->buffer_idx];
+    pane->scroll_line           = scroll_line;
+    pane->scroll_col            = 0u;
+    pane->ensure_cursor_visible = false;
+
+    SUMMA_TEST_SCOPED_VALUE(BredOwnedDrawList, dl, make_draw_list(), free_draw_list) {
+        SUMMA_TEST_ASSERT(dl != nullptr);
+        bred_editor_render_to_list(ed, eng, dl, ed->viewport_bounds);
+        BredGutterMetrics gm = bred_editor_gutter_metrics(ed, buf);
+        SUMMA_TEST_ASSERT(fabsf(pane->gutter_w - gm.gutter_w) < 0.01f);
+
+        size_t enabled_row = enabled_line_1b - 1u - scroll_line;
+        size_t chunks      = count_wrapped_chunks_for_line(ed, pane, buf, enabled_line_1b - 1u);
+        if (expected_enabled_chunks > 1u) {
+            SUMMA_TEST_ASSERT(chunks >= expected_enabled_chunks);
+        }
+        size_t disabled_row = 0u;
+        for (size_t li = scroll_line; li < disabled_line_1b - 1u; ++li) {
+            disabled_row += count_wrapped_chunks_for_line(ed, pane, buf, li);
+        }
+
+        float enabled_ly  = pane->rect.y + 4.0f + (float)enabled_row * gm.line_h;
+        float disabled_ly = pane->rect.y + 4.0f + (float)disabled_row * gm.line_h;
+        float enabled_cy  = enabled_ly + gm.glyph_h * 0.5f;
+        float disabled_cy = disabled_ly + gm.glyph_h * 0.5f;
+
+        char enabled_lbl[32];
+        char disabled_lbl[32];
+        snprintf(enabled_lbl, sizeof(enabled_lbl), "%*zu", gm.digits, enabled_line_1b);
+        snprintf(disabled_lbl, sizeof(disabled_lbl), "%*zu", gm.digits, disabled_line_1b);
+
+        const KmDrawCmd* enabled_circle  = nullptr;
+        const KmDrawCmd* disabled_circle = nullptr;
+        const KmDrawCmd* enabled_text    = nullptr;
+        const KmDrawCmd* disabled_text   = nullptr;
+        size_t           gutter_circles  = 0u;
+        float            gutter_left     = pane->rect.x;
+        float            gutter_right    = pane->rect.x + pane->gutter_w;
+        float            pane_bottom     = pane->rect.y + pane->rect.h - gm.modeline_h;
+
+        for (size_t i = 0; i < dl->count; ++i) {
+            const KmDrawCmd* c = &dl->cmds[i];
+            if (c->kind == KM_CMD_CIRCLE && c->as.circle.cx >= gutter_left && c->as.circle.cx < gutter_right &&
+                c->as.circle.cy >= pane->rect.y && c->as.circle.cy < pane_bottom) {
+                gutter_circles++;
+                if (c->as.circle.filled && fabsf(c->as.circle.cy - enabled_cy) < 1.0f) {
+                    enabled_circle = c;
+                } else if (!c->as.circle.filled && fabsf(c->as.circle.cy - disabled_cy) < 1.0f) {
+                    disabled_circle = c;
+                }
+            } else if (c->kind == KM_CMD_TEXT && c->as.text.x >= gutter_left && c->as.text.x < gutter_right &&
+                       c->as.text.y >= pane->rect.y && c->as.text.y < pane_bottom) {
+                const char* txt = km_draw_cmd_text_ptr(dl, c);
+                if (txt && c->as.text.len == strlen(enabled_lbl) && strncmp(txt, enabled_lbl, c->as.text.len) == 0 &&
+                    fabsf(c->as.text.y - enabled_ly) < 1.0f) {
+                    enabled_text = c;
+                } else if (txt && c->as.text.len == strlen(disabled_lbl) &&
+                           strncmp(txt, disabled_lbl, c->as.text.len) == 0 &&
+                           fabsf(c->as.text.y - disabled_ly) < 1.0f) {
+                    disabled_text = c;
+                }
+            }
+        }
+
+        SUMMA_TEST_ASSERT_EQ(2u, gutter_circles);
+        SUMMA_TEST_ASSERT(enabled_circle != nullptr);
+        SUMMA_TEST_ASSERT(disabled_circle != nullptr);
+        SUMMA_TEST_ASSERT(enabled_text != nullptr);
+        SUMMA_TEST_ASSERT(disabled_text != nullptr);
+        assert_single_bp_circle_invariants(
+            enabled_circle, pane->rect.x, enabled_text->as.text.x, enabled_ly, gm.line_h);
+        assert_single_bp_circle_invariants(
+            disabled_circle, pane->rect.x, disabled_text->as.text.x, disabled_ly, gm.line_h);
+    }
+}
+
+static void assert_gutter_clicks_at_scale(BredEditor* ed, KmEngine* eng, size_t scroll_line, size_t row) {
+    BredPane*         pane        = &ed->panes[0];
+    const BredBuffer* buf         = &ed->buffers[pane->buffer_idx];
+    const char*       fp          = buf->path[0] ? buf->path : buf->name;
+    size_t            target_line = scroll_line + row + 1u;
+
+    pane->scroll_line           = scroll_line;
+    pane->scroll_col            = 0u;
+    pane->ensure_cursor_visible = false;
+    ed->soft_wrap               = false;
+    bred_editor_render(ed, eng);
+
+    BredGutterMetrics gm = bred_editor_gutter_metrics(ed, buf);
+    float             my = pane->rect.y + 4.0f + ((float)row + 0.5f) * gm.line_h;
+
+    /* Ensure clean starting state for target_line */
+    const BredDbgBreakpoint* existing = bred_dbg_breakpoint_at_line(ed->dbg, fp, target_line);
+    if (existing) {
+        (void)bred_dbg_remove_breakpoint(ed, existing->id);
+    }
+
+    /* Click breakpoint circle center -> adds breakpoint */
+    click_at(ed, pane->rect.x + gm.bp_cx_off, my);
+    SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, fp, target_line) != nullptr);
+
+    /* Click right interior edge of gutter -> toggles breakpoint off */
+    click_at(ed, pane->rect.x + gm.gutter_w - 2.0f, my);
+    SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, fp, target_line) == nullptr);
+
+    /* Click inside text area -> no breakpoint added, cursor moves to target_line */
+    click_at(ed, pane->rect.x + gm.gutter_w + 10.0f, my);
+    SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, fp, target_line) == nullptr);
+    SUMMA_TEST_ASSERT_EQ(target_line - 1u, pane->cursor_line);
+}
+
+static void set_editor_font_scale(BredEditor* ed, float target_scale) {
+    while (ed->font_scale < target_scale - 0.01f) {
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "text-scale-increase"));
+    }
+    while (ed->font_scale > target_scale + 0.01f) {
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "text-scale-decrease"));
+    }
+    SUMMA_TEST_ASSERT(fabsf(ed->font_scale - target_scale) < 0.01f);
+}
+
+static void test_dbg_gutter_circle_geometry_and_zoom_clicks(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        bred_dbg_use_mock_backend(ed);
+        ed->has_viewport_bounds = true;
+        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
+
+        size_t bidx = bred_editor_find_or_create_buffer(ed, "gutter_demo.c");
+        char   src[8192];
+        size_t pos = 0u;
+        for (int i = 1; i <= 120; ++i) {
+            int w = 0;
+            if (i == 100) {
+                w = snprintf(src + pos,
+                             sizeof(src) - pos,
+                             "const char* long_line_100 = "
+                             "\"012345678901234567890123456789012345678901234567890123456789"
+                             "012345678901234567890123456789012345678901234567890123456789"
+                             "012345678901234567890123456789012345678901234567890123456789"
+                             "012345678901234567890123456789012345678901234567890123456789\";\n");
+            } else {
+                w = snprintf(src + pos, sizeof(src) - pos, "int line_%d = %d;\n", i, i);
+            }
+            SUMMA_TEST_ASSERT(w > 0 && pos + (size_t)w < sizeof(src));
+            pos += (size_t)w;
+        }
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(&ed->buffers[bidx], src));
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, bidx));
+        bred_editor_ensure_layout(ed);
+
+        uint32_t bp_en  = bred_dbg_add_breakpoint(ed, "gutter_demo.c", 100u, nullptr);
+        uint32_t bp_dis = bred_dbg_add_breakpoint(ed, "gutter_demo.c", 101u, nullptr);
+        SUMMA_TEST_ASSERT(bp_en != 0u && bp_dis != 0u);
+        SUMMA_TEST_ASSERT(bred_dbg_set_breakpoint_enabled(ed, bp_dis, false));
+
+        /* 1. Bitmap mode across default, zoomed-out, and zoomed-in scales (unwrapped & soft-wrapped) */
+        const float bitmap_scales[] = {2.0f, 1.0f, 3.0f, 4.0f};
+        for (size_t i = 0; i < sizeof(bitmap_scales) / sizeof(bitmap_scales[0]); ++i) {
+            set_editor_font_scale(ed, bitmap_scales[i]);
+            ed->soft_wrap = false;
+            assert_gutter_circle_invariants(ed, &env->eng, 0u, 99u, 100u, 101u, 1u);
+            ed->soft_wrap = true;
+            assert_gutter_circle_invariants(ed, &env->eng, 0u, 99u, 100u, 101u, 2u);
+        }
+
+        /* Bitmap gutter click hit-testing across default & zoomed scales */
+        const float click_scales[] = {2.0f, 1.25f, 3.5f};
+        for (size_t i = 0; i < sizeof(click_scales) / sizeof(click_scales[0]); ++i) {
+            set_editor_font_scale(ed, click_scales[i]);
+            assert_gutter_clicks_at_scale(ed, &env->eng, 99u, 3u);
+        }
+
+        /* Zoom without re-rendering and verify click inside newly widened gutter hits live metrics */
+        set_editor_font_scale(ed, 2.0f);
+        ed->soft_wrap = false;
+        bred_editor_render(ed, &env->eng);
+        BredGutterMetrics old_bm = bred_editor_gutter_metrics(ed, &ed->buffers[bidx]);
+        set_editor_font_scale(ed, 3.0f);
+        BredGutterMetrics new_bm = bred_editor_gutter_metrics(ed, &ed->buffers[bidx]);
+        SUMMA_TEST_ASSERT(new_bm.gutter_w > old_bm.gutter_w);
+        float live_bm_y = ed->panes[0].rect.y + 4.0f + 4.5f * new_bm.line_h;
+        click_at(ed, ed->panes[0].rect.x + (old_bm.gutter_w + new_bm.gutter_w) * 0.5f, live_bm_y);
+        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "gutter_demo.c", 104u) != nullptr);
+        click_at(ed, ed->panes[0].rect.x + (old_bm.gutter_w + new_bm.gutter_w) * 0.5f, live_bm_y);
+        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "gutter_demo.c", 104u) == nullptr);
+
+        /* 2. TTF mode across default, zoomed-out, and zoomed-in scales (unwrapped & soft-wrapped) */
+        set_editor_font_scale(ed, 2.0f);
+        SUMMA_TEST_ASSERT(bred_editor_load_font(ed, &env->eng, "komodo/tests/data/test_mono.ttf", 16.0f));
+        const float ttf_scales[] = {2.0f, 1.5f, 1.0f, 2.5f, 3.0f, 4.0f};
+        for (size_t i = 0; i < sizeof(ttf_scales) / sizeof(ttf_scales[0]); ++i) {
+            set_editor_font_scale(ed, ttf_scales[i]);
+            ed->soft_wrap = false;
+            assert_gutter_circle_invariants(ed, &env->eng, 0u, 99u, 100u, 101u, 1u);
+            ed->soft_wrap = true;
+            assert_gutter_circle_invariants(ed, &env->eng, 0u, 99u, 100u, 101u, 2u);
+        }
+
+        /* TTF gutter click hit-testing across default & zoomed scales */
+        const float ttf_click_scales[] = {2.0f, 1.25f, 3.0f};
+        for (size_t i = 0; i < sizeof(ttf_click_scales) / sizeof(ttf_click_scales[0]); ++i) {
+            set_editor_font_scale(ed, ttf_click_scales[i]);
+            assert_gutter_clicks_at_scale(ed, &env->eng, 99u, 3u);
+        }
+
+        /* TTF zoom without re-rendering: click inside newly widened gutter */
+        set_editor_font_scale(ed, 2.0f);
+        ed->soft_wrap = false;
+        bred_editor_render(ed, &env->eng);
+        BredGutterMetrics old_tm = bred_editor_gutter_metrics(ed, &ed->buffers[bidx]);
+        set_editor_font_scale(ed, 3.0f);
+        BredGutterMetrics new_tm = bred_editor_gutter_metrics(ed, &ed->buffers[bidx]);
+        SUMMA_TEST_ASSERT(new_tm.gutter_w > old_tm.gutter_w);
+        float live_tm_y = ed->panes[0].rect.y + 4.0f + 4.5f * new_tm.line_h;
+        click_at(ed, ed->panes[0].rect.x + (old_tm.gutter_w + new_tm.gutter_w) * 0.5f, live_tm_y);
+        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "gutter_demo.c", 104u) != nullptr);
+        click_at(ed, ed->panes[0].rect.x + (old_tm.gutter_w + new_tm.gutter_w) * 0.5f, live_tm_y);
+        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "gutter_demo.c", 104u) == nullptr);
+
+        /* 3. Right split pane (pane_rect.x > 0.0f) */
+        set_editor_font_scale(ed, 2.5f);
+        ed->soft_wrap = false;
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "split-window-right"));
+        bred_editor_ensure_layout(ed);
+        SUMMA_TEST_ASSERT_EQ(2u, ed->pane_count);
+        SUMMA_TEST_ASSERT(ed->panes[1].rect.x > 0.0f);
+        assert_gutter_circle_invariants(ed, &env->eng, 1u, 99u, 100u, 101u, 1u);
+    }
+}
+
 static void test_dbg_sidebar_interactions(void) {
     SCOPED_ENV(env) {
         SUMMA_TEST_ASSERT(env && env->ok);
@@ -619,5 +897,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_dbg_scheme_watches_and_marshaling);
     SUMMA_TEST_RUN(test_dbg_toolbar_hotkeys_and_minibuffer);
     SUMMA_TEST_RUN(test_dbg_sidebar_interactions);
+    SUMMA_TEST_RUN(test_dbg_gutter_circle_geometry_and_zoom_clicks);
     return summa_test_end();
 }
