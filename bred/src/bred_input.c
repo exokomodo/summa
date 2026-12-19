@@ -1,3 +1,4 @@
+#include <bred/bred_bagit.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
@@ -68,7 +69,7 @@ static void bred_hit_test_pane_pos(const BredEditor* ed,
     bred_input_font_metrics(ed, &char_w, &line_h, nullptr);
     float gutter_w = bred_pane_gutter_w(ed, pane, buf);
     float text_x   = pane->rect.x + gutter_w + 8.0f;
-    float text_y   = pane->rect.y + 4.0f;
+    float text_y   = pane->rect.y + bred_bagit_top_bar_height(ed, buf) + 4.0f;
 
     size_t vis_row = (my <= text_y) ? 0u : (size_t)((my - text_y) / line_h);
     size_t col_off = (mx <= text_x) ? 0u : (size_t)((mx - text_x + char_w * 0.5f) / char_w);
@@ -228,11 +229,15 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
     float modeline_h = 22.0f;
     bred_input_font_metrics(ed, nullptr, nullptr, &modeline_h);
 
+    if (bred_bagit_popup_handle_mouse(ed, input))
+        return true;
     if (bred_dbg_toolbar_handle_mouse(ed, input))
         return true;
     if (bred_dbg_sidebar_handle_mouse(ed, input))
         return true;
     if (bred_tab_bar_handle_mouse(ed, input))
+        return true;
+    if (bred_bagit_pane_handle_mouse(ed, input))
         return true;
 
     if (ed->mouse_dragging_scrollbar) {
@@ -608,6 +613,7 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     ed->update_tick++;
     bred_shell_poll(ed);
     bred_project_compile_poll(ed);
+    bred_bagit_poll(ed);
     bred_dbg_poll(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)
@@ -634,6 +640,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
 
     BredBuffer* chk_buf = bred_editor_active_buffer(ed);
     if (ctrl && input->keys_pressed['g'] && (!chk_buf || chk_buf->kind != BRED_BUF_TERM)) {
+        if (bred_bagit_popup_active(ed) && bred_bagit_handle_key(ed, input))
+            return;
         bred_editor_exec_command(ed, "keyboard-quit");
         return;
     }
@@ -724,6 +732,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             return;
         }
     }
+    if (bred_bagit_handle_key(ed, input))
+        return;
     if (bred_project_handle_special_key(ed, input))
         return;
 

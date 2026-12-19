@@ -1,3 +1,4 @@
+#include <bred/bred_bagit.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
@@ -407,6 +408,7 @@ void bred_editor_tick(BredEditor* ed) {
         return;
     bred_shell_poll(ed);
     bred_project_compile_poll(ed);
+    bred_bagit_poll(ed);
 }
 
 bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {
@@ -481,6 +483,7 @@ bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
         return false;
     bred_shell_on_buffer_killed(ed, idx);
     bred_project_on_buffer_killed(ed, idx);
+    bred_bagit_on_buffer_killed(ed, idx);
     bred_buffer_free(&ed->buffers[idx]);
     if (idx + 1u < ed->buffer_count) {
         memmove(&ed->buffers[idx], &ed->buffers[idx + 1u], (ed->buffer_count - idx - 1u) * sizeof(BredBuffer));
@@ -1783,7 +1786,26 @@ static bool bred_cmd_quit_editor(BredEditor* ed) {
     ed->quit_requested = true;
     return true;
 }
+static bool bred_cmd_bagit_status(BredEditor* ed) {
+    return bred_bagit_status(ed, nullptr);
+}
+static bool bred_cmd_bagit_refresh(BredEditor* ed) {
+    return bred_bagit_refresh(ed);
+}
+static bool bred_cmd_bagit_log(BredEditor* ed) {
+    return bred_bagit_show_log(ed, false, false);
+}
+static bool bred_cmd_bagit_diff(BredEditor* ed) {
+    return bred_bagit_show_diff(ed, "unstaged");
+}
+static bool bred_cmd_bagit_process(BredEditor* ed) {
+    return bred_bagit_open_process_log(ed);
+}
 static bool bred_cmd_keyboard_quit(BredEditor* ed) {
+    if (bred_bagit_popup_active(ed)) {
+        ed->bagit->popup                = BRED_BAGIT_POPUP_NONE;
+        ed->bagit->popup_waiting_switch = false;
+    }
     ed->has_prefix  = false;
     ed->prefix_cx   = false;
     ed->pending_len = 0;
@@ -2330,6 +2352,12 @@ static void bred_register_builtins(BredEditor* ed) {
         {"dbg-unpair-array", "Debugger", "Remove last dynamic array association", bred_cmd_dbg_unpair_array},
         {"dbg-clear-array-pairs", "Debugger", "Clear all dynamic array associations", bred_cmd_dbg_clear_array_pairs},
         {"dbg-set-page-size", "Debugger", "Set array pagination page size (4-256)", bred_cmd_dbg_set_page_size},
+        {"bagit", "Git", "Open interactive *bagit* status buffer (Magit-style)", bred_cmd_bagit_status},
+        {"bagit-status", "Git", "Open interactive *bagit* status buffer (Magit-style)", bred_cmd_bagit_status},
+        {"bagit-refresh", "Git", "Refresh *bagit* status buffer", bred_cmd_bagit_refresh},
+        {"bagit-log", "Git", "Show Git log in *bagit-log*", bred_cmd_bagit_log},
+        {"bagit-diff", "Git", "Show unstaged Git diff in *bagit-diff*", bred_cmd_bagit_diff},
+        {"bagit-process", "Git", "Open *bagit-process* command log buffer", bred_cmd_bagit_process},
         {"keyboard-quit", "Help", "Cancel current prefix or minibuffer action", bred_cmd_keyboard_quit},
     };
     for (size_t i = 0; i < sizeof(REGS) / sizeof(REGS[0]); ++i) {
@@ -2447,6 +2475,7 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-x C-f", "find-file"},
         {"Cmd-o", "find-file"},
         {"C-x d", "dired"},
+        {"C-x g", "bagit-status"},
         {"C-x p f", "project-find-file"},
         {"C-x p g", "project-grep-regexp"},
         {"Cmd-p", "project-find-file"},
@@ -2647,6 +2676,7 @@ void bred_editor_free(BredEditor* ed) {
         return;
     bred_shell_free(ed);
     bred_dbg_free(ed);
+    bred_bagit_free(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         bred_buffer_free(&ed->buffers[i]);
     }
