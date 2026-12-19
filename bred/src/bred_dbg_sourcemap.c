@@ -386,7 +386,7 @@ bool bred_dbg_preview_at_point(BredEditor* ed) {
     int64_t       fid =
         (dbg->frame_count > 0 && dbg->active_frame_idx < dbg->frame_count) ? dbg->frames[dbg->active_frame_idx].id : 0;
     if (dbg->last_hover_valid && dbg->last_hover_frame_id == fid && strcmp(dbg->last_hover_ident, ident) == 0) {
-        snprintf(ed->echo, sizeof(ed->echo), "%s = %s", ident, dbg->last_hover_value);
+        snprintf(ed->echo, sizeof(ed->echo), "%.64s = %.180s", ident, dbg->last_hover_value);
         return true;
     }
     /* Prefer frame locals before backend eval. */
@@ -396,7 +396,7 @@ bool bred_dbg_preview_at_point(BredEditor* ed) {
             snprintf(dbg->last_hover_value, sizeof(dbg->last_hover_value), "%s", dbg->locals[i].display_val);
             dbg->last_hover_frame_id = fid;
             dbg->last_hover_valid    = true;
-            snprintf(ed->echo, sizeof(ed->echo), "%s = %s", ident, dbg->last_hover_value);
+            snprintf(ed->echo, sizeof(ed->echo), "%.64s = %.180s", ident, dbg->last_hover_value);
             return true;
         }
     }

@@ -455,7 +455,7 @@ static bool lldb_launch(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLaun
     const char* const argv[] = {
         ctx->exe, "--no-use-colors", "--no-lldbinit", "-o", "settings set prompt (bred-lldb) ", nullptr};
     if (!bred_dbg_proc_spawn(&ctx->proc, argv, cfg->cwd[0] ? cfg->cwd : nullptr, false)) {
-        snprintf(dbg->last_error, sizeof(dbg->last_error), "failed to spawn lldb: %s", ctx->exe);
+        snprintf(dbg->last_error, sizeof(dbg->last_error), "failed to spawn lldb: %.200s", ctx->exe);
         return false;
     }
     /* Wait for initial prompt */
@@ -670,7 +670,7 @@ static bool lldb_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar* v
     }
     for (size_t i = 0; i < child_n; ++i) {
         ch[i] = parsed[i + 1u];
-        snprintf(ch[i].eval_expr, sizeof(ch[i].eval_expr), "(%s).%s", var->eval_expr, ch[i].name);
+        snprintf(ch[i].eval_expr, sizeof(ch[i].eval_expr), "(%.180s).%.64s", var->eval_expr, ch[i].name);
     }
     free(parsed);
     var->children    = ch;

@@ -519,7 +519,7 @@ static bool mi_launch(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLaunch
     BredMiCtx*        ctx    = be->ctx;
     const char* const argv[] = {ctx->exe, "--nx", "--quiet", "--interpreter=mi3", nullptr};
     if (!bred_dbg_proc_spawn(&ctx->proc, argv, cfg->cwd[0] ? cfg->cwd : nullptr, false)) {
-        snprintf(dbg->last_error, sizeof(dbg->last_error), "failed to spawn gdb: %s", ctx->exe);
+        snprintf(dbg->last_error, sizeof(dbg->last_error), "failed to spawn gdb: %.200s", ctx->exe);
         return false;
     }
     mi_clear_varobjs(ctx);
@@ -745,7 +745,7 @@ static bool mi_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar* var
                 continue;
             BredDbgVar* dst = &var->children[var->child_count++];
             snprintf(dst->name, sizeof(dst->name), "%s", ex);
-            snprintf(dst->eval_expr, sizeof(dst->eval_expr), "(%s).%s", var->eval_expr, ex);
+            snprintf(dst->eval_expr, sizeof(dst->eval_expr), "(%.180s).%.64s", var->eval_expr, ex);
             snprintf(dst->type_name, sizeof(dst->type_name), "%s", ty ? ty : "");
             snprintf(dst->raw_val, sizeof(dst->raw_val), "%s", vl ? vl : "");
             bred_dbg_parse_value_meta(dst);

@@ -339,12 +339,12 @@ void bred_dbg_sidebar_render(BredEditor* ed, KmDrawList* dl, const BredTheme* th
             const char*       val_s = v->display_val[0] ? v->display_val : v->raw_val;
             if (v->fmt == BRED_DBG_FMT_AUTO && bred_dbg_format_with_printer(ed, v, pbuf, sizeof(pbuf)))
                 val_s = pbuf;
-            char line[384];
+            char line[560];
             char mark = v->has_children ? (v->expanded ? 'v' : '>') : ' ';
             if (v->type_name[0])
-                snprintf(line, sizeof(line), "%c %s: %s (%s)", mark, v->name, val_s, v->type_name);
+                snprintf(line, sizeof(line), "%c %.120s: %.240s (%.120s)", mark, v->name, val_s, v->type_name);
             else
-                snprintf(line, sizeof(line), "%c %s: %s", mark, v->name, val_s);
+                snprintf(line, sizeof(line), "%c %.120s: %.240s", mark, v->name, val_s);
             km_draw_push_clip(dl, (KmRect){rr.x, rr.y, rr.w > 54.0f ? (rr.w - 54.0f) : rr.w, rr.h});
             sb_draw_text(ed, dl, line, rr.x + indent, texty, v->changed ? th->dbg_changed_fg : th->fg);
             km_draw_pop_clip(dl);
@@ -358,16 +358,16 @@ void bred_dbg_sidebar_render(BredEditor* ed, KmDrawList* dl, const BredTheme* th
         case SB_ROW_WATCH: {
             const BredDbgWatch* w      = &dbg->watches[r->index];
             bool                is_scm = (w->kind == BRED_DBG_WATCH_SCHEME);
-            char                line[512];
+            char                line[640];
             if (w->has_error)
                 snprintf(line,
                          sizeof(line),
-                         "%s%s = %s",
+                         "%s%.240s = %.240s",
                          is_scm ? "[SCM] " : "",
                          w->expr,
                          w->error_msg[0] ? w->error_msg : w->value);
             else
-                snprintf(line, sizeof(line), "%s%s = %s", is_scm ? "[SCM] " : "", w->expr, w->value);
+                snprintf(line, sizeof(line), "%s%.240s = %.240s", is_scm ? "[SCM] " : "", w->expr, w->value);
             KmColor col = w->has_error ? th->diag_error_fg : (w->changed ? th->dbg_changed_fg : th->fg);
             km_draw_push_clip(dl, (KmRect){rr.x, rr.y, rr.w > 50.0f ? (rr.w - 50.0f) : rr.w, rr.h});
             sb_draw_text(ed, dl, line, rr.x + SB_PAD_X, texty, col);
@@ -403,10 +403,10 @@ void bred_dbg_sidebar_render(BredEditor* ed, KmDrawList* dl, const BredTheme* th
             if (act)
                 km_draw_rect(dl, rr, th->dbg_frame_bg);
             const char* file = sb_basename(f->mapped_file[0] ? f->mapped_file : f->raw_file);
-            char        line[256];
+            char        line[320];
             snprintf(line,
                      sizeof(line),
-                     "#%zu %s() %s:%zu",
+                     "#%zu %.100s() %.160s:%zu",
                      f->index,
                      f->func[0] ? f->func : "?",
                      file[0] ? file : "?",
@@ -416,19 +416,19 @@ void bred_dbg_sidebar_render(BredEditor* ed, KmDrawList* dl, const BredTheme* th
         }
         case SB_ROW_BP: {
             const BredDbgBreakpoint* bp = &dbg->bps[r->index];
-            char                     line[320];
+            char                     line[512];
             const char*              fn = sb_basename(bp->file);
             if (bp->condition[0])
                 snprintf(line,
                          sizeof(line),
-                         "[%c] %s:%zu [%s:%s]",
+                         "[%c] %.180s:%zu [%s:%.220s]",
                          bp->enabled ? 'x' : ' ',
                          fn,
                          bp->line,
                          bp->is_scheme_cond ? "scm" : "cond",
                          bp->condition);
             else
-                snprintf(line, sizeof(line), "[%c] %s:%zu", bp->enabled ? 'x' : ' ', fn, bp->line);
+                snprintf(line, sizeof(line), "[%c] %.180s:%zu", bp->enabled ? 'x' : ' ', fn, bp->line);
             KmColor col =
                 !bp->enabled ? th->dbg_bp_disabled_fg : (bp->condition[0] ? th->dbg_bp_cond_fg : th->dbg_bp_fg);
             km_draw_push_clip(dl, (KmRect){rr.x, rr.y, rr.w > 26.0f ? (rr.w - 26.0f) : rr.w, rr.h});

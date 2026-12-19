@@ -267,11 +267,11 @@ void bred_dbg_toolbar_render(BredEditor* ed, KmDrawList* dl, const BredTheme* th
         const char* reason = bred_dbg_stop_reason_name(dbg->stop_reason);
         char        pill[256];
         if (tgt[0] && reason[0] && dbg->state == BRED_DBG_STOPPED)
-            snprintf(pill, sizeof(pill), "%s | %s | %s (%s)", be_lbl, tgt, st_lbl, reason);
+            snprintf(pill, sizeof(pill), "%.31s | %.120s | %.31s (%.31s)", be_lbl, tgt, st_lbl, reason);
         else if (tgt[0])
-            snprintf(pill, sizeof(pill), "%s | %s | %s", be_lbl, tgt, st_lbl);
+            snprintf(pill, sizeof(pill), "%.31s | %.120s | %.31s", be_lbl, tgt, st_lbl);
         else
-            snprintf(pill, sizeof(pill), "%s | %s", be_lbl, st_lbl);
+            snprintf(pill, sizeof(pill), "%.31s | %.31s", be_lbl, st_lbl);
 
         float text_h = (ed->font_id != 0 && ed->engine && km_font_get(&ed->engine->fonts, ed->font_id))
                            ? km_font_get(&ed->engine->fonts, ed->font_id)->line_height

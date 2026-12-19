@@ -434,7 +434,7 @@ static bool dap_sync_bps(BredDbgBackend* be, BredDbgState* dbg) {
 static bool dap_init_and_launch(BredDapCtx* ctx, BredDbgState* dbg, const BredDbgLaunchConfig* cfg, bool attach) {
     const char* argv_dap[4] = {ctx->exe, ctx->is_gdb_dap ? "-i" : nullptr, ctx->is_gdb_dap ? "dap" : nullptr, nullptr};
     if (!bred_dbg_proc_spawn(&ctx->proc, argv_dap, cfg->cwd[0] ? cfg->cwd : nullptr, false)) {
-        snprintf(dbg->last_error, sizeof(dbg->last_error), "failed to spawn dap adapter: %s", ctx->exe);
+        snprintf(dbg->last_error, sizeof(dbg->last_error), "failed to spawn dap adapter: %.200s", ctx->exe);
         return false;
     }
     ctx->initialized = false;
