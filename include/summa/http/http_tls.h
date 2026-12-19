@@ -61,6 +61,9 @@ typedef struct SummaHttpsServerConfig {
     const uint8_t*        ed25519_seed; /* 32-byte private key seed matching cert_chain_der[0] */
     SummaHttpHandlerFn    handler;
     void*                 handler_userdata;
+    SummaWorkerInitFn     on_worker_start;
+    SummaWorkerCleanupFn  on_worker_stop;
+    void*                 worker_hook_ctx;
 } SummaHttpsServerConfig;
 
 typedef struct SummaHttpsServerStats {
@@ -498,6 +501,7 @@ struct SummaHttpsServer {
 typedef struct {
     SummaHttpsServer* srv;
     int               client_fd;
+    char              remote_addr[64];
 } SummaHttpsConnTask;
 
 static bool summa_https__eq_ci(const char* a, const char* b) {
@@ -574,10 +578,11 @@ static void summa_https__send_simple_error(SummaTls13Conn* tls, int status, cons
 }
 
 static void summa_https__handle_conn(void* userdata, uint32_t worker_id, void* worker_tls) {
-    (void)worker_tls;
     SummaHttpsConnTask* task = (SummaHttpsConnTask*)userdata;
     SummaHttpsServer*   srv  = task->srv;
     int                 fd   = task->client_fd;
+    char                remote_addr[64];
+    memcpy(remote_addr, task->remote_addr, sizeof(remote_addr));
     free(task);
 
     summa_http_tls__disable_sigpipe(fd);
@@ -681,10 +686,12 @@ static void summa_https__handle_conn(void* userdata, uint32_t worker_id, void* w
         bool keep_open = srv->cfg.keep_alive && (req_num + 1u < max_reqs) && !atomic_load(&srv->stop_requested) &&
                          summa_https__req_wants_keepalive(&req);
 
+        snprintf(req.remote_addr, sizeof(req.remote_addr), "%s", remote_addr);
+
         SummaHttpResponse resp;
         summa_http_response_init(&resp);
         if (srv->cfg.handler) {
-            srv->cfg.handler(&req, &resp, worker_id, nullptr, srv->cfg.handler_userdata);
+            srv->cfg.handler(&req, &resp, worker_id, worker_tls, srv->cfg.handler_userdata);
         } else {
             resp.status = 404;
             summa_http_response_set_body_cstr(&resp, "Not Found\n");
@@ -769,8 +776,23 @@ static void* summa_https__accept_loop(void* arg) {
             close(cfd);
             continue;
         }
-        task->srv       = srv;
-        task->client_fd = cfd;
+        task->srv            = srv;
+        task->client_fd      = cfd;
+        task->remote_addr[0] = '\0';
+        if (ss.ss_family == AF_INET) {
+            const struct sockaddr_in* sin = (const struct sockaddr_in*)&ss;
+            char                      ip[INET_ADDRSTRLEN];
+            if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) {
+                snprintf(task->remote_addr, sizeof(task->remote_addr), "%s:%u", ip, (unsigned)ntohs(sin->sin_port));
+            }
+        } else if (ss.ss_family == AF_INET6) {
+            const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)&ss;
+            char                       ip[INET6_ADDRSTRLEN];
+            if (inet_ntop(AF_INET6, &sin6->sin6_addr, ip, sizeof(ip))) {
+                snprintf(
+                    task->remote_addr, sizeof(task->remote_addr), "[%s]:%u", ip, (unsigned)ntohs(sin6->sin6_port));
+            }
+        }
         atomic_fetch_add(&srv->connections_accepted, 1u);
         if (!summa_worker_pool_submit(srv->pool, summa_https__handle_conn, task, nullptr, SUMMA_WP_PRIO_NORMAL)) {
             free(task);
@@ -885,6 +907,9 @@ bool summa_https_server_start(SummaHttpsServer* srv) {
     SummaWorkerPoolConfig wcfg = summa_worker_pool_config_default();
     wcfg.thread_count          = srv->cfg.thread_count;
     wcfg.queue_capacity        = srv->cfg.queue_capacity;
+    wcfg.on_worker_start       = srv->cfg.on_worker_start;
+    wcfg.on_worker_stop        = srv->cfg.on_worker_stop;
+    wcfg.hook_ctx              = srv->cfg.worker_hook_ctx;
     srv->pool                  = summa_worker_pool_create(&wcfg);
     if (!srv->pool) {
         close(fd);

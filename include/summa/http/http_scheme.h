@@ -11,8 +11,24 @@
 #endif
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <summa/http/http.h>
+#ifndef SUMMA_SCHEME_H
 #include <summa/scheme/scheme.h>
+#endif
+
+typedef struct SummaHttpSchemeIsolate SummaHttpSchemeIsolate;
+
+/* Creates a reusable worker-isolate descriptor by serializing a Scheme handler closure
+ * or copying a Scheme source expression string. */
+SummaHttpSchemeIsolate*
+summa_http_scheme_isolate_create(const SummaSchemeValue* handler_arg, char* err_buf, size_t err_cap);
+void  summa_http_scheme_isolate_destroy(SummaHttpSchemeIsolate* iso);
+void* summa_http_scheme_isolate_worker_start(uint32_t worker_id, void* hook_ctx);
+void  summa_http_scheme_isolate_worker_stop(uint32_t worker_id, void* worker_tls, void* hook_ctx);
+void  summa_http_scheme_isolate_handle(
+    const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t worker_id, void* worker_tls, void* userdata);
 
 typedef bool (*SummaHttpSchemeExtFn)(SummaSchemeEnvironment env);
 
@@ -408,11 +424,15 @@ typedef struct SummaHttpWorkerVm {
     char                   init_err[256];
 } SummaHttpWorkerVm;
 
+struct SummaHttpSchemeIsolate {
+    char* bootstrap_src;
+    char* handler_expr;
+};
+
 typedef struct SummaHttpScmServer {
-    uint64_t         id;
-    SummaHttpServer* c_srv;
-    char*            bootstrap_src;
-    char*            handler_expr;
+    uint64_t                id;
+    SummaHttpServer*        c_srv;
+    SummaHttpSchemeIsolate* isolate;
 } SummaHttpScmServer;
 
 #define SUMMA_HTTP_SCM_MAX_SERVERS 64u
@@ -476,10 +496,66 @@ static SummaHttpScmServer* summa_http_scm_lookup(const SummaSchemeValue* handle_
     return found;
 }
 
-static void* summa_http_scm_worker_start(uint32_t worker_id, void* hook_ctx) {
+SummaHttpSchemeIsolate*
+summa_http_scheme_isolate_create(const SummaSchemeValue* handler_arg, char* err_buf, size_t err_cap) {
+    if (!handler_arg) {
+        if (err_buf && err_cap > 0u)
+            snprintf(err_buf, err_cap, "config requires 'handler'");
+        return nullptr;
+    }
+
+    char* bootstrap = nullptr;
+    char* hexpr     = nullptr;
+    if (handler_arg->type == SummaSchemeProcedureType && handler_arg->value.procedure) {
+        if (!summa_http_scm_serialize_closure(handler_arg->value.procedure, &bootstrap, &hexpr)) {
+            free(bootstrap);
+            free(hexpr);
+            if (err_buf && err_cap > 0u)
+                snprintf(err_buf, err_cap, "failed serializing Scheme handler closure");
+            return nullptr;
+        }
+    } else if (handler_arg->type == SummaSchemeStringType && handler_arg->value.string.value &&
+               handler_arg->value.string.value->value) {
+        bootstrap = summa_http_strdup_n("", 0u);
+        hexpr = summa_http_strdup_n(handler_arg->value.string.value->value, handler_arg->value.string.value->length);
+        if (!bootstrap || !hexpr) {
+            free(bootstrap);
+            free(hexpr);
+            if (err_buf && err_cap > 0u)
+                snprintf(err_buf, err_cap, "out of memory");
+            return nullptr;
+        }
+    } else {
+        if (err_buf && err_cap > 0u)
+            snprintf(err_buf, err_cap, "'handler must be a procedure or Scheme source string");
+        return nullptr;
+    }
+
+    SummaHttpSchemeIsolate* iso = calloc(1u, sizeof(*iso));
+    if (!iso) {
+        free(bootstrap);
+        free(hexpr);
+        if (err_buf && err_cap > 0u)
+            snprintf(err_buf, err_cap, "out of memory");
+        return nullptr;
+    }
+    iso->bootstrap_src = bootstrap;
+    iso->handler_expr  = hexpr;
+    return iso;
+}
+
+void summa_http_scheme_isolate_destroy(SummaHttpSchemeIsolate* iso) {
+    if (!iso)
+        return;
+    free(iso->bootstrap_src);
+    free(iso->handler_expr);
+    free(iso);
+}
+
+void* summa_http_scheme_isolate_worker_start(uint32_t worker_id, void* hook_ctx) {
     (void)worker_id;
-    SummaHttpScmServer* sc = hook_ctx;
-    SummaHttpWorkerVm*  vm = calloc(1u, sizeof(*vm));
+    SummaHttpSchemeIsolate* iso = hook_ctx;
+    SummaHttpWorkerVm*      vm  = calloc(1u, sizeof(*vm));
     if (!vm)
         return nullptr;
 
@@ -490,9 +566,9 @@ static void* summa_http_scm_worker_start(uint32_t worker_id, void* hook_ctx) {
         return vm;
     }
 
-    if (sc->bootstrap_src && *sc->bootstrap_src) {
+    if (iso && iso->bootstrap_src && *iso->bootstrap_src) {
         SummaSchemeValue tmp = summa_make_scheme_unspecified();
-        SummaSchemeError err = summa_scheme_eval_cstr(vm->env, sc->bootstrap_src, &tmp);
+        SummaSchemeError err = summa_scheme_eval_cstr(vm->env, iso->bootstrap_src, &tmp);
         summa_scheme_value_free(&tmp);
         if (err.had) {
             snprintf(vm->init_err, sizeof(vm->init_err), "bootstrap error: %.200s", err.message ? err.message : "");
@@ -500,7 +576,8 @@ static void* summa_http_scm_worker_start(uint32_t worker_id, void* hook_ctx) {
         }
     }
 
-    SummaSchemeError herr = summa_scheme_eval_cstr(vm->env, sc->handler_expr, &vm->handler_val);
+    SummaSchemeError herr =
+        summa_scheme_eval_cstr(vm->env, (iso && iso->handler_expr) ? iso->handler_expr : "", &vm->handler_val);
     if (herr.had || vm->handler_val.type != SummaSchemeProcedureType || !vm->handler_val.value.procedure) {
         snprintf(vm->init_err,
                  sizeof(vm->init_err),
@@ -513,7 +590,7 @@ static void* summa_http_scm_worker_start(uint32_t worker_id, void* hook_ctx) {
     return vm;
 }
 
-static void summa_http_scm_worker_stop(uint32_t worker_id, void* worker_tls, void* hook_ctx) {
+void summa_http_scheme_isolate_worker_stop(uint32_t worker_id, void* worker_tls, void* hook_ctx) {
     (void)worker_id;
     (void)hook_ctx;
     SummaHttpWorkerVm* vm = worker_tls;
@@ -712,7 +789,7 @@ static void summa_http_scm_invoke_worker(SummaHttpConn*          conn,
         summa_scheme_collect_cycles();
 }
 
-static void summa_http_scm_c_handler(
+void summa_http_scheme_isolate_handle(
     const SummaHttpRequest* req, SummaHttpResponse* resp, uint32_t worker_id, void* worker_tls, void* userdata) {
     (void)worker_id;
     (void)userdata;
@@ -825,45 +902,34 @@ static SummaSchemeError summa_http_native_make_server([[maybe_unused]] const Sum
     if (!handler_arg)
         return summa_make_error("make-web-server - config requires 'handler'");
 
-    char* bootstrap = nullptr;
-    char* hexpr     = nullptr;
-    if (handler_arg->type == SummaSchemeProcedureType && handler_arg->value.procedure) {
-        if (!summa_http_scm_serialize_closure(handler_arg->value.procedure, &bootstrap, &hexpr)) {
-            free(bootstrap);
-            free(hexpr);
-            return summa_make_error("make-web-server - failed serializing Scheme handler closure");
-        }
-    } else if (handler_arg->type == SummaSchemeStringType && handler_arg->value.string.value &&
-               handler_arg->value.string.value->value) {
-        bootstrap = summa_http_strdup_n("", 0u);
-        hexpr = summa_http_strdup_n(handler_arg->value.string.value->value, handler_arg->value.string.value->length);
-    } else {
-        return summa_make_error("make-web-server - 'handler must be a procedure or Scheme source string");
+    char                    iso_err[256] = {0};
+    SummaHttpSchemeIsolate* iso          = summa_http_scheme_isolate_create(handler_arg, iso_err, sizeof(iso_err));
+    if (!iso) {
+        static _Thread_local char err_buf[320];
+        snprintf(err_buf, sizeof(err_buf), "make-web-server - %s", iso_err[0] ? iso_err : "invalid handler");
+        return summa_make_error(err_buf);
     }
 
     SummaHttpScmServer* sc = calloc(1u, sizeof(*sc));
     if (!sc) {
-        free(bootstrap);
-        free(hexpr);
+        summa_http_scheme_isolate_destroy(iso);
         return summa_make_error("make-web-server - out of memory");
     }
-    sc->bootstrap_src = bootstrap;
-    sc->handler_expr  = hexpr;
-    bool use_stream   = false;
+    sc->isolate     = iso;
+    bool use_stream = false;
     summa_http_scm_lock();
     use_stream = (SUMMA_HTTP_SCM_STREAM_BODY_FN != nullptr && SUMMA_HTTP_SCM_RESP_HOOK_COUNT > 0u);
     summa_http_scm_unlock();
     if (use_stream)
         cfg.stream_handler = summa_http_scm_c_stream_handler;
     else
-        cfg.handler = summa_http_scm_c_handler;
-    cfg.on_worker_start = summa_http_scm_worker_start;
-    cfg.on_worker_stop  = summa_http_scm_worker_stop;
-    cfg.worker_hook_ctx = sc;
+        cfg.handler = summa_http_scheme_isolate_handle;
+    cfg.on_worker_start = summa_http_scheme_isolate_worker_start;
+    cfg.on_worker_stop  = summa_http_scheme_isolate_worker_stop;
+    cfg.worker_hook_ctx = sc->isolate;
     sc->c_srv           = summa_http_server_create(&cfg);
     if (!sc->c_srv) {
-        free(sc->bootstrap_src);
-        free(sc->handler_expr);
+        summa_http_scheme_isolate_destroy(sc->isolate);
         free(sc);
         return summa_make_error("make-web-server - failed initializing HTTP server");
     }
@@ -879,8 +945,7 @@ static SummaSchemeError summa_http_native_make_server([[maybe_unused]] const Sum
     if (slot == SUMMA_HTTP_SCM_MAX_SERVERS) {
         summa_http_scm_unlock();
         summa_http_server_destroy(sc->c_srv);
-        free(sc->bootstrap_src);
-        free(sc->handler_expr);
+        summa_http_scheme_isolate_destroy(sc->isolate);
         free(sc);
         return summa_make_error("make-web-server - too many active servers");
     }
@@ -1006,8 +1071,7 @@ static SummaSchemeError summa_http_native_server_destroy([[maybe_unused]] const 
 
     if (target) {
         summa_http_server_destroy(target->c_srv);
-        free(target->bootstrap_src);
-        free(target->handler_expr);
+        summa_http_scheme_isolate_destroy(target->isolate);
         free(target);
     }
     *out = summa_make_scheme_boolean(target != nullptr);
@@ -1229,8 +1293,7 @@ void summa_http_scheme_shutdown_all(void) {
         summa_http_scm_unlock();
         if (target) {
             summa_http_server_destroy(target->c_srv);
-            free(target->bootstrap_src);
-            free(target->handler_expr);
+            summa_http_scheme_isolate_destroy(target->isolate);
             free(target);
         }
     }
