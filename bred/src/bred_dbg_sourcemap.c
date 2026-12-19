@@ -1,6 +1,7 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
+#define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_dbg_sourcemap.h>
@@ -17,6 +18,14 @@ static bool dbg_sm_file_exists(const char* path) {
         return false;
     struct stat st = {0};
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void dbg_sm_copy_canonical(const char* path, char* out, size_t cap) {
+    if (!path || !out || cap == 0u)
+        return;
+    char* resolved = realpath(path, nullptr);
+    snprintf(out, cap, "%s", resolved ? resolved : path);
+    free(resolved);
 }
 
 static bool dbg_sm_has_prefix(const char* path, const char* prefix) {
@@ -151,12 +160,7 @@ bool bred_dbg_sourcemap_to_local(
                     tail++;
                 char cand[BRED_PATH_CAP];
                 if (bred_project_path_join(r->local, tail, cand, sizeof(cand))) {
-                    char resolved[BRED_PATH_CAP];
-                    if (realpath(cand, resolved)) {
-                        snprintf(out, cap, "%s", resolved);
-                    } else {
-                        snprintf(out, cap, "%s", cand);
-                    }
+                    dbg_sm_copy_canonical(cand, out, cap);
                     return true;
                 }
             }
@@ -166,17 +170,15 @@ bool bred_dbg_sourcemap_to_local(
     /* 2. Bazel execroot / sandbox / /proc/self/cwd normalization. */
     char bazel_cand[BRED_PATH_CAP] = {0};
     if (dbg_sm_try_bazel_strip(raw_path, root, bazel_cand, sizeof(bazel_cand))) {
-        char resolved[BRED_PATH_CAP];
         if (dbg_sm_file_exists(bazel_cand)) {
-            snprintf(out, cap, "%s", realpath(bazel_cand, resolved) ? resolved : bazel_cand);
+            dbg_sm_copy_canonical(bazel_cand, out, cap);
             return true;
         }
     }
 
     /* 3. Direct path (canonicalized if exists). */
     if (dbg_sm_file_exists(raw_path)) {
-        char resolved[BRED_PATH_CAP];
-        snprintf(out, cap, "%s", realpath(raw_path, resolved) ? resolved : raw_path);
+        dbg_sm_copy_canonical(raw_path, out, cap);
         return true;
     }
 
@@ -184,9 +186,8 @@ bool bred_dbg_sourcemap_to_local(
     if (raw_path[0] != '/' && dbg && dbg->comp_dir[0]) {
         char cand[BRED_PATH_CAP];
         if (bred_project_path_join(dbg->comp_dir, raw_path, cand, sizeof(cand))) {
-            char resolved[BRED_PATH_CAP];
             if (dbg_sm_file_exists(cand)) {
-                snprintf(out, cap, "%s", realpath(cand, resolved) ? resolved : cand);
+                dbg_sm_copy_canonical(cand, out, cap);
                 return true;
             }
         }

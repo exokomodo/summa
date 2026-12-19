@@ -24,26 +24,36 @@ typedef struct {
     bool       ok;
 } BredE2EEnv;
 
-static BredE2EEnv make_e2e_env(void) {
-    BredE2EEnv env = {0};
-    if (!km_engine_init(&env.eng, 960u, 600u, 1u))
-        return env;
-    BredInitOptions opts = {.no_init = true};
-    if (!bred_editor_init_with_options(&env.ed, &env.eng, &opts)) {
-        km_engine_free(&env.eng);
-        return env;
+typedef BredE2EEnv* BredE2EEnvPtr;
+
+static BredE2EEnvPtr make_e2e_env(void) {
+    BredE2EEnvPtr env = calloc(1u, sizeof(*env));
+    if (!env)
+        return nullptr;
+    if (!km_engine_init(&env->eng, 960u, 600u, 1u)) {
+        free(env);
+        return nullptr;
     }
-    env.ok = true;
+    BredInitOptions opts = {.no_init = true};
+    if (!bred_editor_init_with_options(&env->ed, &env->eng, &opts)) {
+        km_engine_free(&env->eng);
+        free(env);
+        return nullptr;
+    }
+    env->ok = true;
     return env;
 }
 
-static void free_e2e_env(BredE2EEnv env) {
-    if (env.ok)
-        bred_editor_free(&env.ed);
-    km_engine_free(&env.eng);
+static void free_e2e_env(BredE2EEnvPtr env) {
+    if (!env)
+        return;
+    if (env->ok)
+        bred_editor_free(&env->ed);
+    km_engine_free(&env->eng);
+    free(env);
 }
 
-#define SCOPED_E2E_ENV(name) SUMMA_TEST_SCOPED_VALUE(BredE2EEnv, name, make_e2e_env(), free_e2e_env)
+#define SCOPED_E2E_ENV(name) SUMMA_TEST_SCOPED_VALUE(BredE2EEnvPtr, name, make_e2e_env(), free_e2e_env)
 
 static const char* e2e_tmpdir(void) {
     const char* t = getenv("TEST_TMPDIR");
@@ -148,8 +158,8 @@ static void test_e2e_live_host_debugger(void) {
     SUMMA_TEST_ASSERT(stat(bin_path, &st) == 0);
 
     SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env.ok);
-        BredEditor* ed = &env.ed;
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
 
         /* Set breakpoint on `int base = p.x * scale;` (line 7) before launching */
         uint32_t bp_id = bred_dbg_add_breakpoint(ed, src_path, 7u, nullptr);
@@ -207,8 +217,8 @@ static void test_e2e_live_host_debugger(void) {
 
 static void test_e2e_headless_png_capture(void) {
     SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env.ok);
-        BredEditor* ed = &env.ed;
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
         bred_dbg_use_mock_backend(ed);
         ed->has_viewport_bounds = true;
         ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
@@ -222,13 +232,13 @@ static void test_e2e_headless_png_capture(void) {
         ed->dbg->sidebar_visible = true;
         bred_editor_ensure_layout(ed);
 
-        km_engine_begin_step(&env.eng, 1.0f / 60.0f);
-        bred_editor_render(ed, &env.eng);
-        km_engine_end_step(&env.eng, true);
+        km_engine_begin_step(&env->eng, 1.0f / 60.0f);
+        bred_editor_render(ed, &env->eng);
+        km_engine_end_step(&env->eng, true);
 
         char png_path[BRED_PATH_CAP];
         snprintf(png_path, sizeof(png_path), "%.420s/bred_dbg_capture.png", e2e_tmpdir());
-        SUMMA_TEST_ASSERT(km_png_write_file(&env.eng.fb, png_path));
+        SUMMA_TEST_ASSERT(km_png_write_file(&env->eng.fb, png_path));
         struct stat st = {0};
         SUMMA_TEST_ASSERT(stat(png_path, &st) == 0);
         SUMMA_TEST_ASSERT(st.st_size > 100);
@@ -388,17 +398,19 @@ static void test_e2e_debug_config_scm(void) {
     SUMMA_TEST_ASSERT(e2e_write_file(cfg_path, CFG));
 
     SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env.ok);
+        SUMMA_TEST_ASSERT(env && env->ok);
         char err[256] = {0};
-        SUMMA_TEST_ASSERT(bred_scheme_load_file(&env.ed, cfg_path, err, sizeof(err)));
-        SUMMA_TEST_ASSERT(env.ed.dbg != nullptr);
-        SUMMA_TEST_ASSERT_EQ(1u, env.ed.dbg->saved_target_count);
-        SUMMA_TEST_ASSERT_EQ_STR("demo", env.ed.dbg->saved_target_names[0]);
-        SUMMA_TEST_ASSERT_EQ_STR("/tmp/demo", env.ed.dbg->saved_targets[0].program);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_MOCK, env.ed.dbg->saved_targets[0].backend);
-        SUMMA_TEST_ASSERT_EQ(1u, env.ed.dbg->source_map_count);
-        SUMMA_TEST_ASSERT_EQ_STR("/remote", env.ed.dbg->source_maps[0].target);
-        SUMMA_TEST_ASSERT_EQ_STR("/local", env.ed.dbg->source_maps[0].local);
+        SUMMA_TEST_ASSERT(bred_scheme_load_file(&env->ed, cfg_path, err, sizeof(err)));
+        SUMMA_TEST_ASSERT(env->ed.dbg != nullptr);
+        if (env->ed.dbg) {
+            SUMMA_TEST_ASSERT_EQ(1u, env->ed.dbg->saved_target_count);
+            SUMMA_TEST_ASSERT_EQ_STR("demo", env->ed.dbg->saved_target_names[0]);
+            SUMMA_TEST_ASSERT_EQ_STR("/tmp/demo", env->ed.dbg->saved_targets[0].program);
+            SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_MOCK, env->ed.dbg->saved_targets[0].backend);
+            SUMMA_TEST_ASSERT_EQ(1u, env->ed.dbg->source_map_count);
+            SUMMA_TEST_ASSERT_EQ_STR("/remote", env->ed.dbg->source_maps[0].target);
+            SUMMA_TEST_ASSERT_EQ_STR("/local", env->ed.dbg->source_maps[0].local);
+        }
     }
 
     unlink(cfg_path);

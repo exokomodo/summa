@@ -19,27 +19,36 @@ typedef struct {
     bool       ok;
 } BredTestEnv;
 
-static BredTestEnv make_env(void) {
-    BredTestEnv env = {0};
-    if (!km_engine_init(&env.eng, 960u, 600u, 1u))
-        return env;
-    BredInitOptions opts = {.no_init = true};
-    if (!bred_editor_init_with_options(&env.ed, &env.eng, &opts)) {
-        km_engine_free(&env.eng);
-        return env;
+typedef BredTestEnv* BredTestEnvPtr;
+
+static BredTestEnvPtr make_env(void) {
+    BredTestEnvPtr env = calloc(1u, sizeof(*env));
+    if (!env)
+        return nullptr;
+    if (!km_engine_init(&env->eng, 960u, 600u, 1u)) {
+        free(env);
+        return nullptr;
     }
-    env.ok = true;
+    BredInitOptions opts = {.no_init = true};
+    if (!bred_editor_init_with_options(&env->ed, &env->eng, &opts)) {
+        km_engine_free(&env->eng);
+        free(env);
+        return nullptr;
+    }
+    env->ok = true;
     return env;
 }
 
-static void free_env(BredTestEnv env) {
-    if (!env.ok)
+static void free_env(BredTestEnvPtr env) {
+    if (!env)
         return;
-    bred_editor_free(&env.ed);
-    km_engine_free(&env.eng);
+    if (env->ok)
+        bred_editor_free(&env->ed);
+    km_engine_free(&env->eng);
+    free(env);
 }
 
-#define SCOPED_ENV(var) SUMMA_TEST_SCOPED_VALUE(BredTestEnv, var, make_env(), free_env)
+#define SCOPED_ENV(var) SUMMA_TEST_SCOPED_VALUE(BredTestEnvPtr, var, make_env(), free_env)
 
 static void free_proc(BredDbgProc p) {
     bred_dbg_proc_stop(&p);
@@ -49,8 +58,8 @@ static void free_proc(BredDbgProc p) {
 
 static void test_dbg_mock_lifecycle_and_stepping(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env.ok);
-        BredEditor* ed = &env.ed;
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
         bred_dbg_use_mock_backend(ed);
 
         uint32_t bp = bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr);
@@ -118,8 +127,8 @@ static void test_dbg_mock_lifecycle_and_stepping(void) {
 
 static void test_dbg_console_and_output_buffers(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env.ok);
-        BredEditor* ed = &env.ed;
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
         bred_dbg_use_mock_backend(ed);
 
         SUMMA_TEST_ASSERT(bred_dbg_open_console(ed));
@@ -200,8 +209,8 @@ static void test_dbg_proc_pipe_roundtrip(void) {
 
 static void test_dbg_sourcemap_and_gutter_ui(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env.ok);
-        BredEditor* ed = &env.ed;
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
         bred_dbg_use_mock_backend(ed);
 
         /* Bidirectional explicit prefix rewrite rule */
@@ -226,23 +235,23 @@ static void test_dbg_sourcemap_and_gutter_ui(void) {
         bred_buffer_set_text(&ed->buffers[bidx], "int a = 1;\nint b = 2;\nint c = 3;\n");
         bred_editor_switch_to_buffer_idx(ed, bidx);
         bred_editor_ensure_layout(ed);
-        bred_editor_render(ed, &env.eng);
+        bred_editor_render(ed, &env->eng);
 
-        km_input_begin_frame(&env.eng.input);
-        env.eng.input.mouse_x                      = 8.0f;
-        env.eng.input.mouse_y                      = 24.0f;
-        env.eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
-        bred_editor_update(ed, &env.eng.input);
+        km_input_begin_frame(&env->eng.input);
+        env->eng.input.mouse_x                      = 8.0f;
+        env->eng.input.mouse_y                      = 24.0f;
+        env->eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
+        bred_editor_update(ed, &env->eng.input);
         const BredDbgBreakpoint* bp = bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 2u);
         SUMMA_TEST_ASSERT(bp != nullptr);
         SUMMA_TEST_ASSERT(bp->enabled);
 
-        km_input_begin_frame(&env.eng.input);
-        env.eng.input.mouse_x                      = 8.0f;
-        env.eng.input.mouse_y                      = 24.0f;
-        env.eng.input.mods                         = KM_MOD_SHIFT;
-        env.eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
-        bred_editor_update(ed, &env.eng.input);
+        km_input_begin_frame(&env->eng.input);
+        env->eng.input.mouse_x                      = 8.0f;
+        env->eng.input.mouse_y                      = 24.0f;
+        env->eng.input.mods                         = KM_MOD_SHIFT;
+        env->eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
+        bred_editor_update(ed, &env->eng.input);
         bp = bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 2u);
         SUMMA_TEST_ASSERT(bp != nullptr);
         SUMMA_TEST_ASSERT(!bp->enabled);
@@ -255,7 +264,7 @@ static void test_dbg_sourcemap_and_gutter_ui(void) {
         bool is_caller = false;
         SUMMA_TEST_ASSERT(bred_dbg_buffer_line_role(ed->dbg, &ed->buffers[bidx], 12u, &is_top, &is_caller));
         SUMMA_TEST_ASSERT(is_top);
-        bred_editor_render(ed, &env.eng);
+        bred_editor_render(ed, &env->eng);
 
         /* Line edit delta shifts breakpoints below edit line */
         bred_dbg_on_buffer_lines_changed(ed, "demo.c", 3u, 0u, 5u);
@@ -265,8 +274,8 @@ static void test_dbg_sourcemap_and_gutter_ui(void) {
 
 static void test_dbg_scheme_watches_and_marshaling(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env.ok);
-        BredEditor* ed = &env.ed;
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
         bred_dbg_use_mock_backend(ed);
 
         BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
@@ -346,8 +355,8 @@ typedef char* BredOwnedStr;
 
 static void test_dbg_toolbar_hotkeys_and_minibuffer(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env.ok);
-        BredEditor* ed = &env.ed;
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
         bred_dbg_use_mock_backend(ed);
         ed->has_viewport_bounds = true;
         ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
@@ -476,8 +485,8 @@ static bool draw_list_contains_text(const KmDrawList* dl, const char* needle) {
 
 static void test_dbg_sidebar_interactions(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env.ok);
-        BredEditor* ed = &env.ed;
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
         bred_dbg_use_mock_backend(ed);
         ed->has_viewport_bounds = true;
         ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
@@ -533,7 +542,7 @@ static void test_dbg_sidebar_interactions(void) {
         (void)bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* vx vy)");
         SUMMA_TEST_SCOPED_VALUE(BredOwnedDrawList, dl, make_draw_list(), free_draw_list) {
             SUMMA_TEST_ASSERT(dl != nullptr);
-            bred_editor_render_to_list(ed, &env.eng, dl, ed->viewport_bounds);
+            bred_editor_render_to_list(ed, &env->eng, dl, ed->viewport_bounds);
             SUMMA_TEST_ASSERT(draw_list_contains_text(dl, "[SCM]"));
         }
 
