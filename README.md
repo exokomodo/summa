@@ -50,6 +50,7 @@ Zero external dependencies — only standard C23:
 | `utf8/`        | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width                                       |
 | `uuid/`        | Zero-dep C23 RFC 9562 UUID (v4, v5, monotonic v7), Crockford Base32 ULID, and Scheme bindings                 |
 | `worker_pool/` | Work-stealing thread pool, strands, cancel tokens, futures/fences, IPC (mq/shm), and Scheme bindings          |
+| `xml/`         | XML 1.0 DOM/SAX parser, entity codec, W3C canonical serializer, and SXML Scheme bindings                      |
 | `zip/`         | Zero-dependency PKZIP archive reader and writer (`STORE` + `DEFLATE`)                                         |
 
 ## Applications
