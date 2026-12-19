@@ -801,6 +801,343 @@ draw_modeline:;
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
 }
 
+static const float BRED_TAB_PAD_L        = 8.0f;
+static const float BRED_TAB_PAD_R        = 6.0f;
+static const float BRED_TAB_CLOSE_W      = 16.0f;
+static const float BRED_TAB_CLOSE_GAP    = 4.0f;
+static const float BRED_TAB_MIN_W        = 72.0f;
+static const float BRED_TAB_MAX_W        = 200.0f;
+static const float BRED_TAB_GAP          = 1.0f;
+static const float BRED_TAB_SCROLL_BTN_W = 20.0f;
+
+static float bred_tab_text_w(const BredEditor* ed, const char* s, size_t n) {
+    if (!s || n == 0u)
+        return 0.0f;
+    if (ed && ed->font_id != 0u && ed->engine)
+        return bred_measure_n(ed, s, n, 10.0f);
+    return (float)n * 12.0f;
+}
+
+static float bred_tab_width_for_buf(const BredEditor* ed, const BredBuffer* b) {
+    size_t nlen = b ? strlen(b->name) : 0u;
+    float  w    = bred_tab_text_w(ed, b ? b->name : "", nlen);
+    if (b && b->dirty)
+        w += bred_tab_text_w(ed, " *", 2u);
+    w += BRED_TAB_PAD_L + BRED_TAB_CLOSE_GAP + BRED_TAB_CLOSE_W + BRED_TAB_PAD_R;
+    if (w < BRED_TAB_MIN_W)
+        w = BRED_TAB_MIN_W;
+    if (w > BRED_TAB_MAX_W)
+        w = BRED_TAB_MAX_W;
+    return w;
+}
+
+typedef struct {
+    KmRect bar;
+    KmRect strip;
+    KmRect left_btn;
+    KmRect right_btn;
+    float  total_w;
+    float  max_scroll;
+    float  scroll_x;
+    bool   has_scroll;
+} BredTabBarLayout;
+
+static bool bred_tab_bar_compute_layout(const BredEditor* ed, BredTabBarLayout* out) {
+    if (out)
+        memset(out, 0, sizeof(*out));
+    if (!ed || !ed->show_tab_bar || ed->tab_bar_rect.w <= 0.0f || ed->tab_bar_rect.h <= 0.0f)
+        return false;
+
+    KmRect bar     = ed->tab_bar_rect;
+    float  total_w = 0.0f;
+    for (size_t i = 0u; i < ed->buffer_count; ++i) {
+        total_w += bred_tab_width_for_buf(ed, &ed->buffers[i]);
+        if (i + 1u < ed->buffer_count)
+            total_w += BRED_TAB_GAP;
+    }
+
+    bool   has_scroll = (total_w > bar.w) && (bar.w > BRED_TAB_SCROLL_BTN_W * 2.0f + 40.0f);
+    KmRect strip      = bar;
+    KmRect left_btn   = {0};
+    KmRect right_btn  = {0};
+    if (has_scroll) {
+        left_btn  = (KmRect){bar.x, bar.y, BRED_TAB_SCROLL_BTN_W, bar.h};
+        right_btn = (KmRect){bar.x + bar.w - BRED_TAB_SCROLL_BTN_W, bar.y, BRED_TAB_SCROLL_BTN_W, bar.h};
+        strip     = (KmRect){bar.x + BRED_TAB_SCROLL_BTN_W, bar.y, bar.w - BRED_TAB_SCROLL_BTN_W * 2.0f, bar.h};
+    }
+
+    float max_scroll = total_w > strip.w ? (total_w - strip.w) : 0.0f;
+    float scroll_x   = ed->tab_bar_scroll_x;
+    if (scroll_x < 0.0f)
+        scroll_x = 0.0f;
+    if (scroll_x > max_scroll)
+        scroll_x = max_scroll;
+
+    if (out) {
+        out->bar        = bar;
+        out->strip      = strip;
+        out->left_btn   = left_btn;
+        out->right_btn  = right_btn;
+        out->total_w    = total_w;
+        out->max_scroll = max_scroll;
+        out->scroll_x   = scroll_x;
+        out->has_scroll = has_scroll;
+    }
+    return true;
+}
+
+static KmRect bred_clip_rect_h(KmRect r, float min_x, float max_x) {
+    float x0 = r.x < min_x ? min_x : r.x;
+    float x1 = (r.x + r.w) > max_x ? max_x : (r.x + r.w);
+    if (x1 <= x0)
+        return (KmRect){0};
+    return (KmRect){x0, r.y, x1 - x0, r.h};
+}
+
+static void
+bred_tab_format_truncated_name(const BredEditor* ed, const char* name, float max_w, char* out, size_t cap) {
+    if (!out || cap == 0u)
+        return;
+    out[0] = '\0';
+    if (!name || max_w <= 0.0f)
+        return;
+    size_t len = strlen(name);
+    if (len >= cap)
+        len = cap - 1u;
+    if (bred_tab_text_w(ed, name, len) <= max_w) {
+        memcpy(out, name, len);
+        out[len] = '\0';
+        return;
+    }
+    static const char ELLIPSIS[] = "...";
+    const size_t      ell_len    = 3u;
+    if (cap <= ell_len + 1u) {
+        size_t copy = cap - 1u;
+        memcpy(out, ELLIPSIS, copy);
+        out[copy] = '\0';
+        return;
+    }
+    float ell_w = bred_tab_text_w(ed, ELLIPSIS, ell_len);
+    if (ell_w >= max_w) {
+        memcpy(out, ELLIPSIS, ell_len);
+        out[ell_len] = '\0';
+        return;
+    }
+    size_t fit = 0u;
+    while (fit < len && fit + ell_len + 1u < cap) {
+        if (bred_tab_text_w(ed, name, fit + 1u) + ell_w > max_w)
+            break;
+        fit++;
+    }
+    if (fit > 0u)
+        memcpy(out, name, fit);
+    memcpy(out + fit, ELLIPSIS, ell_len);
+    out[fit + ell_len] = '\0';
+}
+
+float bred_tab_bar_height(const BredEditor* ed) {
+    if (!ed || !ed->show_tab_bar)
+        return 0.0f;
+    const KmFont* ttf = (ed->font_id != 0u && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
+    return (ttf && ttf->line_height > 18.0f) ? (ttf->line_height + 8.0f) : 26.0f;
+}
+
+bool bred_tab_bar_rect(const BredEditor* ed, KmRect* out_rect) {
+    if (!ed || !ed->show_tab_bar || ed->tab_bar_rect.w <= 0.0f || ed->tab_bar_rect.h <= 0.0f)
+        return false;
+    if (out_rect)
+        *out_rect = ed->tab_bar_rect;
+    return true;
+}
+
+bool bred_tab_bar_scroll_buttons(const BredEditor* ed, KmRect* out_left_btn, KmRect* out_right_btn) {
+    BredTabBarLayout lay = {0};
+    if (!bred_tab_bar_compute_layout(ed, &lay) || !lay.has_scroll)
+        return false;
+    if (out_left_btn)
+        *out_left_btn = lay.left_btn;
+    if (out_right_btn)
+        *out_right_btn = lay.right_btn;
+    return true;
+}
+
+bool bred_tab_bar_item_rect(const BredEditor* ed, size_t buf_idx, BredTabRect* out_tab) {
+    if (out_tab)
+        memset(out_tab, 0, sizeof(*out_tab));
+    if (!ed || buf_idx >= ed->buffer_count)
+        return false;
+    BredTabBarLayout lay = {0};
+    if (!bred_tab_bar_compute_layout(ed, &lay))
+        return false;
+
+    float x = lay.strip.x - lay.scroll_x;
+    for (size_t i = 0u; i < buf_idx; ++i) {
+        x += bred_tab_width_for_buf(ed, &ed->buffers[i]) + BRED_TAB_GAP;
+    }
+    const BredBuffer* b          = &ed->buffers[buf_idx];
+    float             tw         = bred_tab_width_for_buf(ed, b);
+    KmRect            full_r     = {x, lay.strip.y, tw, lay.strip.h};
+    KmRect            full_close = {
+        full_r.x + full_r.w - BRED_TAB_PAD_R - BRED_TAB_CLOSE_W,
+        full_r.y + (full_r.h - BRED_TAB_CLOSE_W) * 0.5f,
+        BRED_TAB_CLOSE_W,
+        BRED_TAB_CLOSE_W,
+    };
+
+    float  strip_max_x = lay.strip.x + lay.strip.w;
+    KmRect vis_r       = bred_clip_rect_h(full_r, lay.strip.x, strip_max_x);
+    KmRect vis_close   = bred_clip_rect_h(full_close, lay.strip.x, strip_max_x);
+    size_t active_idx =
+        (ed->pane_count > 0u && ed->active_pane < ed->pane_count) ? ed->panes[ed->active_pane].buffer_idx : 0u;
+
+    if (out_tab) {
+        out_tab->buf_idx    = buf_idx;
+        out_tab->rect       = vis_r;
+        out_tab->close_rect = vis_close;
+        out_tab->active     = (buf_idx == active_idx);
+        out_tab->modified   = b->dirty;
+        out_tab->visible    = (vis_r.w > 0.0f && vis_r.h > 0.0f);
+    }
+    return true;
+}
+
+void bred_tab_bar_scroll_by(BredEditor* ed, float delta_x) {
+    BredTabBarLayout lay = {0};
+    if (!bred_tab_bar_compute_layout(ed, &lay))
+        return;
+    float next = lay.scroll_x + delta_x;
+    if (next < 0.0f)
+        next = 0.0f;
+    if (next > lay.max_scroll)
+        next = lay.max_scroll;
+    ed->tab_bar_scroll_x = next;
+}
+
+void bred_tab_bar_ensure_active_visible(BredEditor* ed) {
+    BredTabBarLayout lay = {0};
+    if (!bred_tab_bar_compute_layout(ed, &lay) || ed->buffer_count == 0u)
+        return;
+    size_t active_idx =
+        (ed->pane_count > 0u && ed->active_pane < ed->pane_count) ? ed->panes[ed->active_pane].buffer_idx : 0u;
+    if (active_idx >= ed->buffer_count)
+        active_idx = 0u;
+    float cx0 = 0.0f;
+    for (size_t i = 0u; i < active_idx; ++i) {
+        cx0 += bred_tab_width_for_buf(ed, &ed->buffers[i]) + BRED_TAB_GAP;
+    }
+    float cx1  = cx0 + bred_tab_width_for_buf(ed, &ed->buffers[active_idx]);
+    float next = lay.scroll_x;
+    if (cx0 < next)
+        next = cx0;
+    else if (cx1 > next + lay.strip.w)
+        next = cx1 - lay.strip.w;
+    if (next < 0.0f)
+        next = 0.0f;
+    if (next > lay.max_scroll)
+        next = lay.max_scroll;
+    ed->tab_bar_scroll_x = next;
+}
+
+static void bred_tab_bar_render(BredEditor* ed, KmDrawList* dl, const BredTheme* th) {
+    BredTabBarLayout lay = {0};
+    if (!bred_tab_bar_compute_layout(ed, &lay))
+        return;
+    ed->tab_bar_scroll_x = lay.scroll_x;
+
+    const KmFont* ttf    = (ed->font_id != 0u && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
+    const float   text_h = (ttf && ttf->line_height > 4.0f) ? ttf->line_height : 14.0f;
+    const float   text_y = lay.bar.y + (lay.bar.h - text_h) * 0.5f;
+    const size_t  active_idx =
+        (ed->pane_count > 0u && ed->active_pane < ed->pane_count) ? ed->panes[ed->active_pane].buffer_idx : 0u;
+    const KmColor inactive_bg = th->modeline_inactive_bg;
+    const KmColor inactive_fg = km_color_lerp(th->fg, th->gutter_fg, 0.45f);
+
+    km_draw_push_clip(dl, lay.bar);
+    km_draw_rect(dl, lay.bar, th->gutter_bg);
+    km_draw_rect(dl, (KmRect){lay.bar.x, lay.bar.y + lay.bar.h - 1.0f, lay.bar.w, 1.0f}, th->border);
+
+    km_draw_push_clip(dl, lay.strip);
+    float x           = lay.strip.x - lay.scroll_x;
+    float strip_max_x = lay.strip.x + lay.strip.w;
+    for (size_t i = 0u; i < ed->buffer_count; ++i) {
+        const BredBuffer* b      = &ed->buffers[i];
+        float             tw     = bred_tab_width_for_buf(ed, b);
+        KmRect            full_r = {x, lay.strip.y, tw, lay.strip.h};
+        x += tw + BRED_TAB_GAP;
+        if (full_r.x + full_r.w <= lay.strip.x || full_r.x >= strip_max_x)
+            continue;
+
+        bool    act = (i == active_idx);
+        bool    hov = (ed->tab_bar_hover_idx == i);
+        KmColor bg  = act ? th->bg : (hov ? km_color_lerp(inactive_bg, th->bg, 0.55f) : inactive_bg);
+        km_draw_rect(dl, full_r, bg);
+        if (act) {
+            km_draw_rect(dl, (KmRect){full_r.x, full_r.y, full_r.w, 2.0f}, th->accent);
+            km_draw_rect(dl, (KmRect){full_r.x, full_r.y + full_r.h - 1.0f, full_r.w, 1.0f}, th->bg);
+        }
+        km_draw_rect(dl, (KmRect){full_r.x + full_r.w - 1.0f, full_r.y, 1.0f, full_r.h}, th->border);
+
+        KmRect full_close = {
+            full_r.x + full_r.w - BRED_TAB_PAD_R - BRED_TAB_CLOSE_W,
+            full_r.y + (full_r.h - BRED_TAB_CLOSE_W) * 0.5f,
+            BRED_TAB_CLOSE_W,
+            BRED_TAB_CLOSE_W,
+        };
+        float label_x = full_r.x + BRED_TAB_PAD_L;
+        float label_w = (full_close.x - BRED_TAB_CLOSE_GAP) - label_x;
+        if (label_w > 0.0f) {
+            float badge_w = b->dirty ? bred_tab_text_w(ed, " *", 2u) : 0.0f;
+            float name_w  = label_w > badge_w ? (label_w - badge_w) : 0.0f;
+            char  disp[BRED_NAME_CAP];
+            bred_tab_format_truncated_name(ed, b->name, name_w, disp, sizeof(disp));
+            km_draw_push_clip(dl, (KmRect){label_x, full_r.y, label_w, full_r.h});
+            bred_draw_str(ed, dl, disp, label_x, text_y, 2.0f, act ? th->fg : inactive_fg);
+            if (b->dirty) {
+                float star_x = label_x + bred_tab_text_w(ed, disp, strlen(disp)) + bred_tab_text_w(ed, " ", 1u);
+                bred_draw_str_n(ed, dl, "*", 1u, star_x, text_y, 2.0f, th->cursor_bg);
+            }
+            km_draw_pop_clip(dl);
+        }
+
+        if (hov && ed->tab_bar_hover_close) {
+            km_draw_rect(dl, full_close, km_color_lerp(bg, th->border, 0.55f));
+        }
+        KmColor xcol = (hov && ed->tab_bar_hover_close) ? th->fg : (act ? th->gutter_fg : inactive_fg);
+        float   cx   = full_close.x + full_close.w * 0.5f;
+        float   cy   = full_close.y + full_close.h * 0.5f;
+        float   hr   = 3.5f;
+        km_draw_line(dl, cx - hr, cy - hr, cx + hr, cy + hr, 1.4f, xcol);
+        km_draw_line(dl, cx + hr, cy - hr, cx - hr, cy + hr, 1.4f, xcol);
+    }
+    km_draw_pop_clip(dl);
+
+    if (lay.has_scroll) {
+        KmColor lcol = (lay.scroll_x > 0.5f) ? th->fg : th->gutter_fg;
+        KmColor rcol = (lay.scroll_x + 0.5f < lay.max_scroll) ? th->fg : th->gutter_fg;
+        km_draw_rect(dl, lay.left_btn, th->gutter_bg);
+        km_draw_rect(
+            dl, (KmRect){lay.left_btn.x + lay.left_btn.w - 1.0f, lay.left_btn.y, 1.0f, lay.left_btn.h}, th->border);
+        km_draw_rect(
+            dl, (KmRect){lay.left_btn.x, lay.left_btn.y + lay.left_btn.h - 1.0f, lay.left_btn.w, 1.0f}, th->border);
+        float lx = lay.left_btn.x + lay.left_btn.w * 0.5f;
+        float ly = lay.left_btn.y + lay.left_btn.h * 0.5f;
+        km_draw_line(dl, lx + 2.5f, ly - 4.5f, lx - 2.5f, ly, 1.6f, lcol);
+        km_draw_line(dl, lx - 2.5f, ly, lx + 2.5f, ly + 4.5f, 1.6f, lcol);
+
+        km_draw_rect(dl, lay.right_btn, th->gutter_bg);
+        km_draw_rect(dl, (KmRect){lay.right_btn.x, lay.right_btn.y, 1.0f, lay.right_btn.h}, th->border);
+        km_draw_rect(dl,
+                     (KmRect){lay.right_btn.x, lay.right_btn.y + lay.right_btn.h - 1.0f, lay.right_btn.w, 1.0f},
+                     th->border);
+        float rx = lay.right_btn.x + lay.right_btn.w * 0.5f;
+        float ry = lay.right_btn.y + lay.right_btn.h * 0.5f;
+        km_draw_line(dl, rx - 2.5f, ry - 4.5f, rx + 2.5f, ry, 1.6f, rcol);
+        km_draw_line(dl, rx + 2.5f, ry, rx - 2.5f, ry + 4.5f, 1.6f, rcol);
+    }
+
+    km_draw_pop_clip(dl);
+}
+
 void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl, KmRect bounds) {
     if (!ed || !engine || !dl)
         return;
@@ -833,6 +1170,7 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
     }
     bred_span_list_free(&spans);
 
+    bred_tab_bar_render(ed, dl, &th);
     bred_dbg_toolbar_render(ed, dl, &th);
     bred_dbg_sidebar_render(ed, dl, &th);
 

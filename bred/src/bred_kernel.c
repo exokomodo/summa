@@ -388,9 +388,10 @@ static void bred_k_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const
         return;
     st->editor.pane_unfocused = !surf->pane_focused;
 
-    KmRect       vp    = surf->viewport;
-    KmRect       ed_vp = vp;
-    KmInputState ed_in = surf->input;
+    KmRect       vp         = surf->viewport;
+    KmRect       ed_vp      = vp;
+    KmInputState ed_in      = surf->input;
+    st->editor.show_tab_bar = false;
     if (vp.h > 110.0f) {
         KmRect bar = {vp.x, vp.y, vp.w, 22.0f};
         bred_k_handle_and_draw_tab_bar(&st->editor, surf, bar, &ed_in);

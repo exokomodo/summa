@@ -141,6 +141,87 @@ bred_apply_scrollbar_drag(const BredEditor* ed, BredPane* p, const BredBuffer* b
     p->ensure_cursor_visible = false;
 }
 
+static bool bred_tab_bar_handle_mouse(BredEditor* ed, const KmInputState* input) {
+    if (!ed || !input)
+        return false;
+    if (ed->mouse_dragging_scrollbar || ed->mouse_drag_divider || ed->mouse_dragging_text)
+        return false;
+
+    ed->tab_bar_hover_idx   = BRED_INVALID_IDX;
+    ed->tab_bar_hover_close = false;
+
+    KmRect bar = {0};
+    if (!bred_tab_bar_rect(ed, &bar))
+        return false;
+
+    float mx = input->mouse_x;
+    float my = input->mouse_y;
+    if (!bred_rect_contains(bar, mx, my))
+        return false;
+
+    KmRect left_btn  = {0};
+    KmRect right_btn = {0};
+    if (bred_tab_bar_scroll_buttons(ed, &left_btn, &right_btn) && input->mouse_pressed[KM_MOUSE_LEFT]) {
+        if (bred_rect_contains(left_btn, mx, my)) {
+            bred_tab_bar_scroll_by(ed, -120.0f);
+            return true;
+        }
+        if (bred_rect_contains(right_btn, mx, my)) {
+            bred_tab_bar_scroll_by(ed, 120.0f);
+            return true;
+        }
+    }
+
+    if (input->scroll_y != 0.0f) {
+        bred_tab_bar_scroll_by(ed, -input->scroll_y * 48.0f);
+        return true;
+    }
+
+    for (size_t i = 0u; i < ed->buffer_count; ++i) {
+        BredTabRect tab = {0};
+        if (!bred_tab_bar_item_rect(ed, i, &tab) || !tab.visible)
+            continue;
+        if (!bred_rect_contains(tab.rect, mx, my))
+            continue;
+
+        ed->tab_bar_hover_idx = i;
+        bool on_close =
+            (tab.close_rect.w > 0.0f && tab.close_rect.h > 0.0f && bred_rect_contains(tab.close_rect, mx, my));
+        ed->tab_bar_hover_close = on_close;
+
+        if (input->mouse_pressed[KM_MOUSE_MIDDLE] || (input->mouse_pressed[KM_MOUSE_LEFT] && on_close)) {
+            if (ed->dbg)
+                ed->dbg->sidebar_focused = false;
+            ed->has_prefix  = false;
+            ed->prefix_cx   = false;
+            ed->pending_len = 0;
+            bred_uarg_reset(ed);
+            bred_editor_close_tab(ed, i);
+            return true;
+        }
+        if (input->mouse_pressed[KM_MOUSE_LEFT]) {
+            if (ed->dbg)
+                ed->dbg->sidebar_focused = false;
+            ed->has_prefix  = false;
+            ed->prefix_cx   = false;
+            ed->pending_len = 0;
+            bred_uarg_reset(ed);
+            bred_editor_sync_buf_from_pane(ed);
+            if (bred_editor_switch_to_buffer_idx(ed, i)) {
+                snprintf(ed->echo, sizeof(ed->echo), "Buffer: %.63s", ed->buffers[i].name);
+            }
+            return true;
+        }
+        break;
+    }
+
+    if (input->mouse_pressed[KM_MOUSE_LEFT] || input->mouse_pressed[KM_MOUSE_MIDDLE] ||
+        input->mouse_pressed[KM_MOUSE_RIGHT]) {
+        return true;
+    }
+    return false;
+}
+
 static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
     float mx         = input->mouse_x;
     float my         = input->mouse_y;
@@ -150,6 +231,8 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
     if (bred_dbg_toolbar_handle_mouse(ed, input))
         return true;
     if (bred_dbg_sidebar_handle_mouse(ed, input))
+        return true;
+    if (bred_tab_bar_handle_mouse(ed, input))
         return true;
 
     if (ed->mouse_dragging_scrollbar) {
@@ -615,7 +698,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (bred_dbg_console_handle_key(ed, input))
         return;
     if (buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
-        bool allow_bred = ed->has_prefix || (ctrl && input->keys_pressed['x']) || (alt && input->keys_pressed['x']);
+        bool allow_bred = ed->has_prefix || (ctrl && input->keys_pressed['x']) || (alt && input->keys_pressed['x']) ||
+                          (ctrl && input->keys_pressed[KM_KEY_TAB]);
         if (!allow_bred && !mouse_consumed) {
             bool shift       = (input->mods & KM_MOD_SHIFT) != 0;
             bool key_v       = input->keys_pressed['v'] || input->keys_pressed['V'];
