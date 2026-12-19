@@ -3288,6 +3288,328 @@ static void test_bred_embedded_terminal(void) {
     km_engine_free(&eng);
 }
 
+typedef struct {
+    char*  data;
+    size_t len;
+} HeapMockClipboard;
+
+static void heap_clip_free(HeapMockClipboard* mc) {
+    if (!mc)
+        return;
+    free(mc->data);
+    free(mc);
+}
+
+static HeapMockClipboard* heap_clip_make(void) {
+    return calloc(1u, sizeof(HeapMockClipboard));
+}
+
+static bool heap_clip_set(const char* text, void* ud) {
+    HeapMockClipboard* mc = ud;
+    if (!mc)
+        return false;
+    const char* src = text ? text : "";
+    size_t      len = strlen(src);
+    char*       dup = malloc(len + 1u);
+    if (!dup)
+        return false;
+    memcpy(dup, src, len + 1u);
+    free(mc->data);
+    mc->data = dup;
+    mc->len  = len;
+    return true;
+}
+
+static char* heap_clip_get(void* ud) {
+    HeapMockClipboard* mc  = ud;
+    const char*        src = (mc && mc->data) ? mc->data : "";
+    size_t             len = strlen(src);
+    char*              out = malloc(len + 1u);
+    if (out)
+        memcpy(out, src, len + 1u);
+    return out;
+}
+
+typedef KmEngine*       BredScopedEngPtr;
+static BredScopedEngPtr make_bred_eng(uint32_t w, uint32_t h) {
+    BredScopedEngPtr e = calloc(1u, sizeof(*e));
+    if (e && !km_engine_init(e, w, h, 1u)) {
+        free(e);
+        return nullptr;
+    }
+    return e;
+}
+static void free_bred_eng(BredScopedEngPtr e) {
+    if (!e)
+        return;
+    km_engine_free(e);
+    free(e);
+}
+
+typedef BredEditor*        BredScopedEditorPtr;
+static BredScopedEditorPtr make_bred_editor(KmEngine* eng) {
+    BredScopedEditorPtr ed = calloc(1u, sizeof(*ed));
+    if (!ed)
+        return nullptr;
+    BredInitOptions opts = {.no_init = true};
+    if (!bred_editor_init_with_options(ed, eng, &opts)) {
+        free(ed);
+        return nullptr;
+    }
+    return ed;
+}
+static void free_bred_editor(BredScopedEditorPtr ed) {
+    if (!ed)
+        return;
+    bred_editor_free(ed);
+    free(ed);
+}
+
+static bool wait_for_bred_term_screen(BredEditor* ed, KmEngine* eng, BredBuffer* tbuf, const char* needle, int tries) {
+    char screen[8192] = {0};
+    for (int i = 0; i < tries; ++i) {
+        bred_editor_update(ed, &eng->input);
+        terminal_kernel_read_screen_text(tbuf->term, screen, sizeof(screen));
+        if (strstr(screen, needle) != nullptr)
+            return true;
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
+        nanosleep(&ts, nullptr);
+    }
+    return false;
+}
+
+static char* bred_test_read_file(const char* path, size_t* out_len) {
+    if (out_len)
+        *out_len = 0u;
+    FILE* f = fopen(path, "rb");
+    if (!f)
+        return nullptr;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    char* buf = malloc((size_t)sz + 1u);
+    if (!buf) {
+        fclose(f);
+        return nullptr;
+    }
+    size_t nr = sz > 0 ? fread(buf, 1u, (size_t)sz, f) : 0u;
+    fclose(f);
+    buf[nr] = '\0';
+    if (out_len)
+        *out_len = nr;
+    return buf;
+}
+
+static char* bred_test_make_payload(size_t len) {
+    char* buf = malloc(len + 1u);
+    if (!buf)
+        return nullptr;
+    for (size_t i = 0u; i < len; ++i)
+        buf[i] = (char)('a' + (i % 26u));
+    buf[len] = '\0';
+    return buf;
+}
+
+typedef HeapMockClipboard* HeapMockClipPtr;
+#define SCOPED_HEAP_CLIP(var) SUMMA_TEST_SCOPED_VALUE(HeapMockClipPtr, var, heap_clip_make(), heap_clip_free)
+#define SCOPED_BRED_ENG(var, w, h) \
+    SUMMA_TEST_SCOPED_VALUE(BredScopedEngPtr, var, make_bred_eng((w), (h)), free_bred_eng)
+#define SCOPED_BRED_ED(var, eng) \
+    SUMMA_TEST_SCOPED_VALUE(BredScopedEditorPtr, var, make_bred_editor(eng), free_bred_editor)
+
+static void test_bred_embedded_terminal_clipboard_and_cross_platform_shortcuts(void) {
+    SCOPED_BRED_ENG(eng, 800u, 500u)
+    SCOPED_HEAP_CLIP(clip)
+    SCOPED_BRED_ED(ed, eng) {
+        SUMMA_TEST_ASSERT(eng != nullptr && clip != nullptr && ed != nullptr);
+        km_engine_set_clipboard_hooks(eng, heap_clip_get, heap_clip_set, clip);
+
+        /* Normal buffer: Ctrl+Shift+C / Ctrl+Shift+V */
+        size_t bi = bred_editor_find_or_create_buffer(ed, "clip_linux.txt");
+        SUMMA_TEST_ASSERT(bi != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, bi));
+        BredBuffer* buf = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "linux copy paste"));
+
+        send_key_step(eng, ed, 'a', KM_MOD_GUI);
+        send_key_step(eng, ed, 'c', KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT(clip->data != nullptr && strcmp(clip->data, "linux copy paste") == 0);
+
+        SUMMA_TEST_ASSERT(heap_clip_set("pasted via C-S-v", clip));
+        send_key_step(eng, ed, 'a', KM_MOD_GUI);
+        send_key_step(eng, ed, 'v', KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "pasted via C-S-v") == 0);
+
+        /* C-v and C-c remain distinct from C-S-v / C-S-c */
+        send_key_step(eng, ed, 'c', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(ed->has_prefix);
+        send_key_step(eng, ed, 'g', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(!ed->has_prefix);
+
+        /* Minibuffer M-x: Ctrl+Shift+V / Ctrl+Shift+C */
+        send_key_step(eng, ed, 'x', KM_MOD_ALT);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_MX, ed->mini_mode);
+        SUMMA_TEST_ASSERT(heap_clip_set("term", clip));
+        send_key_step(eng, ed, 'v', KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("term", ed->mini_input);
+        SUMMA_TEST_ASSERT(heap_clip_set("stale", clip));
+        send_key_step(eng, ed, 'c', KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT(clip->data != nullptr && strcmp(clip->data, "term") == 0);
+        send_key_step(eng, ed, 'g', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+
+        /* Minibuffer isearch: Ctrl+Shift+V / Ctrl+Shift+C */
+        ed->panes[0].cursor_line = 0u;
+        ed->panes[0].cursor_col  = 0u;
+        bred_editor_load_pane_cursor(ed);
+        send_key_step(eng, ed, 'f', KM_MOD_GUI);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_ISEARCH_FWD, ed->mini_mode);
+        SUMMA_TEST_ASSERT(heap_clip_set("via", clip));
+        send_key_step(eng, ed, 'v', KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("via", ed->mini_input);
+        SUMMA_TEST_ASSERT(ed->isearch_found);
+        SUMMA_TEST_ASSERT(heap_clip_set("stale", clip));
+        send_key_step(eng, ed, 'c', KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT(clip->data != nullptr && strcmp(clip->data, "via") == 0);
+        send_key_step(eng, ed, 'g', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+
+        /* Embedded *terminal*: paste via Cmd-v & Ctrl+Shift+V, >4096-byte paste, bracketed paste, and mouse copy */
+        const char* prev_shell_raw = getenv("SHELL");
+        SCOPED_CSTR(prev_shell, prev_shell_raw ? strdup(prev_shell_raw) : nullptr) {
+            setenv("SHELL", "/bin/sh", 1);
+            SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "term"));
+            if (prev_shell)
+                setenv("SHELL", prev_shell, 1);
+            else
+                unsetenv("SHELL");
+        }
+        BredBuffer* tbuf = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(tbuf != nullptr && tbuf->kind == BRED_BUF_TERM && tbuf->term != nullptr);
+
+        const char* ready_cmd = "echo 'BRED_INIT''_OK'\r";
+        SUMMA_TEST_ASSERT(terminal_kernel_send_bytes(tbuf->term, ready_cmd, strlen(ready_cmd)));
+        SUMMA_TEST_ASSERT(wait_for_bred_term_screen(ed, eng, tbuf, "BRED_INIT_OK", 200));
+
+        SUMMA_TEST_ASSERT(heap_clip_set("echo 'CMDV''_TERM_OK'", clip));
+        send_key_step(eng, ed, 'v', KM_MOD_GUI);
+        send_key_step(eng, ed, KM_KEY_ENTER, 0u);
+        SUMMA_TEST_ASSERT(wait_for_bred_term_screen(ed, eng, tbuf, "CMDV_TERM_OK", 200));
+
+        SUMMA_TEST_ASSERT(heap_clip_set("echo 'CSV''_TERM_OK'", clip));
+        send_key_step(eng, ed, 'v', KM_MOD_CTRL | KM_MOD_SHIFT);
+        send_key_step(eng, ed, KM_KEY_ENTER, 0u);
+        SUMMA_TEST_ASSERT(wait_for_bred_term_screen(ed, eng, tbuf, "CSV_TERM_OK", 200));
+
+        /* >4096-byte paste via Cmd-v inside embedded *terminal* */
+        const size_t big_len = 5500u;
+        char         big_path[128];
+        snprintf(big_path, sizeof(big_path), "/tmp/bred_term_big_%ld.bin", (long)getpid());
+        remove(big_path);
+        SCOPED_CSTR(big_payload, bred_test_make_payload(big_len)) {
+            SUMMA_TEST_ASSERT(big_payload != nullptr);
+            char cmd[384];
+            int  cn = snprintf(cmd,
+                               sizeof(cmd),
+                               "stty raw -echo; printf '\\033[?2004lREADY''_BRED_BIG'; "
+                               "dd bs=1 count=%zu of=%s 2>/dev/null; stty sane; printf 'DONE''_BRED_BIG'\r",
+                               big_len,
+                               big_path);
+            SUMMA_TEST_ASSERT(cn > 0 && (size_t)cn < sizeof(cmd));
+            SUMMA_TEST_ASSERT(terminal_kernel_send_bytes(tbuf->term, cmd, (size_t)cn));
+            SUMMA_TEST_ASSERT(wait_for_bred_term_screen(ed, eng, tbuf, "READY_BRED_BIG", 200));
+            SUMMA_TEST_ASSERT(heap_clip_set(big_payload, clip));
+            send_key_step(eng, ed, 'v', KM_MOD_GUI);
+            SUMMA_TEST_ASSERT(wait_for_bred_term_screen(ed, eng, tbuf, "DONE_BRED_BIG", 400));
+
+            size_t got_len = 0u;
+            SCOPED_CSTR(got, bred_test_read_file(big_path, &got_len)) {
+                SUMMA_TEST_ASSERT(got != nullptr);
+                SUMMA_TEST_ASSERT_EQ(big_len, got_len);
+                if (got && got_len == big_len)
+                    SUMMA_TEST_ASSERT(memcmp(got, big_payload, big_len) == 0);
+            }
+            remove(big_path);
+        }
+
+        /* Bracketed paste via Ctrl+Shift+V inside embedded *terminal* */
+        const char* bp_text = "BRACKETED_BRED";
+        const char* bp_exp  = "\x1b[200~BRACKETED_BRED\x1b[201~";
+        size_t      bp_len  = strlen(bp_exp);
+        char        bp_path[128];
+        snprintf(bp_path, sizeof(bp_path), "/tmp/bred_term_bp_%ld.bin", (long)getpid());
+        remove(bp_path);
+        {
+            char cmd[384];
+            int  cn = snprintf(cmd,
+                               sizeof(cmd),
+                               "stty raw -echo; printf '\\033[?2004hREADY''_BRED_BP'; "
+                               "dd bs=1 count=%zu of=%s 2>/dev/null; stty sane; "
+                               "printf '\\033[?2004lDONE''_BRED_BP'\r",
+                               bp_len,
+                               bp_path);
+            SUMMA_TEST_ASSERT(cn > 0 && (size_t)cn < sizeof(cmd));
+            SUMMA_TEST_ASSERT(terminal_kernel_send_bytes(tbuf->term, cmd, (size_t)cn));
+            SUMMA_TEST_ASSERT(wait_for_bred_term_screen(ed, eng, tbuf, "READY_BRED_BP", 200));
+            SUMMA_TEST_ASSERT(terminal_kernel_state(tbuf->term)->bracketed_paste);
+            SUMMA_TEST_ASSERT(heap_clip_set(bp_text, clip));
+            send_key_step(eng, ed, 'v', KM_MOD_CTRL | KM_MOD_SHIFT);
+            SUMMA_TEST_ASSERT(wait_for_bred_term_screen(ed, eng, tbuf, "DONE_BRED_BP", 300));
+
+            size_t got_len = 0u;
+            SCOPED_CSTR(got, bred_test_read_file(bp_path, &got_len)) {
+                SUMMA_TEST_ASSERT(got != nullptr);
+                SUMMA_TEST_ASSERT_EQ(bp_len, got_len);
+                if (got && got_len == bp_len)
+                    SUMMA_TEST_ASSERT(memcmp(got, bp_exp, bp_len) == 0);
+            }
+            remove(bp_path);
+        }
+
+        /* Mouse drag selection + copy via Cmd-c and Ctrl+Shift+C in embedded *terminal* */
+        const char* copy_cmd = "printf '\\033[2J\\033[HBRED_COPY''_12345\\r\\n'; read _x\r";
+        SUMMA_TEST_ASSERT(terminal_kernel_send_bytes(tbuf->term, copy_cmd, strlen(copy_cmd)));
+        SUMMA_TEST_ASSERT(wait_for_bred_term_screen(ed, eng, tbuf, "BRED_COPY_12345", 200));
+
+        km_engine_begin_step(eng, 0.016f);
+        bred_editor_render(ed, eng);
+        km_engine_end_step(eng, false);
+
+        float ox = ed->panes[0].rect.x + 4.0f;
+        float oy = ed->panes[0].rect.y + 4.0f;
+        km_engine_inject_mouse(eng, ox + 4.5f, oy + 8.0f, KM_MOUSE_LEFT, true);
+        km_engine_begin_step(eng, 0.016f);
+        bred_editor_update(ed, &eng->input);
+        km_engine_end_step(eng, false);
+
+        km_engine_inject_mouse(eng, ox + 130.5f, oy + 8.0f, KM_MOUSE_LEFT, true);
+        km_engine_begin_step(eng, 0.016f);
+        bred_editor_update(ed, &eng->input);
+        km_engine_end_step(eng, false);
+
+        km_engine_inject_mouse(eng, ox + 130.5f, oy + 8.0f, KM_MOUSE_LEFT, false);
+        km_engine_begin_step(eng, 0.016f);
+        bred_editor_update(ed, &eng->input);
+        km_engine_end_step(eng, false);
+
+        SUMMA_TEST_ASSERT(heap_clip_set("", clip));
+        send_key_step(eng, ed, 'c', KM_MOD_GUI);
+        SUMMA_TEST_ASSERT(clip->data != nullptr && strcmp(clip->data, "BRED_COPY_12345") == 0);
+
+        SUMMA_TEST_ASSERT(heap_clip_set("", clip));
+        send_key_step(eng, ed, 'c', KM_MOD_CTRL | KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT(clip->data != nullptr && strcmp(clip->data, "BRED_COPY_12345") == 0);
+
+        SUMMA_TEST_ASSERT(terminal_kernel_send_bytes(tbuf->term, "\r", 1u));
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -3320,5 +3642,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_regex_isearch_query_replace_and_project_grep);
     SUMMA_TEST_RUN(test_incremental_syntax_cache_and_nested_states);
     SUMMA_TEST_RUN(test_bred_embedded_terminal);
+    SUMMA_TEST_RUN(test_bred_embedded_terminal_clipboard_and_cross_platform_shortcuts);
     return summa_test_end();
 }

@@ -14,9 +14,15 @@ struct TerminalKernelState {
     bool          alive;
     int           exit_code;
     char          file_path[512];
-    char          clipboard_snap[4096];
-    char          clipboard_copy[4096];
+    char*         clipboard_snap;
+    size_t        clipboard_snap_len;
+    char*         clipboard_copy;
+    size_t        clipboard_copy_len;
     bool          has_clipboard_copy;
+    char*         pty_tx_buf;
+    size_t        pty_tx_len;
+    size_t        pty_tx_off;
+    size_t        pty_tx_cap;
     bool          sel_active;
     bool          sel_dragging;
     uint32_t      sel_r0, sel_c0;
@@ -77,6 +83,9 @@ void terminal_kernel_destroy_embedded(TerminalKernelState* st) {
         return;
     summa_term_pty_destroy(st->pty);
     summa_terminal_free(&st->term);
+    free(st->clipboard_snap);
+    free(st->clipboard_copy);
+    free(st->pty_tx_buf);
     free(st);
 }
 
@@ -92,30 +101,90 @@ static void term_destroy(void* ptr) {
     terminal_kernel_destroy_embedded(ptr);
 }
 
+static bool term_enqueue_pty_tx(TerminalKernelState* st, const char* data, size_t len) {
+    if (!st || !data || len == 0u)
+        return false;
+    if (st->pty_tx_off > 0u) {
+        size_t rem = st->pty_tx_len - st->pty_tx_off;
+        if (rem > 0u)
+            memmove(st->pty_tx_buf, st->pty_tx_buf + st->pty_tx_off, rem);
+        st->pty_tx_len = rem;
+        st->pty_tx_off = 0u;
+    }
+    size_t needed = st->pty_tx_len + len;
+    if (needed > st->pty_tx_cap) {
+        size_t cap = st->pty_tx_cap ? st->pty_tx_cap * 2u : 4096u;
+        if (cap < needed)
+            cap = needed;
+        char* grown = realloc(st->pty_tx_buf, cap);
+        if (!grown)
+            return false;
+        st->pty_tx_buf = grown;
+        st->pty_tx_cap = cap;
+    }
+    memcpy(st->pty_tx_buf + st->pty_tx_len, data, len);
+    st->pty_tx_len += len;
+    return true;
+}
+
 void terminal_kernel_pump(TerminalKernelState* st) {
     if (!st || !st->pty)
         return;
     char buf[4096];
-    for (int iter = 0; iter < 8; ++iter) {
-        ptrdiff_t n = summa_term_pty_read(st->pty, buf, sizeof(buf));
-        if (n > 0)
+    for (int iter = 0; iter < 16; ++iter) {
+        bool      progressed = false;
+        ptrdiff_t n          = summa_term_pty_read(st->pty, buf, sizeof(buf));
+        if (n > 0) {
             summa_terminal_feed(&st->term, buf, (size_t)n);
-        else
+            progressed = true;
+        }
+        if (st->pty_tx_off < st->pty_tx_len) {
+            ptrdiff_t wn =
+                summa_term_pty_write(st->pty, st->pty_tx_buf + st->pty_tx_off, st->pty_tx_len - st->pty_tx_off);
+            if (wn > 0) {
+                st->pty_tx_off += (size_t)wn;
+                if (st->pty_tx_off == st->pty_tx_len) {
+                    st->pty_tx_off = 0u;
+                    st->pty_tx_len = 0u;
+                }
+                progressed = true;
+            } else if (wn < 0) {
+                st->pty_tx_off = 0u;
+                st->pty_tx_len = 0u;
+            }
+        }
+        if (!progressed)
             break;
     }
     char   reply[256];
     size_t rn = summa_terminal_consume_reply(&st->term, reply, sizeof(reply));
     if (rn > 0u)
-        summa_term_pty_write(st->pty, reply, rn);
+        terminal_kernel_send_bytes(st, reply, rn);
     st->alive = summa_term_pty_is_alive(st->pty, &st->exit_code);
 }
 
 bool terminal_kernel_send_bytes(TerminalKernelState* st, const char* data, size_t len) {
     if (!st || !data || len == 0u)
         return false;
-    if (st->pty)
-        return summa_term_pty_write(st->pty, data, len) >= 0;
-    summa_terminal_feed(&st->term, data, len);
+    if (!st->pty) {
+        summa_terminal_feed(&st->term, data, len);
+        return true;
+    }
+    size_t written = 0u;
+    if (st->pty_tx_off == st->pty_tx_len) {
+        while (written < len) {
+            ptrdiff_t n = summa_term_pty_write(st->pty, data + written, len - written);
+            if (n > 0) {
+                written += (size_t)n;
+            } else if (n == 0) {
+                break;
+            } else {
+                return written > 0u;
+            }
+        }
+    }
+    if (written < len)
+        return term_enqueue_pty_tx(st, data + written, len - written);
     return true;
 }
 
@@ -133,6 +202,42 @@ size_t terminal_kernel_read_screen_text(const TerminalKernelState* st, char* out
     if (!st)
         return 0u;
     return summa_terminal_copy_screen_text(&st->term, out, cap);
+}
+
+bool terminal_kernel_set_clipboard_snapshot(TerminalKernelState* st, const char* text) {
+    if (!st)
+        return false;
+    if (!text || text[0] == '\0') {
+        free(st->clipboard_snap);
+        st->clipboard_snap     = nullptr;
+        st->clipboard_snap_len = 0u;
+        return true;
+    }
+    size_t len = strlen(text);
+    if (st->clipboard_snap && st->clipboard_snap_len == len && memcmp(st->clipboard_snap, text, len) == 0)
+        return true;
+    char* copy = malloc(len + 1u);
+    if (!copy)
+        return false;
+    memcpy(copy, text, len + 1u);
+    free(st->clipboard_snap);
+    st->clipboard_snap     = copy;
+    st->clipboard_snap_len = len;
+    return true;
+}
+
+char* terminal_kernel_take_clipboard_copy(TerminalKernelState* st) {
+    if (!st || !st->has_clipboard_copy)
+        return nullptr;
+    char* out              = st->clipboard_copy;
+    st->clipboard_copy     = nullptr;
+    st->clipboard_copy_len = 0u;
+    st->has_clipboard_copy = false;
+    if (!out || out[0] == '\0') {
+        free(out);
+        return nullptr;
+    }
+    return out;
 }
 
 SummaTerminal* terminal_kernel_state(TerminalKernelState* st) {
@@ -227,11 +332,44 @@ static bool term_cell_selected(const TerminalKernelState* st, uint32_t r, uint32
     return true;
 }
 
+static size_t term_encode_utf8(uint32_t cp, char out[4]) {
+    if (cp == 0u || cp < 32u) {
+        out[0] = ' ';
+        return 1u;
+    }
+    if (cp < 0x80u) {
+        out[0] = (char)cp;
+        return 1u;
+    }
+    if (cp < 0x800u) {
+        out[0] = (char)(0xC0u | (cp >> 6u));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2u;
+    }
+    if (cp < 0x10000u) {
+        out[0] = (char)(0xE0u | (cp >> 12u));
+        out[1] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
+        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3u;
+    }
+    if (cp <= 0x10FFFFu) {
+        out[0] = (char)(0xF0u | (cp >> 18u));
+        out[1] = (char)(0x80u | ((cp >> 12u) & 0x3Fu));
+        out[2] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
+        out[3] = (char)(0x80u | (cp & 0x3Fu));
+        return 4u;
+    }
+    out[0] = '?';
+    return 1u;
+}
+
 static void term_copy_selection(TerminalKernelState* st) {
-    if (!st || !st->sel_active)
+    if (!st || !st->sel_active || st->term.rows == 0u || st->term.cols == 0u)
         return;
-    uint32_t r0 = st->sel_r0, c0 = st->sel_c0;
-    uint32_t r1 = st->sel_r1, c1 = st->sel_c1;
+    uint32_t r0 = st->sel_r0 < st->term.rows ? st->sel_r0 : (st->term.rows - 1u);
+    uint32_t c0 = st->sel_c0 < st->term.cols ? st->sel_c0 : (st->term.cols - 1u);
+    uint32_t r1 = st->sel_r1 < st->term.rows ? st->sel_r1 : (st->term.rows - 1u);
+    uint32_t c1 = st->sel_c1 < st->term.cols ? st->sel_c1 : (st->term.cols - 1u);
     if (r0 > r1 || (r0 == r1 && c0 > c1)) {
         uint32_t tr = r0, tc = c0;
         r0 = r1;
@@ -239,31 +377,67 @@ static void term_copy_selection(TerminalKernelState* st) {
         r1 = tr;
         c1 = tc;
     }
+    size_t row_count = (size_t)(r1 - r0) + 1u;
+    size_t cap       = row_count * ((size_t)st->term.cols * 4u + 1u) + 1u;
+    char*  buf       = malloc(cap);
+    if (!buf)
+        return;
     size_t pos = 0u;
-    for (uint32_t r = r0; r <= r1 && r < st->term.rows && pos + 4u < sizeof(st->clipboard_copy); ++r) {
+    for (uint32_t r = r0; r <= r1; ++r) {
         const SummaTermCell* row = summa_terminal_visible_row(&st->term, r);
         if (!row)
             continue;
         uint32_t cs = (r == r0) ? c0 : 0u;
-        uint32_t ce = (r == r1) ? c1 : (st->term.cols > 0u ? st->term.cols - 1u : 0u);
+        uint32_t ce = (r == r1) ? c1 : (st->term.cols - 1u);
         while (ce > cs && (row[ce].cp == 0u || row[ce].cp == ' '))
             ce--;
-        for (uint32_t c = cs; c <= ce && c < st->term.cols && pos + 2u < sizeof(st->clipboard_copy); ++c) {
-            st->clipboard_copy[pos++] = term_cp_to_ascii(row[c].cp);
+        for (uint32_t c = cs; c <= ce; ++c) {
+            char   utf8[4];
+            size_t n = term_encode_utf8(row[c].cp, utf8);
+            memcpy(buf + pos, utf8, n);
+            pos += n;
         }
-        if (r < r1 && pos + 2u < sizeof(st->clipboard_copy))
-            st->clipboard_copy[pos++] = '\n';
+        if (r < r1)
+            buf[pos++] = '\n';
     }
-    st->clipboard_copy[pos] = '\0';
-    st->has_clipboard_copy  = (pos > 0u);
+    buf[pos] = '\0';
+    free(st->clipboard_copy);
+    if (pos > 0u) {
+        st->clipboard_copy     = buf;
+        st->clipboard_copy_len = pos;
+        st->has_clipboard_copy = true;
+    } else {
+        free(buf);
+        st->clipboard_copy     = nullptr;
+        st->clipboard_copy_len = 0u;
+        st->has_clipboard_copy = false;
+    }
+}
+
+static bool term_send_paste(TerminalKernelState* st, const char* text, size_t len) {
+    if (!st || !text || len == 0u)
+        return false;
+    if (st->term.bracketed_paste) {
+        static const char BP_START[] = "\x1b[200~";
+        static const char BP_END[]   = "\x1b[201~";
+        if (!terminal_kernel_send_bytes(st, BP_START, sizeof(BP_START) - 1u))
+            return false;
+        if (!terminal_kernel_send_bytes(st, text, len))
+            return false;
+        return terminal_kernel_send_bytes(st, BP_END, sizeof(BP_END) - 1u);
+    }
+    return terminal_kernel_send_bytes(st, text, len);
 }
 
 static void term_respawn_pty(TerminalKernelState* st) {
     if (!st)
         return;
     summa_term_pty_destroy(st->pty);
-    st->pty   = summa_term_pty_spawn(st->term.cols, st->term.rows, nullptr, nullptr);
-    st->alive = (st->pty != nullptr);
+    st->pty                  = summa_term_pty_spawn(st->term.cols, st->term.rows, nullptr, nullptr);
+    st->alive                = (st->pty != nullptr);
+    st->pty_tx_len           = 0u;
+    st->pty_tx_off           = 0u;
+    st->term.bracketed_paste = false;
     if (st->alive) {
         const char* msg = "\r\n[terminal] Shell restarted\r\n";
         summa_terminal_feed(&st->term, msg, strlen(msg));
@@ -325,19 +499,24 @@ bool terminal_kernel_handle_input(TerminalKernelState* st, const KmInputState* i
     bool gui   = (in->mods & KM_MOD_GUI) != 0u;
 
     /* Copy & Paste (Cmd+C/V on macOS, Ctrl+Shift+C/V on Linux) */
-    if (((gui && in->keys_pressed['c']) || (ctrl && shift && in->keys_pressed['c'])) && st->sel_active) {
-        term_copy_selection(st);
+    bool key_c    = in->keys_pressed['c'] || in->keys_pressed['C'];
+    bool key_v    = in->keys_pressed['v'] || in->keys_pressed['V'];
+    bool is_copy  = ((gui && !ctrl && !alt) || (ctrl && shift && !gui && !alt)) && key_c;
+    bool is_paste = ((gui && !ctrl && !alt) || (ctrl && shift && !gui && !alt)) && key_v;
+    if (is_copy) {
+        if (st->sel_active)
+            term_copy_selection(st);
         return true;
     }
-    if ((gui && in->keys_pressed['v']) || (ctrl && shift && in->keys_pressed['v'])) {
-        if (st->clipboard_snap[0]) {
+    if (is_paste) {
+        if (st->clipboard_snap && st->clipboard_snap_len > 0u) {
             st->term.view_offset = 0u;
             st->sel_active       = false;
-            terminal_kernel_send_bytes(st, st->clipboard_snap, strlen(st->clipboard_snap));
+            term_send_paste(st, st->clipboard_snap, st->clipboard_snap_len);
             st->blink_timer  = 0.0f;
             st->cursor_phase = true;
-            return true;
         }
+        return true;
     }
     if (shift && in->keys_pressed[KM_KEY_PGUP]) {
         summa_terminal_scroll_view(&st->term, 5);
@@ -706,13 +885,14 @@ static void term_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const K
     TerminalKernelState* st = ptr;
     if (!st || !surf)
         return;
-    snprintf(st->clipboard_snap, sizeof(st->clipboard_snap), "%.4095s", surf->clipboard_snapshot);
+    terminal_kernel_set_clipboard_snapshot(st, surf->clipboard_snapshot);
     KmFontId fid = term_pick_font(surf->fonts);
     terminal_kernel_pump_and_render(
         st, &surf->dl, surf->fonts, fid, surf->viewport, &surf->input, surf->pane_focused, dt);
-    if (st->has_clipboard_copy && st->clipboard_copy[0]) {
-        km_pane_surface_set_clipboard(surf, st->clipboard_copy);
-        st->has_clipboard_copy = false;
+    char* copied = terminal_kernel_take_clipboard_copy(st);
+    if (copied) {
+        km_pane_surface_set_clipboard(surf, copied);
+        free(copied);
     }
     snprintf(surf->status_line,
              sizeof(surf->status_line),
