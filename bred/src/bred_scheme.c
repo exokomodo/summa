@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_dbg_scheme.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_syntax.h>
@@ -395,6 +396,8 @@ bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override) {
         return false;
 
     bred_scheme_load_user_init(ed);
+    if (!ed->no_user_init)
+        (void)bred_dbg_load_project_config(ed);
     return true;
 }
 
@@ -560,6 +563,13 @@ static bool bred_apply_theme_slot(BredTheme* th, const char* slot, KmColor col) 
         {"diag-warn-bg", offsetof(BredTheme, diag_warn_bg)},
         {"diag-info-fg", offsetof(BredTheme, diag_info_fg)},
         {"diag-info-bg", offsetof(BredTheme, diag_info_bg)},
+        {"dbg-bp-fg", offsetof(BredTheme, dbg_bp_fg)},
+        {"dbg-bp-disabled-fg", offsetof(BredTheme, dbg_bp_disabled_fg)},
+        {"dbg-bp-cond-fg", offsetof(BredTheme, dbg_bp_cond_fg)},
+        {"dbg-pc-bg", offsetof(BredTheme, dbg_pc_bg)},
+        {"dbg-pc-fg", offsetof(BredTheme, dbg_pc_fg)},
+        {"dbg-frame-bg", offsetof(BredTheme, dbg_frame_bg)},
+        {"dbg-changed-fg", offsetof(BredTheme, dbg_changed_fg)},
     };
     for (size_t i = 0; i < sizeof(SLOTS) / sizeof(SLOTS[0]); ++i) {
         if (strcmp(SLOTS[i].name, slot) == 0) {
@@ -1538,6 +1548,7 @@ void bred_scheme_attach(BredEditor* ed) {
     const char* core_parts[2] = {"bred", "core"};
     km_cartridge_register_library(
         ed->scheme, core_parts, 2u, lib_entries, sizeof(lib_entries) / sizeof(lib_entries[0]));
+    bred_dbg_scheme_attach(ed);
 }
 
 void bred_scheme_free(BredEditor* ed) {

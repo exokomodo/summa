@@ -121,3 +121,106 @@ Typed Scheme primitives include `defcmd`, `bred/point-line`, `bred/point-col`, `
 `bred/bind-key!`, `bred/define-command!`, `bred/set-theme-color!`, `bred/load-file`,
 `bred/reload-init!`, and hooks (`after-save-hook`, `find-file-hook`, `mode-hook`) via
 `bred/add-hook!`.
+
+## Visual Debugger (GDB & LLDB)
+
+Bred includes a zero-dependency, cross-platform visual debugger inspired by
+[nakst/gf](https://github.com/nakst/gf) and VS Code:
+
+- **Linux backends**: `gdb-mi` (default when `gdb` is installed) and `dap` (`gdb -i dap`).
+- **macOS backends**: `dap` via `xcrun -f lldb-dap` (default when available) and `lldb-cli`
+  fallback (`/usr/bin/lldb`).
+- **Headless / CI backend**: built-in `mock` backend for deterministic UI, Scheme watch,
+  DRON, and MCP tests.
+
+### Toolbar & Mouse Ergonomics
+
+When a debug session starts, Bred docks a VS Code-style control bar along the top of the
+editor viewport (auto-shown while active, toggleable via `M-x dbg-toggle-toolbar` /
+`C-c d t`) with crisp vector icons for **Continue/Pause**, **Step Over**, **Step Into**,
+**Step Out**, **Restart**, **Stop**, and **Toggle Sidebar**, plus a live status pill
+showing `<backend> | <target> | <state>`.
+
+- **Source gutter**: left-click toggles a breakpoint, `Shift`-click enables/disables it,
+  and right-click opens the condition prompt (prefix `scm:` for a Scheme condition).
+- **Inspector sidebar**: drag the vertical divider to resize (15%–60%), scroll with the
+  mouse wheel, switch tabs (`Inspect`, `Regs`, `Mem`, `Disasm`, `Con`), expand/collapse
+  struct locals, promote locals to watches (`+W`), cycle formats (`a`/`d`/`x`/`b`/`s`),
+  jump to stack frames, and toggle/delete breakpoints.
+- **Hover/point preview**: clicking an identifier while paused echoes its value.
+
+### Debugger Keybindings
+
+| Key / Chord          | Command                           | Action                                |
+| -------------------- | --------------------------------- | ------------------------------------- |
+| `F5` / `C-c d c`     | `dbg-continue`                    | Continue, pause, or launch target     |
+| `F6` / `C-c d p`     | `dbg-pause`                       | Interrupt running target (`SIGINT`)   |
+| `F9` / `C-c d b`     | `dbg-toggle-breakpoint`           | Toggle breakpoint at point            |
+| `C-c d B`            | `dbg-bp-condition`                | Edit BP condition (`scm:` for Scheme) |
+| `F10` / `C-c d n`    | `dbg-step-over`                   | Step over current source line         |
+| `F11` / `C-c d i`    | `dbg-step-into`                   | Step into function call               |
+| `S-F11` / `C-c d o`  | `dbg-step-out`                    | Step out of current function          |
+| `C-S-F5` / `C-c d r` | `dbg-restart`                     | Restart current debug session         |
+| `S-F5` / `C-c d k`   | `dbg-stop`                        | Stop and disconnect session           |
+| `C-c d s` / `a`      | `dbg-start` / `attach`            | Launch binary or attach to PID        |
+| `C-c d w` / `W`      | `dbg-add-watch` / `-scheme-watch` | Add native or Scheme watch            |
+| `C-c d e`            | `dbg-eval`                        | Evaluate C or `scm:` expression       |
+| `C-c d v` / `t`      | `dbg-toggle-sidebar` / `-toolbar` | Toggle sidebar or toolbar             |
+| `C-c d g`            | `dbg-console`                     | Open interactive `*dbg-console*`      |
+
+### Source Mapping
+
+Debug paths (including Bazel `/proc/self/cwd/`, `execroot/_main/`, and `bazel-out/`
+prefixes plus DWARF `comp_dir`) map bidirectionally to editable workspace buffers.
+Register custom prefix rules in `.bred-debug.scm` or Scheme:
+
+```scheme
+(import (bred debug))
+(dbg/add-source-map! "/build/remote/src" "/Users/me/repo/src")
+```
+
+### `(bred debug)` Scheme Watches & Config
+
+Scheme watch expressions (`C-c d W` or `+Scm` in the sidebar) bind the active frame's
+locals directly as typed R7RS values (numbers, booleans, strings, struct alists, vectors,
+and pointer descriptors). Names that collide with Scheme special forms (`if`, `let`, `do`,
+etc.) are never shadowed — reference them as `$name` or `(dbg/var "name")`.
+
+```scheme
+(import (bred debug))
+
+;; Saved target preset & source map (.bred-debug.scm or ~/.config/bred/debug.scm)
+(dbg/define-target! "demo" "./bazel-bin/demo" "--verbose" "auto")
+(dbg/add-source-map! "/proc/self/cwd" ".")
+
+;; Direct Scheme watch expressions evaluated on every stop or frame switch:
+;;   (* vx vy)
+;;   (dbg/field pos 'y)
+;;   (+ $do (do ((i 0 (+ i 1))) ((= i 3) i)))
+
+;; Custom type pretty-printer shown in the sidebar Locals tree
+(dbg/register-printer!
+  "Vec2"
+  (lambda (v)
+    (string-append "V(" (number->string (dbg/field v 'x)) ", "
+                        (number->string (dbg/field v 'y)) ")")))
+```
+
+Conditional breakpoints accept Scheme predicates prefixed with `scm:` (for example,
+`scm:(> counter 5)`). Load project config anytime with `M-x dbg-load-config` (also
+auto-loaded on startup when `-q` is not passed).
+
+### Studio Embedding & MCP Tools
+
+When embedded inside `studio/`, Bred renders the toolbar and sidebar within its pane
+bounds, appends `| dbg:<state>` to the pane status line, persists breakpoints/watches/
+source maps/sidebar layout in DRON `BredSession`, and registers 8 MCP tools:
+
+- `bred/dbg_launch` (`program`, optional `args`, `backend`, `cwd`, `stop_on_entry`)
+- `bred/dbg_stop`
+- `bred/dbg_step` (`mode`: `"over"`, `"into"`, or `"out"`)
+- `bred/dbg_continue`
+- `bred/dbg_toggle_breakpoint` (`file`, `line`)
+- `bred/dbg_locals`
+- `bred/dbg_stack`
+- `bred/dbg_watch_eval` (`expr`, optional `scheme`)

@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_dbg.h>
+#include <bred/bred_dbg_scheme.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
@@ -456,7 +458,8 @@ bool bred_minibuffer_complete(BredEditor* ed) {
             }
         }
     } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE ||
-               ed->mini_mode == BRED_MINI_LOAD_FILE || ed->mini_mode == BRED_MINI_DIRED) {
+               ed->mini_mode == BRED_MINI_LOAD_FILE || ed->mini_mode == BRED_MINI_DIRED ||
+               ed->mini_mode == BRED_MINI_DBG_LAUNCH) {
         bred_mb_complete_paths(ed, pfx);
     }
 
@@ -672,6 +675,99 @@ static void bred_mb_submit(BredEditor* ed) {
             return;
         }
         bred_minibuffer_open(ed, BRED_MINI_QREPL_ACT, "");
+    } else if (mode == BRED_MINI_DBG_LAUNCH && arg[0]) {
+        BredDbgState*       dbg = bred_dbg_ensure(ed);
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
+        bool                hit = false;
+        if (dbg) {
+            for (size_t i = 0; i < dbg->saved_target_count; ++i) {
+                if (dbg->saved_target_names[i] && strcmp(dbg->saved_target_names[i], arg) == 0) {
+                    cfg = dbg->saved_targets[i];
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (!hit) {
+            const char* sp = strchr(arg, ' ');
+            if (sp) {
+                size_t plen = (size_t)(sp - arg);
+                if (plen >= sizeof(cfg.program))
+                    plen = sizeof(cfg.program) - 1u;
+                memcpy(cfg.program, arg, plen);
+                cfg.program[plen] = '\0';
+                while (*sp == ' ')
+                    sp++;
+                snprintf(cfg.args, sizeof(cfg.args), "%.511s", sp);
+            } else {
+                snprintf(cfg.program, sizeof(cfg.program), "%.511s", arg);
+            }
+        }
+        (void)bred_dbg_launch(ed, &cfg);
+    } else if (mode == BRED_MINI_DBG_ATTACH && arg[0]) {
+        int64_t pid = strtoll(arg, nullptr, 10);
+        if (pid > 0) {
+            BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO, .attach_pid = pid};
+            (void)bred_dbg_attach(ed, &cfg);
+        } else {
+            snprintf(ed->echo, sizeof(ed->echo), "Invalid PID: %.120s", arg);
+            ed->bell_triggered = true;
+        }
+    } else if (mode == BRED_MINI_DBG_BP_COND) {
+        const char* cond      = arg;
+        bool        is_scheme = false;
+        if (strncmp(cond, "scm:", 4) == 0) {
+            is_scheme = true;
+            cond += 4;
+        } else if (strncmp(cond, "scheme:", 7) == 0) {
+            is_scheme = true;
+            cond += 7;
+        }
+        while (*cond == ' ')
+            cond++;
+        if (bred_dbg_set_breakpoint_condition(ed, ed->dbg_cond_bp_id, cond, is_scheme)) {
+            snprintf(ed->echo,
+                     sizeof(ed->echo),
+                     cond[0] ? "BP #%u %scondition set" : "BP #%u condition cleared",
+                     ed->dbg_cond_bp_id,
+                     is_scheme ? "Scheme " : "");
+        }
+    } else if (mode == BRED_MINI_DBG_WATCH && arg[0]) {
+        uint32_t wid = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, arg);
+        snprintf(ed->echo, sizeof(ed->echo), "Added watch #%u: %.160s", wid, arg);
+    } else if (mode == BRED_MINI_DBG_SCHEME_WATCH && arg[0]) {
+        uint32_t wid = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, arg);
+        snprintf(ed->echo, sizeof(ed->echo), "Added Scheme watch #%u: %.160s", wid, arg);
+    } else if (mode == BRED_MINI_DBG_EVAL && arg[0]) {
+        char val[BRED_DBG_VALUE_CAP]  = {0};
+        char type[BRED_DBG_SHORT_CAP] = {0};
+        char err[BRED_DBG_MSG_CAP]    = {0};
+        if (strncmp(arg, "scm:", 4) == 0 || arg[0] == '(') {
+            const char* expr = (strncmp(arg, "scm:", 4) == 0) ? (arg + 4) : arg;
+            while (*expr == ' ')
+                expr++;
+            if (bred_dbg_eval_scheme_expr(ed, expr, val, sizeof(val), err, sizeof(err)))
+                snprintf(ed->echo, sizeof(ed->echo), "[SCM] => %.220s", val);
+            else
+                snprintf(ed->echo, sizeof(ed->echo), "[SCM] error: %.200s", err[0] ? err : "failed");
+        } else {
+            if (bred_dbg_eval_native(ed, arg, val, sizeof(val), type, sizeof(type), err, sizeof(err)))
+                snprintf(ed->echo, sizeof(ed->echo), "=> %.220s", val);
+            else
+                snprintf(ed->echo, sizeof(ed->echo), "Eval error: %.200s", err[0] ? err : "failed");
+        }
+    } else if (mode == BRED_MINI_DBG_MEM_ADDR && arg[0]) {
+        BredDbgState* dbg = bred_dbg_ensure(ed);
+        if (bred_dbg_read_memory(ed, arg, 128u)) {
+            if (dbg) {
+                dbg->sidebar_tab     = BRED_DBG_TAB_MEM;
+                dbg->sidebar_visible = true;
+                bred_editor_ensure_layout(ed);
+            }
+            snprintf(ed->echo, sizeof(ed->echo), "Memory @ %.120s", arg);
+        } else {
+            snprintf(ed->echo, sizeof(ed->echo), "Memory read failed for %.120s", arg);
+        }
     }
 }
 

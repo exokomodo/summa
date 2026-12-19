@@ -21,25 +21,44 @@ typedef enum {
     KM_HOST_NIL = 0,
     KM_HOST_BOOL,
     KM_HOST_INT,
+    KM_HOST_UINT64,
     KM_HOST_FLOAT,
     KM_HOST_STRING,
+    KM_HOST_SYMBOL,
+    KM_HOST_PAIR,
     KM_HOST_LIST,
+    KM_HOST_VECTOR,
+    KM_HOST_BYTEVECTOR,
 } KmHostValueKind;
 
 typedef struct KmHostValue {
     KmHostValueKind kind;
     union {
-        bool    boolean;
-        int64_t integer;
-        double  floating;
-        char*   string;
+        bool     boolean;
+        int64_t  integer;
+        uint64_t uinteger;
+        double   floating;
+        char*    string;
+        struct {
+            struct KmHostValue* car;
+            struct KmHostValue* cdr;
+        } pair;
         struct {
             struct KmHostValue* items;
             size_t              count;
             size_t              cap;
         } list;
+        struct {
+            uint8_t* data;
+            size_t   len;
+        } bytes;
     } as;
 } KmHostValue;
+
+typedef struct {
+    const char* name;
+    KmHostValue value;
+} KmHostBinding;
 
 typedef bool (*KmHostNativeFn)(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err_buf, size_t err_cap, void* userdata);
@@ -53,11 +72,17 @@ typedef struct {
 KmHostValue km_host_nil(void);
 KmHostValue km_host_bool(bool b);
 KmHostValue km_host_int(int64_t i);
+KmHostValue km_host_uint64(uint64_t u);
 KmHostValue km_host_float(double d);
 KmHostValue km_host_string_dup(const char* s);
 KmHostValue km_host_string_take(char* owned);
+KmHostValue km_host_symbol_dup(const char* s);
+KmHostValue km_host_pair_new(KmHostValue car, KmHostValue cdr);
 KmHostValue km_host_list_new(size_t initial_cap);
 bool        km_host_list_push(KmHostValue* list, KmHostValue item);
+KmHostValue km_host_vector_new(size_t initial_cap);
+bool        km_host_vector_push(KmHostValue* vec, KmHostValue item);
+KmHostValue km_host_bytevector_dup(const uint8_t* bytes, size_t len);
 void        km_host_value_free(KmHostValue* val);
 
 KmCartridge* km_cartridge_create(KmEngine* engine);
@@ -77,6 +102,28 @@ bool      km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* er
 bool      km_cartridge_load_file(KmCartridge* cart, const char* path, char* err_buf, size_t err_cap);
 bool      km_cartridge_eval(
     KmCartridge* cart, const char* expr, char* out_buf, size_t out_cap, char* err_buf, size_t err_cap);
+bool km_cartridge_eval_with_bindings(KmCartridge*         cart,
+                                     const KmHostBinding* bindings,
+                                     size_t               binding_count,
+                                     const char*          expr,
+                                     char*                out_buf,
+                                     size_t               out_cap,
+                                     char*                err_buf,
+                                     size_t               err_cap);
+bool km_cartridge_eval_with_bindings_bool(KmCartridge*         cart,
+                                          const KmHostBinding* bindings,
+                                          size_t               binding_count,
+                                          const char*          expr,
+                                          bool*                out_bool,
+                                          char*                err_buf,
+                                          size_t               err_cap);
+bool km_cartridge_call_expr_with_value(KmCartridge*       cart,
+                                       const char*        proc_expr,
+                                       const KmHostValue* arg,
+                                       char*              out_buf,
+                                       size_t             out_cap,
+                                       char*              err_buf,
+                                       size_t             err_cap);
 bool km_cartridge_eval_capture(KmCartridge* cart,
                                const char*  expr,
                                char*        result_buf,

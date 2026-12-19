@@ -1561,6 +1561,12 @@ KmHostValue km_host_int(int64_t i) {
     return v;
 }
 
+KmHostValue km_host_uint64(uint64_t u) {
+    KmHostValue v = {.kind = KM_HOST_UINT64};
+    v.as.uinteger = u;
+    return v;
+}
+
 KmHostValue km_host_float(double d) {
     KmHostValue v = {.kind = KM_HOST_FLOAT};
     v.as.floating = d;
@@ -1579,6 +1585,30 @@ KmHostValue km_host_string_take(char* owned) {
     return v;
 }
 
+KmHostValue km_host_symbol_dup(const char* s) {
+    KmHostValue v = {.kind = KM_HOST_SYMBOL};
+    v.as.string   = km_cstr_dup(s ? s : "");
+    return v;
+}
+
+KmHostValue km_host_pair_new(KmHostValue car, KmHostValue cdr) {
+    KmHostValue* pcar = calloc(1u, sizeof(KmHostValue));
+    KmHostValue* pcdr = calloc(1u, sizeof(KmHostValue));
+    if (!pcar || !pcdr) {
+        free(pcar);
+        free(pcdr);
+        km_host_value_free(&car);
+        km_host_value_free(&cdr);
+        return km_host_nil();
+    }
+    *pcar         = car;
+    *pcdr         = cdr;
+    KmHostValue v = {.kind = KM_HOST_PAIR};
+    v.as.pair.car = pcar;
+    v.as.pair.cdr = pcdr;
+    return v;
+}
+
 KmHostValue km_host_list_new(size_t initial_cap) {
     KmHostValue v = {.kind = KM_HOST_LIST};
     if (initial_cap > 0) {
@@ -1589,35 +1619,80 @@ KmHostValue km_host_list_new(size_t initial_cap) {
     return v;
 }
 
+static bool km_host_seq_push(KmHostValue* seq, KmHostValue item) {
+    if (seq->as.list.count == seq->as.list.cap) {
+        size_t       next  = seq->as.list.cap ? seq->as.list.cap * 2u : 8u;
+        KmHostValue* grown = realloc(seq->as.list.items, next * sizeof(KmHostValue));
+        if (!grown) {
+            km_host_value_free(&item);
+            return false;
+        }
+        seq->as.list.items = grown;
+        seq->as.list.cap   = next;
+    }
+    seq->as.list.items[seq->as.list.count++] = item;
+    return true;
+}
+
 bool km_host_list_push(KmHostValue* list, KmHostValue item) {
     if (!list || list->kind != KM_HOST_LIST) {
         km_host_value_free(&item);
         return false;
     }
-    if (list->as.list.count == list->as.list.cap) {
-        size_t       next  = list->as.list.cap ? list->as.list.cap * 2u : 8u;
-        KmHostValue* grown = realloc(list->as.list.items, next * sizeof(KmHostValue));
-        if (!grown) {
-            km_host_value_free(&item);
-            return false;
-        }
-        list->as.list.items = grown;
-        list->as.list.cap   = next;
+    return km_host_seq_push(list, item);
+}
+
+KmHostValue km_host_vector_new(size_t initial_cap) {
+    KmHostValue v = {.kind = KM_HOST_VECTOR};
+    if (initial_cap > 0) {
+        v.as.list.items = calloc(initial_cap, sizeof(KmHostValue));
+        if (v.as.list.items)
+            v.as.list.cap = initial_cap;
     }
-    list->as.list.items[list->as.list.count++] = item;
-    return true;
+    return v;
+}
+
+bool km_host_vector_push(KmHostValue* vec, KmHostValue item) {
+    if (!vec || vec->kind != KM_HOST_VECTOR) {
+        km_host_value_free(&item);
+        return false;
+    }
+    return km_host_seq_push(vec, item);
+}
+
+KmHostValue km_host_bytevector_dup(const uint8_t* bytes, size_t len) {
+    KmHostValue v = {.kind = KM_HOST_BYTEVECTOR};
+    if (len > 0 && bytes) {
+        v.as.bytes.data = malloc(len);
+        if (v.as.bytes.data) {
+            memcpy(v.as.bytes.data, bytes, len);
+            v.as.bytes.len = len;
+        }
+    }
+    return v;
 }
 
 void km_host_value_free(KmHostValue* val) {
     if (!val)
         return;
-    if (val->kind == KM_HOST_STRING) {
+    if (val->kind == KM_HOST_STRING || val->kind == KM_HOST_SYMBOL) {
         free(val->as.string);
-    } else if (val->kind == KM_HOST_LIST) {
+    } else if (val->kind == KM_HOST_PAIR) {
+        if (val->as.pair.car) {
+            km_host_value_free(val->as.pair.car);
+            free(val->as.pair.car);
+        }
+        if (val->as.pair.cdr) {
+            km_host_value_free(val->as.pair.cdr);
+            free(val->as.pair.cdr);
+        }
+    } else if (val->kind == KM_HOST_LIST || val->kind == KM_HOST_VECTOR) {
         for (size_t i = 0; i < val->as.list.count; ++i) {
             km_host_value_free(&val->as.list.items[i]);
         }
         free(val->as.list.items);
+    } else if (val->kind == KM_HOST_BYTEVECTOR) {
+        free(val->as.bytes.data);
     }
     memset(val, 0, sizeof(*val));
 }
@@ -1702,10 +1777,27 @@ static SummaSchemeValue km_host_to_scm_val(const KmHostValue* hv) {
         return summa_make_scheme_boolean(hv->as.boolean);
     case KM_HOST_INT:
         return summa_make_scheme_integer(hv->as.integer);
+    case KM_HOST_UINT64:
+        if (hv->as.uinteger <= (uint64_t)INT64_MAX) {
+            return summa_make_scheme_integer((int64_t)hv->as.uinteger);
+        }
+        {
+            char num[32];
+            snprintf(num, sizeof(num), "%llu", (unsigned long long)hv->as.uinteger);
+            SummaSchemeValue parsed = summa_make_scheme_integer(0);
+            SummaSchemeError err    = summa_scheme_read(nullptr, num, nullptr, &parsed);
+            if (err.had)
+                return summa_make_scheme_floating((double)hv->as.uinteger);
+            return parsed;
+        }
     case KM_HOST_FLOAT:
         return summa_make_scheme_floating(hv->as.floating);
     case KM_HOST_STRING:
         return summa_make_scheme_string(hv->as.string ? hv->as.string : "");
+    case KM_HOST_SYMBOL:
+        return summa_make_scheme_symbol(hv->as.string ? hv->as.string : "");
+    case KM_HOST_PAIR:
+        return summa_scheme_pair_make(km_host_to_scm_val(hv->as.pair.car), km_host_to_scm_val(hv->as.pair.cdr));
     case KM_HOST_LIST: {
         size_t           n   = hv->as.list.count;
         SummaSchemeValue acc = summa_make_scheme_null();
@@ -1714,6 +1806,25 @@ static SummaSchemeValue km_host_to_scm_val(const KmHostValue* hv) {
             acc                   = summa_scheme_pair_make(elem, acc);
         }
         return acc;
+    }
+    case KM_HOST_VECTOR: {
+        size_t            n    = hv->as.list.count;
+        SummaSchemeValue* vals = n > 0 ? calloc(n, sizeof(SummaSchemeValue)) : nullptr;
+        if (n > 0 && !vals)
+            return summa_make_scheme_vector(summa_scheme_list_make_empty());
+        for (size_t i = 0; i < n; ++i) {
+            vals[i] = km_host_to_scm_val(&hv->as.list.items[i]);
+        }
+        SummaList sl = (n > 0) ? summa_scheme_list_make(vals, n) : summa_scheme_list_make_empty();
+        free(vals);
+        return summa_make_scheme_vector(sl);
+    }
+    case KM_HOST_BYTEVECTOR: {
+        SummaSchemeBytevectorData bv =
+            (hv->as.bytes.len > 0 && hv->as.bytes.data)
+                ? summa_scheme_bytevector_make_from_bytes(hv->as.bytes.data, hv->as.bytes.len)
+                : summa_scheme_bytevector_make(0u, 0u);
+        return summa_make_scheme_bytevector(bv);
     }
     case KM_HOST_NIL:
     default:
@@ -2403,6 +2514,102 @@ bool km_cartridge_eval(
     }
     summa_scheme_value_free(&res);
     return true;
+}
+
+static SummaSchemeEnvironment
+km_make_bound_child_env(KmCartridge* cart, const KmHostBinding* bindings, size_t binding_count) {
+    SummaSchemeEnvironment child = summa_scheme_environment_make_with_capacity(cart->env, binding_count);
+    if (!child)
+        return nullptr;
+    for (size_t i = 0; i < binding_count; ++i) {
+        if (!bindings[i].name || !bindings[i].name[0])
+            continue;
+        SummaSchemeSymbolName sym = summa_scheme_symbol_intern(bindings[i].name);
+        SummaSchemeValue      val = km_host_to_scm_val(&bindings[i].value);
+        (void)summa_scheme_environment_set(child, summa_scheme_binding_make(sym, val));
+    }
+    return child;
+}
+
+bool km_cartridge_eval_with_bindings(KmCartridge*         cart,
+                                     const KmHostBinding* bindings,
+                                     size_t               binding_count,
+                                     const char*          expr,
+                                     char*                out_buf,
+                                     size_t               out_cap,
+                                     char*                err_buf,
+                                     size_t               err_cap) {
+    if (!cart || !expr) {
+        km_set_err(err_buf, err_cap, "invalid eval argument");
+        return false;
+    }
+    SummaSchemeEnvironment child = km_make_bound_child_env(cart, bindings, binding_count);
+    if (!child) {
+        km_set_err(err_buf, err_cap, "out of memory creating child env");
+        return false;
+    }
+    SummaSchemeValue res = {};
+    SummaSchemeError err = summa_scheme_eval_cstr(child, expr, &res);
+    summa_scheme_environment_release(child);
+    if (err.had) {
+        km_set_err(err_buf, err_cap, err.message);
+        return false;
+    }
+    if (out_buf && out_cap > 0) {
+        out_buf[0]   = '\0';
+        KmStrAcc acc = {.buf = out_buf, .len = 0, .cap = out_cap};
+        km_format_scm_val_rec(&res, &acc, 0);
+    }
+    summa_scheme_value_free(&res);
+    return true;
+}
+
+bool km_cartridge_eval_with_bindings_bool(KmCartridge*         cart,
+                                          const KmHostBinding* bindings,
+                                          size_t               binding_count,
+                                          const char*          expr,
+                                          bool*                out_bool,
+                                          char*                err_buf,
+                                          size_t               err_cap) {
+    if (out_bool)
+        *out_bool = false;
+    if (!cart || !expr) {
+        km_set_err(err_buf, err_cap, "invalid eval argument");
+        return false;
+    }
+    SummaSchemeEnvironment child = km_make_bound_child_env(cart, bindings, binding_count);
+    if (!child) {
+        km_set_err(err_buf, err_cap, "out of memory creating child env");
+        return false;
+    }
+    SummaSchemeValue res = {};
+    SummaSchemeError err = summa_scheme_eval_cstr(child, expr, &res);
+    summa_scheme_environment_release(child);
+    if (err.had) {
+        km_set_err(err_buf, err_cap, err.message);
+        return false;
+    }
+    if (out_bool)
+        *out_bool = summa_scheme_truthy(&res);
+    summa_scheme_value_free(&res);
+    return true;
+}
+
+bool km_cartridge_call_expr_with_value(KmCartridge*       cart,
+                                       const char*        proc_expr,
+                                       const KmHostValue* arg,
+                                       char*              out_buf,
+                                       size_t             out_cap,
+                                       char*              err_buf,
+                                       size_t             err_cap) {
+    if (!cart || !proc_expr || !arg) {
+        km_set_err(err_buf, err_cap, "invalid printer call argument");
+        return false;
+    }
+    KmHostBinding b = {.name = "__bred_dbg_val__", .value = *arg};
+    char          call_src[1024];
+    snprintf(call_src, sizeof(call_src), "(%s __bred_dbg_val__)", proc_expr);
+    return km_cartridge_eval_with_bindings(cart, &b, 1u, call_src, out_buf, out_cap, err_buf, err_cap);
 }
 
 static void km_read_tmpfile_into(FILE* fp, char* buf, size_t cap) {

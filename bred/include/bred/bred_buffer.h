@@ -51,6 +51,7 @@ typedef enum {
     BRED_BUF_OCCUR,
     BRED_BUF_SHELL,
     BRED_BUF_TERM,
+    BRED_BUF_DBG_CONSOLE,
 } BredBufferKind;
 
 struct TerminalKernelState;
