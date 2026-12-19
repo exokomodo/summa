@@ -18,6 +18,7 @@ Zero external dependencies — only standard C23:
 | `csv/`         | RFC 4180 streaming & DOM CSV/TSV parser, header lookup, formula-safe writer, and Scheme bindings              |
 | `daw/`         | Multi-track sequencer, piano roll, synths, mixer, `^DawSong` DRON, and WAV export                             |
 | `deflate/`     | Zero-dependency RFC 1951 DEFLATE, RFC 1950 zlib, RFC 1952 gzip, CRC-32, and Adler-32 codec                    |
+| `diff/`        | Myers & Patience line diff, unified diff/patch codec (forward & reverse), 3-way merge, and Scheme bindings    |
 | `dns/`         | RFC 1035/3596/2782/6891 DNS wire codec, UDP/TCP stub resolver, resolv.conf, and Scheme bindings               |
 | `dron/`        | S-expression DRON text & binary (`v1`) codec                                                                  |
 | `hash_map/`    | Open-addressed hash maps                                                                                      |
