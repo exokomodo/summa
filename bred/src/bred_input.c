@@ -699,7 +699,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
     if (buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
         bool allow_bred = ed->has_prefix || (ctrl && input->keys_pressed['x']) || (alt && input->keys_pressed['x']) ||
-                          (ctrl && input->keys_pressed[KM_KEY_TAB]);
+                          (ctrl && input->keys_pressed[KM_KEY_TAB]) ||
+                          (gui && !ctrl && !alt && input->keys_pressed['w']);
         if (!allow_bred && !mouse_consumed) {
             bool shift       = (input->mods & KM_MOD_SHIFT) != 0;
             bool key_v       = input->keys_pressed['v'] || input->keys_pressed['V'];

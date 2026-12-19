@@ -2463,7 +2463,7 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-Tab", "next-tab"},
         {"C-S-Tab", "previous-tab"},
         {"C-x k", "kill-buffer"},
-        {"Cmd-w", "kill-buffer"},
+        {"Cmd-w", "close-tab"},
         {"C-x 0", "delete-window"},
         {"C-x 1", "delete-other-windows"},
         {"C-x 2", "split-window-below"},

@@ -88,7 +88,7 @@ bazel test //bred/...
 | `C-x 2` / `3` / `0` / `1` / `o`              | Split tree windows             | Split, close, or cycle panes               |
 | `C-SPC` / `C-w` / `M-w` / `C-y` / `M-y`      | Mark & kill ring               | Select, cut/copy, yank & cycle             |
 | `Cmd-a` / `Cmd-c` / `Cmd-x` / `Cmd-v`        | OS select / clipboard          | Select all, copy, cut, paste (also mini)   |
-| `Cmd-o` / `Cmd-s` / `Cmd-w` / `Cmd-q`        | File & buffer shortcuts        | Open file, save, kill buffer, quit Bred    |
+| `Cmd-o` / `Cmd-s` / `Cmd-w` / `Cmd-q`        | File & buffer shortcuts        | Open file, save, close buffer, quit Bred   |
 | `Cmd-Left` / `Right` / `Up` / `Down`         | OS navigation                  | Line start/end and buffer start/end        |
 | `C-/` / `C-?` / `Cmd-z` / `Cmd-S-z` / `Cmd-y`| `undo` / `redo`                | Delta undo and redo                        |
 | `Cmd-+`/`=`/`-`/`0`, `C-+`/`=`/`-`/`0`       | `text-scale-*`                 | Zoom font scale & rebake active TTF        |
