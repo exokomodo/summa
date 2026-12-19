@@ -1,3 +1,4 @@
+#include <bred/bred_dbg.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
@@ -475,6 +476,7 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
     ed->update_tick++;
     bred_shell_poll(ed);
+    bred_dbg_poll(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)
             terminal_kernel_pump(ed->buffers[i].term);
@@ -558,6 +560,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (bred_repl_handle_key(ed, input))
         return;
     if (bred_shell_handle_key(ed, input))
+        return;
+    if (bred_dbg_console_handle_key(ed, input))
         return;
     if (buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
         bool allow_bred = ed->has_prefix || (ctrl && input->keys_pressed['x']) || (alt && input->keys_pressed['x']);

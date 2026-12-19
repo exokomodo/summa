@@ -5,6 +5,8 @@ cc_library(
     name = "core",
     srcs = [
         "src/bred_buffer.c",
+        "src/bred_dbg.c",
+        "src/bred_dbg_proc.c",
         "src/bred_editor.c",
         "src/bred_ergo.c",
         "src/bred_input.c",
@@ -21,6 +23,7 @@ cc_library(
     ],
     hdrs = [
         "include/bred/bred_buffer.h",
+        "include/bred/bred_dbg.h",
         "include/bred/bred_editor.h",
         "include/bred/bred_ergo.h",
         "include/bred/bred_keymap.h",
@@ -79,6 +82,23 @@ cc_binary(
 cc_test(
     name = "bred_test",
     srcs = ["tests/bred.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]) + [
+        "//komodo:tests/data/test_mono.ttf",
+    ],
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
+    name = "bred_dbg_test",
+    srcs = ["tests/bred_dbg.test.c"],
     copts = SUMMA_COPTS,
     data = glob([
         "lisp/**/*.scm",

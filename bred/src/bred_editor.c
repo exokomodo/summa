@@ -1,3 +1,4 @@
+#include <bred/bred_dbg.h>
 #include <bred/bred_editor.h>
 #include <terminal/terminal_kernel.h>
 #include <bred/bred_scheme.h>
@@ -2215,6 +2216,7 @@ void bred_editor_free(BredEditor* ed) {
     if (!ed)
         return;
     bred_shell_free(ed);
+    bred_dbg_free(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         bred_buffer_free(&ed->buffers[i]);
     }

@@ -213,6 +213,7 @@ typedef struct BredEditor {
     int                    repl_hist_pos;
     char                   repl_hist_draft[BRED_PATH_CAP];
     struct BredShellState* shells;
+    struct BredDbgState*   dbg;
     bool                   windmove_shift_arrows;
 
     char          project_root[BRED_PATH_CAP];

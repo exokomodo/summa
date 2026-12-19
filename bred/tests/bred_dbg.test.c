@@ -1,0 +1,205 @@
+#define _POSIX_C_SOURCE 200809L
+#define SUMMA_TEST_IMPLEMENTATION
+#include <bred/bred_dbg.h>
+#include <bred/bred_dbg.h> /* verify include guard */
+#include <bred/bred_editor.h>
+#include <komodo/km_engine.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <summa/test/test.h>
+#include <time.h>
+
+typedef struct {
+    KmEngine   eng;
+    BredEditor ed;
+    bool       ok;
+} BredTestEnv;
+
+static BredTestEnv make_env(void) {
+    BredTestEnv env = {0};
+    if (!km_engine_init(&env.eng, 960u, 600u, 1u))
+        return env;
+    BredInitOptions opts = {.no_init = true};
+    if (!bred_editor_init_with_options(&env.ed, &env.eng, &opts)) {
+        km_engine_free(&env.eng);
+        return env;
+    }
+    env.ok = true;
+    return env;
+}
+
+static void free_env(BredTestEnv env) {
+    if (!env.ok)
+        return;
+    bred_editor_free(&env.ed);
+    km_engine_free(&env.eng);
+}
+
+#define SCOPED_ENV(var) SUMMA_TEST_SCOPED_VALUE(BredTestEnv, var, make_env(), free_env)
+
+static void free_proc(BredDbgProc p) {
+    bred_dbg_proc_stop(&p);
+}
+
+#define SCOPED_PROC(var, init) SUMMA_TEST_SCOPED_VALUE(BredDbgProc, var, init, free_proc)
+
+static void test_dbg_mock_lifecycle_and_stepping(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env.ok);
+        BredEditor* ed = &env.ed;
+        bred_dbg_use_mock_backend(ed);
+
+        uint32_t bp = bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr);
+        SUMMA_TEST_ASSERT(bp != 0u);
+        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 12u) != nullptr);
+
+        BredDbgLaunchConfig cfg = {
+            .backend = BRED_DBG_BACKEND_MOCK,
+        };
+        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        SUMMA_TEST_ASSERT(ed->dbg->thread_count == 2u);
+        SUMMA_TEST_ASSERT(ed->dbg->frame_count == 2u);
+        SUMMA_TEST_ASSERT(ed->dbg->local_count >= 4u);
+        SUMMA_TEST_ASSERT(ed->dbg->bps[0].verified);
+
+        /* Step over increments counter and marks it changed */
+        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        SUMMA_TEST_ASSERT_EQ_STR("counter", ed->dbg->locals[0].name);
+        SUMMA_TEST_ASSERT_EQ_STR("2", ed->dbg->locals[0].display_val);
+        SUMMA_TEST_ASSERT(ed->dbg->locals[0].changed);
+
+        /* Expand struct var */
+        BredDbgVar* pos = &ed->dbg->locals[3];
+        SUMMA_TEST_ASSERT_EQ_STR("pos", pos->name);
+        SUMMA_TEST_ASSERT(pos->has_children);
+        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, pos));
+        SUMMA_TEST_ASSERT(pos->expanded);
+        SUMMA_TEST_ASSERT_EQ(2u, pos->child_count);
+        SUMMA_TEST_ASSERT_EQ_STR("x", pos->children[0].name);
+
+        /* Format cycling on watch */
+        uint32_t wid = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "counter");
+        SUMMA_TEST_ASSERT(wid != 0u);
+        SUMMA_TEST_ASSERT_EQ_STR("2", ed->dbg->watches[0].value);
+        SUMMA_TEST_ASSERT(bred_dbg_cycle_watch_format(ed, wid));
+        SUMMA_TEST_ASSERT_EQ_STR("0x2", ed->dbg->watches[0].value);
+
+        /* Frame selection switches locals */
+        SUMMA_TEST_ASSERT(bred_dbg_select_frame(ed, 1u));
+        SUMMA_TEST_ASSERT_EQ_STR("argc", ed->dbg->locals[0].name);
+
+        /* Memory, registers, disassembly */
+        SUMMA_TEST_ASSERT(bred_dbg_read_memory(ed, "0x100004000", 64u));
+        SUMMA_TEST_ASSERT(ed->dbg->mem.valid);
+        SUMMA_TEST_ASSERT_EQ(64u, ed->dbg->mem.len);
+        SUMMA_TEST_ASSERT(bred_dbg_refresh_registers(ed));
+        SUMMA_TEST_ASSERT(ed->dbg->reg_count == 2u);
+        SUMMA_TEST_ASSERT(bred_dbg_refresh_disasm(ed, 0x100001000ULL, 8u));
+        SUMMA_TEST_ASSERT_EQ(8u, ed->dbg->disasm_count);
+
+        /* Continue hits breakpoint; removing bp lets continue exit */
+        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        SUMMA_TEST_ASSERT(bred_dbg_remove_breakpoint(ed, bp));
+        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_EXITED, ed->dbg->state);
+
+        SUMMA_TEST_ASSERT(bred_dbg_stop(ed));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_IDLE, ed->dbg->state);
+    }
+}
+
+static void test_dbg_console_and_output_buffers(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(env.ok);
+        BredEditor* ed = &env.ed;
+        bred_dbg_use_mock_backend(ed);
+
+        SUMMA_TEST_ASSERT(bred_dbg_open_console(ed));
+        SUMMA_TEST_ASSERT(bred_dbg_send_console(ed, "info locals"));
+        size_t cidx = bred_editor_find_buffer(ed, "*dbg-console*");
+        SUMMA_TEST_ASSERT(cidx != BRED_INVALID_IDX);
+        char* text = bred_buffer_to_string(&ed->buffers[cidx], nullptr);
+        SUMMA_TEST_ASSERT(text != nullptr);
+        SUMMA_TEST_ASSERT(strstr(text, "[mock] info locals") != nullptr);
+        free(text);
+
+        bred_dbg_output_append(ed, "hello inferior\n", 15u);
+        SUMMA_TEST_ASSERT(bred_dbg_open_output(ed));
+        size_t oidx = bred_editor_find_buffer(ed, "*dbg-output*");
+        SUMMA_TEST_ASSERT(oidx != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(ed->buffers[oidx].read_only);
+    }
+}
+
+static void test_dbg_var_meta_and_format(void) {
+    BredDbgVar v = {0};
+    snprintf(v.name, sizeof(v.name), "mask");
+    snprintf(v.type_name, sizeof(v.type_name), "uint32_t");
+    snprintf(v.raw_val, sizeof(v.raw_val), "10");
+    bred_dbg_parse_value_meta(&v);
+    SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_UINT, v.val_kind);
+    SUMMA_TEST_ASSERT_EQ(10u, v.scalar.u64);
+    v.fmt = BRED_DBG_FMT_HEX;
+    bred_dbg_format_var(&v);
+    SUMMA_TEST_ASSERT_EQ_STR("0xa", v.display_val);
+    v.fmt = BRED_DBG_FMT_BIN;
+    bred_dbg_format_var(&v);
+    SUMMA_TEST_ASSERT_EQ_STR("0b1010", v.display_val);
+    v.fmt = BRED_DBG_FMT_DEC;
+    bred_dbg_format_var(&v);
+    SUMMA_TEST_ASSERT_EQ_STR("10", v.display_val);
+
+    BredDbgVar ptr = {0};
+    snprintf(ptr.name, sizeof(ptr.name), "node");
+    snprintf(ptr.type_name, sizeof(ptr.type_name), "struct Node *");
+    snprintf(ptr.raw_val, sizeof(ptr.raw_val), "0xdeadbeef");
+    bred_dbg_parse_value_meta(&ptr);
+    SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_POINTER, ptr.val_kind);
+    SUMMA_TEST_ASSERT_EQ(0xdeadbeefULL, ptr.scalar.addr);
+    SUMMA_TEST_ASSERT(ptr.has_children);
+}
+
+static void test_dbg_proc_pipe_roundtrip(void) {
+    BredDbgProc init = {0};
+    bred_dbg_proc_init(&init);
+    SCOPED_PROC(proc, init) {
+        const char* const argv[] = {"/bin/cat", nullptr};
+        SUMMA_TEST_ASSERT(bred_dbg_proc_spawn(&proc, argv, nullptr, false));
+        const char* msg = "ping-bred\n";
+        SUMMA_TEST_ASSERT(bred_dbg_proc_write_all(&proc, msg, strlen(msg)));
+
+        char   acc[128] = {0};
+        size_t pos      = 0;
+        for (int i = 0; i < 100 && strstr(acc, "ping-bred") == nullptr; ++i) {
+            char      chunk[64];
+            ptrdiff_t n = bred_dbg_proc_read_stdout(&proc, chunk, sizeof(chunk));
+            if (n > 0) {
+                size_t copy = (size_t)n < (sizeof(acc) - 1u - pos) ? (size_t)n : (sizeof(acc) - 1u - pos);
+                memcpy(acc + pos, chunk, copy);
+                pos += copy;
+                acc[pos] = '\0';
+            } else {
+                struct timespec ts = {0, 10000000L};
+                (void)nanosleep(&ts, nullptr);
+            }
+        }
+        SUMMA_TEST_ASSERT(strstr(acc, "ping-bred") != nullptr);
+        SUMMA_TEST_ASSERT(bred_dbg_proc_is_alive(&proc, nullptr));
+        bred_dbg_proc_stop(&proc);
+        SUMMA_TEST_ASSERT(!bred_dbg_proc_is_alive(&proc, nullptr));
+    }
+}
+
+int main(int argc, char** argv) {
+    summa_test_begin("bred_dbg", argc, argv);
+    SUMMA_TEST_RUN(test_dbg_mock_lifecycle_and_stepping);
+    SUMMA_TEST_RUN(test_dbg_console_and_output_buffers);
+    SUMMA_TEST_RUN(test_dbg_var_meta_and_format);
+    SUMMA_TEST_RUN(test_dbg_proc_pipe_roundtrip);
+    return summa_test_end();
+}
