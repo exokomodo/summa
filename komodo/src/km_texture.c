@@ -115,6 +115,31 @@ bool km_texture_update_rgba(
     return true;
 }
 
+bool km_texture_resize_preserve_rgba(KmTextureStore* store, KmTextureId id, uint32_t new_w, uint32_t new_h) {
+    KmTexture* t = km_texture_get_mut(store, id);
+    if (!t || !t->pixels || new_w == 0u || new_h == 0u)
+        return false;
+    if (new_w == t->width && new_h == t->height)
+        return true;
+    size_t   total = (size_t)new_w * (size_t)new_h * 4u;
+    uint8_t* px    = calloc(1u, total);
+    if (!px)
+        return false;
+    uint32_t copy_w = t->width < new_w ? t->width : new_w;
+    uint32_t copy_h = t->height < new_h ? t->height : new_h;
+    for (uint32_t row = 0u; row < copy_h; ++row) {
+        size_t dst_off = (size_t)row * (size_t)new_w * 4u;
+        size_t src_off = (size_t)row * (size_t)t->width * 4u;
+        memcpy(px + dst_off, t->pixels + src_off, (size_t)copy_w * 4u);
+    }
+    free(t->pixels);
+    t->pixels = px;
+    t->width  = new_w;
+    t->height = new_h;
+    t->version++;
+    return true;
+}
+
 void km_texture_destroy(KmTextureStore* store, KmTextureId id) {
     KmTexture* t = km_texture_get_mut(store, id);
     if (!t)

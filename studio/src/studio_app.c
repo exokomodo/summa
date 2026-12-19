@@ -36,24 +36,7 @@ typedef struct {
 } StudioPhase2Task;
 
 static KmFontId studio_load_default_font(KmEngine* eng, float pixel_height) {
-    static const char* const SYSTEM_FONTS[] = {
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/System/Library/Fonts/Monaco.ttf",
-        "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-    };
-    for (size_t i = 0; i < sizeof(SYSTEM_FONTS) / sizeof(SYSTEM_FONTS[0]); ++i) {
-        KmFontId id = km_font_load_ttf_file(&eng->fonts, &eng->textures, SYSTEM_FONTS[i], pixel_height);
-        if (id != 0u)
-            return id;
-    }
-    return 0u;
+    return km_font_load_default_mono(&eng->fonts, &eng->textures, pixel_height, nullptr, 0u);
 }
 
 static void

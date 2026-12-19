@@ -1,4 +1,5 @@
 #define SUMMA_TERMINAL_IMPLEMENTATION
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -244,69 +245,14 @@ SummaTerminal* terminal_kernel_state(TerminalKernelState* st) {
     return st ? &st->term : nullptr;
 }
 
+static bool term_is_powerline_or_box(uint32_t cp) {
+    return (cp >= 0xE0B0u && cp <= 0xE0D7u) || (cp >= 0x2500u && cp <= 0x259Fu);
+}
+
 static char term_cp_to_ascii(uint32_t cp) {
-    if (cp == 0u || cp == '\t')
+    if (cp == 0u)
         return ' ';
-    if (cp >= 32u && cp <= 126u)
-        return (char)cp;
-    switch (cp) {
-    case 0x00A0u:
-        return ' ';
-    case 0x00B7u:
-    case 0x2022u:
-        return '*';
-    case 0x00D7u:
-        return 'x';
-    case 0x2013u:
-    case 0x2014u:
-    case 0x2212u:
-    case 0x2500u:
-    case 0x2501u:
-        return '-';
-    case 0x2018u:
-    case 0x2019u:
-        return '\'';
-    case 0x201Cu:
-    case 0x201Du:
-        return '"';
-    case 0x2026u:
-        return '.';
-    case 0x2190u:
-    case 0x25C0u:
-    case 0x25C2u:
-        return '<';
-    case 0x2191u:
-    case 0x25B2u:
-        return '^';
-    case 0x2192u:
-    case 0x25B6u:
-    case 0x25B8u:
-    case 0x276Fu:
-    case 0x279Cu:
-        return '>';
-    case 0x2193u:
-    case 0x25BCu:
-        return 'v';
-    case 0x2502u:
-    case 0x2503u:
-        return '|';
-    case 0x250Cu:
-    case 0x2510u:
-    case 0x2514u:
-    case 0x2518u:
-    case 0x251Cu:
-    case 0x2524u:
-    case 0x252Cu:
-    case 0x2534u:
-    case 0x253Cu:
-    case 0x256Du:
-    case 0x256Eu:
-    case 0x256Fu:
-    case 0x2570u:
-        return '+';
-    default:
-        return '?';
-    }
+    return km_utf8_fallback_ascii(cp);
 }
 
 static bool term_cell_selected(const TerminalKernelState* st, uint32_t r, uint32_t c) {
@@ -666,8 +612,8 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
 
     km_draw_push_clip(dl, rect);
     km_draw_rect(dl, rect, term_unpack_km_color(st->term.default_bg, false));
-    float ox = rect.x + 4.0f;
-    float oy = rect.y + 4.0f;
+    float ox = floorf(rect.x + 4.0f);
+    float oy = floorf(rect.y + 4.0f);
 
     char span[1024];
     for (uint32_t r = 0; r < st->term.rows; ++r) {
@@ -701,8 +647,9 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
                 bc++;
             }
             KmColor col = sel ? km_color_rgb(56, 94, 152) : term_unpack_km_color(bg, false);
-            km_draw_rect(
-                dl, (KmRect){ox + (float)start_c * cell_w, ry, (float)(bc - start_c) * cell_w + 0.5f, cell_h}, col);
+            float   x0  = ox + (float)start_c * cell_w;
+            float   x1  = ox + (float)bc * cell_w;
+            km_draw_rect(dl, (KmRect){x0, ry, x1 - x0, cell_h}, col);
         }
 
         /* Unfocused cursor outline */
@@ -712,7 +659,7 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
             km_draw_rect_lines(dl, cr, 1.5f, term_unpack_km_color(st->term.default_fg, false));
         }
 
-        /* Pass B: 1-byte-per-cell aligned foreground text runs */
+        /* Pass B: aligned foreground text runs with native UTF-8 / Nerd Font glyph support */
         uint32_t c = 0u;
         while (c < st->term.cols) {
             bool     is_cur = st->term.cursor_visible && st->term.view_offset == 0u && r == st->term.cursor_y &&
@@ -729,11 +676,38 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
                 c++;
                 continue;
             }
-            size_t   slen     = 0u;
-            uint32_t start_c  = c;
-            uint32_t run_fg   = fg;
-            bool     run_dim  = (row[c].attrs & SUMMA_TERM_ATTR_DIM) != 0u;
-            bool     run_bold = (row[c].attrs & SUMMA_TERM_ATTR_BOLD) != 0u;
+            bool    run_dim  = (row[c].attrs & SUMMA_TERM_ATTR_DIM) != 0u;
+            bool    run_bold = (row[c].attrs & SUMMA_TERM_ATTR_BOLD) != 0u;
+            KmColor fcol     = term_unpack_km_color(fg, run_dim);
+            if (run_bold && !run_dim) {
+                fcol.r = (uint8_t)(fcol.r + (255u - fcol.r) / 4u);
+                fcol.g = (uint8_t)(fcol.g + (255u - fcol.g) / 4u);
+                fcol.b = (uint8_t)(fcol.b + (255u - fcol.b) / 4u);
+            }
+            if (ttf && cp >= 0x80u) {
+                float cell_x = ox + (float)c * cell_w;
+                if (km_font_has_glyph(ttf, cp)) {
+                    char   u8[4];
+                    size_t u8len = term_encode_utf8(cp, u8);
+                    if (term_is_powerline_or_box(cp)) {
+                        km_draw_text_font_n(dl, font_id, u8, u8len, cell_x, ry, fcol);
+                    } else {
+                        bool  next_empty = (c + 1u < st->term.cols) &&
+                                           (row[c + 1u].cp == ' ' || row[c + 1u].cp == 0u) &&
+                                           (row[c + 1u].bg == row[c].bg);
+                        float avail_w    = next_empty ? (2.0f * cell_w) : cell_w;
+                        km_draw_text_font_fit_n(dl, font_id, u8, u8len, cell_x, ry, avail_w, fcol);
+                    }
+                } else {
+                    char ch = term_cp_to_ascii(cp);
+                    km_draw_text_font_n(dl, font_id, &ch, 1u, cell_x, ry, fcol);
+                }
+                c++;
+                continue;
+            }
+            size_t   slen    = 0u;
+            uint32_t start_c = c;
+            uint32_t run_fg  = fg;
             while (c < st->term.cols && slen + 2u < sizeof(span)) {
                 bool     c_cur = st->term.cursor_visible && st->term.view_offset == 0u && r == st->term.cursor_y &&
                                  c == st->term.cursor_x && (focused && st->cursor_phase);
@@ -742,6 +716,7 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
                 bool     cdim  = (row[c].attrs & SUMMA_TERM_ATTR_DIM) != 0u;
                 bool     cbold = (row[c].attrs & SUMMA_TERM_ATTR_BOLD) != 0u;
                 if (cfg != run_fg || cdim != run_dim || cbold != run_bold || row[c].cp == 0u ||
+                    (ttf && row[c].cp >= 0x80u) ||
                     (c > start_c && (c_cur || (row[c].attrs & SUMMA_TERM_ATTR_UNDERLINE))))
                     break;
                 span[slen++] = term_cp_to_ascii(row[c].cp);
@@ -749,15 +724,9 @@ bool terminal_kernel_pump_and_render(TerminalKernelState* st,
                 if (row[c - 1u].cp == ' ' && (c < st->term.cols && (row[c].cp == ' ' || row[c].cp == 0u)))
                     break;
             }
-            KmColor fcol = term_unpack_km_color(run_fg, run_dim);
-            if (run_bold && !run_dim) {
-                fcol.r = (uint8_t)(fcol.r + (255u - fcol.r) / 4u);
-                fcol.g = (uint8_t)(fcol.g + (255u - fcol.g) / 4u);
-                fcol.b = (uint8_t)(fcol.b + (255u - fcol.b) / 4u);
-            }
             float fx = ox + (float)start_c * cell_w;
             if (ttf)
-                km_draw_text_font_n(dl, font_id, span, slen, fx, ry + 1.0f, fcol);
+                km_draw_text_font_n(dl, font_id, span, slen, fx, ry, fcol);
             else
                 km_draw_text_n(dl, span, slen, fx, ry + 2.0f, 1.5f, fcol);
         }

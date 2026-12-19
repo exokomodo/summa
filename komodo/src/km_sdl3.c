@@ -150,12 +150,7 @@ static float km_snap_px(float v, float dpr) {
 }
 
 static KmFontId km_load_system_mono_font(KmEngine* eng, float pixel_height) {
-    for (size_t i = 0; i < sizeof(KM_SYS_MONO_FONT_PATHS) / sizeof(KM_SYS_MONO_FONT_PATHS[0]); ++i) {
-        KmFontId id = km_font_load_ttf_file(&eng->fonts, &eng->textures, KM_SYS_MONO_FONT_PATHS[i], pixel_height);
-        if (id != 0u)
-            return id;
-    }
-    return 0u;
+    return km_font_load_default_mono(&eng->fonts, &eng->textures, pixel_height, nullptr, 0u);
 }
 
 static void km_window_load_default_ttf(KmWindow* win) {
@@ -170,7 +165,7 @@ static void km_window_load_default_ttf(KmWindow* win) {
             continue;
         }
         long sz = ftell(f);
-        if (sz <= 12 || sz > 16L * 1024L * 1024L || fseek(f, 0, SEEK_SET) != 0) {
+        if (sz <= 12 || sz > 32L * 1024L * 1024L || fseek(f, 0, SEEK_SET) != 0) {
             fclose(f);
             continue;
         }
@@ -635,39 +630,33 @@ static void km_tess_cmd(KmWindow* win, KmTessellator* t, const KmEngine* eng, co
             const KmTexture* atlas = f ? km_texture_get(&eng->textures, f->atlas_tex) : nullptr;
             if (!f || !atlas)
                 break;
-            float  inv_rs = (f->raster_scale > 0.0f) ? (1.0f / f->raster_scale) : 1.0f;
-            float  px     = cmd->as.text.x;
-            float  by     = cmd->as.text.y + f->ascent;
-            size_t i      = 0u;
+            float  px = cmd->as.text.x;
+            float  by = cmd->as.text.y + f->ascent;
+            size_t i  = 0u;
             while (i < cmd->as.text.len) {
-                int gi = km_utf8_next_glyph_index(s, cmd->as.text.len, &i);
-                if (gi == -2) {
+                uint32_t cp = km_utf8_next_codepoint(s, cmd->as.text.len, &i);
+                if (cp == '\n') {
                     px = cmd->as.text.x;
                     by += f->line_height;
                     continue;
                 }
-                if (gi < 0)
+                if (cp == 0u)
                     continue;
-                const KmGlyph* gl = &f->glyphs[gi];
-                float          gw = gl->x1 - gl->x0;
-                float          gh = gl->y1 - gl->y0;
-                if (gw > 0.0f && gh > 0.0f) {
-                    float gx = km_snap_px(px + gl->xoff, dpr);
-                    float gy = km_snap_px(by + gl->yoff, dpr);
-                    float dw = gw * inv_rs;
-                    float dh = gh * inv_rs;
-                    km_tess_sprite_quad(t,
-                                        atlas,
-                                        f->atlas_tex,
-                                        (KmRect){gl->x0, gl->y0, gw, gh},
-                                        (KmRect){gx, gy, dw, dh},
-                                        0.0f,
-                                        false,
-                                        false,
-                                        r,
-                                        g,
-                                        b,
-                                        a);
+                if (cp == '\t')
+                    cp = ' ';
+                bool           found = false;
+                const KmGlyph* gl    = km_font_lookup_glyph(f, cp, &found);
+                if (!found) {
+                    char          fb_ch = km_utf8_fallback_ascii(cp);
+                    unsigned char uc    = (unsigned char)fb_ch;
+                    gl                  = (uc >= 32u && uc <= 126u) ? &f->glyphs[uc - 32u] : &f->glyphs[95];
+                }
+                KmRect src = {0};
+                KmRect dst = {0};
+                if (km_font_layout_glyph_quad(f, gl, px, by, cmd->as.text.max_w, &src, &dst)) {
+                    dst.x = km_snap_px(dst.x, dpr);
+                    dst.y = km_snap_px(dst.y, dpr);
+                    km_tess_sprite_quad(t, atlas, f->atlas_tex, src, dst, 0.0f, false, false, r, g, b, a);
                 }
                 px += gl->xadvance;
             }
@@ -1893,12 +1882,16 @@ int km_kernel_run_standalone(const KmAppKernelVTable* vt, int argc, char** argv)
     uint32_t    width      = 1280u;
     uint32_t    height     = 800u;
     const char* open_path  = nullptr;
+    const char* font_path  = nullptr;
+    float       font_size  = 14.0f;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("%s — Summa/Komodo modular tool (%s)\n"
                    "Usage: %s [options]\n"
                    "  --open PATH      Open file on startup\n"
+                   "  --font PATH      Optional TrueType/OpenType (.ttf/.ttc/.otf) font file\n"
+                   "  --font-size F    Font height in px (default: 14)\n"
                    "  --width N        Window width (default: 1280)\n"
                    "  --height N       Window height (default: 800)\n"
                    "  --headless       Run without opening an SDL3 window\n"
@@ -1917,6 +1910,12 @@ int km_kernel_run_standalone(const KmAppKernelVTable* vt, int argc, char** argv)
             long long n = strtoll(argv[++i], nullptr, 10);
             if (n > 0)
                 max_frames = (uint64_t)n;
+        } else if (strcmp(argv[i], "--font") == 0 && i + 1 < argc) {
+            font_path = argv[++i];
+        } else if (strcmp(argv[i], "--font-size") == 0 && i + 1 < argc) {
+            float sz = strtof(argv[++i], nullptr);
+            if (sz > 1.0f && isfinite(sz))
+                font_size = sz;
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             long w = strtol(argv[++i], nullptr, 10);
             if (w >= 64 && w <= 7680)
@@ -1940,7 +1939,16 @@ int km_kernel_run_standalone(const KmAppKernelVTable* vt, int argc, char** argv)
         return 1;
     }
 
-    KmFontId ui_font     = km_load_system_mono_font(&eng, 14.0f);
+    KmFontId ui_font = 0u;
+    if (font_path && font_path[0]) {
+        ui_font = km_font_load_ttf_file(&eng.fonts, &eng.textures, font_path, font_size);
+        if (ui_font != 0u)
+            km_font_attach_default_fallbacks(&eng.fonts, ui_font, font_path);
+        else
+            fprintf(stderr, "Warning: failed to load font: %s\n", font_path);
+    }
+    if (ui_font == 0u)
+        ui_font = km_load_system_mono_font(&eng, font_size);
     eng.ui.theme.font_id = ui_font;
 
     KmJobSystem* jobs = km_job_system_create(mcp_mode || headless ? 0u : 2u);

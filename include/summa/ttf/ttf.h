@@ -2,7 +2,7 @@
 #define SUMMA_TTF_H
 
 /*
- * summa/ttf/ttf.h — Zero-dependency C23 TrueType (.ttf/.ttc) parser,
+ * summa/ttf/ttf.h — Zero-dependency C23 TrueType (.ttf/.ttc) and OpenType CFF (.otf) parser,
  * outline extractor, analytical anti-aliased rasterizer, and atlas baker.
  * No external dependencies. C23.
  */
@@ -28,6 +28,7 @@ typedef enum {
     SUMMA_TTF_VMOVE  = 1,
     SUMMA_TTF_VLINE  = 2,
     SUMMA_TTF_VCURVE = 3,
+    SUMMA_TTF_VCUBIC = 4,
 } SummaTtfVertexType;
 
 typedef struct {
@@ -35,6 +36,8 @@ typedef struct {
     float   y;
     float   cx;
     float   cy;
+    float   cx1;
+    float   cy1;
     uint8_t type;
 } SummaTtfVertex;
 
@@ -102,6 +105,21 @@ typedef struct {
     uint32_t cmap_len;
     uint32_t kern_off;
     uint32_t kern_len;
+    uint32_t cff_off;
+    uint32_t cff_len;
+
+    uint32_t cff_charstrings_off;
+    uint32_t cff_gsubrs_off;
+    uint32_t cff_lsubrs_off;
+    uint32_t cff_fdarray_off;
+    uint32_t cff_fdselect_off;
+    uint16_t cff_charstring_count;
+    uint16_t cff_gsubr_count;
+    uint16_t cff_lsubr_count;
+    bool     is_cff;
+    bool     cff_is_cid;
+    float    cff_scale_x;
+    float    cff_scale_y;
 
     uint16_t num_glyphs;
     uint16_t units_per_em;
@@ -184,7 +202,7 @@ static uint32_t summa_ttf__u32(const uint8_t* p) {
 }
 
 static bool summa_ttf__is_sfnt_magic(uint32_t tag) {
-    return tag == 0x00010000u || tag == SUMMA_TTF_TAG('t', 'r', 'u', 'e');
+    return tag == 0x00010000u || tag == SUMMA_TTF_TAG('t', 'r', 'u', 'e') || tag == SUMMA_TTF_TAG('O', 'T', 'T', 'O');
 }
 
 const char* summa_ttf_error_string(SummaTtfError err) {
@@ -294,6 +312,366 @@ static bool summa_ttf__select_cmap(SummaTtfFont* font) {
     return true;
 }
 
+static bool summa_ttf__cff_index_info(
+    const uint8_t* cff, size_t cff_len, uint32_t idx_off, uint16_t* out_count, uint32_t* out_end_off) {
+    if (!summa_ttf__range_ok(cff_len, idx_off, 2u)) {
+        return false;
+    }
+    uint16_t count = summa_ttf__u16(cff + idx_off);
+    if (count == 0u) {
+        if (out_count != nullptr) {
+            *out_count = 0u;
+        }
+        if (out_end_off != nullptr) {
+            *out_end_off = idx_off + 2u;
+        }
+        return true;
+    }
+    if (!summa_ttf__range_ok(cff_len, idx_off, 3u)) {
+        return false;
+    }
+    uint8_t off_size = cff[idx_off + 2u];
+    if (off_size < 1u || off_size > 4u) {
+        return false;
+    }
+    size_t offs_pos = (size_t)idx_off + 3u;
+    size_t offs_len = ((size_t)count + 1u) * (size_t)off_size;
+    if (!summa_ttf__range_ok(cff_len, offs_pos, offs_len)) {
+        return false;
+    }
+    size_t   data_base = offs_pos + offs_len;
+    uint32_t first_off = 0u;
+    uint32_t last_off  = 0u;
+    for (uint8_t b = 0u; b < off_size; b++) {
+        first_off = (first_off << 8u) | (uint32_t)cff[offs_pos + b];
+        last_off  = (last_off << 8u) | (uint32_t)cff[offs_pos + (size_t)count * (size_t)off_size + b];
+    }
+    if (first_off == 0u || last_off < first_off || !summa_ttf__range_ok(cff_len, data_base, (size_t)(last_off - 1u))) {
+        return false;
+    }
+    if (out_count != nullptr) {
+        *out_count = count;
+    }
+    if (out_end_off != nullptr) {
+        *out_end_off = (uint32_t)(data_base + (size_t)(last_off - 1u));
+    }
+    return true;
+}
+
+static bool summa_ttf__cff_index_get(const uint8_t*  cff,
+                                     size_t          cff_len,
+                                     uint32_t        idx_off,
+                                     uint32_t        item_idx,
+                                     const uint8_t** out_ptr,
+                                     uint32_t*       out_len) {
+    if (!summa_ttf__range_ok(cff_len, idx_off, 3u)) {
+        return false;
+    }
+    uint16_t count = summa_ttf__u16(cff + idx_off);
+    if (item_idx >= (uint32_t)count) {
+        return false;
+    }
+    uint8_t off_size = cff[idx_off + 2u];
+    if (off_size < 1u || off_size > 4u) {
+        return false;
+    }
+    size_t offs_pos = (size_t)idx_off + 3u;
+    size_t offs_len = ((size_t)count + 1u) * (size_t)off_size;
+    if (!summa_ttf__range_ok(cff_len, offs_pos, offs_len)) {
+        return false;
+    }
+    size_t   data_base = offs_pos + offs_len;
+    uint32_t o0        = 0u;
+    uint32_t o1        = 0u;
+    size_t   p0        = offs_pos + (size_t)item_idx * (size_t)off_size;
+    size_t   p1        = p0 + (size_t)off_size;
+    for (uint8_t b = 0u; b < off_size; b++) {
+        o0 = (o0 << 8u) | (uint32_t)cff[p0 + b];
+        o1 = (o1 << 8u) | (uint32_t)cff[p1 + b];
+    }
+    if (o0 == 0u || o1 < o0) {
+        return false;
+    }
+    size_t item_off = data_base + (size_t)(o0 - 1u);
+    size_t item_len = (size_t)(o1 - o0);
+    if (!summa_ttf__range_ok(cff_len, item_off, item_len)) {
+        return false;
+    }
+    *out_ptr = cff + item_off;
+    *out_len = (uint32_t)item_len;
+    return true;
+}
+
+static bool summa_ttf__cff_parse_real(const uint8_t* buf, size_t len, size_t* io_pos, float* out_val) {
+    double sign      = 1.0;
+    double mant      = 0.0;
+    double frac_div  = 1.0;
+    bool   in_frac   = false;
+    bool   in_exp    = false;
+    int    exp_sign  = 1;
+    int    exp_val   = 0;
+    bool   saw_digit = false;
+    size_t pos       = *io_pos;
+
+    while (pos < len) {
+        uint8_t byte = buf[pos++];
+        for (int shift = 4; shift >= 0; shift -= 4) {
+            uint8_t nib = (uint8_t)((byte >> (unsigned)shift) & 0x0Fu);
+            if (nib == 0x0Fu) {
+                if (!saw_digit) {
+                    *out_val = 0.0f;
+                    *io_pos  = pos;
+                    return true;
+                }
+                double val = mant / frac_div;
+                if (exp_val != 0) {
+                    int e = exp_sign * exp_val;
+                    if (e > 38) {
+                        e = 38;
+                    } else if (e < -38) {
+                        e = -38;
+                    }
+                    val *= pow(10.0, (double)e);
+                }
+                *out_val = (float)(sign * val);
+                *io_pos  = pos;
+                return true;
+            }
+            if (nib <= 9u) {
+                saw_digit = true;
+                if (in_exp) {
+                    if (exp_val < 1000) {
+                        exp_val = exp_val * 10 + (int)nib;
+                    }
+                } else if (in_frac) {
+                    if (frac_div < 1e12) {
+                        mant = mant * 10.0 + (double)nib;
+                        frac_div *= 10.0;
+                    }
+                } else {
+                    mant = mant * 10.0 + (double)nib;
+                }
+            } else if (nib == 0x0Au) {
+                in_frac = true;
+            } else if (nib == 0x0Bu) {
+                in_exp   = true;
+                exp_sign = 1;
+            } else if (nib == 0x0Cu) {
+                in_exp   = true;
+                exp_sign = -1;
+            } else if (nib == 0x0Eu) {
+                sign = -1.0;
+            } else if (nib != 0x0Du) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    uint32_t charstrings_off;
+    uint32_t private_off;
+    uint32_t private_size;
+    uint32_t fdarray_off;
+    uint32_t fdselect_off;
+    uint32_t subrs_rel_off;
+    bool     has_charstrings;
+    bool     has_private;
+    bool     has_fdarray;
+    bool     has_fdselect;
+    bool     has_subrs;
+    bool     is_cid;
+    bool     has_font_matrix;
+    float    font_matrix[6];
+} SummaTtfCffDict;
+
+static bool summa_ttf__cff_parse_dict(const uint8_t* dict, size_t len, SummaTtfCffDict* out) {
+    memset(out, 0, sizeof(*out));
+    float  stack[48];
+    size_t sp  = 0u;
+    size_t pos = 0u;
+
+    while (pos < len) {
+        uint8_t b0 = dict[pos++];
+        if (b0 == 28u) {
+            if (!summa_ttf__range_ok(len, pos, 2u)) {
+                return false;
+            }
+            if (sp < 48u) {
+                stack[sp++] = (float)summa_ttf__i16(dict + pos);
+            }
+            pos += 2u;
+        } else if (b0 == 29u) {
+            if (!summa_ttf__range_ok(len, pos, 4u)) {
+                return false;
+            }
+            uint32_t uv = summa_ttf__u32(dict + pos);
+            if (sp < 48u) {
+                stack[sp++] = (float)(int32_t)uv;
+            }
+            pos += 4u;
+        } else if (b0 == 30u) {
+            float v = 0.0f;
+            if (!summa_ttf__cff_parse_real(dict, len, &pos, &v)) {
+                return false;
+            }
+            if (sp < 48u) {
+                stack[sp++] = v;
+            }
+        } else if (b0 >= 32u && b0 <= 246u) {
+            if (sp < 48u) {
+                stack[sp++] = (float)((int32_t)b0 - 139);
+            }
+        } else if (b0 >= 247u && b0 <= 250u) {
+            if (pos >= len) {
+                return false;
+            }
+            uint8_t b1 = dict[pos++];
+            if (sp < 48u) {
+                stack[sp++] = (float)(((int32_t)b0 - 247) * 256 + (int32_t)b1 + 108);
+            }
+        } else if (b0 >= 251u && b0 <= 254u) {
+            if (pos >= len) {
+                return false;
+            }
+            uint8_t b1 = dict[pos++];
+            if (sp < 48u) {
+                stack[sp++] = (float)(-((int32_t)b0 - 251) * 256 - (int32_t)b1 - 108);
+            }
+        } else if (b0 == 12u) {
+            if (pos >= len) {
+                return false;
+            }
+            uint8_t b1 = dict[pos++];
+            if (b1 == 7u && sp >= 6u) {
+                for (int k = 0; k < 6; k++) {
+                    out->font_matrix[k] = stack[k];
+                }
+                out->has_font_matrix = true;
+            } else if (b1 == 30u) {
+                out->is_cid = true;
+            } else if (b1 == 36u && sp >= 1u && stack[sp - 1u] >= 0.0f) {
+                out->fdarray_off = (uint32_t)stack[sp - 1u];
+                out->has_fdarray = true;
+            } else if (b1 == 37u && sp >= 1u && stack[sp - 1u] >= 0.0f) {
+                out->fdselect_off = (uint32_t)stack[sp - 1u];
+                out->has_fdselect = true;
+            }
+            sp = 0u;
+        } else {
+            if (b0 == 17u && sp >= 1u && stack[sp - 1u] >= 0.0f) {
+                out->charstrings_off = (uint32_t)stack[sp - 1u];
+                out->has_charstrings = true;
+            } else if (b0 == 18u && sp >= 2u && stack[0] >= 0.0f && stack[1] >= 0.0f) {
+                out->private_size = (uint32_t)stack[0];
+                out->private_off  = (uint32_t)stack[1];
+                out->has_private  = true;
+            } else if (b0 == 19u && sp >= 1u && stack[sp - 1u] >= 0.0f) {
+                out->subrs_rel_off = (uint32_t)stack[sp - 1u];
+                out->has_subrs     = true;
+            }
+            sp = 0u;
+        }
+    }
+    return true;
+}
+
+static SummaTtfError summa_ttf__cff_init(SummaTtfFont* font) {
+    if (font->cff_len < 4u) {
+        return SUMMA_TTF_ERR_TRUNCATED;
+    }
+    const uint8_t* cff     = font->data + font->cff_off;
+    size_t         cff_len = (size_t)font->cff_len;
+    uint8_t        major   = cff[0];
+    uint8_t        hdr_sz  = cff[2];
+    if (major != 1u) {
+        return SUMMA_TTF_ERR_UNSUPPORTED;
+    }
+    if (hdr_sz < 4u || hdr_sz > cff_len) {
+        return SUMMA_TTF_ERR_TRUNCATED;
+    }
+
+    uint16_t name_cnt = 0u;
+    uint32_t pos      = 0u;
+    if (!summa_ttf__cff_index_info(cff, cff_len, (uint32_t)hdr_sz, &name_cnt, &pos)) {
+        return SUMMA_TTF_ERR_TRUNCATED;
+    }
+
+    uint32_t td_idx_off = pos;
+    uint16_t td_cnt     = 0u;
+    if (!summa_ttf__cff_index_info(cff, cff_len, td_idx_off, &td_cnt, &pos) || td_cnt == 0u) {
+        return SUMMA_TTF_ERR_TRUNCATED;
+    }
+
+    const uint8_t* td_ptr = nullptr;
+    uint32_t       td_len = 0u;
+    if (!summa_ttf__cff_index_get(cff, cff_len, td_idx_off, 0u, &td_ptr, &td_len)) {
+        return SUMMA_TTF_ERR_TRUNCATED;
+    }
+
+    /* Skip String INDEX */
+    uint16_t str_cnt = 0u;
+    if (!summa_ttf__cff_index_info(cff, cff_len, pos, &str_cnt, &pos)) {
+        return SUMMA_TTF_ERR_TRUNCATED;
+    }
+
+    /* Record Global Subr INDEX */
+    uint32_t gsubr_off = pos;
+    uint16_t gsubr_cnt = 0u;
+    if (!summa_ttf__cff_index_info(cff, cff_len, gsubr_off, &gsubr_cnt, &pos)) {
+        return SUMMA_TTF_ERR_TRUNCATED;
+    }
+    font->cff_gsubrs_off  = gsubr_off;
+    font->cff_gsubr_count = gsubr_cnt;
+
+    SummaTtfCffDict td = {0};
+    if (!summa_ttf__cff_parse_dict(td_ptr, (size_t)td_len, &td) || !td.has_charstrings) {
+        return SUMMA_TTF_ERR_UNSUPPORTED;
+    }
+
+    uint16_t cs_cnt = 0u;
+    if (!summa_ttf__cff_index_info(cff, cff_len, td.charstrings_off, &cs_cnt, &pos) || cs_cnt == 0u) {
+        return SUMMA_TTF_ERR_TRUNCATED;
+    }
+    font->cff_charstrings_off  = td.charstrings_off;
+    font->cff_charstring_count = cs_cnt;
+    font->cff_is_cid           = td.is_cid;
+    font->cff_scale_x          = 1.0f;
+    font->cff_scale_y          = 1.0f;
+    if (td.has_font_matrix && isfinite(td.font_matrix[0]) && isfinite(td.font_matrix[3]) && td.font_matrix[0] > 0.0f &&
+        td.font_matrix[3] > 0.0f) {
+        font->cff_scale_x = td.font_matrix[0] * (float)font->units_per_em;
+        font->cff_scale_y = td.font_matrix[3] * (float)font->units_per_em;
+    }
+
+    if (td.has_fdarray && td.has_fdselect) {
+        uint16_t fd_cnt = 0u;
+        if (summa_ttf__cff_index_info(cff, cff_len, td.fdarray_off, &fd_cnt, &pos) && fd_cnt > 0u &&
+            td.fdselect_off < cff_len) {
+            font->cff_fdarray_off  = td.fdarray_off;
+            font->cff_fdselect_off = td.fdselect_off;
+        }
+    }
+
+    if (td.has_private && td.private_size > 0u &&
+        summa_ttf__range_ok(cff_len, td.private_off, (size_t)td.private_size)) {
+        SummaTtfCffDict pd = {0};
+        if (summa_ttf__cff_parse_dict(cff + td.private_off, (size_t)td.private_size, &pd) && pd.has_subrs) {
+            uint32_t lsubr_off = td.private_off + pd.subrs_rel_off;
+            if (lsubr_off >= td.private_off && lsubr_off < cff_len) {
+                uint16_t lsubr_cnt = 0u;
+                if (summa_ttf__cff_index_info(cff, cff_len, lsubr_off, &lsubr_cnt, &pos)) {
+                    font->cff_lsubrs_off  = lsubr_off;
+                    font->cff_lsubr_count = lsubr_cnt;
+                }
+            }
+        }
+    }
+
+    return SUMMA_TTF_OK;
+}
+
 SummaTtfError summa_ttf_init(SummaTtfFont* font, const uint8_t* data, size_t size, uint32_t font_index) {
     if (font == nullptr || data == nullptr) {
         return SUMMA_TTF_ERR_INVALID_ARG;
@@ -318,8 +696,6 @@ SummaTtfError summa_ttf_init(SummaTtfFont* font, const uint8_t* data, size_t siz
         if (font_index != 0u) {
             return SUMMA_TTF_ERR_INVALID_ARG;
         }
-    } else if (top_magic == SUMMA_TTF_TAG('O', 'T', 'T', 'O')) {
-        return SUMMA_TTF_ERR_UNSUPPORTED;
     } else {
         return SUMMA_TTF_ERR_BAD_MAGIC;
     }
@@ -328,9 +704,6 @@ SummaTtfError summa_ttf_init(SummaTtfFont* font, const uint8_t* data, size_t siz
         return SUMMA_TTF_ERR_TRUNCATED;
     }
     uint32_t sfnt_magic = summa_ttf__u32(data + font_offset);
-    if (sfnt_magic == SUMMA_TTF_TAG('O', 'T', 'T', 'O')) {
-        return SUMMA_TTF_ERR_UNSUPPORTED;
-    }
     if (!summa_ttf__is_sfnt_magic(sfnt_magic)) {
         return SUMMA_TTF_ERR_BAD_MAGIC;
     }
@@ -377,11 +750,14 @@ SummaTtfError summa_ttf_init(SummaTtfFont* font, const uint8_t* data, size_t siz
         } else if (tag == SUMMA_TTF_TAG('k', 'e', 'r', 'n')) {
             font->kern_off = off;
             font->kern_len = len;
+        } else if (tag == SUMMA_TTF_TAG('C', 'F', 'F', ' ')) {
+            font->cff_off = off;
+            font->cff_len = len;
         }
     }
 
     if (font->head_off == 0u || font->hhea_off == 0u || font->maxp_off == 0u || font->hmtx_off == 0u ||
-        font->loca_off == 0u || font->glyf_off == 0u || font->cmap_off == 0u) {
+        font->cmap_off == 0u) {
         memset(font, 0, sizeof(*font));
         return SUMMA_TTF_ERR_MISSING_TABLE;
     }
@@ -402,10 +778,6 @@ SummaTtfError summa_ttf_init(SummaTtfFont* font, const uint8_t* data, size_t siz
         memset(font, 0, sizeof(*font));
         return SUMMA_TTF_ERR_BAD_MAGIC;
     }
-    if (font->index_to_loc_format != 0 && font->index_to_loc_format != 1) {
-        memset(font, 0, sizeof(*font));
-        return SUMMA_TTF_ERR_UNSUPPORTED;
-    }
 
     const uint8_t* hhea = data + font->hhea_off;
     font->ascent        = summa_ttf__i16(hhea + 4u);
@@ -416,10 +788,27 @@ SummaTtfError summa_ttf_init(SummaTtfFont* font, const uint8_t* data, size_t siz
     const uint8_t* maxp = data + font->maxp_off;
     font->num_glyphs    = summa_ttf__u16(maxp + 4u);
 
-    size_t loca_entry_sz = (font->index_to_loc_format == 0) ? 2u : 4u;
-    if (!summa_ttf__range_ok(font->loca_len, 0u, ((size_t)font->num_glyphs + 1u) * loca_entry_sz)) {
-        memset(font, 0, sizeof(*font));
-        return SUMMA_TTF_ERR_TRUNCATED;
+    if (font->cff_off != 0u) {
+        font->is_cff          = true;
+        SummaTtfError cff_err = summa_ttf__cff_init(font);
+        if (cff_err != SUMMA_TTF_OK) {
+            memset(font, 0, sizeof(*font));
+            return cff_err;
+        }
+    } else {
+        if (font->loca_off == 0u || font->glyf_off == 0u) {
+            memset(font, 0, sizeof(*font));
+            return SUMMA_TTF_ERR_MISSING_TABLE;
+        }
+        if (font->index_to_loc_format != 0 && font->index_to_loc_format != 1) {
+            memset(font, 0, sizeof(*font));
+            return SUMMA_TTF_ERR_UNSUPPORTED;
+        }
+        size_t loca_entry_sz = (font->index_to_loc_format == 0) ? 2u : 4u;
+        if (!summa_ttf__range_ok(font->loca_len, 0u, ((size_t)font->num_glyphs + 1u) * loca_entry_sz)) {
+            memset(font, 0, sizeof(*font));
+            return SUMMA_TTF_ERR_TRUNCATED;
+        }
     }
 
     if (!summa_ttf__select_cmap(font)) {
@@ -686,9 +1075,113 @@ static bool summa_ttf__glyph_range(const SummaTtfFont* font, uint32_t glyph_id, 
     return true;
 }
 
+static void
+summa_ttf__expand_bbox_pt(float x, float y, float* min_x, float* min_y, float* max_x, float* max_y, bool* has) {
+    if (!*has) {
+        *min_x = x;
+        *max_x = x;
+        *min_y = y;
+        *max_y = y;
+        *has   = true;
+    } else {
+        if (x < *min_x) {
+            *min_x = x;
+        }
+        if (x > *max_x) {
+            *max_x = x;
+        }
+        if (y < *min_y) {
+            *min_y = y;
+        }
+        if (y > *max_y) {
+            *max_y = y;
+        }
+    }
+}
+
+static void summa_ttf__expand_cubic_1d(float p0, float p1, float p2, float p3, float* lo, float* hi) {
+    if (p3 < *lo) {
+        *lo = p3;
+    }
+    if (p3 > *hi) {
+        *hi = p3;
+    }
+    float a = -p0 + 3.0f * p1 - 3.0f * p2 + p3;
+    float b = 2.0f * (p0 - 2.0f * p1 + p2);
+    float c = p1 - p0;
+    float ts[2];
+    int   nt = 0;
+    if (fabsf(a) < 1e-6f) {
+        if (fabsf(b) >= 1e-6f) {
+            ts[nt++] = -c / b;
+        }
+    } else {
+        float disc = b * b - 4.0f * a * c;
+        if (disc >= 0.0f) {
+            float sd = sqrtf(disc);
+            ts[nt++] = (-b + sd) / (2.0f * a);
+            ts[nt++] = (-b - sd) / (2.0f * a);
+        }
+    }
+    for (int i = 0; i < nt; i++) {
+        float t = ts[i];
+        if (t > 0.0f && t < 1.0f) {
+            float mt = 1.0f - t;
+            float v  = mt * mt * mt * p0 + 3.0f * mt * mt * t * p1 + 3.0f * mt * t * t * p2 + t * t * t * p3;
+            if (v < *lo) {
+                *lo = v;
+            }
+            if (v > *hi) {
+                *hi = v;
+            }
+        }
+    }
+}
+
 bool summa_ttf_glyph_box(const SummaTtfFont* font, uint32_t glyph_id, SummaTtfBox* out_box) {
     if (font == nullptr || out_box == nullptr) {
         return false;
+    }
+    if (font->is_cff) {
+        SummaTtfVertex* verts = nullptr;
+        size_t          count = 0u;
+        if (!summa_ttf_glyph_shape(font, glyph_id, &verts, &count) || count == 0u) {
+            free(verts);
+            return false;
+        }
+        float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
+        float cx = 0.0f, cy = 0.0f;
+        bool  has = false;
+        for (size_t i = 0u; i < count; i++) {
+            SummaTtfVertex v = verts[i];
+            if (v.type == SUMMA_TTF_VMOVE || v.type == SUMMA_TTF_VLINE) {
+                summa_ttf__expand_bbox_pt(v.x, v.y, &min_x, &min_y, &max_x, &max_y, &has);
+                cx = v.x;
+                cy = v.y;
+            } else if (v.type == SUMMA_TTF_VCUBIC) {
+                if (!has) {
+                    summa_ttf__expand_bbox_pt(cx, cy, &min_x, &min_y, &max_x, &max_y, &has);
+                }
+                summa_ttf__expand_cubic_1d(cx, v.cx, v.cx1, v.x, &min_x, &max_x);
+                summa_ttf__expand_cubic_1d(cy, v.cy, v.cy1, v.y, &min_y, &max_y);
+                cx = v.x;
+                cy = v.y;
+            } else if (v.type == SUMMA_TTF_VCURVE) {
+                summa_ttf__expand_bbox_pt(v.cx, v.cy, &min_x, &min_y, &max_x, &max_y, &has);
+                summa_ttf__expand_bbox_pt(v.x, v.y, &min_x, &min_y, &max_x, &max_y, &has);
+                cx = v.x;
+                cy = v.y;
+            }
+        }
+        free(verts);
+        if (!has) {
+            return false;
+        }
+        out_box->x0 = (int32_t)floorf(min_x);
+        out_box->y0 = (int32_t)floorf(min_y);
+        out_box->x1 = (int32_t)ceilf(max_x);
+        out_box->y1 = (int32_t)ceilf(max_y);
+        return true;
     }
     uint32_t off = 0u;
     uint32_t len = 0u;
@@ -738,6 +1231,28 @@ typedef struct {
     size_t         cap;
 } SummaTtfPtVec;
 
+static bool summa_ttf__push_vtx_cubic(SummaTtfVec* vec, float x, float y, float cx0, float cy0, float cx1, float cy1) {
+    if (vec->count == vec->cap) {
+        size_t          next_cap = (vec->cap == 0u) ? 64u : vec->cap * 2u;
+        SummaTtfVertex* next     = (SummaTtfVertex*)realloc(vec->data, next_cap * sizeof(*next));
+        if (next == nullptr) {
+            return false;
+        }
+        vec->data = next;
+        vec->cap  = next_cap;
+    }
+    vec->data[vec->count++] = (SummaTtfVertex){
+        .x    = x,
+        .y    = y,
+        .cx   = cx0,
+        .cy   = cy0,
+        .cx1  = cx1,
+        .cy1  = cy1,
+        .type = SUMMA_TTF_VCUBIC,
+    };
+    return true;
+}
+
 static bool summa_ttf__push_vtx(SummaTtfVec* vec, uint8_t type, float x, float y, float cx, float cy) {
     if (vec->count == vec->cap) {
         size_t          next_cap = (vec->cap == 0u) ? 64u : vec->cap * 2u;
@@ -753,6 +1268,8 @@ static bool summa_ttf__push_vtx(SummaTtfVec* vec, uint8_t type, float x, float y
         .y    = y,
         .cx   = cx,
         .cy   = cy,
+        .cx1  = 0.0f,
+        .cy1  = 0.0f,
         .type = type,
     };
     return true;
@@ -1197,6 +1714,474 @@ static bool summa_ttf__shape_rec(
     return true;
 }
 
+typedef struct {
+    const SummaTtfFont* font;
+    const uint8_t*      cff;
+    size_t              cff_len;
+    uint32_t            lsubrs_off;
+    uint16_t            lsubr_count;
+    SummaTtfVec*        out_vec;
+    float               stack[64];
+    size_t              sp;
+    float               x;
+    float               y;
+    float               start_x;
+    float               start_y;
+    bool                subpath_open;
+    bool                has_width;
+    uint32_t            n_stems;
+    bool                done;
+} SummaTtfCffState;
+
+static int32_t summa_ttf__cff_subr_bias(uint16_t count) {
+    if (count < 1240u) {
+        return 107;
+    }
+    if (count < 33900u) {
+        return 1131;
+    }
+    return 32768;
+}
+
+static bool
+summa_ttf__cff_fdselect(const uint8_t* cff, size_t cff_len, uint32_t fdselect_off, uint32_t gid, uint8_t* out_fd) {
+    if (fdselect_off >= cff_len) {
+        return false;
+    }
+    uint8_t fmt = cff[fdselect_off];
+    if (fmt == 0u) {
+        if (!summa_ttf__range_ok(cff_len, (size_t)fdselect_off + 1u, (size_t)gid + 1u)) {
+            return false;
+        }
+        *out_fd = cff[fdselect_off + 1u + gid];
+        return true;
+    }
+    if (fmt == 3u) {
+        if (!summa_ttf__range_ok(cff_len, fdselect_off, 3u)) {
+            return false;
+        }
+        uint16_t n_ranges = summa_ttf__u16(cff + fdselect_off + 1u);
+        if (!summa_ttf__range_ok(cff_len, (size_t)fdselect_off + 3u, (size_t)n_ranges * 3u + 2u)) {
+            return false;
+        }
+        for (uint16_t i = 0u; i < n_ranges; i++) {
+            size_t   rec   = (size_t)fdselect_off + 3u + (size_t)i * 3u;
+            uint16_t first = summa_ttf__u16(cff + rec);
+            uint8_t  fd    = cff[rec + 2u];
+            uint16_t next  = summa_ttf__u16(cff + rec + 3u);
+            if (gid >= (uint32_t)first && gid < (uint32_t)next) {
+                *out_fd = fd;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool summa_ttf__cff_close_subpath(SummaTtfCffState* st) {
+    if (!st->subpath_open) {
+        return true;
+    }
+    st->subpath_open = false;
+    if (fabsf(st->x - st->start_x) > 1e-4f || fabsf(st->y - st->start_y) > 1e-4f) {
+        return summa_ttf__push_vtx(st->out_vec,
+                                   SUMMA_TTF_VLINE,
+                                   st->start_x * st->font->cff_scale_x,
+                                   st->start_y * st->font->cff_scale_y,
+                                   0.0f,
+                                   0.0f);
+    }
+    return true;
+}
+
+static bool summa_ttf__cff_moveto_rel(SummaTtfCffState* st, float dx, float dy) {
+    if (!summa_ttf__cff_close_subpath(st)) {
+        return false;
+    }
+    st->x += dx;
+    st->y += dy;
+    st->start_x      = st->x;
+    st->start_y      = st->y;
+    st->subpath_open = true;
+    return summa_ttf__push_vtx(
+        st->out_vec, SUMMA_TTF_VMOVE, st->x * st->font->cff_scale_x, st->y * st->font->cff_scale_y, 0.0f, 0.0f);
+}
+
+static bool summa_ttf__cff_lineto_rel(SummaTtfCffState* st, float dx, float dy) {
+    st->x += dx;
+    st->y += dy;
+    return summa_ttf__push_vtx(
+        st->out_vec, SUMMA_TTF_VLINE, st->x * st->font->cff_scale_x, st->y * st->font->cff_scale_y, 0.0f, 0.0f);
+}
+
+static bool
+summa_ttf__cff_curveto_rel(SummaTtfCffState* st, float dx1, float dy1, float dx2, float dy2, float dx3, float dy3) {
+    float cx0 = st->x + dx1;
+    float cy0 = st->y + dy1;
+    float cx1 = cx0 + dx2;
+    float cy1 = cy0 + dy2;
+    float ex  = cx1 + dx3;
+    float ey  = cy1 + dy3;
+    st->x     = ex;
+    st->y     = ey;
+    return summa_ttf__push_vtx_cubic(st->out_vec,
+                                     ex * st->font->cff_scale_x,
+                                     ey * st->font->cff_scale_y,
+                                     cx0 * st->font->cff_scale_x,
+                                     cy0 * st->font->cff_scale_y,
+                                     cx1 * st->font->cff_scale_x,
+                                     cy1 * st->font->cff_scale_y);
+}
+
+static bool summa_ttf__cff_run_cs(SummaTtfCffState* st, const uint8_t* code, uint32_t len, uint32_t depth) {
+    if (depth > SUMMA_TTF_MAX_COMPOUND_DEPTH) {
+        return false;
+    }
+    uint32_t pos = 0u;
+    while (pos < len && !st->done) {
+        uint8_t b = code[pos++];
+        if (b == 28u) {
+            if (!summa_ttf__range_ok(len, pos, 2u)) {
+                return false;
+            }
+            if (st->sp < 64u) {
+                st->stack[st->sp++] = (float)summa_ttf__i16(code + pos);
+            }
+            pos += 2u;
+        } else if (b >= 32u && b <= 246u) {
+            if (st->sp < 64u) {
+                st->stack[st->sp++] = (float)((int32_t)b - 139);
+            }
+        } else if (b >= 247u && b <= 250u) {
+            if (pos >= len) {
+                return false;
+            }
+            uint8_t b1 = code[pos++];
+            if (st->sp < 64u) {
+                st->stack[st->sp++] = (float)(((int32_t)b - 247) * 256 + (int32_t)b1 + 108);
+            }
+        } else if (b >= 251u && b <= 254u) {
+            if (pos >= len) {
+                return false;
+            }
+            uint8_t b1 = code[pos++];
+            if (st->sp < 64u) {
+                st->stack[st->sp++] = (float)(-((int32_t)b - 251) * 256 - (int32_t)b1 - 108);
+            }
+        } else if (b == 255u) {
+            if (!summa_ttf__range_ok(len, pos, 4u)) {
+                return false;
+            }
+            int32_t fx = (int32_t)summa_ttf__u32(code + pos);
+            if (st->sp < 64u) {
+                st->stack[st->sp++] = (float)fx / 65536.0f;
+            }
+            pos += 4u;
+        } else if (b == 10u || b == 29u) {
+            if (st->sp == 0u) {
+                return false;
+            }
+            int32_t        raw_idx  = (int32_t)st->stack[--st->sp];
+            bool           is_glob  = (b == 29u);
+            uint32_t       subr_off = is_glob ? st->font->cff_gsubrs_off : st->lsubrs_off;
+            uint16_t       subr_cnt = is_glob ? st->font->cff_gsubr_count : st->lsubr_count;
+            int32_t        idx      = raw_idx + summa_ttf__cff_subr_bias(subr_cnt);
+            const uint8_t* sp_ptr   = nullptr;
+            uint32_t       sp_len   = 0u;
+            if (idx < 0 || (uint32_t)idx >= (uint32_t)subr_cnt ||
+                !summa_ttf__cff_index_get(st->cff, st->cff_len, subr_off, (uint32_t)idx, &sp_ptr, &sp_len)) {
+                return false;
+            }
+            if (!summa_ttf__cff_run_cs(st, sp_ptr, sp_len, depth + 1u)) {
+                return false;
+            }
+        } else if (b == 11u) {
+            return true;
+        } else if (b == 14u) {
+            st->has_width = true;
+            if (!summa_ttf__cff_close_subpath(st)) {
+                return false;
+            }
+            st->sp   = 0u;
+            st->done = true;
+            return true;
+        } else if (b == 1u || b == 3u || b == 18u || b == 23u || b == 19u || b == 20u) {
+            size_t base = 0u;
+            if (!st->has_width && (st->sp & 1u) != 0u) {
+                base          = 1u;
+                st->has_width = true;
+            } else if (st->sp > 0u) {
+                st->has_width = true;
+            }
+            if (st->sp > base) {
+                st->n_stems += (uint32_t)((st->sp - base) / 2u);
+            }
+            st->sp = 0u;
+            if (b == 19u || b == 20u) {
+                uint32_t mask_bytes = (st->n_stems + 7u) / 8u;
+                if (!summa_ttf__range_ok(len, pos, mask_bytes)) {
+                    return false;
+                }
+                pos += mask_bytes;
+            }
+        } else if (b == 21u) {
+            size_t base   = (!st->has_width && st->sp > 2u) ? 1u : 0u;
+            st->has_width = true;
+            if (st->sp >= base + 2u) {
+                if (!summa_ttf__cff_moveto_rel(st, st->stack[base], st->stack[base + 1u])) {
+                    return false;
+                }
+            }
+            st->sp = 0u;
+        } else if (b == 22u) {
+            size_t base   = (!st->has_width && st->sp > 1u) ? 1u : 0u;
+            st->has_width = true;
+            if (st->sp >= base + 1u) {
+                if (!summa_ttf__cff_moveto_rel(st, st->stack[base], 0.0f)) {
+                    return false;
+                }
+            }
+            st->sp = 0u;
+        } else if (b == 4u) {
+            size_t base   = (!st->has_width && st->sp > 1u) ? 1u : 0u;
+            st->has_width = true;
+            if (st->sp >= base + 1u) {
+                if (!summa_ttf__cff_moveto_rel(st, 0.0f, st->stack[base])) {
+                    return false;
+                }
+            }
+            st->sp = 0u;
+        } else if (b == 5u) {
+            for (size_t j = 0u; j + 2u <= st->sp; j += 2u) {
+                if (!summa_ttf__cff_lineto_rel(st, st->stack[j], st->stack[j + 1u])) {
+                    return false;
+                }
+            }
+            st->sp = 0u;
+        } else if (b == 6u || b == 7u) {
+            bool horiz = (b == 6u);
+            for (size_t j = 0u; j < st->sp; j++) {
+                float dx = horiz ? st->stack[j] : 0.0f;
+                float dy = horiz ? 0.0f : st->stack[j];
+                if (!summa_ttf__cff_lineto_rel(st, dx, dy)) {
+                    return false;
+                }
+                horiz = !horiz;
+            }
+            st->sp = 0u;
+        } else if (b == 8u) {
+            for (size_t j = 0u; j + 6u <= st->sp; j += 6u) {
+                if (!summa_ttf__cff_curveto_rel(st,
+                                                st->stack[j],
+                                                st->stack[j + 1u],
+                                                st->stack[j + 2u],
+                                                st->stack[j + 3u],
+                                                st->stack[j + 4u],
+                                                st->stack[j + 5u])) {
+                    return false;
+                }
+            }
+            st->sp = 0u;
+        } else if (b == 24u) {
+            size_t j = 0u;
+            while (j + 8u <= st->sp) {
+                if (!summa_ttf__cff_curveto_rel(st,
+                                                st->stack[j],
+                                                st->stack[j + 1u],
+                                                st->stack[j + 2u],
+                                                st->stack[j + 3u],
+                                                st->stack[j + 4u],
+                                                st->stack[j + 5u])) {
+                    return false;
+                }
+                j += 6u;
+            }
+            if (j + 2u <= st->sp) {
+                if (!summa_ttf__cff_lineto_rel(st, st->stack[j], st->stack[j + 1u])) {
+                    return false;
+                }
+            }
+            st->sp = 0u;
+        } else if (b == 25u) {
+            size_t j = 0u;
+            while (j + 8u <= st->sp) {
+                if (!summa_ttf__cff_lineto_rel(st, st->stack[j], st->stack[j + 1u])) {
+                    return false;
+                }
+                j += 2u;
+            }
+            if (j + 6u <= st->sp) {
+                if (!summa_ttf__cff_curveto_rel(st,
+                                                st->stack[j],
+                                                st->stack[j + 1u],
+                                                st->stack[j + 2u],
+                                                st->stack[j + 3u],
+                                                st->stack[j + 4u],
+                                                st->stack[j + 5u])) {
+                    return false;
+                }
+            }
+            st->sp = 0u;
+        } else if (b == 26u) {
+            size_t j   = 0u;
+            float  dx1 = 0.0f;
+            if ((st->sp & 3u) == 1u && st->sp >= 5u) {
+                dx1 = st->stack[j++];
+            }
+            while (j + 4u <= st->sp) {
+                if (!summa_ttf__cff_curveto_rel(
+                        st, dx1, st->stack[j], st->stack[j + 1u], st->stack[j + 2u], 0.0f, st->stack[j + 3u])) {
+                    return false;
+                }
+                dx1 = 0.0f;
+                j += 4u;
+            }
+            st->sp = 0u;
+        } else if (b == 27u) {
+            size_t j   = 0u;
+            float  dy1 = 0.0f;
+            if ((st->sp & 3u) == 1u && st->sp >= 5u) {
+                dy1 = st->stack[j++];
+            }
+            while (j + 4u <= st->sp) {
+                if (!summa_ttf__cff_curveto_rel(
+                        st, st->stack[j], dy1, st->stack[j + 1u], st->stack[j + 2u], st->stack[j + 3u], 0.0f)) {
+                    return false;
+                }
+                dy1 = 0.0f;
+                j += 4u;
+            }
+            st->sp = 0u;
+        } else if (b == 30u || b == 31u) {
+            size_t j     = 0u;
+            bool   horiz = (b == 31u);
+            while (j + 4u <= st->sp) {
+                size_t rem = st->sp - j;
+                if (horiz) {
+                    float dx1 = st->stack[j];
+                    float dx2 = st->stack[j + 1u];
+                    float dy2 = st->stack[j + 2u];
+                    float dy3 = st->stack[j + 3u];
+                    float dx3 = (rem == 5u) ? st->stack[j + 4u] : 0.0f;
+                    j += (rem == 5u) ? 5u : 4u;
+                    if (!summa_ttf__cff_curveto_rel(st, dx1, 0.0f, dx2, dy2, dx3, dy3)) {
+                        return false;
+                    }
+                } else {
+                    float dy1 = st->stack[j];
+                    float dx2 = st->stack[j + 1u];
+                    float dy2 = st->stack[j + 2u];
+                    float dx3 = st->stack[j + 3u];
+                    float dy3 = (rem == 5u) ? st->stack[j + 4u] : 0.0f;
+                    j += (rem == 5u) ? 5u : 4u;
+                    if (!summa_ttf__cff_curveto_rel(st, 0.0f, dy1, dx2, dy2, dx3, dy3)) {
+                        return false;
+                    }
+                }
+                horiz = !horiz;
+            }
+            st->sp = 0u;
+        } else if (b == 12u) {
+            if (pos >= len) {
+                return false;
+            }
+            uint8_t op2 = code[pos++];
+            if (op2 == 34u && st->sp >= 7u) {
+                float dx1 = st->stack[0], dx2 = st->stack[1], dy2 = st->stack[2], dx3 = st->stack[3];
+                float dx4 = st->stack[4], dx5 = st->stack[5], dx6 = st->stack[6];
+                if (!summa_ttf__cff_curveto_rel(st, dx1, 0.0f, dx2, dy2, dx3, 0.0f) ||
+                    !summa_ttf__cff_curveto_rel(st, dx4, 0.0f, dx5, -dy2, dx6, 0.0f)) {
+                    return false;
+                }
+            } else if (op2 == 35u && st->sp >= 12u) {
+                if (!summa_ttf__cff_curveto_rel(
+                        st, st->stack[0], st->stack[1], st->stack[2], st->stack[3], st->stack[4], st->stack[5]) ||
+                    !summa_ttf__cff_curveto_rel(
+                        st, st->stack[6], st->stack[7], st->stack[8], st->stack[9], st->stack[10], st->stack[11])) {
+                    return false;
+                }
+            } else if (op2 == 36u && st->sp >= 9u) {
+                float dx1 = st->stack[0], dy1 = st->stack[1], dx2 = st->stack[2], dy2 = st->stack[3];
+                float dx3 = st->stack[4], dx4 = st->stack[5], dx5 = st->stack[6], dy5 = st->stack[7];
+                float dx6 = st->stack[8];
+                if (!summa_ttf__cff_curveto_rel(st, dx1, dy1, dx2, dy2, dx3, 0.0f) ||
+                    !summa_ttf__cff_curveto_rel(st, dx4, 0.0f, dx5, dy5, dx6, -(dy1 + dy2 + dy5))) {
+                    return false;
+                }
+            } else if (op2 == 37u && st->sp >= 11u) {
+                float dx1 = st->stack[0], dy1 = st->stack[1], dx2 = st->stack[2], dy2 = st->stack[3];
+                float dx3 = st->stack[4], dy3 = st->stack[5], dx4 = st->stack[6], dy4 = st->stack[7];
+                float dx5 = st->stack[8], dy5 = st->stack[9], d6 = st->stack[10];
+                float sx  = dx1 + dx2 + dx3 + dx4 + dx5;
+                float sy  = dy1 + dy2 + dy3 + dy4 + dy5;
+                float dx6 = (fabsf(sx) > fabsf(sy)) ? d6 : -sx;
+                float dy6 = (fabsf(sx) > fabsf(sy)) ? -sy : d6;
+                if (!summa_ttf__cff_curveto_rel(st, dx1, dy1, dx2, dy2, dx3, dy3) ||
+                    !summa_ttf__cff_curveto_rel(st, dx4, dy4, dx5, dy5, dx6, dy6)) {
+                    return false;
+                }
+            }
+            st->sp = 0u;
+        } else {
+            st->sp = 0u;
+        }
+    }
+    return true;
+}
+
+static bool summa_ttf__cff_glyph_shape(const SummaTtfFont* font, uint32_t glyph_id, SummaTtfVec* out_vec) {
+    if (glyph_id >= (uint32_t)font->cff_charstring_count) {
+        return false;
+    }
+    const uint8_t* cff     = font->data + font->cff_off;
+    size_t         cff_len = (size_t)font->cff_len;
+    const uint8_t* cs_ptr  = nullptr;
+    uint32_t       cs_len  = 0u;
+    if (!summa_ttf__cff_index_get(cff, cff_len, font->cff_charstrings_off, glyph_id, &cs_ptr, &cs_len)) {
+        return false;
+    }
+
+    SummaTtfCffState st = {
+        .font        = font,
+        .cff         = cff,
+        .cff_len     = cff_len,
+        .lsubrs_off  = font->cff_lsubrs_off,
+        .lsubr_count = font->cff_lsubr_count,
+        .out_vec     = out_vec,
+    };
+
+    if (font->cff_is_cid && font->cff_fdarray_off != 0u && font->cff_fdselect_off != 0u) {
+        uint8_t fd = 0u;
+        if (summa_ttf__cff_fdselect(cff, cff_len, font->cff_fdselect_off, glyph_id, &fd)) {
+            const uint8_t* fdd_ptr = nullptr;
+            uint32_t       fdd_len = 0u;
+            if (summa_ttf__cff_index_get(cff, cff_len, font->cff_fdarray_off, (uint32_t)fd, &fdd_ptr, &fdd_len)) {
+                SummaTtfCffDict fdd = {0};
+                if (summa_ttf__cff_parse_dict(fdd_ptr, (size_t)fdd_len, &fdd) && fdd.has_private &&
+                    fdd.private_size > 0u && summa_ttf__range_ok(cff_len, fdd.private_off, (size_t)fdd.private_size)) {
+                    SummaTtfCffDict pd = {0};
+                    if (summa_ttf__cff_parse_dict(cff + fdd.private_off, (size_t)fdd.private_size, &pd) &&
+                        pd.has_subrs) {
+                        uint32_t lsubr_off = fdd.private_off + pd.subrs_rel_off;
+                        uint16_t lcnt      = 0u;
+                        uint32_t end_off   = 0u;
+                        if (lsubr_off >= fdd.private_off &&
+                            summa_ttf__cff_index_info(cff, cff_len, lsubr_off, &lcnt, &end_off)) {
+                            st.lsubrs_off  = lsubr_off;
+                            st.lsubr_count = lcnt;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!summa_ttf__cff_run_cs(&st, cs_ptr, cs_len, 0u)) {
+        return false;
+    }
+    return summa_ttf__cff_close_subpath(&st);
+}
+
 bool summa_ttf_glyph_shape(const SummaTtfFont* font,
                            uint32_t            glyph_id,
                            SummaTtfVertex**    out_vertices,
@@ -1207,7 +2192,17 @@ bool summa_ttf_glyph_shape(const SummaTtfFont* font,
     *out_vertices = nullptr;
     *out_count    = 0u;
 
-    SummaTtfVec   vec = {0};
+    SummaTtfVec vec = {0};
+    if (font->is_cff) {
+        if (!summa_ttf__cff_glyph_shape(font, glyph_id, &vec)) {
+            free(vec.data);
+            return false;
+        }
+        *out_vertices = vec.data;
+        *out_count    = vec.count;
+        return true;
+    }
+
     SummaTtfPtVec pts = {0};
     if (!summa_ttf__shape_rec(font, glyph_id, 0u, &vec, &pts)) {
         free(vec.data);
@@ -1344,6 +2339,41 @@ static void summa_ttf__flatten_quad(
     summa_ttf__flatten_quad(r, rx, ry, q1x, q1y, x1, y1, depth + 1u);
 }
 
+static void summa_ttf__flatten_cubic(SummaTtfRaster* r,
+                                     float           x0,
+                                     float           y0,
+                                     float           cx0,
+                                     float           cy0,
+                                     float           cx1,
+                                     float           cy1,
+                                     float           x1,
+                                     float           y1,
+                                     uint32_t        depth) {
+    float ux = 3.0f * cx0 - 2.0f * x0 - x1;
+    float uy = 3.0f * cy0 - 2.0f * y0 - y1;
+    float vx = 3.0f * cx1 - x0 - 2.0f * x1;
+    float vy = 3.0f * cy1 - y0 - 2.0f * y1;
+    if (depth >= SUMMA_TTF_MAX_CURVE_DEPTH ||
+        (fmaxf(ux * ux, vx * vx) + fmaxf(uy * uy, vy * vy)) <= 16.0f * SUMMA_TTF_FLATNESS_SQ) {
+        summa_ttf__accum_edge(r, x0, y0, x1, y1);
+        return;
+    }
+    float x01   = 0.5f * (x0 + cx0);
+    float y01   = 0.5f * (y0 + cy0);
+    float x12   = 0.5f * (cx0 + cx1);
+    float y12   = 0.5f * (cy0 + cy1);
+    float x23   = 0.5f * (cx1 + x1);
+    float y23   = 0.5f * (cy1 + y1);
+    float x012  = 0.5f * (x01 + x12);
+    float y012  = 0.5f * (y01 + y12);
+    float x123  = 0.5f * (x12 + x23);
+    float y123  = 0.5f * (y12 + y23);
+    float x0123 = 0.5f * (x012 + x123);
+    float y0123 = 0.5f * (y012 + y123);
+    summa_ttf__flatten_cubic(r, x0, y0, x01, y01, x012, y012, x0123, y0123, depth + 1u);
+    summa_ttf__flatten_cubic(r, x0123, y0123, x123, y123, x23, y23, x1, y1, depth + 1u);
+}
+
 bool summa_ttf_rasterize_glyph(const SummaTtfFont* font,
                                uint32_t            glyph_id,
                                float               scale_x,
@@ -1416,6 +2446,14 @@ bool summa_ttf_rasterize_glyph(const SummaTtfFont* font,
             float pcx = v.cx * scale_x - ox;
             float pcy = -v.cy * scale_y - oy;
             summa_ttf__flatten_quad(&raster, cur_x, cur_y, pcx, pcy, px, py, 0u);
+            cur_x = px;
+            cur_y = py;
+        } else if (v.type == SUMMA_TTF_VCUBIC) {
+            float pcx0 = v.cx * scale_x - ox;
+            float pcy0 = -v.cy * scale_y - oy;
+            float pcx1 = v.cx1 * scale_x - ox;
+            float pcy1 = -v.cy1 * scale_y - oy;
+            summa_ttf__flatten_cubic(&raster, cur_x, cur_y, pcx0, pcy0, pcx1, pcy1, px, py, 0u);
             cur_x = px;
             cur_y = py;
         }

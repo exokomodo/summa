@@ -432,7 +432,15 @@ static void summa_term__linefeed(SummaTerminal* t) {
         t->cursor_y++;
 }
 
+static bool summa_term__is_zero_width(uint32_t cp) {
+    return (cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x1AB0u && cp <= 0x1AFFu) || (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
+           (cp >= 0x200Bu && cp <= 0x200Fu) || (cp >= 0x20D0u && cp <= 0x20FFu) || (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
+           (cp >= 0xFE20u && cp <= 0xFE2Fu) || cp == 0xFEFFu || (cp >= 0xE0100u && cp <= 0xE01EFu);
+}
+
 static void summa_term__put_cp(SummaTerminal* t, uint32_t cp) {
+    if (summa_term__is_zero_width(cp))
+        return;
     if (t->wrap_pending) {
         t->cursor_x = 0u;
         summa_term__linefeed(t);

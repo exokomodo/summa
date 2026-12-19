@@ -1205,6 +1205,7 @@ static void bred_editor_reload_scaled_font(BredEditor* ed) {
     if (fid == 0)
         return;
     if (ed->font_id != 0) {
+        km_font_copy_fallbacks(&ed->engine->fonts, fid, ed->font_id);
         km_font_destroy(&ed->engine->fonts, &ed->engine->textures, ed->font_id);
     }
     ed->font_id   = fid;

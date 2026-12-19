@@ -4732,6 +4732,28 @@ static void test_multi_buffer_tab_bar_and_navigation(void) {
     }
 }
 
+static void test_bred_fallback_font_preserved_across_zoom_and_scheme_api(void) {
+    SCOPED_BRED_ENG(eng, 800u, 600u)
+    SCOPED_BRED_ED(ed, eng) {
+        SUMMA_TEST_ASSERT(eng != nullptr && ed != nullptr);
+        SUMMA_TEST_ASSERT(bred_editor_load_font(ed, eng, "komodo/tests/data/test_mono.ttf", 16.0f));
+        const KmFont* f0 = km_font_get(&eng->fonts, ed->font_id);
+        SUMMA_TEST_ASSERT(f0 != nullptr);
+        SUMMA_TEST_ASSERT_EQ(0u, f0->fallback_count);
+
+        char out[256] = {0};
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(
+            ed, "(bred/add-fallback-font! \"komodo/tests/data/test_mono.ttf\")", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(strstr(out, "#t") != nullptr);
+        SUMMA_TEST_ASSERT_EQ(1u, km_font_get(&eng->fonts, ed->font_id)->fallback_count);
+
+        /* Text scale increase reloads primary font and must preserve attached fallbacks */
+        send_key_step(eng, ed, '=', KM_MOD_GUI);
+        SUMMA_TEST_ASSERT(fabsf(ed->font_size - 18.0f) < 0.01f);
+        SUMMA_TEST_ASSERT_EQ(1u, km_font_get(&eng->fonts, ed->font_id)->fallback_count);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -4770,5 +4792,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_bred_embedded_terminal);
     SUMMA_TEST_RUN(test_bred_embedded_terminal_clipboard_and_cross_platform_shortcuts);
     SUMMA_TEST_RUN(test_multi_buffer_tab_bar_and_navigation);
+    SUMMA_TEST_RUN(test_bred_fallback_font_preserved_across_zoom_and_scheme_api);
     return summa_test_end();
 }

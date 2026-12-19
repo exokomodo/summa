@@ -97,6 +97,19 @@ SummaTermPty* summa_term_pty_spawn(uint32_t cols, uint32_t rows, const char* she
         }
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
+        const char* lang = getenv("LANG");
+        if (!lang || !lang[0] || strcmp(lang, "C") == 0 || strcmp(lang, "POSIX") == 0) {
+            setenv("LANG", "en_US.UTF-8", 1);
+        }
+#ifdef IUTF8
+        {
+            struct termios tio;
+            if (tcgetattr(STDIN_FILENO, &tio) == 0) {
+                tio.c_iflag |= (tcflag_t)IUTF8;
+                tcsetattr(STDIN_FILENO, TCSANOW, &tio);
+            }
+        }
+#endif
         char ready = 1;
         if (write(sync_pipe[1], &ready, 1u) < 0) {
             /* ignore */

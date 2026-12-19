@@ -406,9 +406,298 @@ static void test_terminal_kernel_clipboard_large_bracketed_and_copy(void) {
     }
 }
 
+typedef struct {
+    uint8_t* data;
+    size_t   len;
+    size_t   cap;
+} TAppBuf;
+
+static void tab_push(TAppBuf* b, uint8_t v) {
+    if (b->len == b->cap) {
+        size_t   nc = b->cap ? b->cap * 2u : 128u;
+        uint8_t* p  = realloc(b->data, nc);
+        SUMMA_TEST_ASSERT(p != nullptr);
+        b->data = p;
+        b->cap  = nc;
+    }
+    b->data[b->len++] = v;
+}
+static void tab_u16(TAppBuf* b, uint16_t v) {
+    tab_push(b, (uint8_t)(v >> 8u));
+    tab_push(b, (uint8_t)v);
+}
+static void tab_i16(TAppBuf* b, int16_t v) {
+    tab_u16(b, (uint16_t)v);
+}
+static void tab_u32(TAppBuf* b, uint32_t v) {
+    tab_u16(b, (uint16_t)(v >> 16u));
+    tab_u16(b, (uint16_t)v);
+}
+static void tab_zeros(TAppBuf* b, size_t n) {
+    for (size_t i = 0u; i < n; ++i)
+        tab_push(b, 0u);
+}
+static void tab_append(TAppBuf* b, const uint8_t* src, size_t n) {
+    for (size_t i = 0u; i < n; ++i)
+        tab_push(b, src[i]);
+}
+static void tab_cff_int(TAppBuf* b, int32_t v) {
+    if (v >= -107 && v <= 107) {
+        tab_push(b, (uint8_t)(v + 139));
+    } else {
+        tab_push(b, 28u);
+        tab_i16(b, (int16_t)v);
+    }
+}
+static void tab_cff_index(TAppBuf* out, const TAppBuf* items, size_t count) {
+    tab_u16(out, (uint16_t)count);
+    if (count == 0u)
+        return;
+    tab_push(out, 4u);
+    uint32_t off = 1u;
+    tab_u32(out, off);
+    for (size_t i = 0u; i < count; ++i) {
+        off += (uint32_t)items[i].len;
+        tab_u32(out, off);
+    }
+    for (size_t i = 0u; i < count; ++i)
+        tab_append(out, items[i].data, items[i].len);
+}
+static uint32_t tab_tag(char a, char b, char c, char d) {
+    return ((uint32_t)(uint8_t)a << 24u) | ((uint32_t)(uint8_t)b << 16u) | ((uint32_t)(uint8_t)c << 8u) |
+           (uint32_t)(uint8_t)d;
+}
+
+static uint8_t* build_term_synth_nerd_otf(size_t* out_len) {
+    /* GID 1 (U+E0B0): full cell solid block; GID 2 (U+F07B): filled 0..600 x 0..800; GID 3 (U+F024B): hollow */
+    TAppBuf cs[4] = {0};
+    tab_push(&cs[0], 14u);
+
+    tab_cff_int(&cs[1], 0);
+    tab_cff_int(&cs[1], -200);
+    tab_push(&cs[1], 21u);
+    tab_cff_int(&cs[1], 1000);
+    tab_cff_int(&cs[1], 600);
+    tab_cff_int(&cs[1], -1000);
+    tab_push(&cs[1], 7u);
+    tab_push(&cs[1], 14u);
+
+    tab_cff_int(&cs[2], 0);
+    tab_cff_int(&cs[2], 0);
+    tab_push(&cs[2], 21u);
+    tab_cff_int(&cs[2], 800);
+    tab_cff_int(&cs[2], 600);
+    tab_cff_int(&cs[2], -800);
+    tab_push(&cs[2], 7u);
+    tab_push(&cs[2], 14u);
+
+    tab_cff_int(&cs[3], 0);
+    tab_cff_int(&cs[3], 0);
+    tab_push(&cs[3], 21u);
+    tab_cff_int(&cs[3], 600);
+    tab_cff_int(&cs[3], 600);
+    tab_cff_int(&cs[3], -600);
+    tab_push(&cs[3], 7u);
+    tab_cff_int(&cs[3], -450);
+    tab_cff_int(&cs[3], 150);
+    tab_push(&cs[3], 21u);
+    tab_cff_int(&cs[3], 300);
+    tab_cff_int(&cs[3], 300);
+    tab_cff_int(&cs[3], -300);
+    tab_push(&cs[3], 6u);
+    tab_push(&cs[3], 14u);
+
+    TAppBuf cs_idx = {0}, name_idx = {0}, fname = {0}, str_idx = {0}, gsubr_idx = {0}, td = {0}, td_idx = {0};
+    tab_cff_index(&cs_idx, cs, 4u);
+    tab_append(&fname, (const uint8_t*)"TermNF", 6u);
+    tab_cff_index(&name_idx, &fname, 1u);
+    tab_cff_index(&str_idx, nullptr, 0u);
+    tab_cff_index(&gsubr_idx, nullptr, 0u);
+    uint32_t td_idx_len = 2u + 1u + 2u * 4u + 6u;
+    uint32_t cs_off     = 4u + (uint32_t)name_idx.len + td_idx_len + (uint32_t)str_idx.len + (uint32_t)gsubr_idx.len;
+    tab_push(&td, 29u);
+    tab_u32(&td, cs_off);
+    tab_push(&td, 17u);
+    tab_cff_index(&td_idx, &td, 1u);
+
+    TAppBuf cff = {0};
+    tab_push(&cff, 1u);
+    tab_push(&cff, 0u);
+    tab_push(&cff, 4u);
+    tab_push(&cff, 4u);
+    tab_append(&cff, name_idx.data, name_idx.len);
+    tab_append(&cff, td_idx.data, td_idx.len);
+    tab_append(&cff, str_idx.data, str_idx.len);
+    tab_append(&cff, gsubr_idx.data, gsubr_idx.len);
+    tab_append(&cff, cs_idx.data, cs_idx.len);
+
+    TAppBuf head = {0}, hhea = {0}, maxp = {0}, hmtx = {0}, cmap = {0};
+    tab_u32(&head, 0x00010000u);
+    tab_u32(&head, 0x00010000u);
+    tab_zeros(&head, 4u);
+    tab_u32(&head, 0x5F0F3CF5u);
+    tab_u16(&head, 0u);
+    tab_u16(&head, 1000u);
+    tab_zeros(&head, 30u);
+    tab_i16(&head, 0);
+    tab_i16(&head, 0);
+
+    tab_u32(&hhea, 0x00010000u);
+    tab_i16(&hhea, 800);
+    tab_i16(&hhea, -200);
+    tab_i16(&hhea, 0);
+    tab_zeros(&hhea, 24u);
+    tab_u16(&hhea, 4u);
+
+    tab_u32(&maxp, 0x00005000u);
+    tab_u16(&maxp, 4u);
+
+    for (int i = 0; i < 4; ++i) {
+        tab_u16(&hmtx, 600u);
+        tab_i16(&hmtx, 0);
+    }
+
+    tab_u16(&cmap, 0u);
+    tab_u16(&cmap, 1u);
+    tab_u16(&cmap, 3u);
+    tab_u16(&cmap, 10u);
+    tab_u32(&cmap, 12u);
+    tab_u16(&cmap, 12u);
+    tab_u16(&cmap, 0u);
+    tab_u32(&cmap, 16u + 3u * 12u);
+    tab_u32(&cmap, 0u);
+    tab_u32(&cmap, 3u);
+    tab_u32(&cmap, 0xE0B0u);
+    tab_u32(&cmap, 0xE0B0u);
+    tab_u32(&cmap, 1u);
+    tab_u32(&cmap, 0xF07Bu);
+    tab_u32(&cmap, 0xF07Bu);
+    tab_u32(&cmap, 2u);
+    tab_u32(&cmap, 0xF024Bu);
+    tab_u32(&cmap, 0xF024Bu);
+    tab_u32(&cmap, 3u);
+
+    struct {
+        uint32_t tag;
+        TAppBuf  buf;
+    } tabs[6] = {
+        {tab_tag('C', 'F', 'F', ' '), cff},
+        {tab_tag('c', 'm', 'a', 'p'), cmap},
+        {tab_tag('h', 'e', 'a', 'd'), head},
+        {tab_tag('h', 'h', 'e', 'a'), hhea},
+        {tab_tag('h', 'm', 't', 'x'), hmtx},
+        {tab_tag('m', 'a', 'x', 'p'), maxp},
+    };
+    TAppBuf sfnt = {0};
+    tab_u32(&sfnt, tab_tag('O', 'T', 'T', 'O'));
+    tab_u16(&sfnt, 6u);
+    tab_u16(&sfnt, 16u);
+    tab_u16(&sfnt, 0u);
+    tab_u16(&sfnt, 0u);
+    size_t dir = sfnt.len;
+    tab_zeros(&sfnt, 6u * 16u);
+    for (size_t i = 0u; i < 6u; ++i) {
+        while ((sfnt.len & 3u) != 0u)
+            tab_push(&sfnt, 0u);
+        uint32_t off = (uint32_t)sfnt.len;
+        uint32_t len = (uint32_t)tabs[i].buf.len;
+        tab_append(&sfnt, tabs[i].buf.data, len);
+        size_t   rec         = dir + i * 16u;
+        uint32_t tag         = tabs[i].tag;
+        sfnt.data[rec + 0u]  = (uint8_t)(tag >> 24u);
+        sfnt.data[rec + 1u]  = (uint8_t)(tag >> 16u);
+        sfnt.data[rec + 2u]  = (uint8_t)(tag >> 8u);
+        sfnt.data[rec + 3u]  = (uint8_t)tag;
+        sfnt.data[rec + 8u]  = (uint8_t)(off >> 24u);
+        sfnt.data[rec + 9u]  = (uint8_t)(off >> 16u);
+        sfnt.data[rec + 10u] = (uint8_t)(off >> 8u);
+        sfnt.data[rec + 11u] = (uint8_t)off;
+        sfnt.data[rec + 12u] = (uint8_t)(len >> 24u);
+        sfnt.data[rec + 13u] = (uint8_t)(len >> 16u);
+        sfnt.data[rec + 14u] = (uint8_t)(len >> 8u);
+        sfnt.data[rec + 15u] = (uint8_t)len;
+    }
+    while ((sfnt.len & 3u) != 0u)
+        tab_push(&sfnt, 0u);
+    for (size_t i = 0u; i < 6u; ++i)
+        free(tabs[i].buf.data);
+    for (size_t i = 0u; i < 4u; ++i)
+        free(cs[i].data);
+    free(cs_idx.data);
+    free(name_idx.data);
+    free(fname.data);
+    free(str_idx.data);
+    free(gsubr_idx.data);
+    free(td.data);
+    free(td_idx.data);
+    *out_len = sfnt.len;
+    return sfnt.data;
+}
+
+typedef uint8_t* TermBytePtr;
+#define SCOPED_TERM_BYTES(var, init) SUMMA_TEST_SCOPED_VALUE(TermBytePtr, var, init, free)
+
+static void test_terminal_nerd_font_rendering_and_cell_fit(void) {
+    size_t otf_len = 0u;
+    SCOPED_ENG(eng, 400u, 120u)
+    SCOPED_EMBED_TERM(st, 40u, 6u, "/bin/sh", nullptr)
+    SCOPED_TERM_BYTES(otf, build_term_synth_nerd_otf(&otf_len)) {
+        SUMMA_TEST_ASSERT(st != nullptr);
+        KmFontId fid = km_font_load_ttf_file(&eng->fonts, &eng->textures, "komodo/tests/data/test_mono.ttf", 16.0f);
+        SUMMA_TEST_ASSERT(fid != 0u);
+        SUMMA_TEST_ASSERT(km_font_add_fallback_memory(&eng->fonts, fid, otf, otf_len));
+
+        SummaTerminal* t = terminal_kernel_state(st);
+        summa_terminal_clear(t, true);
+        const char* prompt = "\xEE\x82\xB0 \xEF\x81\xBB \xF3\xB0\x89\x8B OK";
+        summa_terminal_feed(t, prompt, strlen(prompt));
+        t->cursor_visible = false;
+
+        km_engine_begin_step(eng, 0.016f);
+        SUMMA_TEST_ASSERT(terminal_kernel_pump_and_render(
+            st, &eng->draw, &eng->fonts, fid, (KmRect){0.0f, 0.0f, 400.0f, 120.0f}, nullptr, false, 0.0f));
+        km_engine_end_step(eng, true);
+
+        bool saw_e0b0  = false;
+        bool saw_f07b  = false;
+        bool saw_f024b = false;
+        for (size_t i = 0u; i < eng->draw.count; ++i) {
+            const KmDrawCmd* cmd = &eng->draw.cmds[i];
+            if (cmd->kind != KM_CMD_TEXT || cmd->as.text.font != fid)
+                continue;
+            const char* s = km_draw_cmd_text_ptr(&eng->draw, cmd);
+            if (cmd->as.text.len == 3u && memcmp(s, "\xEE\x82\xB0", 3u) == 0) {
+                saw_e0b0 = true;
+                SUMMA_TEST_ASSERT(cmd->as.text.y == 4.0f);
+            } else if (cmd->as.text.len == 3u && memcmp(s, "\xEF\x81\xBB", 3u) == 0) {
+                saw_f07b = true;
+                SUMMA_TEST_ASSERT(cmd->as.text.y == 4.0f);
+            } else if (cmd->as.text.len == 4u && memcmp(s, "\xF3\xB0\x89\x8B", 4u) == 0) {
+                saw_f024b = true;
+                SUMMA_TEST_ASSERT(cmd->as.text.y == 4.0f);
+            }
+        }
+        SUMMA_TEST_ASSERT(saw_e0b0);
+        SUMMA_TEST_ASSERT(saw_f07b);
+        SUMMA_TEST_ASSERT(saw_f024b);
+
+        /* Ensure U+E0B0 solid block rendered lit pixels in cell 0 */
+        uint32_t bg_r = km_fb_get_pixel(&eng->fb, 390u, 110u).r;
+        uint32_t lit  = 0u;
+        for (uint32_t y = 4u; y < 20u; ++y) {
+            for (uint32_t x = 4u; x < 14u; ++x) {
+                if (km_fb_get_pixel(&eng->fb, x, y).r > bg_r + 80u)
+                    lit++;
+            }
+        }
+        SUMMA_TEST_ASSERT(lit > 30u);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("terminal_app", argc, argv);
     SUMMA_TEST_RUN(test_terminal_kernel_pty_cartridge_mcp_and_scheme);
     SUMMA_TEST_RUN(test_terminal_kernel_clipboard_large_bracketed_and_copy);
+    SUMMA_TEST_RUN(test_terminal_nerd_font_rendering_and_cell_fit);
     return summa_test_end();
 }
