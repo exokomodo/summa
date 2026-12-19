@@ -397,6 +397,7 @@ void bred_editor_tick(BredEditor* ed) {
     if (!ed)
         return;
     bred_shell_poll(ed);
+    bred_project_compile_poll(ed);
 }
 
 bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {
@@ -420,6 +421,7 @@ bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
     if (!ed || idx >= ed->buffer_count)
         return false;
     bred_shell_on_buffer_killed(ed, idx);
+    bred_project_on_buffer_killed(ed, idx);
     bred_buffer_free(&ed->buffers[idx]);
     if (idx + 1u < ed->buffer_count) {
         memmove(&ed->buffers[idx], &ed->buffers[idx + 1u], (ed->buffer_count - idx - 1u) * sizeof(BredBuffer));
@@ -1551,6 +1553,7 @@ static bool bred_cmd_mx(BredEditor* ed) {
                                     ? (ed->kmacro_rec_len - ed->kmacro_trigger_strokes)
                                     : 0u;
     }
+    ed->uarg_reading_digits = false;
     bred_minibuffer_open(ed, BRED_MINI_MX, "");
     return true;
 }
@@ -1597,8 +1600,28 @@ static bool bred_cmd_grep_regexp(BredEditor* ed) {
     return true;
 }
 static bool bred_cmd_compile(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_COMPILE, ed->last_compile_cmd);
+    bool had_uarg = false;
+    (void)bred_uarg_take(ed, &had_uarg);
+    ed->compile_pending_dir[0] = '\0';
+    ed->compile_pending_cmd[0] = '\0';
+    if (had_uarg) {
+        char init_dir[BRED_PATH_CAP] = {};
+        if (ed->last_compile_dir[0]) {
+            snprintf(init_dir, sizeof(init_dir), "%.511s", ed->last_compile_dir);
+        } else if (!bred_project_detect_root(ed, init_dir, sizeof(init_dir))) {
+            snprintf(init_dir, sizeof(init_dir), ".");
+        }
+        bred_minibuffer_open(ed, BRED_MINI_COMPILE_DIR, init_dir);
+    } else {
+        bred_minibuffer_open(ed, BRED_MINI_COMPILE, ed->last_compile_cmd);
+    }
     return true;
+}
+static bool bred_cmd_recompile(BredEditor* ed) {
+    return bred_project_recompile(ed);
+}
+static bool bred_cmd_compile_kill(BredEditor* ed) {
+    return bred_project_compile_kill(ed);
 }
 static bool bred_cmd_next_error(BredEditor* ed) {
     return bred_project_next_error(ed);
@@ -1646,12 +1669,14 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     bred_kmacro_abort_recording(ed);
     if (ed->kmacro_replaying)
         ed->bell_triggered = true;
-    ed->mouse_dragging_text = false;
-    ed->mouse_drag_divider  = nullptr;
-    ed->mini_mode           = BRED_MINI_NONE;
-    ed->mini_input[0]       = '\0';
-    ed->mini_cursor         = 0;
-    ed->mini_select_all     = false;
+    ed->mouse_dragging_text    = false;
+    ed->mouse_drag_divider     = nullptr;
+    ed->mini_mode              = BRED_MINI_NONE;
+    ed->mini_input[0]          = '\0';
+    ed->mini_cursor            = 0;
+    ed->mini_select_all        = false;
+    ed->compile_pending_cmd[0] = '\0';
+    ed->compile_pending_dir[0] = '\0';
     bred_minibuffer_clear_candidates(ed);
     BredPane* ap = bred_editor_active_pane(ed);
     if (ap) {
@@ -2003,7 +2028,18 @@ static void bred_register_builtins(BredEditor* ed) {
          "Project & Build",
          "Regex search project files into *grep* buffer",
          bred_cmd_grep_regexp},
-        {"compile", "Project & Build", "Run shell command into *compilation* buffer", bred_cmd_compile},
+        {"compile",
+         "Project & Build",
+         "Run compile command async into *compilation* (C-u overrides dir)",
+         bred_cmd_compile},
+        {"recompile",
+         "Project & Build",
+         "Re-run last compile command in saved directory without prompting",
+         bred_cmd_recompile},
+        {"compile-kill",
+         "Project & Build",
+         "Interrupt and kill running *compilation* process group",
+         bred_cmd_compile_kill},
         {"shell", "Project & Build", "Open interactive non-blocking *shell* buffer", bred_cmd_shell},
         {"term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
         {"ansi-term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
@@ -2206,6 +2242,9 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-M-%", "query-replace-regexp"},
         {"M-&", "async-shell-command"},
         {"C-c C-c", "shell-interrupt"},
+        {"C-c C-k", "compile-kill"},
+        {"C-c c", "recompile"},
+        {"C-c C", "compile"},
         {"C-c t", "term"},
         {"M-g g", "goto-line"},
         {"M-x", "execute-extended-command"},
@@ -2279,6 +2318,8 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"S-F5", "dbg-stop"},
         {"C-S-F5", "dbg-restart"},
         {"F6", "dbg-pause"},
+        {"F7", "recompile"},
+        {"S-F7", "compile"},
         {"F9", "dbg-toggle-breakpoint"},
         {"F10", "dbg-step-over"},
         {"F11", "dbg-step-into"},
@@ -2618,7 +2659,8 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
             bred_project_echo_diagnostic_at_point(ed);
         }
     }
-    if (strcmp(cmd_name, "universal-argument") != 0 && strcmp(cmd_name, "kmacro-end-and-call-macro") != 0) {
+    if (strcmp(cmd_name, "universal-argument") != 0 && strcmp(cmd_name, "kmacro-end-and-call-macro") != 0 &&
+        strcmp(cmd_name, "execute-extended-command") != 0) {
         bred_uarg_reset(ed);
     }
     return ok;

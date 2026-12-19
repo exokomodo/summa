@@ -1,9 +1,17 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_editor.h>
 #include <bred/bred_project.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,7 +19,9 @@
 #include <string.h>
 #include <summa/regex/regex.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -1584,20 +1594,341 @@ bool bred_project_query_replace_regexp(
     return true;
 }
 
-static bool bred_append_shell_single_quoted(BredProjText* tb, const char* s) {
-    bred_tb_append_n(tb, "'", 1u);
-    for (const char* p = s; *p; ++p) {
-        if (*p == '\'') {
-            bred_tb_append_n(tb, "'\\''", 4u);
-        } else {
-            bred_tb_append_n(tb, p, 1u);
+struct BredCompileProc {
+    bool         running;
+    bool         killed;
+    bool         truncated;
+    bool         eof_reached;
+    bool         user_moved_cursor;
+    pid_t        pid;
+    pid_t        pgid;
+    int          read_fd;
+    size_t       total_bytes;
+    size_t       cur_line;
+    size_t       last_known_cursor_line;
+    BredProjText line_buf;
+    char         cmd[BRED_PATH_CAP];
+    char         work_dir[BRED_PATH_CAP];
+};
+
+static void bred_compile_set_nonblock_cloexec(int fd) {
+    if (fd < 0)
+        return;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    int fdfl = fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0) {
+        (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    }
+}
+
+static struct BredCompileProc* bred_compile_ensure_proc(BredEditor* ed) {
+    if (!ed)
+        return nullptr;
+    if (!ed->compile_proc) {
+        ed->compile_proc = calloc(1u, sizeof(struct BredCompileProc));
+        if (!ed->compile_proc)
+            return nullptr;
+        ed->compile_proc->pid     = -1;
+        ed->compile_proc->pgid    = -1;
+        ed->compile_proc->read_fd = -1;
+    }
+    return ed->compile_proc;
+}
+
+static void bred_compile_append_buffer(BredEditor* ed, const char* text, size_t len) {
+    if (!ed || !text || len == 0)
+        return;
+    size_t cidx = bred_editor_find_buffer(ed, "*compilation*");
+    if (cidx == BRED_INVALID_IDX)
+        return;
+    BredBuffer* cbuf       = &ed->buffers[cidx];
+    size_t      saved_line = cbuf->cursor_line;
+    size_t      saved_col  = cbuf->cursor_col;
+    size_t      saved_goal = cbuf->goal_col;
+    bool        was_ro     = cbuf->read_only;
+    cbuf->read_only        = false;
+    bred_buffer_move_eob(cbuf);
+    bred_buffer_insert_text(cbuf, text, len, false);
+    if (cbuf->line_count > 0) {
+        if (saved_line >= cbuf->line_count)
+            saved_line = cbuf->line_count - 1u;
+        if (saved_col > cbuf->lines[saved_line].len)
+            saved_col = cbuf->lines[saved_line].len;
+    } else {
+        saved_line = 0;
+        saved_col  = 0;
+    }
+    cbuf->cursor_line    = saved_line;
+    cbuf->cursor_col     = saved_col;
+    cbuf->goal_col       = saved_goal;
+    cbuf->dirty          = false;
+    cbuf->saved_revision = cbuf->revision;
+    cbuf->read_only      = was_ro;
+}
+
+static void bred_compile_parse_line(BredEditor* ed, const char* line_str, size_t result_line) {
+    if (!ed || !line_str || !*line_str)
+        return;
+    char   dfile[BRED_PATH_CAP] = {};
+    size_t dline                = 0;
+    size_t dcol                 = 0;
+    if (bred_parse_diagnostic_line(line_str, dfile, sizeof(dfile), &dline, &dcol)) {
+        BredDiagSeverity sev      = BRED_DIAG_INFO;
+        char             msg[256] = {};
+        bred_parse_diagnostic_meta(line_str, &sev, msg, sizeof(msg));
+        bred_error_locs_push(ed, dfile, dline, dcol, result_line, sev, msg);
+    }
+}
+
+static void bred_compile_ingest_bytes(BredEditor* ed, struct BredCompileProc* cp, const char* data, size_t len) {
+    if (!ed || !cp || !data || len == 0)
+        return;
+    if (cp->total_bytes >= (size_t)BRED_COMPILE_MAX_BYTES) {
+        cp->truncated = true;
+        return;
+    }
+    size_t take = len;
+    if (take > (size_t)BRED_COMPILE_MAX_BYTES - cp->total_bytes) {
+        take          = (size_t)BRED_COMPILE_MAX_BYTES - cp->total_bytes;
+        cp->truncated = true;
+    }
+    cp->total_bytes += take;
+
+    size_t off = 0;
+    while (off < take) {
+        char   clean[4096];
+        size_t clen = 0;
+        while (off < take && clen < sizeof(clean)) {
+            char ch = data[off++];
+            if (ch == '\r' || ch == '\0')
+                continue;
+            clean[clen++] = ch;
+        }
+        if (clen == 0)
+            continue;
+
+        bred_compile_append_buffer(ed, clean, clen);
+
+        const char* p   = clean;
+        const char* end = clean + clen;
+        while (p < end) {
+            const char* nl = memchr(p, '\n', (size_t)(end - p));
+            if (nl) {
+                size_t seg = (size_t)(nl - p);
+                if (seg > 0)
+                    bred_tb_append_n(&cp->line_buf, p, seg);
+                bred_compile_parse_line(ed, cp->line_buf.buf ? cp->line_buf.buf : "", cp->cur_line);
+                cp->line_buf.len = 0;
+                if (cp->line_buf.buf)
+                    cp->line_buf.buf[0] = '\0';
+                cp->cur_line++;
+                p = nl + 1;
+            } else {
+                bred_tb_append_n(&cp->line_buf, p, (size_t)(end - p));
+                break;
+            }
         }
     }
-    bred_tb_append_n(tb, "'", 1u);
+}
+
+static bool bred_compile_drain_pipe(BredEditor* ed, struct BredCompileProc* cp, int max_iters) {
+    if (!cp || cp->read_fd < 0)
+        return false;
+    bool updated = false;
+    char chunk[4096];
+    for (int iter = 0; iter < max_iters; ++iter) {
+        ssize_t r = read(cp->read_fd, chunk, sizeof(chunk));
+        if (r > 0) {
+            bred_compile_ingest_bytes(ed, cp, chunk, (size_t)r);
+            updated = true;
+        } else if (r == 0) {
+            close(cp->read_fd);
+            cp->read_fd     = -1;
+            cp->eof_reached = true;
+            updated         = true;
+            break;
+        } else {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            close(cp->read_fd);
+            cp->read_fd     = -1;
+            cp->eof_reached = true;
+            updated         = true;
+            break;
+        }
+    }
+    return updated;
+}
+
+static void bred_compile_finalize(BredEditor* ed, struct BredCompileProc* cp, int exit_code) {
+    if (!ed || !cp)
+        return;
+    if (cp->line_buf.len > 0) {
+        bred_compile_parse_line(ed, cp->line_buf.buf ? cp->line_buf.buf : "", cp->cur_line);
+        bred_compile_append_buffer(ed, "\n", 1u);
+        cp->line_buf.len = 0;
+        if (cp->line_buf.buf)
+            cp->line_buf.buf[0] = '\0';
+        cp->cur_line++;
+    }
+    if (cp->truncated) {
+        bred_compile_append_buffer(ed, "\n[Output truncated]\n", 20u);
+    }
+    char footer[128];
+    int  fw = 0;
+    if (cp->killed) {
+        fw = snprintf(footer, sizeof(footer), "\nCompilation killed (exit code %d)\n", exit_code);
+    } else {
+        fw = snprintf(footer,
+                      sizeof(footer),
+                      "\nCompilation %s (exit code %d)\n",
+                      exit_code == 0 ? "finished" : "exited",
+                      exit_code);
+    }
+    if (fw > 0) {
+        size_t flen = (size_t)fw < sizeof(footer) ? (size_t)fw : sizeof(footer) - 1u;
+        bred_compile_append_buffer(ed, footer, flen);
+    }
+
+    ed->last_compile_status = exit_code;
+    cp->running             = false;
+    cp->pid                 = -1;
+    cp->pgid                = -1;
+
+    size_t cidx = bred_editor_find_buffer(ed, "*compilation*");
+    if (cidx != BRED_INVALID_IDX && !cp->user_moved_cursor) {
+        BredBuffer* cbuf = &ed->buffers[cidx];
+        size_t      init_line =
+            (ed->error_loc_count > 0) ? ed->error_locs[0].result_line : (size_t)BRED_RESULTS_HEADER_LINES;
+        if (cbuf->line_count > 0 && init_line >= cbuf->line_count)
+            init_line = cbuf->line_count - 1u;
+        cbuf->cursor_line          = init_line;
+        cbuf->cursor_col           = 0;
+        cbuf->goal_col             = 0;
+        cp->last_known_cursor_line = init_line;
+        for (size_t i = 0; i < ed->pane_count; ++i) {
+            if (ed->panes[i].buffer_idx == cidx) {
+                ed->panes[i].cursor_line           = init_line;
+                ed->panes[i].cursor_col            = 0;
+                ed->panes[i].goal_col              = 0;
+                ed->panes[i].ensure_cursor_visible = true;
+            }
+        }
+        const BredPane* ap = bred_editor_active_pane(ed);
+        if (ap && ap->buffer_idx == cidx) {
+            bred_editor_sync_pane_from_buf(ed);
+        }
+    }
+
+    if (cp->killed) {
+        snprintf(ed->echo, sizeof(ed->echo), "Compilation killed (exit code %d)", exit_code);
+    } else {
+        snprintf(ed->echo, sizeof(ed->echo), "Compile exited %d (%zu diagnostic(s))", exit_code, ed->error_loc_count);
+    }
+}
+
+static void bred_compile_stop_silent(BredEditor* ed) {
+    if (!ed || !ed->compile_proc)
+        return;
+    struct BredCompileProc* cp = ed->compile_proc;
+    if (cp->read_fd >= 0) {
+        close(cp->read_fd);
+        cp->read_fd = -1;
+    }
+    if (cp->pid > 0) {
+        (void)kill(-cp->pgid, SIGTERM);
+        for (int tries = 0; tries < 10; ++tries) {
+            int   st = 0;
+            pid_t r  = waitpid(cp->pid, &st, WNOHANG);
+            if (r == cp->pid || r < 0) {
+                cp->pid = -1;
+                break;
+            }
+            struct timespec ts = {0, 10000000L};
+            (void)nanosleep(&ts, nullptr);
+        }
+        if (cp->pid > 0) {
+            (void)kill(-cp->pgid, SIGKILL);
+            int st = 0;
+            (void)waitpid(cp->pid, &st, 0);
+            cp->pid = -1;
+        }
+    }
+    cp->pgid         = -1;
+    cp->running      = false;
+    cp->killed       = false;
+    cp->eof_reached  = true;
+    cp->line_buf.len = 0;
+    if (cp->line_buf.buf)
+        cp->line_buf.buf[0] = '\0';
+}
+
+bool bred_project_has_modified_buffers(const struct BredEditor* ed) {
+    if (!ed)
+        return false;
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        const BredBuffer* b = &ed->buffers[i];
+        if (b->kind == BRED_BUF_NORMAL && b->path[0] != '\0' && b->dirty && !b->read_only)
+            return true;
+    }
+    return false;
+}
+
+size_t bred_project_save_modified_buffers(struct BredEditor* ed) {
+    if (!ed)
+        return 0u;
+    size_t saved = 0u;
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        BredBuffer* b = &ed->buffers[i];
+        if (b->kind == BRED_BUF_NORMAL && b->path[0] != '\0' && b->dirty && !b->read_only) {
+            if (bred_buffer_save_file(b, nullptr))
+                saved++;
+        }
+    }
+    return saved;
+}
+
+bool bred_project_set_compile_command(struct BredEditor* ed, const char* command, const char* dir_override) {
+    if (!ed || !command || !*command) {
+        if (ed) {
+            snprintf(ed->echo, sizeof(ed->echo), "Compile command is empty");
+            ed->bell_triggered = true;
+        }
+        return false;
+    }
+    char cmd_copy[BRED_PATH_CAP] = {};
+    bred_proj_copy(cmd_copy, sizeof(cmd_copy), command);
+
+    if (dir_override && *dir_override) {
+        char norm[BRED_PATH_CAP] = {};
+        if (!bred_project_normalize_path(dir_override, norm, sizeof(norm)))
+            return false;
+        bred_proj_copy(ed->last_compile_dir, sizeof(ed->last_compile_dir), norm);
+    } else if (dir_override != nullptr && dir_override[0] == '\0') {
+        ed->last_compile_dir[0] = '\0';
+    } else if (!ed->last_compile_dir[0]) {
+        char root[BRED_PATH_CAP] = {};
+        if (bred_project_detect_root(ed, root, sizeof(root))) {
+            bred_proj_copy(ed->last_compile_dir, sizeof(ed->last_compile_dir), root);
+        }
+    }
+
+    bred_proj_copy(ed->last_compile_cmd, sizeof(ed->last_compile_cmd), cmd_copy);
+    bred_minibuffer_history_push(ed, BRED_MINI_COMPILE, cmd_copy);
+    snprintf(ed->echo, sizeof(ed->echo), "Compile command set: %.180s", cmd_copy);
     return true;
 }
 
-bool bred_project_compile(struct BredEditor* ed, const char* command, const char* dir_override) {
+bool bred_project_compile_is_running(const struct BredEditor* ed) {
+    return ed && ed->compile_proc && ed->compile_proc->running;
+}
+
+bool bred_project_compile_start(struct BredEditor* ed, const char* command, const char* dir_override) {
     if (!ed || !command || !*command) {
         if (ed) {
             snprintf(ed->echo, sizeof(ed->echo), "Compile command is empty");
@@ -1606,127 +1937,276 @@ bool bred_project_compile(struct BredEditor* ed, const char* command, const char
         return false;
     }
 
+    /* Copy before mutating ed->last_compile_cmd / ed->last_compile_dir to avoid aliasing. */
+    char cmd_copy[BRED_PATH_CAP] = {};
+    char dir_copy[BRED_PATH_CAP] = {};
+    bred_proj_copy(cmd_copy, sizeof(cmd_copy), command);
+    if (dir_override && *dir_override)
+        bred_proj_copy(dir_copy, sizeof(dir_copy), dir_override);
+
     char work_dir[BRED_PATH_CAP] = {};
-    if (dir_override && *dir_override) {
-        if (!bred_project_normalize_path(dir_override, work_dir, sizeof(work_dir)))
+    if (dir_copy[0]) {
+        if (!bred_project_normalize_path(dir_copy, work_dir, sizeof(work_dir)))
             return false;
+        if (!bred_is_dir_path(work_dir)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Not a directory: %.180s", work_dir);
+            ed->bell_triggered = true;
+            return false;
+        }
     } else if (!bred_project_detect_root(ed, work_dir, sizeof(work_dir))) {
         return false;
     }
 
-    bred_proj_copy(ed->last_compile_cmd, sizeof(ed->last_compile_cmd), command);
-    bred_proj_copy(ed->last_compile_dir, sizeof(ed->last_compile_dir), work_dir);
-    bred_error_locs_clear(ed);
-    bred_proj_copy(ed->error_base_dir, sizeof(ed->error_base_dir), work_dir);
+    if (ed->compile_save_all) {
+        (void)bred_project_save_modified_buffers(ed);
+    }
 
-    BredProjText sh_cmd = {};
-    bred_tb_append_n(&sh_cmd, "cd ", 3u);
-    bred_append_shell_single_quoted(&sh_cmd, work_dir);
-    bred_tb_append_n(&sh_cmd, " && ( ", 6u);
-    bred_tb_append_n(&sh_cmd, command, strlen(command));
-    bred_tb_append_n(&sh_cmd, " ) 2>&1", 7u);
-    if (!sh_cmd.buf)
+    bred_compile_stop_silent(ed);
+
+    struct BredCompileProc* cp = bred_compile_ensure_proc(ed);
+    if (!cp)
         return false;
 
-    FILE* pipe = popen(sh_cmd.buf, "r");
-    free(sh_cmd.buf);
-    if (!pipe) {
+    size_t cidx = bred_editor_find_or_create_buffer(ed, "*compilation*");
+    if (cidx == BRED_INVALID_IDX)
+        return false;
+
+    int out_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
         snprintf(ed->echo, sizeof(ed->echo), "Failed to execute compile command");
         ed->bell_triggered = true;
         return false;
     }
 
-    BredProjText cap_out     = {};
-    char         chunk[4096] = {};
-    size_t       total       = 0;
-    while (total < (size_t)BRED_COMPILE_MAX_BYTES) {
-        size_t want = sizeof(chunk);
-        if (want > (size_t)BRED_COMPILE_MAX_BYTES - total)
-            want = (size_t)BRED_COMPILE_MAX_BYTES - total;
-        size_t nr = fread(chunk, 1u, want, pipe);
-        if (nr == 0)
-            break;
-        bred_tb_append_n(&cap_out, chunk, nr);
-        total += nr;
-    }
-
-    int pstatus   = pclose(pipe);
-    int exit_code = -1;
-    if (pstatus != -1 && WIFEXITED(pstatus)) {
-        exit_code = WEXITSTATUS(pstatus);
-    } else if (pstatus != -1 && WIFSIGNALED(pstatus)) {
-        exit_code = 128 + WTERMSIG(pstatus);
-    }
-    ed->last_compile_status = exit_code;
-
-    BredProjText tb = {};
-    bred_tb_appendf(&tb, "; *compilation* - %.140s  (RET/C-x ` jump, n/p step, g recompile, q quit)\n", command);
-    bred_tb_appendf(&tb, "; Directory: %.240s\n", work_dir);
-
-    size_t cur_line = (size_t)BRED_RESULTS_HEADER_LINES;
-    if (cap_out.buf && cap_out.len > 0) {
-        const char* p   = cap_out.buf;
-        const char* end = cap_out.buf + cap_out.len;
-        while (p < end) {
-            const char* nl   = memchr(p, '\n', (size_t)(end - p));
-            size_t      llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
-            if (llen > 0 && p[llen - 1u] == '\r')
-                llen--;
-
-            char* line_copy = bred_proj_strdup_n(p, llen);
-            if (line_copy) {
-                char   dfile[BRED_PATH_CAP] = {};
-                size_t dline                = 0;
-                size_t dcol                 = 0;
-                if (bred_parse_diagnostic_line(line_copy, dfile, sizeof(dfile), &dline, &dcol)) {
-                    BredDiagSeverity sev      = BRED_DIAG_INFO;
-                    char             msg[256] = {};
-                    bred_parse_diagnostic_meta(line_copy, &sev, msg, sizeof(msg));
-                    bred_error_locs_push(ed, dfile, dline, dcol, cur_line, sev, msg);
-                }
-                free(line_copy);
-            }
-
-            bred_tb_append_n(&tb, p, llen);
-            bred_tb_append_n(&tb, "\n", 1u);
-            cur_line++;
-            if (!nl)
-                break;
-            p = nl + 1;
-        }
-    }
-    free(cap_out.buf);
-
-    bred_tb_appendf(&tb, "\nCompilation %s (exit code %d)\n", exit_code == 0 ? "finished" : "exited", exit_code);
-
-    size_t cidx = bred_editor_find_or_create_buffer(ed, "*compilation*");
-    if (cidx == BRED_INVALID_IDX) {
-        free(tb.buf);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        snprintf(ed->echo, sizeof(ed->echo), "Failed to execute compile command");
+        ed->bell_triggered = true;
         return false;
     }
+
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        if (chdir(work_dir) != 0)
+            _exit(126);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            (void)dup2(dn, STDIN_FILENO);
+            close(dn);
+        }
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)dup2(out_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        execl("/bin/sh", "sh", "-c", cmd_copy, (char*)nullptr);
+        _exit(127);
+    }
+
+    (void)setpgid(pid, pid);
+    close(out_pipe[1]);
+    bred_compile_set_nonblock_cloexec(out_pipe[0]);
+
+    bred_proj_copy(ed->last_compile_cmd, sizeof(ed->last_compile_cmd), cmd_copy);
+    bred_proj_copy(ed->last_compile_dir, sizeof(ed->last_compile_dir), work_dir);
+    bred_minibuffer_history_push(ed, BRED_MINI_COMPILE, cmd_copy);
+    bred_error_locs_clear(ed);
+    bred_proj_copy(ed->error_base_dir, sizeof(ed->error_base_dir), work_dir);
+    ed->last_compile_status = -1;
+
     bred_record_prev_normal_buffer(ed, cidx);
+
+    char hdr[BRED_PATH_CAP + 256u];
+    snprintf(hdr,
+             sizeof(hdr),
+             "; *compilation* - %.120s  (RET/C-x ` jump, n/p step, g recompile, C-c C-k kill, q quit)\n"
+             "; Directory: %.240s\n",
+             cmd_copy,
+             work_dir);
 
     BredBuffer* cbuf = &ed->buffers[cidx];
     cbuf->read_only  = false;
-    bred_buffer_set_text(cbuf, tb.buf ? tb.buf : "");
-    free(tb.buf);
-    cbuf->kind      = BRED_BUF_COMPILE;
-    cbuf->mode      = BRED_MODE_FUNDAMENTAL;
-    cbuf->read_only = true;
-    cbuf->dirty     = false;
-    bred_proj_copy(cbuf->path, sizeof(cbuf->path), work_dir);
-
-    size_t init_line = (ed->error_loc_count > 0) ? ed->error_locs[0].result_line : (size_t)BRED_RESULTS_HEADER_LINES;
-    if (init_line >= cbuf->line_count && cbuf->line_count > 0)
-        init_line = cbuf->line_count - 1u;
-    cbuf->cursor_line = init_line;
+    bred_buffer_set_text(cbuf, hdr);
+    cbuf->kind        = BRED_BUF_COMPILE;
+    cbuf->mode        = BRED_MODE_FUNDAMENTAL;
+    cbuf->read_only   = true;
+    cbuf->dirty       = false;
+    cbuf->cursor_line = (size_t)BRED_RESULTS_HEADER_LINES;
     cbuf->cursor_col  = 0;
     cbuf->goal_col    = 0;
+    bred_proj_copy(cbuf->path, sizeof(cbuf->path), work_dir);
+
+    cp->running                = true;
+    cp->killed                 = false;
+    cp->truncated              = false;
+    cp->eof_reached            = false;
+    cp->user_moved_cursor      = false;
+    cp->pid                    = pid;
+    cp->pgid                   = pid;
+    cp->read_fd                = out_pipe[0];
+    cp->total_bytes            = 0;
+    cp->cur_line               = (size_t)BRED_RESULTS_HEADER_LINES;
+    cp->last_known_cursor_line = (size_t)BRED_RESULTS_HEADER_LINES;
+    cp->line_buf.len           = 0;
+    if (cp->line_buf.buf)
+        cp->line_buf.buf[0] = '\0';
+    bred_proj_copy(cp->cmd, sizeof(cp->cmd), cmd_copy);
+    bred_proj_copy(cp->work_dir, sizeof(cp->work_dir), work_dir);
 
     bred_editor_switch_to_buffer_idx(ed, cidx);
     bred_editor_sync_pane_from_buf(ed);
-    snprintf(ed->echo, sizeof(ed->echo), "Compile exited %d (%zu diagnostic(s))", exit_code, ed->error_loc_count);
+    snprintf(ed->echo, sizeof(ed->echo), "Compiling: %.180s", cmd_copy);
     return true;
+}
+
+bool bred_project_compile_poll(struct BredEditor* ed) {
+    if (!ed || !ed->compile_proc || !ed->compile_proc->running)
+        return false;
+    struct BredCompileProc* cp   = ed->compile_proc;
+    size_t                  cidx = bred_editor_find_buffer(ed, "*compilation*");
+    const BredPane*         ap   = bred_editor_active_pane(ed);
+    if (cidx != BRED_INVALID_IDX && ap && ap->buffer_idx == cidx && ap->cursor_line != cp->last_known_cursor_line) {
+        cp->user_moved_cursor = true;
+    }
+
+    bool updated = bred_compile_drain_pipe(ed, cp, 32);
+
+    if (cp->eof_reached) {
+        int   wstatus = 0;
+        pid_t wr      = (cp->pid > 0) ? waitpid(cp->pid, &wstatus, WNOHANG) : cp->pid;
+        if (wr == cp->pid || wr < 0) {
+            int exit_code = -1;
+            if (wr == cp->pid) {
+                if (WIFEXITED(wstatus))
+                    exit_code = WEXITSTATUS(wstatus);
+                else if (WIFSIGNALED(wstatus))
+                    exit_code = 128 + WTERMSIG(wstatus);
+            }
+            bred_compile_finalize(ed, cp, exit_code);
+            return true;
+        }
+    }
+    return updated;
+}
+
+static uint64_t bred_compile_now_ms(void) {
+    struct timespec ts = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0u;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+bool bred_project_compile_wait(struct BredEditor* ed, uint32_t timeout_ms) {
+    if (!ed)
+        return false;
+    uint64_t start_ms = bred_compile_now_ms();
+    for (;;) {
+        (void)bred_project_compile_poll(ed);
+        if (!bred_project_compile_is_running(ed))
+            return true;
+        uint64_t now_ms  = bred_compile_now_ms();
+        uint64_t elapsed = now_ms >= start_ms ? (now_ms - start_ms) : 0u;
+        if (elapsed >= (uint64_t)timeout_ms)
+            return false;
+        uint64_t rem   = (uint64_t)timeout_ms - elapsed;
+        int      slice = rem > 50u ? 50 : (int)rem;
+        if (ed->compile_proc->read_fd >= 0) {
+            struct pollfd pfd = {.fd = ed->compile_proc->read_fd, .events = POLLIN};
+            (void)poll(&pfd, 1, slice);
+        } else {
+            struct timespec ts = {0, 1000000L};
+            (void)nanosleep(&ts, nullptr);
+        }
+    }
+}
+
+bool bred_project_compile_kill(struct BredEditor* ed) {
+    if (!ed || !ed->compile_proc || !ed->compile_proc->running) {
+        if (ed)
+            snprintf(ed->echo, sizeof(ed->echo), "No compilation process running");
+        return false;
+    }
+    struct BredCompileProc* cp = ed->compile_proc;
+    cp->killed                 = true;
+    int exit_code              = 128 + SIGTERM;
+
+    if (cp->pid > 0) {
+        (void)kill(-cp->pgid, SIGTERM);
+        bool reaped = false;
+        for (int tries = 0; tries < 15; ++tries) {
+            (void)bred_compile_drain_pipe(ed, cp, 16);
+            int   st = 0;
+            pid_t r  = waitpid(cp->pid, &st, WNOHANG);
+            if (r == cp->pid || r < 0) {
+                if (r == cp->pid) {
+                    if (WIFEXITED(st))
+                        exit_code = WEXITSTATUS(st);
+                    else if (WIFSIGNALED(st))
+                        exit_code = 128 + WTERMSIG(st);
+                }
+                reaped = true;
+                break;
+            }
+            struct timespec ts = {0, 10000000L};
+            (void)nanosleep(&ts, nullptr);
+        }
+        if (!reaped) {
+            (void)kill(-cp->pgid, SIGKILL);
+            int   st = 0;
+            pid_t r  = waitpid(cp->pid, &st, 0);
+            if (r == cp->pid) {
+                if (WIFEXITED(st))
+                    exit_code = WEXITSTATUS(st);
+                else if (WIFSIGNALED(st))
+                    exit_code = 128 + WTERMSIG(st);
+            }
+        }
+    }
+
+    (void)bred_compile_drain_pipe(ed, cp, 32);
+    if (cp->read_fd >= 0) {
+        close(cp->read_fd);
+        cp->read_fd = -1;
+    }
+    cp->eof_reached = true;
+    bred_compile_finalize(ed, cp, exit_code);
+    return true;
+}
+
+bool bred_project_compile(struct BredEditor* ed, const char* command, const char* dir_override) {
+    if (!bred_project_compile_start(ed, command, dir_override))
+        return false;
+    return bred_project_compile_wait(ed, 30000u);
+}
+
+bool bred_project_recompile(struct BredEditor* ed) {
+    if (!ed)
+        return false;
+    if (!ed->last_compile_cmd[0]) {
+        bred_minibuffer_open(ed, BRED_MINI_COMPILE, "");
+        return true;
+    }
+    char cmd_copy[BRED_PATH_CAP] = {};
+    char dir_copy[BRED_PATH_CAP] = {};
+    bred_proj_copy(cmd_copy, sizeof(cmd_copy), ed->last_compile_cmd);
+    bred_proj_copy(dir_copy, sizeof(dir_copy), ed->last_compile_dir);
+
+    if (!ed->compile_save_all && ed->compile_prompt_save && bred_project_has_modified_buffers(ed)) {
+        bred_proj_copy(ed->compile_pending_cmd, sizeof(ed->compile_pending_cmd), cmd_copy);
+        bred_proj_copy(ed->compile_pending_dir, sizeof(ed->compile_pending_dir), dir_copy);
+        bred_minibuffer_open(ed, BRED_MINI_CONFIRM_COMPILE_SAVE, "");
+        return true;
+    }
+    return bred_project_compile_start(ed, cmd_copy, dir_copy[0] ? dir_copy : nullptr);
+}
+
+void bred_project_on_buffer_killed(struct BredEditor* ed, size_t killed_idx) {
+    if (!ed || killed_idx >= ed->buffer_count)
+        return;
+    if (ed->buffers[killed_idx].kind == BRED_BUF_COMPILE) {
+        bred_compile_stop_silent(ed);
+    }
 }
 
 bool bred_project_next_error(struct BredEditor* ed) {
@@ -2136,11 +2616,10 @@ bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* 
                 bred_proj_copy(d, sizeof(d), buf->path);
                 bred_project_grep(ed, q, d[0] ? d : nullptr);
             } else if (buf->kind == BRED_BUF_COMPILE && ed->last_compile_cmd[0]) {
-                char c[BRED_PATH_CAP] = {};
-                char d[BRED_PATH_CAP] = {};
-                bred_proj_copy(c, sizeof(c), ed->last_compile_cmd);
-                bred_proj_copy(d, sizeof(d), ed->last_compile_dir[0] ? ed->last_compile_dir : buf->path);
-                bred_project_compile(ed, c, d[0] ? d : nullptr);
+                if (!ed->last_compile_dir[0] && buf->path[0]) {
+                    bred_proj_copy(ed->last_compile_dir, sizeof(ed->last_compile_dir), buf->path);
+                }
+                bred_project_recompile(ed);
             }
             return true;
         }
@@ -2177,6 +2656,12 @@ bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* 
 void bred_project_free(struct BredEditor* ed) {
     if (!ed)
         return;
+    bred_compile_stop_silent(ed);
+    if (ed->compile_proc) {
+        free(ed->compile_proc->line_buf.buf);
+        free(ed->compile_proc);
+        ed->compile_proc = nullptr;
+    }
     bred_project_find_file_clear(ed);
     free(ed->error_locs);
     ed->error_locs      = nullptr;

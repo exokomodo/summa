@@ -290,7 +290,7 @@ static void bred_mb_on_input_edited(BredEditor* ed) {
     }
 }
 
-static void bred_mb_history_push(BredEditor* ed, BredMinibufferMode mode, const char* entry) {
+void bred_minibuffer_history_push(BredEditor* ed, BredMinibufferMode mode, const char* entry) {
     if (!ed || !entry || !*entry || (size_t)mode >= BRED_MINI_MODE_COUNT)
         return;
     BredMiniHistory* h = &ed->mini_history[mode];
@@ -318,6 +318,9 @@ static void bred_mb_history_move(BredEditor* ed, int dir) {
         if (ed->mini_hist_pos == -1) {
             snprintf(ed->mini_hist_draft, sizeof(ed->mini_hist_draft), "%.511s", ed->mini_input);
             ed->mini_hist_pos = (int)h->count - 1;
+            if (ed->mini_hist_pos > 0 && strcmp(ed->mini_input, h->items[ed->mini_hist_pos]) == 0) {
+                ed->mini_hist_pos--;
+            }
         } else if (ed->mini_hist_pos > 0) {
             ed->mini_hist_pos--;
         }
@@ -459,7 +462,7 @@ bool bred_minibuffer_complete(BredEditor* ed) {
         }
     } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE ||
                ed->mini_mode == BRED_MINI_LOAD_FILE || ed->mini_mode == BRED_MINI_DIRED ||
-               ed->mini_mode == BRED_MINI_DBG_LAUNCH) {
+               ed->mini_mode == BRED_MINI_COMPILE_DIR || ed->mini_mode == BRED_MINI_DBG_LAUNCH) {
         bred_mb_complete_paths(ed, pfx);
     }
 
@@ -510,7 +513,7 @@ static void bred_mb_submit(BredEditor* ed) {
         size_t ci = ed->mini_cand_index < ed->mini_cand_count ? ed->mini_cand_index : 0u;
         snprintf(chosen, sizeof(chosen), "%.511s", ed->mini_candidates[ci]);
     }
-    bred_mb_history_push(ed, mode, arg);
+    bred_minibuffer_history_push(ed, mode, arg);
 
     ed->mini_mode       = BRED_MINI_NONE;
     ed->mini_input[0]   = '\0';
@@ -559,8 +562,37 @@ static void bred_mb_submit(BredEditor* ed) {
         bred_project_grep(ed, arg, nullptr);
     } else if (mode == BRED_MINI_GREP_REGEXP) {
         bred_project_grep_regexp(ed, arg, nullptr);
+    } else if (mode == BRED_MINI_COMPILE_DIR) {
+        if (!arg[0]) {
+            ed->compile_pending_dir[0] = '\0';
+        } else {
+            char        norm[BRED_PATH_CAP] = {};
+            struct stat st                  = {};
+            if (!bred_project_normalize_path(arg, norm, sizeof(norm)) || stat(norm, &st) != 0 ||
+                !S_ISDIR(st.st_mode)) {
+                snprintf(ed->echo, sizeof(ed->echo), "Not a directory: %.180s", arg);
+                ed->bell_triggered = true;
+                return;
+            }
+            snprintf(ed->compile_pending_dir, sizeof(ed->compile_pending_dir), "%.511s", norm);
+        }
+        bred_minibuffer_open(ed, BRED_MINI_COMPILE, ed->last_compile_cmd);
     } else if (mode == BRED_MINI_COMPILE) {
-        bred_project_compile(ed, arg, nullptr);
+        char dir[BRED_PATH_CAP] = {};
+        snprintf(dir, sizeof(dir), "%.511s", ed->compile_pending_dir);
+        ed->compile_pending_dir[0] = '\0';
+        if (!arg[0]) {
+            snprintf(ed->echo, sizeof(ed->echo), "Compile command is empty");
+            ed->bell_triggered = true;
+            return;
+        }
+        if (!ed->compile_save_all && ed->compile_prompt_save && bred_project_has_modified_buffers(ed)) {
+            snprintf(ed->compile_pending_cmd, sizeof(ed->compile_pending_cmd), "%.511s", arg);
+            snprintf(ed->compile_pending_dir, sizeof(ed->compile_pending_dir), "%.511s", dir);
+            bred_minibuffer_open(ed, BRED_MINI_CONFIRM_COMPILE_SAVE, "");
+            return;
+        }
+        bred_project_compile_start(ed, arg, dir[0] ? dir : nullptr);
     } else if (mode == BRED_MINI_ASYNC_SHELL) {
         bred_shell_exec_async(ed, arg, "*async-shell*", nullptr);
     } else if (mode == BRED_MINI_STRING_RECTANGLE) {
@@ -1113,10 +1145,13 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     }
 
     if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {
-        ed->mini_mode       = BRED_MINI_NONE;
-        ed->mini_input[0]   = '\0';
-        ed->mini_cursor     = 0;
-        ed->mini_select_all = false;
+        ed->mini_mode              = BRED_MINI_NONE;
+        ed->mini_input[0]          = '\0';
+        ed->mini_cursor            = 0;
+        ed->mini_select_all        = false;
+        ed->compile_pending_cmd[0] = '\0';
+        ed->compile_pending_dir[0] = '\0';
+        bred_uarg_reset(ed);
         bred_minibuffer_clear_candidates(ed);
         bred_project_find_file_clear(ed);
         bred_xref_clear_selection(ed);
@@ -1161,7 +1196,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     }
 
     if (ed->mini_mode == BRED_MINI_CONFIRM_QUIT || ed->mini_mode == BRED_MINI_CONFIRM_KILL ||
-        ed->mini_mode == BRED_MINI_CONFIRM_DIRED_DELETE) {
+        ed->mini_mode == BRED_MINI_CONFIRM_DIRED_DELETE || ed->mini_mode == BRED_MINI_CONFIRM_COMPILE_SAVE) {
         char ans = 0;
         if (input->text_len > 0)
             ans = input->text_input[0];
@@ -1176,6 +1211,15 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
                 ed->quit_requested = true;
             } else if (mode == BRED_MINI_CONFIRM_DIRED_DELETE) {
                 bred_dired_confirm_delete(ed);
+            } else if (mode == BRED_MINI_CONFIRM_COMPILE_SAVE) {
+                char cmd[BRED_PATH_CAP] = {};
+                char dir[BRED_PATH_CAP] = {};
+                snprintf(cmd, sizeof(cmd), "%.511s", ed->compile_pending_cmd);
+                snprintf(dir, sizeof(dir), "%.511s", ed->compile_pending_dir);
+                ed->compile_pending_cmd[0] = '\0';
+                ed->compile_pending_dir[0] = '\0';
+                (void)bred_project_save_modified_buffers(ed);
+                bred_project_compile_start(ed, cmd, dir[0] ? dir : nullptr);
             } else if (ed->confirm_buf_idx < ed->buffer_count) {
                 char kname[BRED_NAME_CAP];
                 snprintf(kname, sizeof(kname), "%.63s", ed->buffers[ed->confirm_buf_idx].name);
@@ -1183,10 +1227,21 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
                 snprintf(ed->echo, sizeof(ed->echo), "Killed buffer %.200s", kname);
             }
         } else if (ans == 'n' || ans == 'N') {
+            BredMinibufferMode mode  = ed->mini_mode;
             ed->mini_mode            = BRED_MINI_NONE;
             ed->dired_delete_path[0] = '\0';
             ed->dired_delete_is_dir  = false;
-            snprintf(ed->echo, sizeof(ed->echo), "Cancelled");
+            if (mode == BRED_MINI_CONFIRM_COMPILE_SAVE) {
+                char cmd[BRED_PATH_CAP] = {};
+                char dir[BRED_PATH_CAP] = {};
+                snprintf(cmd, sizeof(cmd), "%.511s", ed->compile_pending_cmd);
+                snprintf(dir, sizeof(dir), "%.511s", ed->compile_pending_dir);
+                ed->compile_pending_cmd[0] = '\0';
+                ed->compile_pending_dir[0] = '\0';
+                bred_project_compile_start(ed, cmd, dir[0] ? dir : nullptr);
+            } else {
+                snprintf(ed->echo, sizeof(ed->echo), "Cancelled");
+            }
         }
         return;
     }
