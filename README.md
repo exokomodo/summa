@@ -15,6 +15,7 @@ Zero external dependencies — only standard C23:
 | `bigint/`      | Arbitrary-precision signed integers                                                                           |
 | `bloom/`       | Bloom/Counting Bloom filters, HyperLogLog, Count-Min Sketch, Reservoir sampling, and Scheme bindings          |
 | `cbor/`        | Strict RFC 8949 deterministic CBOR encoder/decoder, binary16/32/64, diagnostic notation, and Scheme bindings  |
+| `cidr/`        | IPv4/IPv6 RFC 5952 codec, 128-bit CIDR subnet algebra (split, range, coalesce, exclude, LPM), Scheme bindings |
 | `cli/`         | Declarative CLI option, positional, subcommand, and `--help` parser                                           |
 | `color/`       | sRGB/linear/HSL/HSV/OKLab/OKLCH color spaces, CSS/hex codec, WCAG 2.1 contrast, blend modes, Scheme bindings  |
 | `cron/`        | 5/6-field cron parser (`L`, `#`, macros, POSIX DOM/DOW), calendar jumper, ISO-8601 UTC, and Scheme bindings   |
