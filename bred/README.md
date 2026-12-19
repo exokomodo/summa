@@ -76,6 +76,7 @@ bazel test //bred/...
 | `M-/`                                        | `dabbrev-expand`               | Cycle completions across open buffers      |
 | `M-s o` / `M-x occur`                        | `occur`                        | List clickable line matches in `*occur*`   |
 | `TAB`                                        | `indent-for-tab-command`       | Smart indent (C/C23, Scheme, region)       |
+| `S-TAB`                                      | `dedent-line-or-region`        | Dedent current line or selected region     |
 | `C-x r SPC` / `j` / `s` / `i`                | Register commands              | Save/jump point and copy/insert text       |
 | `C-x (` / `C-x )` / `C-x e`                  | `kmacro-*`                     | Record, end, and replay macro (`C-u`)      |
 | `C-x r k` / `y` / `t`                        | `*-rectangle`                  | Kill, yank, or replace column text         |

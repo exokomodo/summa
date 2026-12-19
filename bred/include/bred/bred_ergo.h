@@ -41,6 +41,7 @@ bool bred_reg_copy_to(struct BredEditor* ed, char key);
 bool bred_reg_insert(struct BredEditor* ed, char key);
 
 bool bred_indent_for_tab(struct BredEditor* ed);
+bool bred_dedent_for_tab(struct BredEditor* ed);
 void bred_ergo_free(struct BredEditor* ed);
 
 #endif /* BRED_BRED_ERGO_H */

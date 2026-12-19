@@ -1029,6 +1029,92 @@ bool bred_indent_for_tab(BredEditor* ed) {
     return true;
 }
 
+bool bred_dedent_for_tab(BredEditor* ed) {
+    if (!ed)
+        return false;
+    bred_editor_sync_buf_from_pane(ed);
+    BredPane*   ap  = bred_editor_active_pane(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (!ap || !buf || buf->line_count == 0)
+        return false;
+    if (buf->read_only) {
+        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
+        return false;
+    }
+
+    size_t l0 = buf->cursor_line, c0 = 0, l1 = buf->cursor_line, c1 = 0;
+    bool   has_reg = bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1);
+    if (has_reg && l1 > l0 && c1 == 0)
+        l1--;
+
+    bool any = false;
+    for (size_t li = l0; li <= l1 && li < buf->line_count; ++li) {
+        const BredLine* ln = &buf->lines[li];
+        if (ln->len > 0u && (ln->text[0] == ' ' || ln->text[0] == '\t')) {
+            any = true;
+            break;
+        }
+    }
+    if (!any)
+        return true;
+
+    size_t step = (buf->mode == BRED_MODE_C) ? bred_detect_c_indent_step(buf) : 2u;
+    if (step == 0u)
+        step = 2u;
+
+    size_t buf_idx        = ap->buffer_idx;
+    size_t blines         = buf->line_count;
+    size_t bline          = buf->cursor_line;
+    size_t bcol           = buf->cursor_col;
+    size_t bllen          = buf->lines[bline].len;
+    size_t orig_line      = buf->cursor_line;
+    size_t orig_col       = buf->cursor_col;
+    size_t orig_mark_line = ap->mark_line;
+    size_t orig_mark_col  = ap->mark_col;
+    size_t new_col        = orig_col;
+    size_t new_mark_col   = orig_mark_col;
+
+    bred_buffer_undo_begin_group(buf);
+    for (size_t li = l0; li <= l1 && li < buf->line_count; ++li) {
+        const BredLine* ln  = &buf->lines[li];
+        size_t          del = 0u;
+        if (ln->len > 0u) {
+            if (ln->text[0] == '\t') {
+                del = 1u;
+            } else if (ln->text[0] == ' ') {
+                size_t sp = 0u;
+                while (sp < ln->len && ln->text[sp] == ' ')
+                    sp++;
+                size_t rem = sp % step;
+                del        = (rem != 0u) ? rem : step;
+                if (del > sp)
+                    del = sp;
+            }
+        }
+        if (del == 0u)
+            continue;
+        bred_buffer_replace_range(buf, li, 0u, li, del, "", 0u, true);
+        if (li == orig_line)
+            new_col = (orig_col > del) ? (orig_col - del) : 0u;
+        if (has_reg && li == orig_mark_line)
+            new_mark_col = (orig_mark_col > del) ? (orig_mark_col - del) : 0u;
+    }
+    bred_buffer_undo_end_group(buf);
+
+    buf->cursor_line = orig_line;
+    buf->cursor_col  = (new_col <= buf->lines[orig_line].len) ? new_col : buf->lines[orig_line].len;
+    buf->goal_col    = buf->cursor_col;
+    if (has_reg && orig_mark_line < buf->line_count) {
+        ap->mark_line = orig_mark_line;
+        ap->mark_col =
+            (new_mark_col <= buf->lines[orig_mark_line].len) ? new_mark_col : buf->lines[orig_mark_line].len;
+        ap->mark_active = true;
+    }
+    bred_editor_sync_pane_from_buf(ed);
+    bred_editor_adjust_other_panes(ed, buf_idx, blines, bline, bcol, bllen);
+    return true;
+}
+
 void bred_ergo_free(struct BredEditor* ed) {
     if (!ed)
         return;
