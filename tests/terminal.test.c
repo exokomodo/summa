@@ -100,8 +100,24 @@ static void test_terminal_ansi_sgr_scrollback_alt_utf8_and_dron(void) {
     }
 }
 
+static void test_terminal_bracketed_paste_mode(void) {
+    SCOPED_TERM(t, 40u, 8u) {
+        SUMMA_TEST_ASSERT(!t->bracketed_paste);
+        summa_terminal_feed(t, "\x1b[?2004h", 8u);
+        SUMMA_TEST_ASSERT(t->bracketed_paste);
+        summa_terminal_feed(t, "\x1b[?2004l", 8u);
+        SUMMA_TEST_ASSERT(!t->bracketed_paste);
+        summa_terminal_feed(t, "\x1b[?1;2004h", 10u);
+        SUMMA_TEST_ASSERT(t->app_cursor_keys);
+        SUMMA_TEST_ASSERT(t->bracketed_paste);
+        summa_terminal_feed(t, "\033c", 2u);
+        SUMMA_TEST_ASSERT(!t->bracketed_paste);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("terminal", argc, argv);
     SUMMA_TEST_RUN(test_terminal_ansi_sgr_scrollback_alt_utf8_and_dron);
+    SUMMA_TEST_RUN(test_terminal_bracketed_paste_mode);
     return summa_test_end();
 }

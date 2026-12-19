@@ -953,8 +953,19 @@ static bool bred_mb_paste_clipboard(BredEditor* ed) {
     return changed;
 }
 
+static bool bred_mb_is_copy_key(const KmInputState* input, bool ctrl, bool alt, bool shift, bool gui) {
+    bool key_c = input->keys_pressed['c'] || input->keys_pressed['C'];
+    return ((gui && !ctrl && !alt) || (ctrl && shift && !gui && !alt)) && key_c;
+}
+
+static bool bred_mb_is_paste_key(const KmInputState* input, bool ctrl, bool alt, bool shift, bool gui) {
+    bool key_v = input->keys_pressed['v'] || input->keys_pressed['V'];
+    return ((gui && !ctrl && !alt) || (ctrl && shift && !gui && !alt)) && key_v;
+}
+
 static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool ctrl, bool alt, bool gui) {
-    BredPane* ap = bred_editor_active_pane(ed);
+    bool      shift = (input->mods & KM_MOD_SHIFT) != 0;
+    BredPane* ap    = bred_editor_active_pane(ed);
     if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {
         if (ap) {
             ap->cursor_line           = ed->isearch_orig_line;
@@ -1019,7 +1030,7 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
         }
         return true;
     }
-    if (gui && input->keys_pressed['c']) {
+    if (bred_mb_is_copy_key(input, ctrl, alt, shift, gui)) {
         if (ed->mini_input[0] != '\0' && ed->engine)
             km_engine_clipboard_set(ed->engine, ed->mini_input);
         return true;
@@ -1040,7 +1051,7 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
         } else {
             return true;
         }
-    } else if (gui && input->keys_pressed['v']) {
+    } else if (bred_mb_is_paste_key(input, ctrl, alt, shift, gui)) {
         if (bred_mb_paste_clipboard(ed)) {
             len     = strlen(ed->mini_input);
             changed = true;
@@ -1099,9 +1110,10 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
 }
 
 void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
-    bool ctrl = (input->mods & KM_MOD_CTRL) != 0;
-    bool alt  = (input->mods & KM_MOD_ALT) != 0;
-    bool gui  = (input->mods & KM_MOD_GUI) != 0;
+    bool ctrl  = (input->mods & KM_MOD_CTRL) != 0;
+    bool alt   = (input->mods & KM_MOD_ALT) != 0;
+    bool shift = (input->mods & KM_MOD_SHIFT) != 0;
+    bool gui   = (input->mods & KM_MOD_GUI) != 0;
 
     if (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD) {
         bred_handle_isearch(ed, input, ctrl, alt, gui);
@@ -1202,7 +1214,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         }
         return;
     }
-    if (gui && input->keys_pressed['c']) {
+    if (bred_mb_is_copy_key(input, ctrl, alt, shift, gui)) {
         if (len > 0 && ed->engine)
             km_engine_clipboard_set(ed->engine, ed->mini_input);
         return;
@@ -1218,7 +1230,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         }
         return;
     }
-    if (gui && input->keys_pressed['v']) {
+    if (bred_mb_is_paste_key(input, ctrl, alt, shift, gui)) {
         if (bred_mb_paste_clipboard(ed))
             bred_mb_on_input_edited(ed);
         return;
