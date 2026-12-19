@@ -37,6 +37,7 @@ Zero external dependencies — only standard C23:
 | `modeler/`     | Half-edge/n-gon 3D mesh editor, UVs, modifiers, rigging, `.mesh.dron`, `.obj`/`.gltf`/`.glb`                  |
 | `pixelart/`    | Multi-layer sprite studio, blends, dithering, symmetry, animation tags, `^PixelSprite` DRON                   |
 | `png/`         | Zero-dependency RFC 2083 PNG encoder & decoder (adaptive filters, PLTE/tRNS, bit depths 1..16, Adam7)         |
+| `qrcode/`      | ISO/IEC 18004 QR Code encoder (V1–V40, ECC L/M/Q/H, RS/BCH, SVG/UTF-8/PBM/ASCII), and Scheme bindings         |
 | `ref_count/`   | Intrusive atomic/non-atomic reference counting                                                                |
 | `regex/`       | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine                                        |
 | `scheme/`      | R7RS-small + R7RS-large Scheme interpreter, NaN-boxed bytecode VM, optional ARM64/x86-64 JIT, and native FFI  |
