@@ -18,23 +18,23 @@ struct BredKernelState {
 };
 
 static bool bred_k_load_default_font(BredEditor* ed, KmEngine* engine, float font_size) {
-    static const char* const SYSTEM_FONTS[] = {
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/System/Library/Fonts/Monaco.ttf",
-        "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-    };
-    for (size_t i = 0; i < sizeof(SYSTEM_FONTS) / sizeof(SYSTEM_FONTS[0]); ++i) {
-        if (bred_editor_load_font(ed, engine, SYSTEM_FONTS[i], font_size))
-            return true;
+    char path[1024] = {0};
+    if (km_font_find_default_mono_path(path, sizeof(path)) && bred_editor_load_font(ed, engine, path, font_size)) {
+        km_font_attach_default_fallbacks(&engine->fonts, ed->font_id, path);
+        return true;
     }
-    return false;
+    KmFontId fid = km_font_load_default_mono(&engine->fonts, &engine->textures, font_size, path, sizeof(path));
+    if (fid == 0u)
+        return false;
+    if (ed->font_id != 0u)
+        km_font_destroy(&engine->fonts, &engine->textures, ed->font_id);
+    ed->font_id        = fid;
+    ed->font_size      = font_size;
+    ed->base_font_size = font_size;
+    ed->font_scale     = 2.0f;
+    snprintf(ed->font_path, sizeof(ed->font_path), "%.511s", path);
+    bred_editor_ensure_layout(ed);
+    return true;
 }
 
 static void* bred_k_create(KmEngine* host, KmJobSystem* jobs) {

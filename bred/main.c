@@ -17,8 +17,8 @@ static void print_usage(void) {
     printf("  --headless       Run without opening an SDL3 window\n");
     printf("  --file PATH      Open file into initial buffer (or pass positional file args)\n");
     printf("  --eval EXPR      Evaluate Scheme expression at startup\n");
-    printf("  --font PATH      Optional TrueType (.ttf) font file\n");
-    printf("  --font-size F    TrueType font height in px (default: 16)\n");
+    printf("  --font PATH      Optional TrueType/OpenType (.ttf/.ttc/.otf) font file\n");
+    printf("  --font-size F    Font height in px (default: 16)\n");
     printf("  --bitmap-font    Use built-in 5x7 bitmap font instead of default system TTF\n");
     printf("  --split-right    Start split side-by-side (C-x 3; alias: --split-v)\n");
     printf("  --split-below    Start split stacked top/bottom (C-x 2; alias: --split-h)\n");
@@ -30,21 +30,26 @@ static void print_usage(void) {
 }
 
 static void bred_load_default_system_font(BredEditor* ed, KmEngine* engine, float font_size) {
-    static const char* const SYSTEM_FONTS[] = {
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/System/Library/Fonts/Monaco.ttf",
-        "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-    };
-    for (size_t i = 0; i < sizeof(SYSTEM_FONTS) / sizeof(SYSTEM_FONTS[0]); ++i) {
-        if (bred_editor_load_font(ed, engine, SYSTEM_FONTS[i], font_size))
-            return;
+    const char* env_font = getenv("BRED_FONT");
+    if (env_font && env_font[0] && bred_editor_load_font(ed, engine, env_font, font_size)) {
+        km_font_attach_default_fallbacks(&engine->fonts, ed->font_id, env_font);
+        return;
+    }
+    char path[1024] = {0};
+    if (km_font_find_default_mono_path(path, sizeof(path)) && bred_editor_load_font(ed, engine, path, font_size)) {
+        km_font_attach_default_fallbacks(&engine->fonts, ed->font_id, path);
+        return;
+    }
+    KmFontId fid = km_font_load_default_mono(&engine->fonts, &engine->textures, font_size, path, sizeof(path));
+    if (fid != 0u) {
+        if (ed->font_id != 0u)
+            km_font_destroy(&engine->fonts, &engine->textures, ed->font_id);
+        ed->font_id        = fid;
+        ed->font_size      = font_size;
+        ed->base_font_size = font_size;
+        ed->font_scale     = 2.0f;
+        snprintf(ed->font_path, sizeof(ed->font_path), "%.511s", path);
+        bred_editor_ensure_layout(ed);
     }
 }
 
@@ -170,8 +175,12 @@ int main(int argc, char** argv) {
 
     int exit_code = 0;
     if (headless) {
-        if (!bitmap_font && font_path && !bred_editor_load_font(&ed, &engine, font_path, font_size)) {
-            fprintf(stderr, "Warning: failed to load TTF font: %s\n", font_path);
+        if (!bitmap_font && font_path) {
+            if (bred_editor_load_font(&ed, &engine, font_path, font_size)) {
+                km_font_attach_default_fallbacks(&engine.fonts, ed.font_id, font_path);
+            } else {
+                fprintf(stderr, "Warning: failed to load font: %s\n", font_path);
+            }
         }
         if (frames <= 0)
             frames = 1;
@@ -195,8 +204,10 @@ int main(int argc, char** argv) {
             km_sdl3_attach_clipboard(&engine);
             if (!bitmap_font) {
                 if (font_path) {
-                    if (!bred_editor_load_font(&ed, &engine, font_path, font_size)) {
-                        fprintf(stderr, "Warning: failed to load TTF font: %s\n", font_path);
+                    if (bred_editor_load_font(&ed, &engine, font_path, font_size)) {
+                        km_font_attach_default_fallbacks(&engine.fonts, ed.font_id, font_path);
+                    } else {
+                        fprintf(stderr, "Warning: failed to load font: %s\n", font_path);
                     }
                 } else {
                     bred_load_default_system_font(&ed, &engine, font_size);

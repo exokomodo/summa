@@ -77,6 +77,7 @@ void km_engine_end_step(KmEngine* eng, bool rasterize) {
     if (!eng)
         return;
     km_ui_end(&eng->ui);
+    km_font_prepare_draw_list(&eng->fonts, &eng->textures, &eng->draw);
     if (rasterize) {
         km_raster_draw_list_ex(&eng->fb, &eng->draw, &eng->textures, &eng->fonts);
     }
@@ -210,6 +211,7 @@ char* km_engine_snapshot_dron(const KmEngine* eng, bool pretty, size_t* out_len)
 bool km_engine_snapshot_png(KmEngine* eng, const char* path) {
     if (!eng || !path)
         return false;
+    km_font_prepare_draw_list(&eng->fonts, &eng->textures, &eng->draw);
     km_raster_draw_list_ex(&eng->fb, &eng->draw, &eng->textures, &eng->fonts);
     return km_png_write_file(&eng->fb, path);
 }

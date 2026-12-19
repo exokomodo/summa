@@ -39,7 +39,10 @@ cc_test(
     name = "terminal_app_test",
     srcs = ["tests/terminal_app.test.c"],
     copts = SUMMA_COPTS,
-    data = ["cartridge.scm"],
+    data = [
+        "cartridge.scm",
+        "//komodo:tests/data/test_mono.ttf",
+    ],
     deps = [
         ":kernel",
         "//:summa",

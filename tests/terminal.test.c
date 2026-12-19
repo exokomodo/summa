@@ -115,9 +115,30 @@ static void test_terminal_bracketed_paste_mode(void) {
     }
 }
 
+static void test_terminal_nerd_font_utf8_and_zero_width(void) {
+    SCOPED_TERM(t, 40u, 8u) {
+        /* U+E0B0 (Powerline), U+F07B (Font Awesome), U+F024B (Nerd v3 non-BMP), U+2699 + U+FE0F (VS16) */
+        const char* seq = "\xEE\x82\xB0\xEF\x81\xBB\xF3\xB0\x89\x8B\xE2\x9A\x99\xEF\xB8\x8FX";
+        summa_terminal_feed(t, seq, strlen(seq));
+        const SummaTermCell* r0 = summa_terminal_visible_row(t, 0u);
+        SUMMA_TEST_ASSERT_EQ(0xE0B0u, r0[0].cp);
+        SUMMA_TEST_ASSERT_EQ(0xF07Bu, r0[1].cp);
+        SUMMA_TEST_ASSERT_EQ(0xF024Bu, r0[2].cp);
+        SUMMA_TEST_ASSERT_EQ(0x2699u, r0[3].cp);
+        /* Variation selector U+FE0F must not consume a cell */
+        SUMMA_TEST_ASSERT_EQ((uint32_t)'X', r0[4].cp);
+        SUMMA_TEST_ASSERT_EQ(5u, t->cursor_x);
+
+        char buf[128] = {0};
+        summa_terminal_copy_screen_text(t, buf, sizeof(buf));
+        SUMMA_TEST_ASSERT(strstr(buf, "\xEE\x82\xB0\xEF\x81\xBB\xF3\xB0\x89\x8B\xE2\x9A\x99X") != nullptr);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("terminal", argc, argv);
     SUMMA_TEST_RUN(test_terminal_ansi_sgr_scrollback_alt_utf8_and_dron);
     SUMMA_TEST_RUN(test_terminal_bracketed_paste_mode);
+    SUMMA_TEST_RUN(test_terminal_nerd_font_utf8_and_zero_width);
     return summa_test_end();
 }

@@ -166,8 +166,8 @@ void km_draw_text(KmDrawList* dl, const char* text, float x, float y, float scal
     km_draw_text_n(dl, text, strlen(text), x, y, scale, color);
 }
 
-void km_draw_text_font_n(
-    KmDrawList* dl, KmFontId font, const char* text, size_t len, float x, float y, KmColor color) {
+void km_draw_text_font_fit_n(
+    KmDrawList* dl, KmFontId font, const char* text, size_t len, float x, float y, float max_w, KmColor color) {
     if (!dl || !text || len == 0)
         return;
     size_t stored_len = 0;
@@ -177,9 +177,14 @@ void km_draw_text_font_n(
     KmDrawCmd cmd = {
         .kind    = KM_CMD_TEXT,
         .color   = color,
-        .as.text = {.font = font, .x = x, .y = y, .scale = 1.0f, .offset = off, .len = stored_len},
+        .as.text = {.font = font, .x = x, .y = y, .scale = 1.0f, .max_w = max_w, .offset = off, .len = stored_len},
     };
     km_draw_push_cmd(dl, cmd);
+}
+
+void km_draw_text_font_n(
+    KmDrawList* dl, KmFontId font, const char* text, size_t len, float x, float y, KmColor color) {
+    km_draw_text_font_fit_n(dl, font, text, len, x, y, 0.0f, color);
 }
 
 void km_draw_text_font(KmDrawList* dl, KmFontId font, const char* text, float x, float y, KmColor color) {

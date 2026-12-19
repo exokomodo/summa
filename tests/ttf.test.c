@@ -680,7 +680,7 @@ void test_ttf_error_and_adversarial(void) {
     const uint8_t bad_magic[12] = {'N', 'O', 'P', 'E', 0, 0, 0, 0, 0, 0, 0, 0};
     SUMMA_TEST_ASSERT_EQ(SUMMA_TTF_ERR_BAD_MAGIC, summa_ttf_init(&font, bad_magic, sizeof(bad_magic), 0u));
     const uint8_t otto[12] = {'O', 'T', 'T', 'O', 0, 0, 0, 0, 0, 0, 0, 0};
-    SUMMA_TEST_ASSERT_EQ(SUMMA_TTF_ERR_UNSUPPORTED, summa_ttf_init(&font, otto, sizeof(otto), 0u));
+    SUMMA_TEST_ASSERT_EQ(SUMMA_TTF_ERR_MISSING_TABLE, summa_ttf_init(&font, otto, sizeof(otto), 0u));
     SUMMA_TEST_ASSERT_NOT_NULL(summa_ttf_error_string(SUMMA_TTF_ERR_BAD_MAGIC));
 
     /* Missing required 'glyf' table */
@@ -778,11 +778,405 @@ void test_ttf_error_and_adversarial(void) {
     }
 }
 
+static void buf_cff_int(TtfBuf* b, int32_t v) {
+    if (v >= -107 && v <= 107) {
+        buf_u8(b, (uint8_t)(v + 139));
+    } else if (v >= -32768 && v <= 32767) {
+        buf_u8(b, 28u);
+        buf_i16(b, (int16_t)v);
+    } else {
+        buf_u8(b, 29u);
+        buf_u32(b, (uint32_t)v);
+    }
+}
+
+static void emit_cff_index(TtfBuf* out, const TtfBuf* items, size_t count) {
+    buf_u16(out, (uint16_t)count);
+    if (count == 0u)
+        return;
+    buf_u8(out, 4u); /* offSize = 4 */
+    uint32_t off = 1u;
+    buf_u32(out, off);
+    for (size_t i = 0u; i < count; i++) {
+        off += (uint32_t)items[i].len;
+        buf_u32(out, off);
+    }
+    for (size_t i = 0u; i < count; i++) {
+        if (items[i].len > 0u) {
+            buf_ensure(out, items[i].len);
+            memcpy(out->data + out->len, items[i].data, items[i].len);
+            out->len += items[i].len;
+        }
+    }
+}
+
+static uint8_t* assemble_sfnt_with_magic(uint32_t magic, SynthTable* tables, size_t ntables, size_t* out_len) {
+    TtfBuf sfnt = {0};
+    buf_u32(&sfnt, magic);
+    buf_u16(&sfnt, (uint16_t)ntables);
+    buf_u16(&sfnt, 16u);
+    buf_u16(&sfnt, 0u);
+    buf_u16(&sfnt, 0u);
+    size_t dir_off = sfnt.len;
+    buf_zeros(&sfnt, ntables * 16u);
+
+    for (size_t i = 0u; i < ntables; i++) {
+        buf_pad4(&sfnt);
+        uint32_t off = (uint32_t)sfnt.len;
+        uint32_t len = (uint32_t)tables[i].bytes.len;
+        buf_ensure(&sfnt, len);
+        memcpy(sfnt.data + sfnt.len, tables[i].bytes.data, len);
+        sfnt.len += len;
+
+        size_t   rec         = dir_off + i * 16u;
+        uint32_t tag         = tables[i].tag;
+        sfnt.data[rec + 0u]  = (uint8_t)(tag >> 24u);
+        sfnt.data[rec + 1u]  = (uint8_t)(tag >> 16u);
+        sfnt.data[rec + 2u]  = (uint8_t)(tag >> 8u);
+        sfnt.data[rec + 3u]  = (uint8_t)tag;
+        sfnt.data[rec + 8u]  = (uint8_t)(off >> 24u);
+        sfnt.data[rec + 9u]  = (uint8_t)(off >> 16u);
+        sfnt.data[rec + 10u] = (uint8_t)(off >> 8u);
+        sfnt.data[rec + 11u] = (uint8_t)off;
+        sfnt.data[rec + 12u] = (uint8_t)(len >> 24u);
+        sfnt.data[rec + 13u] = (uint8_t)(len >> 16u);
+        sfnt.data[rec + 14u] = (uint8_t)(len >> 8u);
+        sfnt.data[rec + 15u] = (uint8_t)len;
+    }
+    buf_pad4(&sfnt);
+    *out_len = sfnt.len;
+    return sfnt.data;
+}
+
+static uint8_t* build_synth_otf(uint8_t cff_major, bool cyclic_subr, size_t* out_len) {
+    /*
+     * GID 0: empty .notdef
+     * GID 1 ('A' U+0041): 0..1000 square via rmoveto/hlineto/vlineto + hstem/hintmask
+     * GID 2 (U+E0B0 Powerline triangle): (0,0)->(0,1000)->(600,500)
+     * GID 3 (U+F07B Font Awesome folder): hollow square with hole
+     * GID 4 (U+F024B Material Design v3 non-BMP): curved diamond via rrcurveto/vhcurveto/hvcurveto + callsubr
+     */
+    TtfBuf cs[5] = {0};
+    /* GID 0 empty */
+    buf_u8(&cs[0], 14u);
+
+    /* GID 1: hstem(0, 100), hintmask(0x80), rmoveto(0,0), vlineto(1000), hlineto(1000), vlineto(-1000), endchar */
+    buf_cff_int(&cs[1], 0);
+    buf_cff_int(&cs[1], 100);
+    buf_u8(&cs[1], 1u);
+    buf_u8(&cs[1], 19u);
+    buf_u8(&cs[1], 0x80u);
+    buf_cff_int(&cs[1], 0);
+    buf_cff_int(&cs[1], 0);
+    buf_u8(&cs[1], 21u);
+    buf_cff_int(&cs[1], 1000);
+    buf_u8(&cs[1], 7u);
+    buf_cff_int(&cs[1], 1000);
+    buf_u8(&cs[1], 6u);
+    buf_cff_int(&cs[1], -1000);
+    buf_u8(&cs[1], 7u);
+    buf_u8(&cs[1], 14u);
+
+    /* GID 2: Powerline right-pointing triangle */
+    buf_cff_int(&cs[2], 0);
+    buf_cff_int(&cs[2], 0);
+    buf_u8(&cs[2], 21u);
+    buf_cff_int(&cs[2], 0);
+    buf_cff_int(&cs[2], 1000);
+    buf_cff_int(&cs[2], 600);
+    buf_cff_int(&cs[2], -500);
+    buf_u8(&cs[2], 5u);
+    buf_u8(&cs[2], 14u);
+
+    /* GID 3: hollow square (outer CW 0..1000 ending at (1000,0), inner CCW 250..750) */
+    buf_cff_int(&cs[3], 0);
+    buf_cff_int(&cs[3], 0);
+    buf_u8(&cs[3], 21u);
+    buf_cff_int(&cs[3], 1000);
+    buf_cff_int(&cs[3], 1000);
+    buf_cff_int(&cs[3], -1000);
+    buf_u8(&cs[3], 7u);
+    buf_cff_int(&cs[3], -750);
+    buf_cff_int(&cs[3], 250);
+    buf_u8(&cs[3], 21u);
+    buf_cff_int(&cs[3], 500);
+    buf_cff_int(&cs[3], 500);
+    buf_cff_int(&cs[3], -500);
+    buf_u8(&cs[3], 6u);
+    buf_u8(&cs[3], 14u);
+
+    /* Local subr 0 (bias 107 -> operand -107): curved top-right quarter or cyclic call */
+    TtfBuf lsubr = {0};
+    if (cyclic_subr) {
+        buf_cff_int(&lsubr, -107);
+        buf_u8(&lsubr, 10u);
+        buf_u8(&lsubr, 11u);
+    } else {
+        /* hvcurveto: dx1=250, dx2=250, dy2=250, dy3=250 -> from (500,0) to (1000,500) */
+        buf_cff_int(&lsubr, 250);
+        buf_cff_int(&lsubr, 250);
+        buf_cff_int(&lsubr, 250);
+        buf_cff_int(&lsubr, 250);
+        buf_u8(&lsubr, 31u);
+        buf_u8(&lsubr, 11u);
+    }
+
+    /* GID 4: rounded shape using callsubr, vhcurveto, and rrcurveto */
+    buf_cff_int(&cs[4], 500);
+    buf_cff_int(&cs[4], 0);
+    buf_u8(&cs[4], 21u);
+    buf_cff_int(&cs[4], -107);
+    buf_u8(&cs[4], 10u);
+    /* vhcurveto: (1000,500) -> (500,1000) */
+    buf_cff_int(&cs[4], 250);
+    buf_cff_int(&cs[4], -250);
+    buf_cff_int(&cs[4], 250);
+    buf_cff_int(&cs[4], -250);
+    buf_u8(&cs[4], 30u);
+    /* rrcurveto: (500,1000) -> (0,500) */
+    buf_cff_int(&cs[4], -250);
+    buf_cff_int(&cs[4], 0);
+    buf_cff_int(&cs[4], -250);
+    buf_cff_int(&cs[4], -250);
+    buf_cff_int(&cs[4], 0);
+    buf_cff_int(&cs[4], -250);
+    buf_u8(&cs[4], 8u);
+    /* rrcurveto: (0,500) -> (500,0) */
+    buf_cff_int(&cs[4], 0);
+    buf_cff_int(&cs[4], -250);
+    buf_cff_int(&cs[4], 250);
+    buf_cff_int(&cs[4], -250);
+    buf_cff_int(&cs[4], 250);
+    buf_cff_int(&cs[4], 0);
+    buf_u8(&cs[4], 8u);
+    buf_u8(&cs[4], 14u);
+
+    TtfBuf cs_idx = {0};
+    emit_cff_index(&cs_idx, cs, 5u);
+    TtfBuf lsubr_idx = {0};
+    emit_cff_index(&lsubr_idx, &lsubr, 1u);
+
+    /* Build CFF with fixed 4-byte offsets inside Top DICT and Private DICT */
+    TtfBuf      name_idx  = {0};
+    TtfBuf      font_name = {0};
+    const char* fn        = "SynthNF";
+    buf_ensure(&font_name, strlen(fn));
+    memcpy(font_name.data, fn, strlen(fn));
+    font_name.len = strlen(fn);
+    emit_cff_index(&name_idx, &font_name, 1u);
+
+    TtfBuf str_idx = {0};
+    emit_cff_index(&str_idx, nullptr, 0u);
+    TtfBuf gsubr_idx = {0};
+    emit_cff_index(&gsubr_idx, nullptr, 0u);
+
+    /* Private DICT: op 19 (Subrs) with 4-byte int placeholder (5 bytes + 1 op = 6 bytes) */
+    TtfBuf priv = {0};
+    buf_u8(&priv, 29u);
+    buf_u32(&priv, 6u); /* Subrs immediately follow Private DICT */
+    buf_u8(&priv, 19u);
+
+    /* Top DICT size: op 17 (6 bytes) + op 18 (11 bytes) = 17 bytes */
+    uint32_t td_len     = 17u;
+    uint32_t td_idx_len = 2u + 1u + 2u * 4u + td_len;
+    uint32_t cs_off     = 4u + (uint32_t)name_idx.len + td_idx_len + (uint32_t)str_idx.len + (uint32_t)gsubr_idx.len;
+    uint32_t priv_off   = cs_off + (uint32_t)cs_idx.len;
+
+    TtfBuf td = {0};
+    buf_u8(&td, 29u);
+    buf_u32(&td, cs_off);
+    buf_u8(&td, 17u);
+    buf_u8(&td, 29u);
+    buf_u32(&td, (uint32_t)priv.len);
+    buf_u8(&td, 29u);
+    buf_u32(&td, priv_off);
+    buf_u8(&td, 18u);
+
+    TtfBuf td_idx = {0};
+    emit_cff_index(&td_idx, &td, 1u);
+
+    TtfBuf cff = {0};
+    buf_u8(&cff, cff_major);
+    buf_u8(&cff, 0u);
+    buf_u8(&cff, 4u);
+    buf_u8(&cff, 4u);
+    buf_ensure(&cff, name_idx.len + td_idx.len + str_idx.len + gsubr_idx.len + cs_idx.len + priv.len + lsubr_idx.len);
+    memcpy(cff.data + cff.len, name_idx.data, name_idx.len);
+    cff.len += name_idx.len;
+    memcpy(cff.data + cff.len, td_idx.data, td_idx.len);
+    cff.len += td_idx.len;
+    memcpy(cff.data + cff.len, str_idx.data, str_idx.len);
+    cff.len += str_idx.len;
+    memcpy(cff.data + cff.len, gsubr_idx.data, gsubr_idx.len);
+    cff.len += gsubr_idx.len;
+    memcpy(cff.data + cff.len, cs_idx.data, cs_idx.len);
+    cff.len += cs_idx.len;
+    memcpy(cff.data + cff.len, priv.data, priv.len);
+    cff.len += priv.len;
+    memcpy(cff.data + cff.len, lsubr_idx.data, lsubr_idx.len);
+    cff.len += lsubr_idx.len;
+
+    TtfBuf head = {0}, hhea = {0}, maxp = {0}, hmtx = {0}, cmap = {0};
+    buf_u32(&head, 0x00010000u);
+    buf_u32(&head, 0x00010000u);
+    buf_zeros(&head, 4u);
+    buf_u32(&head, 0x5F0F3CF5u);
+    buf_u16(&head, 0u);
+    buf_u16(&head, 1000u);
+    buf_zeros(&head, 30u);
+    buf_i16(&head, 0);
+    buf_i16(&head, 0);
+
+    buf_u32(&hhea, 0x00010000u);
+    buf_i16(&hhea, 800);
+    buf_i16(&hhea, -200);
+    buf_i16(&hhea, 0);
+    buf_zeros(&hhea, 24u);
+    buf_u16(&hhea, 5u);
+
+    buf_u32(&maxp, 0x00005000u);
+    buf_u16(&maxp, 5u);
+
+    for (int i = 0; i < 5; i++) {
+        buf_u16(&hmtx, 600u);
+        buf_i16(&hmtx, 0);
+    }
+
+    /* cmap format 12: 'A'->1, U+E0B0->2, U+F07B->3, U+F024B->4 */
+    buf_u16(&cmap, 0u);
+    buf_u16(&cmap, 1u);
+    buf_u16(&cmap, 3u);
+    buf_u16(&cmap, 10u);
+    buf_u32(&cmap, 12u);
+    buf_u16(&cmap, 12u);
+    buf_u16(&cmap, 0u);
+    buf_u32(&cmap, 16u + 4u * 12u);
+    buf_u32(&cmap, 0u);
+    buf_u32(&cmap, 4u);
+    buf_u32(&cmap, 'A');
+    buf_u32(&cmap, 'A');
+    buf_u32(&cmap, 1u);
+    buf_u32(&cmap, 0xE0B0u);
+    buf_u32(&cmap, 0xE0B0u);
+    buf_u32(&cmap, 2u);
+    buf_u32(&cmap, 0xF07Bu);
+    buf_u32(&cmap, 0xF07Bu);
+    buf_u32(&cmap, 3u);
+    buf_u32(&cmap, 0xF024Bu);
+    buf_u32(&cmap, 0xF024Bu);
+    buf_u32(&cmap, 4u);
+
+    SynthTable tabs[6] = {
+        {tag4('C', 'F', 'F', ' '), cff},
+        {tag4('c', 'm', 'a', 'p'), cmap},
+        {tag4('h', 'e', 'a', 'd'), head},
+        {tag4('h', 'h', 'e', 'a'), hhea},
+        {tag4('h', 'm', 't', 'x'), hmtx},
+        {tag4('m', 'a', 'x', 'p'), maxp},
+    };
+    uint8_t* raw = assemble_sfnt_with_magic(tag4('O', 'T', 'T', 'O'), tabs, 6u, out_len);
+    for (size_t i = 0u; i < 6u; i++)
+        free(tabs[i].bytes.data);
+    for (size_t i = 0u; i < 5u; i++)
+        free(cs[i].data);
+    free(lsubr.data);
+    free(cs_idx.data);
+    free(lsubr_idx.data);
+    free(name_idx.data);
+    free(font_name.data);
+    free(str_idx.data);
+    free(gsubr_idx.data);
+    free(priv.data);
+    free(td.data);
+    free(td_idx.data);
+    return raw;
+}
+
+void test_ttf_cff_otf_outlines_subrs_and_nerd_cmap12(void) {
+    /* CFF v2 header must return SUMMA_TTF_ERR_UNSUPPORTED */
+    size_t v2_len = 0u;
+    SCOPED_BYTES(otf_v2, build_synth_otf(2u, false, &v2_len)) {
+        SummaTtfFont f = {0};
+        SUMMA_TEST_ASSERT_EQ(SUMMA_TTF_ERR_UNSUPPORTED, summa_ttf_init(&f, otf_v2, v2_len, 0u));
+    }
+
+    /* Cyclic local subroutine must fail cleanly without overflow or leaks */
+    size_t cyc_len = 0u;
+    SCOPED_BYTES(otf_cyc, build_synth_otf(1u, true, &cyc_len)) {
+        SummaTtfFont f = {0};
+        SUMMA_TEST_ASSERT_EQ(SUMMA_TTF_OK, summa_ttf_init(&f, otf_cyc, cyc_len, 0u));
+        SummaTtfVertex* v   = nullptr;
+        size_t          cnt = 0u;
+        SUMMA_TEST_ASSERT(!summa_ttf_glyph_shape(&f, 4u, &v, &cnt));
+        SUMMA_TEST_ASSERT_NULL(v);
+        SUMMA_TEST_ASSERT_EQ(0u, cnt);
+    }
+
+    size_t len = 0u;
+    SCOPED_BYTES(otf, build_synth_otf(1u, false, &len)) {
+        SummaTtfFont f = {0};
+        SUMMA_TEST_ASSERT_EQ(SUMMA_TTF_OK, summa_ttf_init(&f, otf, len, 0u));
+        SUMMA_TEST_ASSERT(f.is_cff);
+        SUMMA_TEST_ASSERT_EQ(12u, f.cmap_format);
+        SUMMA_TEST_ASSERT_EQ(1u, summa_ttf_find_glyph(&f, 'A'));
+        SUMMA_TEST_ASSERT_EQ(2u, summa_ttf_find_glyph(&f, 0xE0B0u));
+        SUMMA_TEST_ASSERT_EQ(3u, summa_ttf_find_glyph(&f, 0xF07Bu));
+        SUMMA_TEST_ASSERT_EQ(4u, summa_ttf_find_glyph(&f, 0xF024Bu));
+
+        float       s   = summa_ttf_scale_for_em(&f, 20.0f);
+        SummaTtfBox box = {0};
+        SUMMA_TEST_ASSERT(summa_ttf_glyph_bitmap_box(&f, 1u, s, s, &box));
+        SUMMA_TEST_ASSERT_EQ(20, box.x1 - box.x0);
+        SUMMA_TEST_ASSERT_EQ(20, box.y1 - box.y0);
+
+        /* Hollow icon U+F07B: wall lit, hole center empty */
+        uint8_t img_hole[20 * 20];
+        SUMMA_TEST_ASSERT(summa_ttf_rasterize_glyph(&f, 3u, s, s, img_hole, 20, 20, 20));
+        SUMMA_TEST_ASSERT_EQ(255u, img_hole[2 * 20 + 10]);
+        SUMMA_TEST_ASSERT_EQ(0u, img_hole[10 * 20 + 10]);
+
+        /* Non-BMP U+F024B with callsubr + cubic Beziers */
+        SummaTtfVertex* verts = nullptr;
+        size_t          v_cnt = 0u;
+        SUMMA_TEST_ASSERT(summa_ttf_glyph_shape(&f, 4u, &verts, &v_cnt));
+        SCOPED_VERTS(sv, verts) {
+            bool saw_cubic = false;
+            for (size_t i = 0u; i < v_cnt; i++) {
+                if (sv[i].type == SUMMA_TTF_VCUBIC)
+                    saw_cubic = true;
+            }
+            SUMMA_TEST_ASSERT(saw_cubic);
+        }
+        SUMMA_TEST_ASSERT(summa_ttf_glyph_bitmap_box(&f, 4u, s, s, &box));
+        int32_t gw = box.x1 - box.x0;
+        int32_t gh = box.y1 - box.y0;
+        SUMMA_TEST_ASSERT(gw > 0 && gh > 0);
+        SCOPED_BYTES(img_c, calloc((size_t)gw * (size_t)gh, 1u)) {
+            SUMMA_TEST_ASSERT(summa_ttf_rasterize_glyph(&f, 4u, s, s, img_c, gw, gh, gw));
+            SUMMA_TEST_ASSERT_EQ(255u, img_c[(gh / 2) * gw + (gw / 2)]);
+            SUMMA_TEST_ASSERT_EQ(0u, img_c[0]);
+            bool saw_aa = false;
+            for (int32_t i = 0; i < gw * gh; i++) {
+                if (img_c[i] > 10u && img_c[i] < 245u)
+                    saw_aa = true;
+            }
+            SUMMA_TEST_ASSERT(saw_aa);
+        }
+
+        /* Atlas bake works on CFF/OTF too */
+        SCOPED_ATLAS(atlas, summa_ttf_bake_range(&f, 20.0f, 'A', 1u, 4u)) {
+            SUMMA_TEST_ASSERT_EQ(SUMMA_TTF_OK, atlas.error);
+            SUMMA_TEST_ASSERT(atlas.glyphs[0].x1 > atlas.glyphs[0].x0);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("ttf", argc, argv);
     SUMMA_TEST_RUN(test_ttf_synthetic_simple_hole_curve_compound_kern);
     SUMMA_TEST_RUN(test_ttf_cmap_formats_and_ttc);
     SUMMA_TEST_RUN(test_ttf_bake_atlas_1ch_and_4ch);
     SUMMA_TEST_RUN(test_ttf_error_and_adversarial);
+    SUMMA_TEST_RUN(test_ttf_cff_otf_outlines_subrs_and_nerd_cmap12);
     return summa_test_end();
 }

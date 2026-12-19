@@ -45,7 +45,8 @@ KmTextureId km_texture_load_memory(KmTextureStore* store, const uint8_t* bytes, 
 bool km_texture_set_pixel(KmTextureStore* store, KmTextureId id, uint32_t x, uint32_t y, KmColor color);
 bool km_texture_update_rgba(
     KmTextureStore* store, KmTextureId id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba);
-void             km_texture_destroy(KmTextureStore* store, KmTextureId id);
+bool km_texture_resize_preserve_rgba(KmTextureStore* store, KmTextureId id, uint32_t new_w, uint32_t new_h);
+void km_texture_destroy(KmTextureStore* store, KmTextureId id);
 const KmTexture* km_texture_get(const KmTextureStore* store, KmTextureId id);
 
 inline static KmRect km_atlas_tile(float tile_w, float tile_h, int col, int row) {

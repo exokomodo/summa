@@ -1482,6 +1482,48 @@ static bool bred_scm_set_compile_save_all(
     return true;
 }
 
+static bool
+bred_scm_load_font(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed = ud;
+    if (!ed || !ed->engine || argc < 1 || argv[0].kind != KM_HOST_STRING || !argv[0].as.string ||
+        !argv[0].as.string[0]) {
+        snprintf(err, err_cap, "bred/load-font! expects non-empty path string");
+        return false;
+    }
+    float size = ed->base_font_size > 1.0f ? ed->base_font_size : 16.0f;
+    if (argc >= 2) {
+        if (argv[1].kind == KM_HOST_INT)
+            size = (float)argv[1].as.integer;
+        else if (argv[1].kind == KM_HOST_FLOAT)
+            size = (float)argv[1].as.floating;
+        else {
+            snprintf(err, err_cap, "bred/load-font! expects numeric optional size");
+            return false;
+        }
+    }
+    bool ok = bred_editor_load_font(ed, ed->engine, argv[0].as.string, size);
+    if (ok)
+        km_font_attach_default_fallbacks(&ed->engine->fonts, ed->font_id, argv[0].as.string);
+    *out = km_host_bool(ok);
+    return true;
+}
+
+static bool bred_scm_add_fallback_font(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed = ud;
+    if (!ed || !ed->engine || argc < 1 || argv[0].kind != KM_HOST_STRING || !argv[0].as.string ||
+        !argv[0].as.string[0]) {
+        snprintf(err, err_cap, "bred/add-fallback-font! expects non-empty path string");
+        return false;
+    }
+    if (ed->font_id == 0u) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    *out = km_host_bool(km_font_add_fallback_file(&ed->engine->fonts, ed->font_id, argv[0].as.string));
+    return true;
+}
+
 static const char* bred_hv_str_or_sym(const KmHostValue* v) {
     if (!v)
         return nullptr;
@@ -1957,6 +1999,10 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/compile-running?", bred_scm_compile_running},
         {"bred-set-compile-save-all!", bred_scm_set_compile_save_all},
         {"bred/set-compile-save-all!", bred_scm_set_compile_save_all},
+        {"bred-load-font!", bred_scm_load_font},
+        {"bred/load-font!", bred_scm_load_font},
+        {"bred-add-fallback-font!", bred_scm_add_fallback_font},
+        {"bred/add-fallback-font!", bred_scm_add_fallback_font},
         {"bred-make-targets", bred_scm_make_targets},
         {"bred/make-targets", bred_scm_make_targets},
         {"bred-make-run!", bred_scm_make_run},

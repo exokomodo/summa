@@ -73,6 +73,7 @@ typedef struct {
             float    x;
             float    y;
             float    scale;
+            float    max_w;
             size_t   offset;
             size_t   len;
         } text;
@@ -101,7 +102,7 @@ enum {
     KM_DRAW_CLIP_STACK_CAP = 32
 };
 
-typedef struct {
+typedef struct KmDrawList {
     KmDrawCmd*      cmds;
     size_t          count;
     size_t          capacity;
@@ -131,6 +132,8 @@ void km_draw_text(KmDrawList* dl, const char* text, float x, float y, float scal
 void km_draw_text_n(KmDrawList* dl, const char* text, size_t len, float x, float y, float scale, KmColor color);
 void km_draw_text_font(KmDrawList* dl, KmFontId font, const char* text, float x, float y, KmColor color);
 void km_draw_text_font_n(KmDrawList* dl, KmFontId font, const char* text, size_t len, float x, float y, KmColor color);
+void km_draw_text_font_fit_n(
+    KmDrawList* dl, KmFontId font, const char* text, size_t len, float x, float y, float max_w, KmColor color);
 void km_draw_texture_rect(KmDrawList* dl, KmTextureId tex, KmRect dst, KmColor tint);
 void km_draw_sprite(
     KmDrawList* dl, KmTextureId tex, KmRect src, KmRect dst, float rotation, bool flip_x, bool flip_y, KmColor tint);

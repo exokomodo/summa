@@ -350,6 +350,7 @@ static void km_raster_text_ttf(KmFramebuffer*        fb,
                                size_t                len,
                                float                 start_x,
                                float                 start_y,
+                               float                 max_w,
                                KmColor               color) {
     const KmFont*    f     = km_font_get(fonts, font_id);
     const KmTexture* atlas = f ? km_texture_get(textures, f->atlas_tex) : nullptr;
@@ -359,21 +360,26 @@ static void km_raster_text_ttf(KmFramebuffer*        fb,
     float  baseline_y = start_y + f->ascent;
     size_t i          = 0u;
     while (i < len) {
-        int gi = km_utf8_next_glyph_index(text, len, &i);
-        if (gi == -2) {
+        uint32_t cp = km_utf8_next_codepoint(text, len, &i);
+        if (cp == '\n') {
             pen_x = start_x;
             baseline_y += f->line_height;
             continue;
         }
-        if (gi < 0)
+        if (cp == 0u)
             continue;
-        const KmGlyph* g  = &f->glyphs[gi];
-        float          gw = g->x1 - g->x0;
-        float          gh = g->y1 - g->y0;
-        if (gw > 0.0f && gh > 0.0f) {
-            float  inv = (f->raster_scale > 0.0f && f->raster_scale != 1.0f) ? (1.0f / f->raster_scale) : 1.0f;
-            KmRect src = {g->x0, g->y0, gw, gh};
-            KmRect dst = {pen_x + g->xoff, baseline_y + g->yoff, gw * inv, gh * inv};
+        if (cp == '\t')
+            cp = ' ';
+        bool           found = false;
+        const KmGlyph* g     = km_font_lookup_glyph(f, cp, &found);
+        if (!found) {
+            char          fb_ch = km_utf8_fallback_ascii(cp);
+            unsigned char uc    = (unsigned char)fb_ch;
+            g                   = (uc >= 32u && uc <= 126u) ? &f->glyphs[uc - 32u] : &f->glyphs[95];
+        }
+        KmRect src = {0};
+        KmRect dst = {0};
+        if (km_font_layout_glyph_quad(f, g, pen_x, baseline_y, max_w, &src, &dst)) {
             km_raster_sprite(fb, clip, atlas, src, dst, 0.0f, false, false, color);
         }
         pen_x += g->xadvance;
@@ -528,6 +534,7 @@ void km_raster_draw_list_ex(KmFramebuffer*        fb,
                                    cmd->as.text.len,
                                    cmd->as.text.x,
                                    cmd->as.text.y,
+                                   cmd->as.text.max_w,
                                    cmd->color);
             } else {
                 km_raster_text(

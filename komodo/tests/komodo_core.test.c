@@ -635,6 +635,329 @@ static void test_zip_bundle_store_roundtrip(void) {
     remove(zip_path);
 }
 
+typedef struct {
+    uint8_t* data;
+    size_t   len;
+    size_t   cap;
+} TestByteBuf;
+
+static void tbb_push(TestByteBuf* b, uint8_t v) {
+    if (b->len == b->cap) {
+        size_t   nc = b->cap ? b->cap * 2u : 128u;
+        uint8_t* p  = realloc(b->data, nc);
+        SUMMA_TEST_ASSERT(p != nullptr);
+        b->data = p;
+        b->cap  = nc;
+    }
+    b->data[b->len++] = v;
+}
+static void tbb_u16(TestByteBuf* b, uint16_t v) {
+    tbb_push(b, (uint8_t)(v >> 8u));
+    tbb_push(b, (uint8_t)v);
+}
+static void tbb_i16(TestByteBuf* b, int16_t v) {
+    tbb_u16(b, (uint16_t)v);
+}
+static void tbb_u32(TestByteBuf* b, uint32_t v) {
+    tbb_u16(b, (uint16_t)(v >> 16u));
+    tbb_u16(b, (uint16_t)v);
+}
+static void tbb_zeros(TestByteBuf* b, size_t n) {
+    for (size_t i = 0u; i < n; ++i)
+        tbb_push(b, 0u);
+}
+static void tbb_append(TestByteBuf* b, const uint8_t* src, size_t n) {
+    for (size_t i = 0u; i < n; ++i)
+        tbb_push(b, src[i]);
+}
+static void tbb_cff_int(TestByteBuf* b, int32_t v) {
+    if (v >= -107 && v <= 107) {
+        tbb_push(b, (uint8_t)(v + 139));
+    } else {
+        tbb_push(b, 28u);
+        tbb_i16(b, (int16_t)v);
+    }
+}
+static void tbb_cff_index(TestByteBuf* out, const TestByteBuf* items, size_t count) {
+    tbb_u16(out, (uint16_t)count);
+    if (count == 0u)
+        return;
+    tbb_push(out, 4u);
+    uint32_t off = 1u;
+    tbb_u32(out, off);
+    for (size_t i = 0u; i < count; ++i) {
+        off += (uint32_t)items[i].len;
+        tbb_u32(out, off);
+    }
+    for (size_t i = 0u; i < count; ++i)
+        tbb_append(out, items[i].data, items[i].len);
+}
+static uint32_t tbb_tag(char a, char b, char c, char d) {
+    return ((uint32_t)(uint8_t)a << 24u) | ((uint32_t)(uint8_t)b << 16u) | ((uint32_t)(uint8_t)c << 8u) |
+           (uint32_t)(uint8_t)d;
+}
+
+static uint8_t* build_synth_nerd_otf(size_t* out_len) {
+    /*
+     * GID 0: empty
+     * GID 1 (U+E0B0): filled rectangle covering full 600x1000 cell
+     * GID 2 (U+F07B): solid center bar 150..450 x 150..850
+     * GID 3 (U+F024B): hollow square 0..600 x 0..600 with hole 150..450 x 150..450
+     */
+    TestByteBuf cs[4] = {0};
+    tbb_push(&cs[0], 14u);
+
+    tbb_cff_int(&cs[1], 0);
+    tbb_cff_int(&cs[1], -200);
+    tbb_push(&cs[1], 21u);
+    tbb_cff_int(&cs[1], 1000);
+    tbb_cff_int(&cs[1], 600);
+    tbb_cff_int(&cs[1], -1000);
+    tbb_push(&cs[1], 7u);
+    tbb_push(&cs[1], 14u);
+
+    tbb_cff_int(&cs[2], 100);
+    tbb_cff_int(&cs[2], 100);
+    tbb_push(&cs[2], 21u);
+    tbb_cff_int(&cs[2], 600);
+    tbb_cff_int(&cs[2], 400);
+    tbb_cff_int(&cs[2], -600);
+    tbb_push(&cs[2], 7u);
+    tbb_push(&cs[2], 14u);
+
+    tbb_cff_int(&cs[3], 0);
+    tbb_cff_int(&cs[3], 0);
+    tbb_push(&cs[3], 21u);
+    tbb_cff_int(&cs[3], 600);
+    tbb_cff_int(&cs[3], 600);
+    tbb_cff_int(&cs[3], -600);
+    tbb_push(&cs[3], 7u);
+    tbb_cff_int(&cs[3], -450);
+    tbb_cff_int(&cs[3], 150);
+    tbb_push(&cs[3], 21u);
+    tbb_cff_int(&cs[3], 300);
+    tbb_cff_int(&cs[3], 300);
+    tbb_cff_int(&cs[3], -300);
+    tbb_push(&cs[3], 6u);
+    tbb_push(&cs[3], 14u);
+
+    TestByteBuf cs_idx = {0}, name_idx = {0}, fname = {0}, str_idx = {0}, gsubr_idx = {0}, td = {0}, td_idx = {0};
+    tbb_cff_index(&cs_idx, cs, 4u);
+    tbb_append(&fname, (const uint8_t*)"MiniNF", 6u);
+    tbb_cff_index(&name_idx, &fname, 1u);
+    tbb_cff_index(&str_idx, nullptr, 0u);
+    tbb_cff_index(&gsubr_idx, nullptr, 0u);
+    uint32_t td_idx_len = 2u + 1u + 2u * 4u + 6u;
+    uint32_t cs_off     = 4u + (uint32_t)name_idx.len + td_idx_len + (uint32_t)str_idx.len + (uint32_t)gsubr_idx.len;
+    tbb_push(&td, 29u);
+    tbb_u32(&td, cs_off);
+    tbb_push(&td, 17u);
+    tbb_cff_index(&td_idx, &td, 1u);
+
+    TestByteBuf cff = {0};
+    tbb_push(&cff, 1u);
+    tbb_push(&cff, 0u);
+    tbb_push(&cff, 4u);
+    tbb_push(&cff, 4u);
+    tbb_append(&cff, name_idx.data, name_idx.len);
+    tbb_append(&cff, td_idx.data, td_idx.len);
+    tbb_append(&cff, str_idx.data, str_idx.len);
+    tbb_append(&cff, gsubr_idx.data, gsubr_idx.len);
+    tbb_append(&cff, cs_idx.data, cs_idx.len);
+
+    TestByteBuf head = {0}, hhea = {0}, maxp = {0}, hmtx = {0}, cmap = {0};
+    tbb_u32(&head, 0x00010000u);
+    tbb_u32(&head, 0x00010000u);
+    tbb_zeros(&head, 4u);
+    tbb_u32(&head, 0x5F0F3CF5u);
+    tbb_u16(&head, 0u);
+    tbb_u16(&head, 1000u);
+    tbb_zeros(&head, 30u);
+    tbb_i16(&head, 0);
+    tbb_i16(&head, 0);
+
+    tbb_u32(&hhea, 0x00010000u);
+    tbb_i16(&hhea, 800);
+    tbb_i16(&hhea, -200);
+    tbb_i16(&hhea, 0);
+    tbb_zeros(&hhea, 24u);
+    tbb_u16(&hhea, 4u);
+
+    tbb_u32(&maxp, 0x00005000u);
+    tbb_u16(&maxp, 4u);
+
+    for (int i = 0; i < 4; ++i) {
+        tbb_u16(&hmtx, 600u);
+        tbb_i16(&hmtx, 0);
+    }
+
+    tbb_u16(&cmap, 0u);
+    tbb_u16(&cmap, 1u);
+    tbb_u16(&cmap, 3u);
+    tbb_u16(&cmap, 10u);
+    tbb_u32(&cmap, 12u);
+    tbb_u16(&cmap, 12u);
+    tbb_u16(&cmap, 0u);
+    tbb_u32(&cmap, 16u + 3u * 12u);
+    tbb_u32(&cmap, 0u);
+    tbb_u32(&cmap, 3u);
+    tbb_u32(&cmap, 0xE0B0u);
+    tbb_u32(&cmap, 0xE0B0u);
+    tbb_u32(&cmap, 1u);
+    tbb_u32(&cmap, 0xF07Bu);
+    tbb_u32(&cmap, 0xF07Bu);
+    tbb_u32(&cmap, 2u);
+    tbb_u32(&cmap, 0xF024Bu);
+    tbb_u32(&cmap, 0xF024Bu);
+    tbb_u32(&cmap, 3u);
+
+    struct {
+        uint32_t    tag;
+        TestByteBuf buf;
+    } tabs[6] = {
+        {tbb_tag('C', 'F', 'F', ' '), cff},
+        {tbb_tag('c', 'm', 'a', 'p'), cmap},
+        {tbb_tag('h', 'e', 'a', 'd'), head},
+        {tbb_tag('h', 'h', 'e', 'a'), hhea},
+        {tbb_tag('h', 'm', 't', 'x'), hmtx},
+        {tbb_tag('m', 'a', 'x', 'p'), maxp},
+    };
+    TestByteBuf sfnt = {0};
+    tbb_u32(&sfnt, tbb_tag('O', 'T', 'T', 'O'));
+    tbb_u16(&sfnt, 6u);
+    tbb_u16(&sfnt, 16u);
+    tbb_u16(&sfnt, 0u);
+    tbb_u16(&sfnt, 0u);
+    size_t dir = sfnt.len;
+    tbb_zeros(&sfnt, 6u * 16u);
+    for (size_t i = 0u; i < 6u; ++i) {
+        while ((sfnt.len & 3u) != 0u)
+            tbb_push(&sfnt, 0u);
+        uint32_t off = (uint32_t)sfnt.len;
+        uint32_t len = (uint32_t)tabs[i].buf.len;
+        tbb_append(&sfnt, tabs[i].buf.data, len);
+        size_t   rec         = dir + i * 16u;
+        uint32_t tag         = tabs[i].tag;
+        sfnt.data[rec + 0u]  = (uint8_t)(tag >> 24u);
+        sfnt.data[rec + 1u]  = (uint8_t)(tag >> 16u);
+        sfnt.data[rec + 2u]  = (uint8_t)(tag >> 8u);
+        sfnt.data[rec + 3u]  = (uint8_t)tag;
+        sfnt.data[rec + 8u]  = (uint8_t)(off >> 24u);
+        sfnt.data[rec + 9u]  = (uint8_t)(off >> 16u);
+        sfnt.data[rec + 10u] = (uint8_t)(off >> 8u);
+        sfnt.data[rec + 11u] = (uint8_t)off;
+        sfnt.data[rec + 12u] = (uint8_t)(len >> 24u);
+        sfnt.data[rec + 13u] = (uint8_t)(len >> 16u);
+        sfnt.data[rec + 14u] = (uint8_t)(len >> 8u);
+        sfnt.data[rec + 15u] = (uint8_t)len;
+    }
+    while ((sfnt.len & 3u) != 0u)
+        tbb_push(&sfnt, 0u);
+    for (size_t i = 0u; i < 6u; ++i)
+        free(tabs[i].buf.data);
+    for (size_t i = 0u; i < 4u; ++i)
+        free(cs[i].data);
+    free(cs_idx.data);
+    free(name_idx.data);
+    free(fname.data);
+    free(str_idx.data);
+    free(gsubr_idx.data);
+    free(td.data);
+    free(td_idx.data);
+    *out_len = sfnt.len;
+    return sfnt.data;
+}
+
+typedef KmEngine* CoreEngPtr;
+static void       free_core_eng(CoreEngPtr e) {
+    if (!e)
+        return;
+    km_engine_free(e);
+    free(e);
+}
+static CoreEngPtr make_core_eng(uint32_t w, uint32_t h) {
+    CoreEngPtr e = calloc(1u, sizeof(*e));
+    if (e && !km_engine_init(e, w, h, 1u)) {
+        free(e);
+        return nullptr;
+    }
+    return e;
+}
+typedef uint8_t* CoreBytesPtr;
+#define SCOPED_CORE_ENG(var, w, h) SUMMA_TEST_SCOPED_VALUE(CoreEngPtr, var, make_core_eng((w), (h)), free_core_eng)
+#define SCOPED_CORE_BYTES(var, init) SUMMA_TEST_SCOPED_VALUE(CoreBytesPtr, var, init, free)
+
+static void test_font_dynamic_unicode_atlas_and_fallback_chain(void) {
+    size_t otf_len = 0u;
+    SCOPED_CORE_ENG(eng, 200u, 80u)
+    SCOPED_CORE_BYTES(otf, build_synth_nerd_otf(&otf_len)) {
+        KmFontId fid = km_font_load_ttf_file(&eng->fonts, &eng->textures, "komodo/tests/data/test_mono.ttf", 16.0f);
+        SUMMA_TEST_ASSERT(fid != 0u);
+        const KmFont* f = km_font_get(&eng->fonts, fid);
+        SUMMA_TEST_ASSERT(f != nullptr);
+        SUMMA_TEST_ASSERT(!km_font_has_glyph(f, 0xE0B0u));
+        SUMMA_TEST_ASSERT(km_font_add_fallback_memory(&eng->fonts, fid, otf, otf_len));
+        SUMMA_TEST_ASSERT(km_font_has_glyph(f, 0xE0B0u));
+        SUMMA_TEST_ASSERT(km_font_has_glyph(f, 0xF07Bu));
+        SUMMA_TEST_ASSERT(km_font_has_glyph(f, 0xF024Bu));
+        SUMMA_TEST_ASSERT(!km_font_has_glyph(f, 0xE999u));
+
+        /* Render 'A' + U+E0B0 + U+F07B + U+F024B and compare against '?' fallback */
+        const char* icons = "A\xEE\x82\xB0\xEF\x81\xBB\xF3\xB0\x89\x8B";
+        km_engine_begin_step(eng, 0.016f);
+        km_clear(&eng->draw, km_color_rgb(0, 0, 0));
+        km_draw_text_font(&eng->draw, fid, icons, 4.0f, 10.0f, km_color_rgb(255, 255, 255));
+        km_engine_end_step(eng, true);
+
+        float adv_m = f->glyphs['M' - 32].xadvance;
+        bool  found = false;
+        SUMMA_TEST_ASSERT(km_font_lookup_glyph(f, 0xE0B0u, &found) != nullptr && found);
+        SUMMA_TEST_ASSERT(km_font_lookup_glyph(f, 0xF07Bu, &found) != nullptr && found);
+        SUMMA_TEST_ASSERT(km_font_lookup_glyph(f, 0xF024Bu, &found) != nullptr && found);
+
+        /* Ensure U+E0B0 cell has lit pixels distinct from empty black background */
+        uint32_t lit_e0b0 = 0u;
+        int      x0       = (int)(4.0f + f->glyphs['A' - 32].xadvance);
+        for (int y = 10; y < 30; ++y) {
+            for (int x = x0; x < x0 + (int)adv_m + 1; ++x) {
+                if (km_fb_get_pixel(&eng->fb, (uint32_t)x, (uint32_t)y).r > 128u)
+                    lit_e0b0++;
+            }
+        }
+        SUMMA_TEST_ASSERT(lit_e0b0 > 20u);
+
+        /* Verify HiDPI pixel scale rebake preserves fallback chain and re-caches Unicode glyphs */
+        SUMMA_TEST_ASSERT(km_font_store_set_pixel_scale(&eng->fonts, &eng->textures, 2.0f));
+        SUMMA_TEST_ASSERT_EQ(1u, f->fallback_count);
+        SUMMA_TEST_ASSERT(km_font_has_glyph(f, 0xF024Bu));
+        km_engine_begin_step(eng, 0.016f);
+        km_clear(&eng->draw, km_color_rgb(0, 0, 0));
+        km_draw_text_font(&eng->draw, fid, icons, 4.0f, 10.0f, km_color_rgb(255, 255, 255));
+        km_engine_end_step(eng, true);
+        SUMMA_TEST_ASSERT(km_font_lookup_glyph(f, 0xF024Bu, &found) != nullptr && found);
+
+        /* Verify km_texture_resize_preserve_rgba keeps top-left pixel data intact */
+        KmTextureId      tid      = f->atlas_tex;
+        const KmTexture* t_before = km_texture_get(&eng->textures, tid);
+        SUMMA_TEST_ASSERT(t_before != nullptr);
+        uint32_t old_w = t_before->width;
+        uint32_t old_h = t_before->height;
+        uint8_t  sample_a =
+            t_before
+                ->pixels[(((size_t)f->glyphs['A' - 32].y0 + 2u) * old_w + (size_t)f->glyphs['A' - 32].x0 + 2u) * 4u +
+                         3u];
+        SUMMA_TEST_ASSERT(km_texture_resize_preserve_rgba(&eng->textures, tid, old_w * 2u, old_h * 2u));
+        const KmTexture* t_after = km_texture_get(&eng->textures, tid);
+        SUMMA_TEST_ASSERT_EQ(old_w * 2u, t_after->width);
+        SUMMA_TEST_ASSERT_EQ(old_h * 2u, t_after->height);
+        uint8_t sample_after = t_after->pixels[(((size_t)f->glyphs['A' - 32].y0 + 2u) * t_after->width +
+                                                (size_t)f->glyphs['A' - 32].x0 + 2u) *
+                                                   4u +
+                                               3u];
+        SUMMA_TEST_ASSERT_EQ(sample_a, sample_after);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_core", argc, argv);
     SUMMA_TEST_RUN(test_rng_determinism);
@@ -648,5 +971,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_default_mono_ttf_cell_fit);
     SUMMA_TEST_RUN(test_instanced_draw_parity_and_clip_append);
     SUMMA_TEST_RUN(test_zip_bundle_store_roundtrip);
+    SUMMA_TEST_RUN(test_font_dynamic_unicode_atlas_and_fallback_chain);
     return summa_test_end();
 }
