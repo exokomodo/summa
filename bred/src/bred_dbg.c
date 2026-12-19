@@ -6,6 +6,7 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_backends.h>
 #include <bred/bred_dbg_scheme.h>
+#include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_editor.h>
 #include <ctype.h>
 #include <inttypes.h>
@@ -514,10 +515,32 @@ void bred_dbg_notify_stopped(BredDbgState* dbg, BredDbgStopReason reason) {
     dbg->last_hover_valid       = false;
 }
 
+static void bred_dbg_reset_session_state(BredDbgState* dbg) {
+    if (!dbg)
+        return;
+    bred_dbg_clear_lists_for_stop(dbg);
+    dbg->active_thread_id       = 0;
+    dbg->active_frame_idx       = 0;
+    dbg->last_error[0]          = '\0';
+    dbg->pending_jump_source    = false;
+    dbg->pending_scheme_refresh = false;
+    dbg->pending_bp_cond_check  = false;
+    dbg->last_hover_valid       = false;
+    for (size_t i = 0; i < dbg->bp_count; ++i) {
+        dbg->bps[i].verified   = false;
+        dbg->bps[i].backend_id = 0;
+        (void)bred_dbg_sourcemap_to_remote(
+            dbg, dbg->bps[i].file, dbg->bps[i].remote_file, sizeof(dbg->bps[i].remote_file));
+    }
+}
+
 void bred_dbg_notify_exited(BredDbgState* dbg, int exit_code) {
     if (!dbg)
         return;
-    dbg->exit_code = exit_code;
+    dbg->exit_code        = exit_code;
+    dbg->active_thread_id = 0;
+    dbg->active_frame_idx = 0;
+    bred_dbg_clear_lists_for_stop(dbg);
     bred_dbg_set_state(dbg, BRED_DBG_EXITED, BRED_DBG_STOP_EXITED);
     snprintf(dbg->status_note, sizeof(dbg->status_note), "exited (%d)", exit_code);
 }
@@ -663,15 +686,17 @@ bool bred_dbg_launch(BredEditor* ed, const BredDbgLaunchConfig* cfg) {
     BredDbgState* dbg = bred_dbg_ensure(ed);
     if (!dbg)
         return false;
-    dbg->launch_cfg = *cfg;
-    if (!bred_dbg_prepare_backend(dbg, cfg)) {
+    BredDbgLaunchConfig cfg_copy = *cfg;
+    dbg->launch_cfg              = cfg_copy;
+    bred_dbg_reset_session_state(dbg);
+    if (!bred_dbg_prepare_backend(dbg, &cfg_copy)) {
         snprintf(ed->echo, sizeof(ed->echo), "Debugger error: %.200s", dbg->last_error);
         return false;
     }
     dbg->toolbar_visible = true;
     dbg->sidebar_visible = true;
     bred_dbg_set_state(dbg, BRED_DBG_LAUNCHING, BRED_DBG_STOP_NONE);
-    bool ok = dbg->backend->vt->launch && dbg->backend->vt->launch(dbg->backend, dbg, cfg);
+    bool ok = dbg->backend->vt->launch && dbg->backend->vt->launch(dbg->backend, dbg, &cfg_copy);
     if (!ok) {
         if (!dbg->last_error[0])
             snprintf(dbg->last_error, sizeof(dbg->last_error), "launch failed");
@@ -680,7 +705,12 @@ bool bred_dbg_launch(BredEditor* ed, const BredDbgLaunchConfig* cfg) {
         return false;
     }
     if (dbg->state == BRED_DBG_STOPPED) {
+        dbg->pending_scheme_refresh = false;
         (void)bred_dbg_refresh_all(ed);
+        if (dbg->pending_jump_source && dbg->auto_jump_on_stop) {
+            dbg->pending_jump_source = false;
+            bred_dbg_jump_to_active_frame(ed);
+        }
     }
     return true;
 }
@@ -691,19 +721,27 @@ bool bred_dbg_attach(BredEditor* ed, const BredDbgLaunchConfig* cfg) {
     BredDbgState* dbg = bred_dbg_ensure(ed);
     if (!dbg)
         return false;
-    dbg->launch_cfg = *cfg;
-    if (!bred_dbg_prepare_backend(dbg, cfg))
+    BredDbgLaunchConfig cfg_copy = *cfg;
+    dbg->launch_cfg              = cfg_copy;
+    bred_dbg_reset_session_state(dbg);
+    if (!bred_dbg_prepare_backend(dbg, &cfg_copy))
         return false;
     dbg->toolbar_visible = true;
     dbg->sidebar_visible = true;
     bred_dbg_set_state(dbg, BRED_DBG_LAUNCHING, BRED_DBG_STOP_NONE);
-    bool ok = dbg->backend->vt->attach && dbg->backend->vt->attach(dbg->backend, dbg, cfg);
+    bool ok = dbg->backend->vt->attach && dbg->backend->vt->attach(dbg->backend, dbg, &cfg_copy);
     if (!ok) {
         bred_dbg_set_state(dbg, BRED_DBG_ERROR, BRED_DBG_STOP_NONE);
         return false;
     }
-    if (dbg->state == BRED_DBG_STOPPED)
+    if (dbg->state == BRED_DBG_STOPPED) {
+        dbg->pending_scheme_refresh = false;
         (void)bred_dbg_refresh_all(ed);
+        if (dbg->pending_jump_source && dbg->auto_jump_on_stop) {
+            dbg->pending_jump_source = false;
+            bred_dbg_jump_to_active_frame(ed);
+        }
+    }
     return true;
 }
 
@@ -713,8 +751,8 @@ bool bred_dbg_stop(BredEditor* ed) {
     BredDbgState* dbg = ed->dbg;
     if (dbg->backend && dbg->backend->vt && dbg->backend->vt->stop)
         dbg->backend->vt->stop(dbg->backend, dbg);
+    bred_dbg_reset_session_state(dbg);
     bred_dbg_set_state(dbg, BRED_DBG_IDLE, BRED_DBG_STOP_NONE);
-    bred_dbg_clear_lists_for_stop(dbg);
     snprintf(ed->echo, sizeof(ed->echo), "Debugger stopped");
     return true;
 }
@@ -834,7 +872,7 @@ bool bred_dbg_poll(BredEditor* ed) {
 /* ── Breakpoints ─────────────────────────────────────────────────────────── */
 
 void bred_dbg_sync_breakpoints(BredEditor* ed) {
-    if (!ed || !ed->dbg || !ed->dbg->backend || !ed->dbg->backend->vt->sync_breakpoints)
+    if (!ed || !ed->dbg || !bred_dbg_is_active(ed) || !ed->dbg->backend || !ed->dbg->backend->vt->sync_breakpoints)
         return;
     (void)ed->dbg->backend->vt->sync_breakpoints(ed->dbg->backend, ed->dbg);
 }
@@ -846,7 +884,7 @@ uint32_t bred_dbg_add_breakpoint(BredEditor* ed, const char* file, size_t line, 
     if (!dbg)
         return 0u;
     for (size_t i = 0; i < dbg->bp_count; ++i) {
-        if (dbg->bps[i].line == line && strcmp(dbg->bps[i].file, file) == 0) {
+        if (dbg->bps[i].line == line && bred_dbg_paths_same_file(dbg->bps[i].file, file)) {
             if (cond) {
                 snprintf(dbg->bps[i].condition, sizeof(dbg->bps[i].condition), "%s", cond);
             }
@@ -866,6 +904,7 @@ uint32_t bred_dbg_add_breakpoint(BredEditor* ed, const char* file, size_t line, 
     BredDbgBreakpoint bp = {0};
     bp.id                = dbg->next_bp_id++;
     snprintf(bp.file, sizeof(bp.file), "%.511s", file);
+    (void)bred_dbg_sourcemap_to_remote(dbg, file, bp.remote_file, sizeof(bp.remote_file));
     bp.line    = line;
     bp.enabled = true;
     if (cond && cond[0])
@@ -899,7 +938,7 @@ bool bred_dbg_toggle_breakpoint(BredEditor* ed, const char* file, size_t line) {
     if (!dbg)
         return false;
     for (size_t i = 0; i < dbg->bp_count; ++i) {
-        if (dbg->bps[i].line == line && strcmp(dbg->bps[i].file, file) == 0) {
+        if (dbg->bps[i].line == line && bred_dbg_paths_same_file(dbg->bps[i].file, file)) {
             uint32_t id = dbg->bps[i].id;
             return bred_dbg_remove_breakpoint(ed, id);
         }
@@ -940,7 +979,7 @@ const BredDbgBreakpoint* bred_dbg_breakpoint_at_line(const BredDbgState* dbg, co
     if (!dbg || !path || !path[0] || line_1based == 0)
         return nullptr;
     for (size_t i = 0; i < dbg->bp_count; ++i) {
-        if (dbg->bps[i].line == line_1based && strcmp(dbg->bps[i].file, path) == 0)
+        if (dbg->bps[i].line == line_1based && bred_dbg_paths_same_file(dbg->bps[i].file, path))
             return &dbg->bps[i];
     }
     const char* base = strrchr(path, '/');
@@ -1405,6 +1444,8 @@ typedef struct {
     bool   paused_flag;
 } BredDbgMockCtx;
 
+static bool mock_sync_bps(BredDbgBackend* be, BredDbgState* dbg);
+
 static bool mock_launch(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLaunchConfig* cfg) {
     (void)cfg;
     BredDbgMockCtx* mc = be->ctx;
@@ -1413,6 +1454,7 @@ static bool mock_launch(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLaun
     mc->velocity_x     = 3.0;
     mc->velocity_y     = 4.0;
     mc->paused_flag    = false;
+    mock_sync_bps(be, dbg);
     bred_dbg_notify_stopped(dbg, cfg->stop_on_entry ? BRED_DBG_STOP_ENTRY : BRED_DBG_STOP_BREAKPOINT);
     return true;
 }
