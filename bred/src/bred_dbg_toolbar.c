@@ -135,7 +135,7 @@ bool bred_dbg_toolbar_button_enabled(const BredEditor* ed, int idx) {
     switch (idx) {
     case BRED_DBG_BTN_CONTINUE_PAUSE:
         return dbg->state == BRED_DBG_STOPPED || dbg->state == BRED_DBG_RUNNING || dbg->state == BRED_DBG_IDLE ||
-               dbg->state == BRED_DBG_EXITED;
+               dbg->state == BRED_DBG_EXITED || dbg->state == BRED_DBG_ERROR;
     case BRED_DBG_BTN_STEP_OVER:
     case BRED_DBG_BTN_STEP_INTO:
     case BRED_DBG_BTN_STEP_OUT:
@@ -305,7 +305,7 @@ static void bred_dbg_toolbar_exec(BredEditor* ed, int idx) {
         else if (dbg->state == BRED_DBG_STOPPED)
             (void)bred_dbg_continue(ed);
         else if (dbg->launch_cfg.program[0] != '\0')
-            (void)bred_dbg_launch(ed, &dbg->launch_cfg);
+            (void)bred_dbg_restart(ed);
         else
             bred_minibuffer_open(ed, BRED_MINI_DBG_LAUNCH, "");
         break;

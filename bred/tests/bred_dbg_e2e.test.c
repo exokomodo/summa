@@ -1,3 +1,7 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_dbg.h>
@@ -416,9 +420,160 @@ static void test_e2e_debug_config_scm(void) {
     unlink(cfg_path);
 }
 
+static size_t e2e_count_src_buffers(const BredEditor* ed, const char* path) {
+    size_t n = 0;
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        if (ed->buffers[i].path[0] && bred_dbg_paths_same_file(ed->buffers[i].path, path))
+            n++;
+    }
+    return n;
+}
+
+static bool e2e_poll_until_exited(BredEditor* ed, int max_ms) {
+    int elapsed = 0;
+    while (elapsed < max_ms) {
+        (void)bred_dbg_poll(ed);
+        if (ed->dbg && ed->dbg->state == BRED_DBG_EXITED)
+            return true;
+        if (ed->dbg && ed->dbg->state == BRED_DBG_ERROR)
+            return false;
+        e2e_sleep_ms(20);
+        elapsed += 20;
+    }
+    return false;
+}
+
+static void e2e_click_at(BredEditor* ed, float x, float y) {
+    KmInputState in     = {0};
+    in.mouse_x          = x;
+    in.mouse_y          = y;
+    in.mouse_pressed[0] = true;
+    in.mouse_down[0]    = true;
+    in.mouse_clicks[0]  = 1u;
+    bred_editor_update(ed, &in);
+}
+
+static void test_e2e_post_exit_breakpoints_and_restarts(void) {
+    char               dbg_exe[BRED_PATH_CAP] = {0};
+    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
+    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
+        printf("    (skip: no host gdb/lldb backend available)\n");
+        return;
+    }
+
+    char cc_exe[BRED_PATH_CAP] = {0};
+    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
+        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
+        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
+        printf("    (skip: no host C compiler available)\n");
+        return;
+    }
+
+    char src_path[BRED_PATH_CAP];
+    char bin_path[BRED_PATH_CAP];
+    snprintf(src_path, sizeof(src_path), "%.420s/bred_dbg_restart_%ld.c", e2e_tmpdir(), (long)getpid());
+    snprintf(bin_path, sizeof(bin_path), "%.420s/bred_dbg_restart_%ld", e2e_tmpdir(), (long)getpid());
+
+    static const char* const FIXTURE_C = "#include <stdio.h>\n"
+                                         "struct Point {\n"
+                                         "    int x;\n"
+                                         "    int y;\n"
+                                         "};\n"
+                                         "static int compute(struct Point p, int scale) {\n"
+                                         "    int base = p.x * scale;\n"
+                                         "    int total = base + p.y;\n"
+                                         "    return total;\n"
+                                         "}\n"
+                                         "int main(void) {\n"
+                                         "    struct Point pt = {3, 4};\n"
+                                         "    int out = compute(pt, 10);\n"
+                                         "    printf(\"%d\\n\", out);\n"
+                                         "    return 0;\n"
+                                         "}\n";
+    SUMMA_TEST_ASSERT(e2e_write_file(src_path, FIXTURE_C));
+
+    const char* const argv[] = {cc_exe, "-g", "-O0", "-o", bin_path, src_path, nullptr};
+    SUMMA_TEST_ASSERT(e2e_run_ok(argv));
+
+    SCOPED_E2E_ENV(env) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed          = &env->ed;
+        ed->has_viewport_bounds = true;
+        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
+
+        size_t orig_buf = bred_editor_open_file(ed, src_path);
+        SUMMA_TEST_ASSERT(orig_buf != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT_EQ(1u, e2e_count_src_buffers(ed, src_path));
+
+        uint32_t bp1 = bred_dbg_add_breakpoint(ed, src_path, 7u, nullptr);
+        SUMMA_TEST_ASSERT(bp1 != 0u);
+
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
+        snprintf(cfg.program, sizeof(cfg.program), "%s", bin_path);
+        snprintf(cfg.cwd, sizeof(cfg.cwd), "%s", e2e_tmpdir());
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        if (ed->dbg->state != BRED_DBG_STOPPED)
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        if (ed->dbg->frame_count > 0)
+            SUMMA_TEST_ASSERT_EQ(7u, ed->dbg->frames[0].line);
+        /* No duplicate buffer created for symlink path alias */
+        SUMMA_TEST_ASSERT_EQ(1u, e2e_count_src_buffers(ed, src_path));
+
+        /* Continue to program exit */
+        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
+        SUMMA_TEST_ASSERT(e2e_poll_until_exited(ed, 10000));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_EXITED, ed->dbg->state);
+
+        /* Remove BP1 and add BP2 on line 8 AFTER exit (using canonical realpath alias if different) */
+        SUMMA_TEST_ASSERT(bred_dbg_remove_breakpoint(ed, bp1));
+        char*       real_src = realpath(src_path, nullptr);
+        const char* bp2_path = (real_src && real_src[0]) ? real_src : src_path;
+        uint32_t    bp2      = bred_dbg_add_breakpoint(ed, bp2_path, 8u, nullptr);
+        free(real_src);
+        SUMMA_TEST_ASSERT(bp2 != 0u);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->bp_count);
+
+        /* 3 consecutive restarts via bred_dbg_restart() */
+        for (int r = 0; r < 3; ++r) {
+            SUMMA_TEST_ASSERT(bred_dbg_restart(ed));
+            if (ed->dbg->state != BRED_DBG_STOPPED)
+                SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+            SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+            if (ed->dbg->frame_count > 0)
+                SUMMA_TEST_ASSERT_EQ(8u, ed->dbg->frames[0].line);
+            SUMMA_TEST_ASSERT_EQ(1u, e2e_count_src_buffers(ed, src_path));
+            SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
+            SUMMA_TEST_ASSERT(e2e_poll_until_exited(ed, 10000));
+        }
+
+        /* 4th restart via clicking the toolbar Restart button */
+        bred_editor_ensure_layout(ed);
+        KmRect restart_r = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_rect(ed, BRED_DBG_BTN_RESTART, &restart_r));
+        e2e_click_at(ed, restart_r.x + restart_r.w * 0.5f, restart_r.y + restart_r.h * 0.5f);
+        if (ed->dbg->state != BRED_DBG_STOPPED)
+            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
+        if (ed->dbg->frame_count > 0)
+            SUMMA_TEST_ASSERT_EQ(8u, ed->dbg->frames[0].line);
+
+        (void)bred_dbg_stop(ed);
+        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
+    }
+
+    unlink(src_path);
+    unlink(bin_path);
+    char dsym[BRED_PATH_CAP + 8u];
+    snprintf(dsym, sizeof(dsym), "%s.dSYM", bin_path);
+    const char* const rm_argv[] = {"rm", "-rf", dsym, nullptr};
+    (void)e2e_run_ok(rm_argv);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_dbg_e2e", argc, argv);
     SUMMA_TEST_RUN(test_e2e_live_host_debugger);
+    SUMMA_TEST_RUN(test_e2e_post_exit_breakpoints_and_restarts);
     SUMMA_TEST_RUN(test_e2e_headless_png_capture);
     SUMMA_TEST_RUN(test_e2e_dron_persistence_roundtrip);
     SUMMA_TEST_RUN(test_e2e_mcp_tools_roundtrip);

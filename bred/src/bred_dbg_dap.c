@@ -1,9 +1,11 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
+#define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_dbg_backends.h>
+#include <bred/bred_dbg_sourcemap.h>
 #include <ctype.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -130,6 +132,10 @@ typedef struct {
     size_t      rx_len;
     size_t      rx_cap;
     int64_t     next_seq;
+    int64_t     launch_seq;
+    bool        launch_done;
+    bool        launch_ok;
+    char        launch_err[BRED_DBG_MSG_CAP];
     bool        initialized;
     bool        config_done;
     char**      synced_bp_files;
@@ -275,6 +281,20 @@ static void dap_handle_event(BredDapCtx* ctx, BredDbgState* dbg, const SummaJson
     }
 }
 
+static void dap_record_response(BredDapCtx* ctx, const SummaJsonValue* msg) {
+    if (!ctx || !msg || ctx->launch_seq <= 0)
+        return;
+    int64_t rseq = (int64_t)dap_json_num(msg, "request_seq", -1.0);
+    if (rseq == ctx->launch_seq) {
+        ctx->launch_done = true;
+        ctx->launch_ok   = dap_json_bool(msg, "success", true);
+        if (!ctx->launch_ok) {
+            const char* em = dap_json_str(msg, "message");
+            snprintf(ctx->launch_err, sizeof(ctx->launch_err), "%.255s", em ? em : "DAP launch failed");
+        }
+    }
+}
+
 static bool
 dap_wait_response(BredDapCtx* ctx, BredDbgState* dbg, int64_t target_seq, SummaJsonResult* out_resp, int timeout_ms) {
     if (out_resp)
@@ -296,6 +316,7 @@ dap_wait_response(BredDapCtx* ctx, BredDbgState* dbg, int64_t target_seq, SummaJ
                 continue;
             }
             if (mtype && strcmp(mtype, "response") == 0) {
+                dap_record_response(ctx, &parsed.value);
                 int64_t rseq = (int64_t)dap_json_num(&parsed.value, "request_seq", -1.0);
                 if (rseq == target_seq) {
                     if (out_resp)
@@ -344,6 +365,8 @@ static bool dap_poll(BredDbgBackend* be, BredDbgState* dbg) {
         if (mtype && strcmp(mtype, "event") == 0) {
             dap_handle_event(ctx, dbg, &parsed.value);
             changed = true;
+        } else if (mtype && strcmp(mtype, "response") == 0) {
+            dap_record_response(ctx, &parsed.value);
         }
         summa_json_free(&parsed.value);
     }
@@ -356,10 +379,121 @@ static bool dap_poll(BredDbgBackend* be, BredDbgState* dbg) {
     return changed;
 }
 
+static bool dap_find_symlink_alias(const char* path, char* out, size_t cap) {
+    if (!path || !path[0] || !out || cap == 0u)
+        return false;
+    out[0] = '\0';
+    if (strncmp(path, "/private/tmp/", 13u) == 0) {
+        snprintf(out, cap, "/tmp/%s", path + 13u);
+        if (bred_dbg_paths_same_file(path, out))
+            return true;
+    } else if (strncmp(path, "/private/var/", 13u) == 0) {
+        snprintf(out, cap, "/var/%s", path + 13u);
+        if (bred_dbg_paths_same_file(path, out))
+            return true;
+    } else if (strncmp(path, "/tmp/", 5u) == 0) {
+        snprintf(out, cap, "/private/tmp/%s", path + 5u);
+        if (bred_dbg_paths_same_file(path, out))
+            return true;
+    } else if (strncmp(path, "/var/", 5u) == 0) {
+        snprintf(out, cap, "/private/var/%s", path + 5u);
+        if (bred_dbg_paths_same_file(path, out))
+            return true;
+    }
+    char* resolved = realpath(path, nullptr);
+    if (resolved && strcmp(resolved, path) != 0 && bred_dbg_paths_same_file(path, resolved)) {
+        snprintf(out, cap, "%s", resolved);
+        free(resolved);
+        return true;
+    }
+    free(resolved);
+    out[0] = '\0';
+    return false;
+}
+
+static bool dap_send_bps_for_path(BredDapCtx*   ctx,
+                                  BredDbgState* dbg,
+                                  const char*   req_path,
+                                  const char*   match_path,
+                                  size_t*       out_verified,
+                                  size_t*       out_sent) {
+    if (out_verified)
+        *out_verified = 0;
+    if (out_sent)
+        *out_sent = 0;
+    SummaJsonValue args = summa_json_object();
+    SummaJsonValue src  = summa_json_object();
+    (void)summa_json_object_set(&src, "path", summa_json_string(req_path));
+    (void)summa_json_object_set(&args, "source", src);
+
+    SummaJsonValue arr        = summa_json_array();
+    size_t         bp_in_file = 0;
+    for (size_t k = 0; k < dbg->bp_count; ++k) {
+        const BredDbgBreakpoint* bp = &dbg->bps[k];
+        const char*              kp = bp->remote_file[0] ? bp->remote_file : bp->file;
+        if (!bp->enabled || strcmp(kp, match_path) != 0)
+            continue;
+        SummaJsonValue bobj = summa_json_object();
+        (void)summa_json_object_set(&bobj, "line", summa_json_number((double)bp->line));
+        if (bp->condition[0] && !bp->is_scheme_cond) {
+            (void)summa_json_object_set(&bobj, "condition", summa_json_string(bp->condition));
+        }
+        (void)summa_json_array_push(&arr, bobj);
+        bp_in_file++;
+    }
+    (void)summa_json_object_set(&args, "breakpoints", arr);
+    if (out_sent)
+        *out_sent = bp_in_file;
+
+    SummaJsonResult resp = {0};
+    if (!dap_request(ctx, dbg, "setBreakpoints", &args, &resp, 4000))
+        return false;
+
+    const SummaJsonValue* body     = summa_json_object_get(&resp.value, "body");
+    const SummaJsonValue* rb       = summa_json_object_get(body, "breakpoints");
+    size_t                ri       = 0;
+    size_t                verified = 0;
+    for (size_t k = 0; k < dbg->bp_count; ++k) {
+        BredDbgBreakpoint* bp = &dbg->bps[k];
+        const char*        kp = bp->remote_file[0] ? bp->remote_file : bp->file;
+        if (!bp->enabled || strcmp(kp, match_path) != 0)
+            continue;
+        const SummaJsonValue* item = summa_json_array_get(rb, ri++);
+        if (item) {
+            bp->verified   = dap_json_bool(item, "verified", false);
+            bp->backend_id = (int64_t)dap_json_num(item, "id", (double)bp->id);
+            if (bp->verified)
+                verified++;
+        }
+    }
+    summa_json_free(&resp.value);
+    if (out_verified)
+        *out_verified = verified;
+    return true;
+}
+
+static void dap_clear_bps_for_path(BredDapCtx* ctx, BredDbgState* dbg, const char* req_path) {
+    SummaJsonValue args = summa_json_object();
+    SummaJsonValue src  = summa_json_object();
+    (void)summa_json_object_set(&src, "path", summa_json_string(req_path));
+    (void)summa_json_object_set(&args, "source", src);
+    (void)summa_json_object_set(&args, "breakpoints", summa_json_array());
+    SummaJsonResult resp = {0};
+    if (dap_request(ctx, dbg, "setBreakpoints", &args, &resp, 2000))
+        summa_json_free(&resp.value);
+}
+
 static bool dap_sync_bps(BredDbgBackend* be, BredDbgState* dbg) {
     BredDapCtx* ctx = be->ctx;
-    if (!ctx->proc.running)
+    if (!ctx->proc.running || dbg->state == BRED_DBG_EXITED || dbg->state == BRED_DBG_IDLE)
         return false;
+
+    for (size_t i = 0; i < dbg->bp_count; ++i) {
+        if (!dbg->bps[i].remote_file[0]) {
+            (void)bred_dbg_sourcemap_to_remote(
+                dbg, dbg->bps[i].file, dbg->bps[i].remote_file, sizeof(dbg->bps[i].remote_file));
+        }
+    }
 
     /* Collect union of previously synced files and current breakpoint files so clearing the last BP sends []. */
     char** all_files = nullptr;
@@ -375,50 +509,34 @@ static bool dap_sync_bps(BredDbgBackend* be, BredDbgState* dbg) {
     char** next_synced     = nullptr;
     size_t next_synced_cnt = 0;
     for (size_t fi = 0; fi < all_count; ++fi) {
-        const char* path = all_files[fi];
+        const char* path               = all_files[fi];
+        const char* used_path          = path;
+        char        alt[BRED_PATH_CAP] = {0};
+        size_t      bp_in_file         = 0;
+        size_t      verified           = 0;
+        (void)dap_send_bps_for_path(ctx, dbg, path, path, &verified, &bp_in_file);
 
-        SummaJsonValue args = summa_json_object();
-        SummaJsonValue src  = summa_json_object();
-        (void)summa_json_object_set(&src, "path", summa_json_string(path));
-        (void)summa_json_object_set(&args, "source", src);
-
-        SummaJsonValue arr        = summa_json_array();
-        size_t         bp_in_file = 0;
-        for (size_t k = 0; k < dbg->bp_count; ++k) {
-            const BredDbgBreakpoint* bp = &dbg->bps[k];
-            const char*              kp = bp->remote_file[0] ? bp->remote_file : bp->file;
-            if (!bp->enabled || strcmp(kp, path) != 0)
-                continue;
-            SummaJsonValue bobj = summa_json_object();
-            (void)summa_json_object_set(&bobj, "line", summa_json_number((double)bp->line));
-            if (bp->condition[0] && !bp->is_scheme_cond) {
-                (void)summa_json_object_set(&bobj, "condition", summa_json_string(bp->condition));
-            }
-            (void)summa_json_array_push(&arr, bobj);
-            bp_in_file++;
-        }
-        (void)summa_json_object_set(&args, "breakpoints", arr);
-
-        SummaJsonResult resp = {0};
-        if (dap_request(ctx, dbg, "setBreakpoints", &args, &resp, 4000)) {
-            const SummaJsonValue* body = summa_json_object_get(&resp.value, "body");
-            const SummaJsonValue* rb   = summa_json_object_get(body, "breakpoints");
-            size_t                ri   = 0;
-            for (size_t k = 0; k < dbg->bp_count; ++k) {
-                BredDbgBreakpoint* bp = &dbg->bps[k];
-                const char*        kp = bp->remote_file[0] ? bp->remote_file : bp->file;
-                if (!bp->enabled || strcmp(kp, path) != 0)
-                    continue;
-                const SummaJsonValue* item = summa_json_array_get(rb, ri++);
-                if (item) {
-                    bp->verified   = dap_json_bool(item, "verified", false);
-                    bp->backend_id = (int64_t)dap_json_num(item, "id", (double)bp->id);
+        /* Symlink fallback: e.g. /private/tmp/foo.c vs /tmp/foo.c when lldb-dap matches DWARF spelling literally. */
+        if (bp_in_file > 0 && verified == 0 && dap_find_symlink_alias(path, alt, sizeof(alt))) {
+            size_t alt_verified = 0;
+            size_t alt_sent     = 0;
+            if (dap_send_bps_for_path(ctx, dbg, alt, path, &alt_verified, &alt_sent) && alt_verified > 0) {
+                dap_clear_bps_for_path(ctx, dbg, path);
+                for (size_t k = 0; k < dbg->bp_count; ++k) {
+                    BredDbgBreakpoint* bp = &dbg->bps[k];
+                    const char*        kp = bp->remote_file[0] ? bp->remote_file : bp->file;
+                    if (strcmp(kp, path) == 0) {
+                        snprintf(bp->remote_file, sizeof(bp->remote_file), "%s", alt);
+                    }
                 }
+                used_path = alt;
+            } else if (alt_sent > 0) {
+                dap_clear_bps_for_path(ctx, dbg, alt);
             }
-            summa_json_free(&resp.value);
         }
+
         if (bp_in_file > 0) {
-            dap_add_unique_path(&next_synced, &next_synced_cnt, path);
+            dap_add_unique_path(&next_synced, &next_synced_cnt, used_path);
         }
     }
 
@@ -437,9 +555,13 @@ static bool dap_init_and_launch(BredDapCtx* ctx, BredDbgState* dbg, const BredDb
         snprintf(dbg->last_error, sizeof(dbg->last_error), "failed to spawn dap adapter: %.200s", ctx->exe);
         return false;
     }
-    ctx->initialized = false;
-    ctx->config_done = false;
-    ctx->next_seq    = 1;
+    ctx->initialized   = false;
+    ctx->config_done   = false;
+    ctx->launch_seq    = 0;
+    ctx->launch_done   = false;
+    ctx->launch_ok     = false;
+    ctx->launch_err[0] = '\0';
+    ctx->next_seq      = 1;
 
     SummaJsonValue init_args = summa_json_object();
     (void)summa_json_object_set(&init_args, "clientID", summa_json_string("bred"));
@@ -492,27 +614,58 @@ static bool dap_init_and_launch(BredDapCtx* ctx, BredDbgState* dbg, const BredDb
     }
 
     int64_t lseq = 0;
-    if (!dap_send_msg(ctx, attach ? "attach" : "launch", &largs, &lseq))
+    if (!dap_send_msg(ctx, attach ? "attach" : "launch", &largs, &lseq)) {
+        bred_dbg_proc_stop(&ctx->proc);
         return false;
+    }
+    ctx->launch_seq = lseq;
 
-    /* lldb-dap emits "initialized" event before replying to launch; drain briefly. */
-    for (int i = 0; i < 60 && !ctx->initialized; ++i) {
+    /* lldb-dap emits "initialized" event before replying to launch; DebugSymbols can take >600ms on macOS. */
+    for (int i = 0; i < 500 && !ctx->initialized; ++i) {
         (void)dap_poll(&(BredDbgBackend){.ctx = ctx}, dbg);
+        if (!bred_dbg_proc_is_alive(&ctx->proc, nullptr))
+            break;
+        if (ctx->launch_done && !ctx->launch_ok)
+            break;
         struct timespec ts = {0, 10000000L};
         (void)nanosleep(&ts, nullptr);
+    }
+    if (!ctx->initialized || (ctx->launch_done && !ctx->launch_ok)) {
+        snprintf(dbg->last_error,
+                 sizeof(dbg->last_error),
+                 "%s",
+                 ctx->launch_err[0] ? ctx->launch_err : "DAP adapter timed out waiting for initialized");
+        bred_dbg_proc_stop(&ctx->proc);
+        return false;
     }
 
     /* Send breakpoints + configurationDone before waiting for final launch reply. */
     (void)dap_sync_bps(&(BredDbgBackend){.ctx = ctx}, dbg);
     SummaJsonResult cd_resp = {0};
     if (dap_request(ctx, dbg, "configurationDone", nullptr, &cd_resp, 4000)) {
+        bool cd_ok = dap_json_bool(&cd_resp.value, "success", true);
+        if (!cd_ok) {
+            const char* em = dap_json_str(&cd_resp.value, "message");
+            snprintf(dbg->last_error, sizeof(dbg->last_error), "%.255s", em ? em : "configurationDone failed");
+            summa_json_free(&cd_resp.value);
+            bred_dbg_proc_stop(&ctx->proc);
+            return false;
+        }
         ctx->config_done = true;
         summa_json_free(&cd_resp.value);
     }
 
-    /* Wait briefly for launch response or first stop event. */
-    for (int i = 0; i < 100 && dbg->state == BRED_DBG_LAUNCHING; ++i) {
+    /* Wait briefly for launch response or first stop/exit event. */
+    for (int i = 0; i < 200 && dbg->state == BRED_DBG_LAUNCHING; ++i) {
         (void)dap_poll(&(BredDbgBackend){.ctx = ctx}, dbg);
+        if (ctx->launch_done && !ctx->launch_ok) {
+            snprintf(dbg->last_error,
+                     sizeof(dbg->last_error),
+                     "%s",
+                     ctx->launch_err[0] ? ctx->launch_err : "DAP launch failed");
+            bred_dbg_proc_stop(&ctx->proc);
+            return false;
+        }
         if (dbg->state == BRED_DBG_STOPPED || dbg->state == BRED_DBG_EXITED)
             break;
         struct timespec ts = {0, 10000000L};
@@ -545,8 +698,12 @@ static void dap_stop(BredDbgBackend* be, BredDbgState* dbg) {
     ctx->rx_len = 0;
     if (ctx->rx_buf)
         ctx->rx_buf[0] = '\0';
-    ctx->initialized = false;
-    ctx->config_done = false;
+    ctx->initialized   = false;
+    ctx->config_done   = false;
+    ctx->launch_seq    = 0;
+    ctx->launch_done   = false;
+    ctx->launch_ok     = false;
+    ctx->launch_err[0] = '\0';
 }
 
 static bool dap_exec_thread(BredDbgBackend* be, BredDbgState* dbg, const char* cmd) {
@@ -600,7 +757,14 @@ static bool dap_threads(BredDbgBackend* be, BredDbgState* dbg) {
             snprintf(dbg->threads[dbg->thread_count].name, sizeof(dbg->threads[0].name), "%s", nm ? nm : "thread");
             dbg->thread_count++;
         }
-        if (dbg->active_thread_id == 0 && dbg->thread_count > 0)
+        bool found_active = false;
+        for (size_t i = 0; i < dbg->thread_count; ++i) {
+            if (dbg->threads[i].id == dbg->active_thread_id) {
+                found_active = true;
+                break;
+            }
+        }
+        if (!found_active && dbg->thread_count > 0)
             dbg->active_thread_id = dbg->threads[0].id;
     }
     summa_json_free(&resp.value);

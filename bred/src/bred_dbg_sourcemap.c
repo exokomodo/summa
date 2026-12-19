@@ -20,12 +20,30 @@ static bool dbg_sm_file_exists(const char* path) {
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-static void dbg_sm_copy_canonical(const char* path, char* out, size_t cap) {
-    if (!path || !out || cap == 0u)
-        return;
-    char* resolved = realpath(path, nullptr);
-    snprintf(out, cap, "%s", resolved ? resolved : path);
-    free(resolved);
+bool bred_dbg_paths_same_file(const char* a, const char* b) {
+    if (!a || !a[0] || !b || !b[0])
+        return false;
+    if (strcmp(a, b) == 0)
+        return true;
+    struct stat sa = {0};
+    struct stat sb = {0};
+    if (stat(a, &sa) == 0 && stat(b, &sb) == 0) {
+        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    }
+    return false;
+}
+
+static bool dbg_sm_find_open_buffer_path(const BredEditor* ed, const char* path, char* out, size_t cap) {
+    if (!ed || !path || !path[0] || !out || cap == 0u)
+        return false;
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        const char* bp = ed->buffers[i].path;
+        if (bp[0] && bred_dbg_paths_same_file(bp, path)) {
+            snprintf(out, cap, "%s", bp);
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool dbg_sm_has_prefix(const char* path, const char* prefix) {
@@ -160,7 +178,8 @@ bool bred_dbg_sourcemap_to_local(
                     tail++;
                 char cand[BRED_PATH_CAP];
                 if (bred_project_path_join(r->local, tail, cand, sizeof(cand))) {
-                    dbg_sm_copy_canonical(cand, out, cap);
+                    if (!dbg_sm_find_open_buffer_path(ed, cand, out, cap))
+                        snprintf(out, cap, "%s", cand);
                     return true;
                 }
             }
@@ -171,14 +190,16 @@ bool bred_dbg_sourcemap_to_local(
     char bazel_cand[BRED_PATH_CAP] = {0};
     if (dbg_sm_try_bazel_strip(raw_path, root, bazel_cand, sizeof(bazel_cand))) {
         if (dbg_sm_file_exists(bazel_cand)) {
-            dbg_sm_copy_canonical(bazel_cand, out, cap);
+            if (!dbg_sm_find_open_buffer_path(ed, bazel_cand, out, cap))
+                snprintf(out, cap, "%s", bazel_cand);
             return true;
         }
     }
 
-    /* 3. Direct path (canonicalized if exists). */
+    /* 3. Direct path (reuse matching open buffer path; preserve symlink spelling like /tmp/...). */
     if (dbg_sm_file_exists(raw_path)) {
-        dbg_sm_copy_canonical(raw_path, out, cap);
+        if (!dbg_sm_find_open_buffer_path(ed, raw_path, out, cap))
+            snprintf(out, cap, "%s", raw_path);
         return true;
     }
 
@@ -187,7 +208,8 @@ bool bred_dbg_sourcemap_to_local(
         char cand[BRED_PATH_CAP];
         if (bred_project_path_join(dbg->comp_dir, raw_path, cand, sizeof(cand))) {
             if (dbg_sm_file_exists(cand)) {
-                dbg_sm_copy_canonical(cand, out, cap);
+                if (!dbg_sm_find_open_buffer_path(ed, cand, out, cap))
+                    snprintf(out, cap, "%s", cand);
                 return true;
             }
         }
@@ -224,6 +246,29 @@ bool bred_dbg_sourcemap_to_remote(const BredDbgState* dbg, const char* local_pat
                     tail++;
                 return bred_project_path_join(r->target, tail, out, cap);
             }
+        }
+        /* Prefer the exact raw_file path seen in debug info for the same inode (e.g. /tmp vs /private/tmp). */
+        for (size_t i = 0; i < dbg->frame_count; ++i) {
+            const BredDbgFrame* fr = &dbg->frames[i];
+            if (fr->raw_file[0] && bred_dbg_paths_same_file(fr->raw_file, local_path)) {
+                snprintf(out, cap, "%s", fr->raw_file);
+                return true;
+            }
+        }
+        /* Reverse symlink canonicalization relative to launch cwd (e.g. /private/tmp/... -> /tmp/...). */
+        if (dbg->launch_cfg.cwd[0]) {
+            char* cwd_real = realpath(dbg->launch_cfg.cwd, nullptr);
+            if (cwd_real && strcmp(cwd_real, dbg->launch_cfg.cwd) != 0 && dbg_sm_has_prefix(local_path, cwd_real)) {
+                size_t      rlen = strlen(cwd_real);
+                const char* tail = local_path + rlen;
+                while (*tail == '/')
+                    tail++;
+                bool ok = bred_project_path_join(dbg->launch_cfg.cwd, tail, out, cap);
+                free(cwd_real);
+                if (ok)
+                    return true;
+            }
+            free(cwd_real);
         }
     }
     snprintf(out, cap, "%s", local_path);
@@ -263,7 +308,17 @@ bool bred_dbg_jump_to_location(BredEditor* ed, const char* raw_path, size_t line
     size_t target_pane = dbg_sm_pick_code_pane(ed);
     ed->active_pane    = target_pane;
 
-    size_t bidx = bred_editor_open_file(ed, mapped);
+    size_t bidx = BRED_INVALID_IDX;
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        const char* bp = ed->buffers[i].path;
+        if (bp[0] && (bred_dbg_paths_same_file(bp, mapped) || bred_dbg_paths_same_file(bp, raw_path))) {
+            bidx = i;
+            bred_editor_switch_to_buffer_idx(ed, i);
+            break;
+        }
+    }
+    if (bidx == BRED_INVALID_IDX)
+        bidx = bred_editor_open_file(ed, mapped);
     if (bidx == BRED_INVALID_IDX)
         return false;
     BredBuffer* buf = &ed->buffers[bidx];

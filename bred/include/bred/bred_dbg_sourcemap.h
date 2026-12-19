@@ -17,6 +17,7 @@ bool bred_dbg_sourcemap_add(struct BredEditor* ed, const char* target_prefix, co
 void bred_dbg_sourcemap_clear(struct BredEditor* ed);
 void bred_dbg_sourcemap_set_comp_dir(struct BredEditor* ed, const char* comp_dir);
 
+bool bred_dbg_paths_same_file(const char* a, const char* b);
 bool bred_dbg_sourcemap_to_local(
     const BredDbgState* dbg, const struct BredEditor* ed, const char* raw_path, char* out, size_t cap);
 bool bred_dbg_sourcemap_to_remote(const BredDbgState* dbg, const char* local_path, char* out, size_t cap);
