@@ -40,6 +40,7 @@ Zero external dependencies — only standard C23:
 | `spitball/`    | 3D rigid-body physics (15-axis SAT, GJK/EPA, swept CCD, 4-wide SIMD solver, BVH, joints/limits/motors)        |
 | `spitflat/`    | Zero-dep 2D rigid-body physics engine (BVH, SAT, swept CCD, warm-started PGS, joints/limits/motors)           |
 | `string/`      | Reference-tracked growable strings (`SummaString`)                                                            |
+| `tar/`         | POSIX ustar & PAX extended-header `.tar` / `.tar.gz` archive codec, streaming reader, and Scheme bindings     |
 | `terminal/`    | VT100/ANSI/xterm grid kernel, alt screen, scrollback, UTF-8, TrueColor SGR, `^TerminalSession`                |
 | `test/`        | Minimal unit test runner + scoped cleanup helpers                                                             |
 | `texture/`     | Tileable 23-node procedural PBR texture graph, seamless paint, Cook-Torrance preview, DRON                    |
