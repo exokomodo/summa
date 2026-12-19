@@ -366,6 +366,24 @@ bool bred_editor_eval_before_point(BredEditor* ed);
 bool bred_editor_eval_buffer(BredEditor* ed);
 bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name);
 bool bred_editor_open_term(BredEditor* ed);
+typedef struct {
+    int   digits;
+    float scale;
+    float char_w;
+    float line_h;
+    float glyph_h;
+    float modeline_h;
+    float bp_r;
+    float bp_pad;
+    float bp_cx_off;
+    float bp_col_w;
+    float lnum_x_off;
+    float diag_x_off;
+    float gutter_w;
+} BredGutterMetrics;
+
+BredGutterMetrics bred_editor_gutter_metrics(const BredEditor* ed, const BredBuffer* buf);
+
 void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl, KmRect bounds);
 
 void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* initial);

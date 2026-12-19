@@ -192,6 +192,48 @@ static float bred_measure_n(const BredEditor* ed, const char* s, size_t n, float
     return wx;
 }
 
+BredGutterMetrics bred_editor_gutter_metrics(const BredEditor* ed, const BredBuffer* buf) {
+    BredGutterMetrics m = {0};
+    m.scale             = (ed && ed->font_scale > 0.5f) ? ed->font_scale : 2.0f;
+    const KmFont* ttf =
+        (ed && ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
+    m.char_w = ttf ? bred_measure_n(ed, " ", 1u, 10.0f) : (6.0f * m.scale);
+    if (m.char_w < 4.0f)
+        m.char_w = 8.0f;
+    m.line_h     = ttf ? (ttf->line_height > 4.0f ? ttf->line_height + 2.0f : 18.0f) : (9.0f * m.scale);
+    m.glyph_h    = ttf ? (ttf->pixel_height > 4.0f ? ttf->pixel_height : 14.0f) : (7.0f * m.scale);
+    m.modeline_h = m.line_h > 20.0f ? m.line_h + 4.0f : 22.0f;
+
+    int digits = bred_digit_count(buf ? buf->line_count : 1u);
+    if (digits < 3)
+        digits = 3;
+    if (digits > 20)
+        digits = 20;
+    m.digits = digits;
+
+    /* Reserve 1px for the left pane border, then symmetric breathing room around the breakpoint circle. */
+    const float border_w = 1.0f;
+    float       bp_r     = m.glyph_h * 0.25f;
+    if (bp_r < 2.5f)
+        bp_r = 2.5f;
+    float bp_pad = bp_r;
+    if (bp_pad < 4.0f)
+        bp_pad = 4.0f;
+
+    float right_w = 1.5f * m.char_w;
+    if (right_w < 14.0f)
+        right_w = 14.0f;
+
+    m.bp_r       = bp_r;
+    m.bp_pad     = bp_pad;
+    m.bp_cx_off  = border_w + bp_pad + bp_r;
+    m.bp_col_w   = border_w + bp_pad + 2.0f * bp_r + bp_pad;
+    m.lnum_x_off = m.bp_col_w;
+    m.diag_x_off = m.lnum_x_off + ((float)digits + 0.25f) * m.char_w;
+    m.gutter_w   = m.lnum_x_off + (float)digits * m.char_w + right_w;
+    return m;
+}
+
 static void bred_draw_str_n(
     const BredEditor* ed, KmDrawList* dl, const char* s, size_t len, float x, float y, float scale, KmColor col) {
     if (!s || len == 0)
@@ -364,6 +406,46 @@ static void bred_draw_line_slice(const BredEditor*   ed,
     }
 }
 
+static void bred_draw_gutter_decorations(const BredEditor*        ed,
+                                         KmDrawList*              dl,
+                                         const BredTheme*         th,
+                                         const BredGutterMetrics* gm,
+                                         float                    text_area_x,
+                                         float                    ly,
+                                         size_t                   line_idx,
+                                         const BredDbgBreakpoint* dbg_bp,
+                                         bool                     is_pc_top,
+                                         bool                     is_pc_caller,
+                                         bool                     has_diag,
+                                         const char*              diag_mark,
+                                         KmColor                  diag_fg) {
+    char lnum[32];
+    snprintf(lnum, sizeof(lnum), "%*zu", gm->digits, line_idx + 1u);
+    bred_draw_str(ed, dl, lnum, text_area_x + gm->lnum_x_off, ly, gm->scale, has_diag ? diag_fg : th->gutter_fg);
+    if (dbg_bp) {
+        float   bx = text_area_x + gm->bp_cx_off;
+        float   by = ly + gm->glyph_h * 0.5f;
+        float   br = gm->bp_r;
+        KmColor bc = !dbg_bp->enabled
+                         ? th->dbg_bp_disabled_fg
+                         : (dbg_bp->condition[0] ? th->dbg_bp_cond_fg
+                                                 : (dbg_bp->verified ? th->dbg_bp_fg : th->dbg_bp_disabled_fg));
+        if (dbg_bp->enabled)
+            km_draw_circle(dl, bx, by, br, bc);
+        else
+            km_draw_circle_lines(dl, bx, by, br, 1.5f, bc);
+    }
+    if (is_pc_top || is_pc_caller) {
+        float   ax = text_area_x + gm->gutter_w - 8.0f;
+        float   ay = ly + gm->glyph_h * 0.5f;
+        KmColor ac = is_pc_top ? th->dbg_pc_fg : th->accent;
+        km_draw_triangle(dl, ax - 4.0f, ay - 4.0f, ax + 3.0f, ay, ax - 4.0f, ay + 4.0f, ac);
+    }
+    if (has_diag) {
+        bred_draw_str(ed, dl, diag_mark, text_area_x + gm->diag_x_off, ly, gm->scale, diag_fg);
+    }
+}
+
 static void bred_render_pane(
     BredEditor* ed, KmDrawList* dl, const BredTheme* th, size_t pane_idx, KmRect rect, BredSpanList* spans) {
     BredPane*         pane    = &ed->panes[pane_idx];
@@ -372,22 +454,15 @@ static void bred_render_pane(
     bool              active  = (pane_idx == ed->active_pane);
     bred_pane_clamp_cursor(buf, pane);
 
-    const float   scale  = ed->font_scale > 0.5f ? ed->font_scale : 2.0f;
-    const KmFont* ttf    = (ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
-    float         char_w = ttf ? bred_measure_n(ed, " ", 1u, 10.0f) : (6.0f * scale);
-    if (char_w < 4.0f)
-        char_w = 8.0f;
-    const float line_h     = ttf ? (ttf->line_height > 4.0f ? ttf->line_height + 2.0f : 18.0f) : (9.0f * scale);
-    const float glyph_h    = ttf ? (ttf->pixel_height > 4.0f ? ttf->pixel_height : 14.0f) : (7.0f * scale);
-    const float modeline_h = line_h > 20.0f ? line_h + 4.0f : 22.0f;
-    const float sb_w       = 6.0f;
-    int         digits     = bred_digit_count(buf->line_count);
-    if (digits < 3)
-        digits = 3;
-    if (digits > 20)
-        digits = 20;
-    const float gutter_w = (float)(digits + 2) * char_w;
-    pane->gutter_w       = gutter_w;
+    const BredGutterMetrics gm         = bred_editor_gutter_metrics(ed, buf);
+    const float             scale      = gm.scale;
+    const float             char_w     = gm.char_w;
+    const float             line_h     = gm.line_h;
+    const float             glyph_h    = gm.glyph_h;
+    const float             modeline_h = gm.modeline_h;
+    const float             sb_w       = 6.0f;
+    const float             gutter_w   = gm.gutter_w;
+    pane->gutter_w                     = gutter_w;
 
     KmRect text_area = {rect.x, rect.y, rect.w, rect.h - modeline_h};
     if (text_area.h < line_h)
@@ -530,33 +605,19 @@ static void bred_render_pane(
                              (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
                              th->current_line_bg);
             }
-            char lnum[32];
-            snprintf(lnum, sizeof(lnum), "%*zu", digits, line_idx + 1u);
-            bred_draw_str(ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, diag ? diag_fg : th->gutter_fg);
-            if (dbg_bp) {
-                float   bx = text_area.x + 6.0f;
-                float   by = ly + glyph_h * 0.5f;
-                float   br = glyph_h * 0.30f;
-                KmColor bc = !dbg_bp->enabled ? th->dbg_bp_disabled_fg
-                                              : (dbg_bp->condition[0]
-                                                     ? th->dbg_bp_cond_fg
-                                                     : (dbg_bp->verified ? th->dbg_bp_fg : th->dbg_bp_disabled_fg));
-                if (br < 3.0f)
-                    br = 3.0f;
-                if (dbg_bp->enabled)
-                    km_draw_circle(dl, bx, by, br, bc);
-                else
-                    km_draw_circle_lines(dl, bx, by, br, 1.5f, bc);
-            }
-            if (is_pc_top || is_pc_caller) {
-                float   ax = text_area.x + gutter_w - 8.0f;
-                float   ay = ly + glyph_h * 0.5f;
-                KmColor ac = is_pc_top ? th->dbg_pc_fg : th->accent;
-                km_draw_triangle(dl, ax - 4.0f, ay - 4.0f, ax + 3.0f, ay, ax - 4.0f, ay + 4.0f, ac);
-            }
-            if (diag) {
-                bred_draw_str(ed, dl, diag_mark, text_area.x + ((float)digits + 0.75f) * char_w, ly, scale, diag_fg);
-            }
+            bred_draw_gutter_decorations(ed,
+                                         dl,
+                                         th,
+                                         &gm,
+                                         text_area.x,
+                                         ly,
+                                         line_idx,
+                                         dbg_bp,
+                                         is_pc_top,
+                                         is_pc_caller,
+                                         diag != nullptr,
+                                         diag_mark,
+                                         diag_fg);
 
             size_t col_start   = pane->scroll_col;
             size_t col_end     = col_start + visible_cols + 1u;
@@ -629,36 +690,19 @@ static void bred_render_pane(
                                  th->current_line_bg);
                 }
                 if (ch == 0) {
-                    char lnum[32];
-                    snprintf(lnum, sizeof(lnum), "%*zu", digits, line_idx + 1u);
-                    bred_draw_str(
-                        ed, dl, lnum, text_area.x + char_w * 0.5f, ly, scale, diag ? diag_fg : th->gutter_fg);
-                    if (dbg_bp) {
-                        float   bx = text_area.x + 6.0f;
-                        float   by = ly + glyph_h * 0.5f;
-                        float   br = glyph_h * 0.30f;
-                        KmColor bc =
-                            !dbg_bp->enabled
-                                ? th->dbg_bp_disabled_fg
-                                : (dbg_bp->condition[0] ? th->dbg_bp_cond_fg
-                                                        : (dbg_bp->verified ? th->dbg_bp_fg : th->dbg_bp_disabled_fg));
-                        if (br < 3.0f)
-                            br = 3.0f;
-                        if (dbg_bp->enabled)
-                            km_draw_circle(dl, bx, by, br, bc);
-                        else
-                            km_draw_circle_lines(dl, bx, by, br, 1.5f, bc);
-                    }
-                    if (is_pc_top || is_pc_caller) {
-                        float   ax = text_area.x + gutter_w - 8.0f;
-                        float   ay = ly + glyph_h * 0.5f;
-                        KmColor ac = is_pc_top ? th->dbg_pc_fg : th->accent;
-                        km_draw_triangle(dl, ax - 4.0f, ay - 4.0f, ax + 3.0f, ay, ax - 4.0f, ay + 4.0f, ac);
-                    }
-                    if (diag) {
-                        bred_draw_str(
-                            ed, dl, diag_mark, text_area.x + ((float)digits + 0.75f) * char_w, ly, scale, diag_fg);
-                    }
+                    bred_draw_gutter_decorations(ed,
+                                                 dl,
+                                                 th,
+                                                 &gm,
+                                                 text_area.x,
+                                                 ly,
+                                                 line_idx,
+                                                 dbg_bp,
+                                                 is_pc_top,
+                                                 is_pc_caller,
+                                                 diag != nullptr,
+                                                 diag_mark,
+                                                 diag_fg);
                 }
                 size_t col_start   = ch * visible_cols;
                 size_t col_end     = col_start + visible_cols;
