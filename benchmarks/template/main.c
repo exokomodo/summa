@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
     SummaTplValue items = summa_tpl_list();
     for (int k = 0; k < 5; ++k) {
         SummaTplValue row = summa_tpl_map();
-        char          nbuf[16];
+        char          nbuf[32];
         snprintf(nbuf, sizeof(nbuf), "item-%d", k);
         (void)summa_tpl_map_set_cstr(&row, "name", summa_tpl_cstr(nbuf));
         (void)summa_tpl_map_set_cstr(&row, "desc", summa_tpl_cstr("fast & safe"));

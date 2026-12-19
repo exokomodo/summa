@@ -217,7 +217,7 @@ static SummaSchemeError summa_tpl_scm_render([[maybe_unused]] const SummaSchemeE
     if (args->length == 3u && !summa_tpl_scm__parse_opts(&args->value[2], &copts, &ropts, &partials, &ei)) {
         summa_tpl_partials_free(&partials);
         if (ei.message[0]) {
-            char msg[192];
+            char msg[256];
             snprintf(msg, sizeof(msg), "template-render (%zu:%zu) - %s", ei.line, ei.col, ei.message);
             return summa_make_error(msg);
         }
@@ -237,7 +237,7 @@ static SummaSchemeError summa_tpl_scm_render([[maybe_unused]] const SummaSchemeE
     summa_tpl_value_free(&root);
     summa_tpl_partials_free(&partials);
     if (err != SUMMA_TPL_OK) {
-        char msg[192];
+        char msg[256];
         snprintf(msg,
                  sizeof(msg),
                  "template-render (%zu:%zu) - %s",
