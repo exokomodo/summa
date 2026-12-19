@@ -11,6 +11,7 @@ Zero external dependencies — only standard C23:
 | -------------- | ------------------------------------------------------------------------------------------------------------- |
 | `arena/`       | Chained growing arena, scratch checkpoints, and O(1) fixed-size pool allocator                                |
 | `array/`       | Generic dynamic arrays (`SummaArray`, typed macro generators)                                                 |
+| `base/`        | RFC 4648 Base16/32/64 (URL/Crockford), Base58, Ascii85/Z85, BIP-173/350 Bech32/Bech32m, and Scheme bindings   |
 | `bigint/`      | Arbitrary-precision signed integers                                                                           |
 | `bloom/`       | Bloom/Counting Bloom filters, HyperLogLog, Count-Min Sketch, Reservoir sampling, and Scheme bindings          |
 | `cbor/`        | Strict RFC 8949 deterministic CBOR encoder/decoder, binary16/32/64, diagnostic notation, and Scheme bindings  |
