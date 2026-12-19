@@ -1,14 +1,26 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#define _XOPEN_SOURCE 700
+#define _POSIX_C_SOURCE 200809L
+
 #include <SDL3/SDL.h>
 #include <komodo/km_cartridge.h>
 #include <komodo/km_engine.h>
 #include <komodo/km_mcp.h>
 #include <komodo/km_sdl3.h>
+#include <limits.h>
 #include <simplogic/simplogic_canvas.h>
 #include <simplogic/simplogic_kernel.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <summa/dron/dron.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 typedef struct {
     const char* default_preset;
@@ -54,6 +66,36 @@ static bool file_exists(const char* path) {
     return true;
 }
 
+static bool resolve_exe_path(char* out, size_t cap) {
+    if (!out || cap == 0u)
+        return false;
+#if defined(__APPLE__)
+    char     raw[PATH_MAX] = {0};
+    uint32_t sz            = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) == 0) {
+        char        resolved[PATH_MAX] = {0};
+        const char* src                = realpath(raw, resolved) ? resolved : raw;
+        size_t      len                = strlen(src);
+        if (len < cap) {
+            memcpy(out, src, len + 1u);
+            return true;
+        }
+    }
+    return false;
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1u);
+    if (n > 0) {
+        out[n] = '\0';
+        return true;
+    }
+    return false;
+#else
+    (void)out;
+    (void)cap;
+    return false;
+#endif
+}
+
 static void register_lib_paths(KmCartridge* cart, const char* argv0, const char* const* extra, size_t extra_count) {
     for (size_t i = 0; i < extra_count; ++i) {
         km_cartridge_add_library_path(cart, extra[i]);
@@ -65,23 +107,32 @@ static void register_lib_paths(KmCartridge* cart, const char* argv0, const char*
     for (size_t i = 0; i < 2; ++i) {
         if (!env_dirs[i] || !*env_dirs[i])
             continue;
-        char buf[512] = {};
-        snprintf(buf, sizeof(buf), "%.400s/_main/simplogic/lib", env_dirs[i]);
+        char buf[1024] = {};
+        snprintf(buf, sizeof(buf), "%.800s/_main/simplogic/lib", env_dirs[i]);
         km_cartridge_add_library_path(cart, buf);
-        snprintf(buf, sizeof(buf), "%.400s/simplogic/lib", env_dirs[i]);
+        snprintf(buf, sizeof(buf), "%.800s/simplogic/lib", env_dirs[i]);
+        km_cartridge_add_library_path(cart, buf);
+    }
+
+    char exe[1024] = {};
+    if (resolve_exe_path(exe, sizeof(exe))) {
+        char buf[1024] = {};
+        snprintf(buf, sizeof(buf), "%.800s.runfiles/_main/simplogic/lib", exe);
+        km_cartridge_add_library_path(cart, buf);
+        snprintf(buf, sizeof(buf), "%.800s.runfiles/__main__/simplogic/lib", exe);
         km_cartridge_add_library_path(cart, buf);
     }
 
     if (argv0 && *argv0) {
-        char buf[512] = {};
-        snprintf(buf, sizeof(buf), "%.400s.runfiles/_main/simplogic/lib", argv0);
+        char buf[1024] = {};
+        snprintf(buf, sizeof(buf), "%.800s.runfiles/_main/simplogic/lib", argv0);
         km_cartridge_add_library_path(cart, buf);
     }
 }
 
 static bool resolve_cartridge_path(const char* override_path, const char* argv0, char* out, size_t out_cap) {
     if (override_path && *override_path) {
-        snprintf(out, out_cap, "%.500s", override_path);
+        snprintf(out, out_cap, "%.900s", override_path);
         return file_exists(out);
     }
     const char* direct[] = {
@@ -90,7 +141,7 @@ static bool resolve_cartridge_path(const char* override_path, const char* argv0,
     };
     for (size_t i = 0; i < sizeof(direct) / sizeof(direct[0]); ++i) {
         if (file_exists(direct[i])) {
-            snprintf(out, out_cap, "%.500s", direct[i]);
+            snprintf(out, out_cap, "%.900s", direct[i]);
             return true;
         }
     }
@@ -98,12 +149,21 @@ static bool resolve_cartridge_path(const char* override_path, const char* argv0,
     for (size_t i = 0; i < 2; ++i) {
         if (!env_dirs[i] || !*env_dirs[i])
             continue;
-        snprintf(out, out_cap, "%.400s/_main/simplogic/cartridges/simplogic/main.scm", env_dirs[i]);
+        snprintf(out, out_cap, "%.800s/_main/simplogic/cartridges/simplogic/main.scm", env_dirs[i]);
+        if (file_exists(out))
+            return true;
+    }
+    char exe[1024] = {};
+    if (resolve_exe_path(exe, sizeof(exe))) {
+        snprintf(out, out_cap, "%.800s.runfiles/_main/simplogic/cartridges/simplogic/main.scm", exe);
+        if (file_exists(out))
+            return true;
+        snprintf(out, out_cap, "%.800s.runfiles/__main__/simplogic/cartridges/simplogic/main.scm", exe);
         if (file_exists(out))
             return true;
     }
     if (argv0 && *argv0) {
-        snprintf(out, out_cap, "%.400s.runfiles/_main/simplogic/cartridges/simplogic/main.scm", argv0);
+        snprintf(out, out_cap, "%.800s.runfiles/_main/simplogic/cartridges/simplogic/main.scm", argv0);
         if (file_exists(out))
             return true;
     }
@@ -474,7 +534,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    char resolved_cart[512] = {};
+    char resolved_cart[1024] = {};
     if (mcp_mode) {
         KmEngine eng = {0};
         if (!km_engine_init(&eng, width, height, 1u))

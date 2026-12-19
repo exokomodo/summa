@@ -15,6 +15,10 @@ UNAME_S := $(shell uname -s)
 # asan (debug + ASan/UBSan, the default) or release. See .bazelrc.
 CONFIG ?= asan
 
+PREFIX ?= $(HOME)/.local/bin
+DEBUG_CONFIG ?= asan
+APPS ?= bred daw daybreak komodo modeler pixelart sfx simplogic spitball studio terminal texture
+
 .PHONY: setup
 setup: setup/hooks setup/tools ## Install all dependencies and development tools
 
@@ -90,9 +94,29 @@ format/c/common: ## Format common source files
 format/markdown: ## Format all markdown files
 	npm run format:markdown
 
+.PHONY: install
+install: ## Build (if missing) & symlink release apps into $(PREFIX)
+	./scripts/install.sh --mode release --prefix "$(PREFIX)" --apps "$(APPS)" $(if $(filter 1 true yes,$(REBUILD)),--rebuild) $(if $(filter 1 true yes,$(NO_BUILD)),--no-build) $(if $(filter 1 true yes,$(FORCE)),--force)
+
+.PHONY: install/debug install-debug
+install/debug: ## Build (if missing) & symlink *-debug apps into $(PREFIX)
+	./scripts/install.sh --mode debug --prefix "$(PREFIX)" --debug-config "$(DEBUG_CONFIG)" --apps "$(APPS)" $(if $(filter 1 true yes,$(REBUILD)),--rebuild) $(if $(filter 1 true yes,$(NO_BUILD)),--no-build) $(if $(filter 1 true yes,$(FORCE)),--force)
+
+install-debug: install/debug
+
+.PHONY: install/all install-all
+install/all: ## Build (if missing) & symlink both release and *-debug apps into $(PREFIX)
+	./scripts/install.sh --mode all --prefix "$(PREFIX)" --debug-config "$(DEBUG_CONFIG)" --apps "$(APPS)" $(if $(filter 1 true yes,$(REBUILD)),--rebuild) $(if $(filter 1 true yes,$(NO_BUILD)),--no-build) $(if $(filter 1 true yes,$(FORCE)),--force)
+
+install-all: install/all
+
 .PHONY: test
 test: ## Build and run all tests
 	bazel test --config=$(CONFIG) //...
+
+.PHONY: uninstall
+uninstall: ## Remove installed summa symlinks from $(PREFIX)
+	./scripts/install.sh --mode uninstall --prefix "$(PREFIX)" --apps "$(APPS)" $(if $(filter 1 true yes,$(FORCE)),--force)
 
 .PHONY: verify-linux
 verify-linux: ## Build & verify ASan/Release tests plus X11 & Wayland GUI smoke tests in Docker

@@ -123,6 +123,12 @@ make test          # bazel test --config=asan //...
 make check         # Format check (clang-format + markdownlint)
 make verify-linux  # Run Ubuntu 24.04 Docker ASan/Release + windowed X11 & Wayland GUI smoke tests
 
+# Symlink applications into ~/.local/bin (builds any missing targets first)
+make install        # Release symlinks: bred, studio, terminal, ...
+make install/debug  # Debug symlinks:   bred-debug, studio-debug, ... (DEBUG_CONFIG=asan or dbg)
+make install/all    # Both release and *-debug symlinks (override PREFIX= or APPS=, REBUILD=1)
+make uninstall      # Remove symlinks pointing into this repo
+
 # Release mode
 make test CONFIG=release
 

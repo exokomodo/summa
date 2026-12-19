@@ -1,3 +1,7 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_dbg_scheme.h>
@@ -6,6 +10,7 @@
 #include <bred/bred_scheme.h>
 #include <bred/bred_syntax.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -131,11 +136,19 @@ static void bred_scheme_register_library_paths(BredEditor* ed, bool include_fall
 }
 
 static bool bred_get_exe_path(char* out, size_t cap) {
+    if (!out || cap == 0u)
+        return false;
 #if defined(__APPLE__)
-    uint32_t sz = (uint32_t)cap;
-    if (_NSGetExecutablePath(out, &sz) == 0) {
-        out[cap - 1u] = '\0';
-        return true;
+    char     raw[PATH_MAX] = {0};
+    uint32_t sz            = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) == 0) {
+        char        resolved[PATH_MAX] = {0};
+        const char* src                = realpath(raw, resolved) ? resolved : raw;
+        size_t      len                = strlen(src);
+        if (len < cap) {
+            memcpy(out, src, len + 1u);
+            return true;
+        }
     }
     return false;
 #elif defined(__linux__)
@@ -189,16 +202,16 @@ static bool bred_scheme_resolve_lisp_dir(BredEditor* ed, const char* override) {
         }
     }
 
-    char exe[BRED_PATH_CAP] = {0};
+    char exe[1024] = {0};
     if (bred_get_exe_path(exe, sizeof(exe))) {
-        char cand[BRED_PATH_CAP];
-        snprintf(cand, sizeof(cand), "%.440s.runfiles/_main/bred/lisp", exe);
-        if (bred_dir_has_init(cand)) {
+        char cand[1024];
+        snprintf(cand, sizeof(cand), "%.900s.runfiles/_main/bred/lisp", exe);
+        if (strlen(cand) < sizeof(ed->lisp_dir) && bred_dir_has_init(cand)) {
             snprintf(ed->lisp_dir, sizeof(ed->lisp_dir), "%.511s", cand);
             return true;
         }
-        snprintf(cand, sizeof(cand), "%.440s.runfiles/__main__/bred/lisp", exe);
-        if (bred_dir_has_init(cand)) {
+        snprintf(cand, sizeof(cand), "%.900s.runfiles/__main__/bred/lisp", exe);
+        if (strlen(cand) < sizeof(ed->lisp_dir) && bred_dir_has_init(cand)) {
             snprintf(ed->lisp_dir, sizeof(ed->lisp_dir), "%.511s", cand);
             return true;
         }
@@ -214,8 +227,8 @@ static bool bred_scheme_resolve_lisp_dir(BredEditor* ed, const char* override) {
                 "bred/lisp",
             };
             for (size_t i = 0; i < sizeof(REL_SUBS) / sizeof(REL_SUBS[0]); ++i) {
-                snprintf(cand, sizeof(cand), "%.400s/%s", exe, REL_SUBS[i]);
-                if (bred_dir_has_init(cand)) {
+                snprintf(cand, sizeof(cand), "%.900s/%s", exe, REL_SUBS[i]);
+                if (strlen(cand) < sizeof(ed->lisp_dir) && bred_dir_has_init(cand)) {
                     snprintf(ed->lisp_dir, sizeof(ed->lisp_dir), "%.511s", cand);
                     return true;
                 }
