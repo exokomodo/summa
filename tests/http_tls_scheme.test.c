@@ -258,7 +258,7 @@ void test_https_scheme_verify_failures_and_file_creds(void) {
         SUMMA_TEST_ASSERT(eval_str_to_file(env, "(cdr (assq 'cert-pem leaf))", paths.cert_path));
         SUMMA_TEST_ASSERT(eval_str_to_file(env, "(cdr (assq 'key-pem leaf))", paths.key_path));
 
-        char code[2048];
+        char code[4096];
         snprintf(
             code,
             sizeof(code),
