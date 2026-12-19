@@ -42,6 +42,7 @@ Zero external dependencies — only standard C23:
 | `markdown/`    | CommonMark & GFM AST parser (tables, task lists, fences), safe HTML5 & ANSI renderers, and Scheme bindings    |
 | `mime/`        | MIME registry/sniffer, RFC 2045/2047/5987 headers, QP & multipart/form-data codec, and Scheme bindings        |
 | `modeler/`     | Half-edge/n-gon 3D mesh editor, UVs, modifiers, rigging, `.mesh.dron`, `.obj`/`.gltf`/`.glb`                  |
+| `msgpack/`     | Zero-dep MessagePack binary codec (DOM, streaming writer, ext types, timestamps 32/64/96, Scheme bindings)    |
 | `path/`        | Portable POSIX/Windows path normalization, join, relative, common prefix, sandboxed containment, and Scheme   |
 | `pdf/`         | PDF 1.4 writer (multi-page, Bezier paths, 14 Type1 fonts, RGB/gray images, links, xref), and Scheme bindings  |
 | `pixelart/`    | Multi-layer sprite studio, blends, dithering, symmetry, animation tags, `^PixelSprite` DRON                   |
