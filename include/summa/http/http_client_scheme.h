@@ -32,6 +32,17 @@
 
 /* ── API ──────────────────────────────────────────────────────────────────── */
 
+typedef bool (*SummaHttpClientSchemeTlsHookFn)(const SummaSchemeValue* tls_opt,
+                                               SummaHttpDialFn*        out_dial_fn,
+                                               void**                  out_dial_ctx,
+                                               void (**out_free_ctx)(void*),
+                                               char*  err_buf,
+                                               size_t err_cap);
+
+/* Registers an optional TLS dialer hook (e.g. from summa/http/http_tls_scheme.h)
+ * enabling 'tls options and https:// / wss:// URLs across all client primitives. */
+bool summa_http_client_scheme_set_tls_hook(SummaHttpClientSchemeTlsHookFn fn);
+
 /* Registers (summa http client) procedures into `env` (matches SummaHttpSchemeExtFn). */
 bool summa_http_client_scheme_register(SummaSchemeEnvironment env);
 
@@ -91,16 +102,20 @@ static void summa_http_cli_scm__unlock(void) {
 typedef struct SummaHttpCliScmClient {
     uint64_t         id;
     SummaHttpClient* c_client;
+    void*            dial_ctx;
+    void (*dial_ctx_free)(void*);
 } SummaHttpCliScmClient;
 
 typedef struct SummaHttpCliScmReq {
     uint64_t                      id;
     uint64_t                      client_id;
     SummaHttpClientRequestHandle* c_handle;
-    SummaSchemeValue              on_complete; /* owned strictly on calling Scheme thread */
-    SummaSchemeValue              on_error;    /* owned strictly on calling Scheme thread */
-    bool                          has_on_complete;
-    bool                          has_on_error;
+    void*                         dial_ctx;
+    void (*dial_ctx_free)(void*);
+    SummaSchemeValue on_complete; /* owned strictly on calling Scheme thread */
+    SummaSchemeValue on_error;    /* owned strictly on calling Scheme thread */
+    bool             has_on_complete;
+    bool             has_on_error;
 } SummaHttpCliScmReq;
 
 typedef struct SummaHttpCliScmWs {
@@ -108,12 +123,27 @@ typedef struct SummaHttpCliScmWs {
     SummaHttpClientWs* c_ws;
 } SummaHttpCliScmWs;
 
-static SummaHttpCliScmClient* SUMMA_HTTP_CLI_SCM__CLIENTS[SUMMA_HTTP_CLI_SCM_MAX_CLIENTS] = {nullptr};
-static SummaHttpCliScmReq*    SUMMA_HTTP_CLI_SCM__REQS[SUMMA_HTTP_CLI_SCM_MAX_REQS]       = {nullptr};
-static SummaHttpCliScmWs*     SUMMA_HTTP_CLI_SCM__WS[SUMMA_HTTP_CLI_SCM_MAX_WS]           = {nullptr};
-static uint64_t               SUMMA_HTTP_CLI_SCM__NEXT_CLIENT_ID                          = 1u;
-static uint64_t               SUMMA_HTTP_CLI_SCM__NEXT_REQ_ID                             = 1u;
-static uint64_t               SUMMA_HTTP_CLI_SCM__NEXT_WS_ID                              = 1u;
+static SummaHttpCliScmClient*         SUMMA_HTTP_CLI_SCM__CLIENTS[SUMMA_HTTP_CLI_SCM_MAX_CLIENTS] = {nullptr};
+static SummaHttpCliScmReq*            SUMMA_HTTP_CLI_SCM__REQS[SUMMA_HTTP_CLI_SCM_MAX_REQS]       = {nullptr};
+static SummaHttpCliScmWs*             SUMMA_HTTP_CLI_SCM__WS[SUMMA_HTTP_CLI_SCM_MAX_WS]           = {nullptr};
+static uint64_t                       SUMMA_HTTP_CLI_SCM__NEXT_CLIENT_ID                          = 1u;
+static uint64_t                       SUMMA_HTTP_CLI_SCM__NEXT_REQ_ID                             = 1u;
+static uint64_t                       SUMMA_HTTP_CLI_SCM__NEXT_WS_ID                              = 1u;
+static SummaHttpClientSchemeTlsHookFn SUMMA_HTTP_CLI_SCM__TLS_HOOK                                = nullptr;
+
+static SummaHttpClientSchemeTlsHookFn summa_http_cli_scm__get_tls_hook(void) {
+    summa_http_cli_scm__lock();
+    SummaHttpClientSchemeTlsHookFn fn = SUMMA_HTTP_CLI_SCM__TLS_HOOK;
+    summa_http_cli_scm__unlock();
+    return fn;
+}
+
+bool summa_http_client_scheme_set_tls_hook(SummaHttpClientSchemeTlsHookFn fn) {
+    summa_http_cli_scm__lock();
+    SUMMA_HTTP_CLI_SCM__TLS_HOOK = fn;
+    summa_http_cli_scm__unlock();
+    return true;
+}
 
 /* ── String, Header, & Alist Helpers ──────────────────────────────────────── */
 
@@ -251,6 +281,60 @@ static const char* summa_http_cli_scm__err_symbol(SummaHttpClientError err) {
     }
 }
 
+static SummaSchemeValue summa_http_cli_scm__extract_alist_from_entry(const SummaSchemeValue* entry) {
+    if (!entry || entry->type != SummaSchemePairType || !entry->value.pair)
+        return summa_make_scheme_null();
+    SummaSchemeValue hc = entry->value.pair->cdr;
+    if (hc.type == SummaSchemePairType && hc.value.pair && hc.value.pair->cdr.type == SummaSchemeNullType &&
+        (hc.value.pair->car.type == SummaSchemeNullType || hc.value.pair->car.type == SummaSchemeBooleanType ||
+         (hc.value.pair->car.type == SummaSchemePairType && hc.value.pair->car.value.pair &&
+          hc.value.pair->car.value.pair->car.type == SummaSchemePairType))) {
+        hc = hc.value.pair->car;
+    }
+    return hc;
+}
+
+static bool summa_http_cli_scm__url_is_tls(const char* url) {
+    if (!url)
+        return false;
+    static const char HTTPS_PFX[] = "https://";
+    static const char WSS_PFX[]   = "wss://";
+    bool              is_https    = true;
+    for (size_t i = 0u; i < 8u; ++i) {
+        if (!url[i] || tolower((unsigned char)url[i]) != HTTPS_PFX[i]) {
+            is_https = false;
+            break;
+        }
+    }
+    if (is_https)
+        return true;
+    for (size_t i = 0u; i < 6u; ++i) {
+        if (!url[i] || tolower((unsigned char)url[i]) != WSS_PFX[i])
+            return false;
+    }
+    return true;
+}
+
+static bool summa_http_cli_scm__resolve_tls_opt(const SummaSchemeValue* tls_opt,
+                                                SummaHttpDialFn*        out_dial_fn,
+                                                void**                  out_dial_ctx,
+                                                void (**out_free_ctx)(void*),
+                                                char*  err_buf,
+                                                size_t err_cap) {
+    if (tls_opt && tls_opt->type == SummaSchemeBooleanType && !tls_opt->value.boolean.value) {
+        *out_dial_fn  = nullptr;
+        *out_dial_ctx = nullptr;
+        *out_free_ctx = nullptr;
+        return true;
+    }
+    SummaHttpClientSchemeTlsHookFn hook = summa_http_cli_scm__get_tls_hook();
+    if (!hook) {
+        snprintf(err_buf, err_cap, "TLS support not registered (call summa_http_tls_scheme_register)");
+        return false;
+    }
+    return hook(tls_opt, out_dial_fn, out_dial_ctx, out_free_ctx, err_buf, err_cap);
+}
+
 /* ── Plain-C Owned Request Builder (Zero Shared Scheme Values Across Threads) ─ */
 
 typedef struct SummaHttpCliScmOwnedReq {
@@ -268,6 +352,10 @@ typedef struct SummaHttpCliScmOwnedReq {
     bool             disable_redirects;
     size_t           max_response_body_bytes;
     bool             disable_auto_decompress;
+    SummaHttpDialFn  dial_fn;
+    void*            dial_ctx;
+    void (*dial_ctx_free)(void*);
+    bool has_tls_opt;
 } SummaHttpCliScmOwnedReq;
 
 static void summa_http_cli_scm__owned_req_free(SummaHttpCliScmOwnedReq* r) {
@@ -281,6 +369,8 @@ static void summa_http_cli_scm__owned_req_free(SummaHttpCliScmOwnedReq* r) {
     }
     free(r->headers);
     free(r->body);
+    if (r->dial_ctx && r->dial_ctx_free)
+        r->dial_ctx_free(r->dial_ctx);
     memset(r, 0, sizeof(*r));
 }
 
@@ -511,6 +601,18 @@ static bool summa_http_cli_scm__apply_req_alist(
                 int64_t mb = 0;
                 if (summa_scheme_number_to_i64(v, &mb) && mb > 0)
                     out->max_response_body_bytes = (size_t)mb;
+            } else if (summa_http_cli_scm__key_matches(key, "tls")) {
+                SummaSchemeValue tls_val = summa_http_cli_scm__extract_alist_from_entry(entry);
+                if (out->dial_ctx && out->dial_ctx_free)
+                    out->dial_ctx_free(out->dial_ctx);
+                out->dial_fn       = nullptr;
+                out->dial_ctx      = nullptr;
+                out->dial_ctx_free = nullptr;
+                out->has_tls_opt   = true;
+                if (!summa_http_cli_scm__resolve_tls_opt(
+                        &tls_val, &out->dial_fn, &out->dial_ctx, &out->dial_ctx_free, err_buf, err_cap)) {
+                    return false;
+                }
             }
         }
         cur = cur.value.pair->cdr;
@@ -521,6 +623,7 @@ static bool summa_http_cli_scm__apply_req_alist(
 static bool summa_http_cli_scm__build_owned_req(const SummaSchemeValue*  spec_or_url,
                                                 const SummaSchemeValue*  opts_or_null,
                                                 const char*              default_method,
+                                                bool                     auto_tls_if_missing,
                                                 SummaHttpCliScmOwnedReq* out,
                                                 char*                    err_buf,
                                                 size_t                   err_cap) {
@@ -579,6 +682,15 @@ static bool summa_http_cli_scm__build_owned_req(const SummaSchemeValue*  spec_or
         snprintf(err_buf, err_cap, "request requires a non-empty 'url");
         return false;
     }
+    if (auto_tls_if_missing && !out->has_tls_opt && summa_http_cli_scm__url_is_tls(out->url)) {
+        SummaHttpClientSchemeTlsHookFn hook = summa_http_cli_scm__get_tls_hook();
+        if (hook) {
+            if (!hook(nullptr, &out->dial_fn, &out->dial_ctx, &out->dial_ctx_free, err_buf, err_cap)) {
+                summa_http_cli_scm__owned_req_free(out);
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -597,6 +709,8 @@ static SummaHttpClientRequest summa_http_cli_scm__to_c_req(const SummaHttpCliScm
     req.disable_redirects       = owned->disable_redirects;
     req.max_response_body_bytes = owned->max_response_body_bytes;
     req.disable_auto_decompress = owned->disable_auto_decompress;
+    req.dial_fn                 = owned->dial_fn;
+    req.dial_ctx                = owned->dial_ctx;
     return req;
 }
 
@@ -958,7 +1072,7 @@ static SummaSchemeError summa_http_cli_scm__native_fetch([[maybe_unused]] const 
     SummaHttpCliScmOwnedReq owned;
     char                    err[256] = {0};
     if (!summa_http_cli_scm__build_owned_req(
-            &args->value[0], args->length == 2u ? &args->value[1] : nullptr, "GET", &owned, err, sizeof(err))) {
+            &args->value[0], args->length == 2u ? &args->value[1] : nullptr, "GET", true, &owned, err, sizeof(err))) {
         snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "http-fetch - %s", err);
         return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
     }
@@ -980,7 +1094,7 @@ static SummaSchemeError summa_http_cli_scm__native_method_no_body(const char*   
     SummaHttpCliScmOwnedReq owned;
     char                    err[256] = {0};
     if (!summa_http_cli_scm__build_owned_req(
-            &args->value[0], args->length == 2u ? &args->value[1] : nullptr, method, &owned, err, sizeof(err))) {
+            &args->value[0], args->length == 2u ? &args->value[1] : nullptr, method, true, &owned, err, sizeof(err))) {
         snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "%s - %s", fn_name, err);
         return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
     }
@@ -1008,7 +1122,7 @@ static SummaSchemeError summa_http_cli_scm__native_method_with_body(const char* 
     SummaHttpCliScmOwnedReq owned;
     char                    err[256] = {0};
     if (!summa_http_cli_scm__build_owned_req(
-            &args->value[0], args->length == 3u ? &args->value[2] : nullptr, method, &owned, err, sizeof(err))) {
+            &args->value[0], args->length == 3u ? &args->value[2] : nullptr, method, true, &owned, err, sizeof(err))) {
         snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "%s - %s", fn_name, err);
         return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
     }
@@ -1077,8 +1191,13 @@ static SummaSchemeError summa_http_cli_scm__native_query([[maybe_unused]] const 
 
     SummaHttpCliScmOwnedReq owned;
     char                    err[256] = {0};
-    if (!summa_http_cli_scm__build_owned_req(
-            &args->value[0], args->length == 4u ? &args->value[3] : nullptr, "QUERY", &owned, err, sizeof(err))) {
+    if (!summa_http_cli_scm__build_owned_req(&args->value[0],
+                                             args->length == 4u ? &args->value[3] : nullptr,
+                                             "QUERY",
+                                             true,
+                                             &owned,
+                                             err,
+                                             sizeof(err))) {
         snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "http-query - %s", err);
         return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
     }
@@ -1119,7 +1238,7 @@ static SummaSchemeError summa_http_cli_scm__native_get_json([[maybe_unused]] con
     SummaHttpCliScmOwnedReq owned;
     char                    err[256] = {0};
     if (!summa_http_cli_scm__build_owned_req(
-            &args->value[0], args->length == 2u ? &args->value[1] : nullptr, "GET", &owned, err, sizeof(err))) {
+            &args->value[0], args->length == 2u ? &args->value[1] : nullptr, "GET", true, &owned, err, sizeof(err))) {
         snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "http-get-json - %s", err);
         return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
     }
@@ -1167,7 +1286,7 @@ static SummaSchemeError summa_http_cli_scm__native_json_with_body(const char*   
 
     SummaHttpCliScmOwnedReq owned;
     if (!summa_http_cli_scm__build_owned_req(
-            &args->value[0], args->length == 3u ? &args->value[2] : nullptr, method, &owned, err, sizeof(err))) {
+            &args->value[0], args->length == 3u ? &args->value[2] : nullptr, method, true, &owned, err, sizeof(err))) {
         summa_json_free_string(&sr);
         snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "%s - %s", fn_name, err);
         return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
@@ -1326,7 +1445,7 @@ static SummaSchemeError summa_http_cli_scm__native_post_form([[maybe_unused]] co
     SummaHttpCliScmOwnedReq owned;
     char                    err[256] = {0};
     if (!summa_http_cli_scm__build_owned_req(
-            &args->value[0], args->length == 3u ? &args->value[2] : nullptr, "POST", &owned, err, sizeof(err))) {
+            &args->value[0], args->length == 3u ? &args->value[2] : nullptr, "POST", true, &owned, err, sizeof(err))) {
         free(encoded);
         snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "http-post-form - %s", err);
         return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
@@ -1387,7 +1506,7 @@ static SummaSchemeError summa_http_cli_scm__native_download([[maybe_unused]] con
     SummaHttpCliScmOwnedReq owned;
     char                    err[256] = {0};
     if (!summa_http_cli_scm__build_owned_req(
-            &args->value[0], args->length == 3u ? &args->value[2] : nullptr, "GET", &owned, err, sizeof(err))) {
+            &args->value[0], args->length == 3u ? &args->value[2] : nullptr, "GET", true, &owned, err, sizeof(err))) {
         snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "http-download - %s", err);
         return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
     }
@@ -1439,7 +1558,10 @@ static SummaSchemeError summa_http_cli_scm__native_make_client([[maybe_unused]] 
     if (args && args->length > 1u)
         return summa_make_error("make-http-client - expects 0 or 1 config alist argument");
 
-    SummaHttpClientConfig cfg = summa_http_client_config_default();
+    SummaHttpClientConfig cfg      = summa_http_client_config_default();
+    void*                 dial_ctx = nullptr;
+    void (*dial_ctx_free)(void*)   = nullptr;
+    bool has_tls_opt               = false;
     if (args && args->length == 1u) {
         const SummaSchemeValue* alist = &args->value[0];
         if (alist->type != SummaSchemeNullType && alist->type != SummaSchemePairType &&
@@ -1493,22 +1615,58 @@ static SummaSchemeError summa_http_cli_scm__native_make_client([[maybe_unused]] 
                 } else if (v && summa_http_cli_scm__key_matches(key, "idle-timeout-ms")) {
                     if (summa_scheme_number_to_i64(v, &iv) && iv > 0)
                         cfg.idle_timeout_ms = (int)iv;
+                } else if (summa_http_cli_scm__key_matches(key, "tls")) {
+                    SummaSchemeValue tls_val   = summa_http_cli_scm__extract_alist_from_entry(entry);
+                    char             terr[256] = {0};
+                    if (dial_ctx && dial_ctx_free)
+                        dial_ctx_free(dial_ctx);
+                    cfg.dial_fn   = nullptr;
+                    cfg.dial_ctx  = nullptr;
+                    dial_ctx      = nullptr;
+                    dial_ctx_free = nullptr;
+                    has_tls_opt   = true;
+                    if (!summa_http_cli_scm__resolve_tls_opt(
+                            &tls_val, &cfg.dial_fn, &dial_ctx, &dial_ctx_free, terr, sizeof(terr))) {
+                        snprintf(
+                            SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "make-http-client - %s", terr);
+                        return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
+                    }
+                    cfg.dial_ctx = dial_ctx;
                 }
             }
             cur = cur.value.pair->cdr;
         }
     }
 
+    if (!has_tls_opt) {
+        SummaHttpClientSchemeTlsHookFn hook = summa_http_cli_scm__get_tls_hook();
+        if (hook) {
+            char terr[256] = {0};
+            if (!hook(nullptr, &cfg.dial_fn, &dial_ctx, &dial_ctx_free, terr, sizeof(terr))) {
+                snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "make-http-client - %s", terr);
+                return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
+            }
+            cfg.dial_ctx = dial_ctx;
+        }
+    }
+
     SummaHttpClient* c_client = summa_http_client_create(&cfg);
-    if (!c_client)
+    if (!c_client) {
+        if (dial_ctx && dial_ctx_free)
+            dial_ctx_free(dial_ctx);
         return summa_make_error("make-http-client - failed creating HTTP client pool");
+    }
 
     SummaHttpCliScmClient* slot_obj = calloc(1u, sizeof(*slot_obj));
     if (!slot_obj) {
         summa_http_client_destroy(c_client);
+        if (dial_ctx && dial_ctx_free)
+            dial_ctx_free(dial_ctx);
         return summa_make_error("make-http-client - out of memory");
     }
-    slot_obj->c_client = c_client;
+    slot_obj->c_client      = c_client;
+    slot_obj->dial_ctx      = dial_ctx;
+    slot_obj->dial_ctx_free = dial_ctx_free;
 
     summa_http_cli_scm__lock();
     size_t slot = SUMMA_HTTP_CLI_SCM_MAX_CLIENTS;
@@ -1521,6 +1679,8 @@ static SummaSchemeError summa_http_cli_scm__native_make_client([[maybe_unused]] 
     if (slot == SUMMA_HTTP_CLI_SCM_MAX_CLIENTS) {
         summa_http_cli_scm__unlock();
         summa_http_client_destroy(c_client);
+        if (dial_ctx && dial_ctx_free)
+            dial_ctx_free(dial_ctx);
         free(slot_obj);
         return summa_make_error("make-http-client - too many active HTTP clients");
     }
@@ -1545,10 +1705,11 @@ static SummaSchemeError summa_http_cli_scm__native_client_submit([[maybe_unused]
     if (client_id <= 0)
         return summa_make_error("http-client-submit! - invalid HTTP client handle");
 
-    /* Convert Scheme req-spec to plain C allocations on caller thread BEFORE touching worker pool. */
+    /* Convert Scheme req-spec to plain C allocations on caller thread BEFORE touching worker pool.
+     * Pass auto_tls_if_missing=false so requests without an explicit 'tls override inherit the client's dialer. */
     SummaHttpCliScmOwnedReq owned;
     char                    err[256] = {0};
-    if (!summa_http_cli_scm__build_owned_req(&args->value[1], nullptr, "GET", &owned, err, sizeof(err))) {
+    if (!summa_http_cli_scm__build_owned_req(&args->value[1], nullptr, "GET", false, &owned, err, sizeof(err))) {
         snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "http-client-submit! - %s", err);
         return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
     }
@@ -1655,6 +1816,10 @@ static SummaSchemeError summa_http_cli_scm__native_client_submit([[maybe_unused]
         req_entry->id                      = req_id;
         req_entry->client_id               = (uint64_t)client_id;
         req_entry->c_handle                = c_handle;
+        req_entry->dial_ctx                = owned.dial_ctx;
+        req_entry->dial_ctx_free           = owned.dial_ctx_free;
+        owned.dial_ctx                     = nullptr;
+        owned.dial_ctx_free                = nullptr;
         req_entry->on_complete             = on_complete;
         req_entry->on_error                = on_error;
         req_entry->has_on_complete         = has_on_complete;
@@ -1776,6 +1941,8 @@ static SummaSchemeError summa_http_cli_scm__native_client_wait(const SummaScheme
 
     summa_scheme_value_free(&entry->on_complete);
     summa_scheme_value_free(&entry->on_error);
+    if (entry->dial_ctx && entry->dial_ctx_free)
+        entry->dial_ctx_free(entry->dial_ctx);
     free(entry);
     return scm_err;
 }
@@ -1884,10 +2051,14 @@ static SummaSchemeError summa_http_cli_scm__native_client_close([[maybe_unused]]
         summa_http_client_destroy(target->c_client);
         for (size_t i = 0u; i < orphan_count; ++i) {
             summa_http_client_handle_destroy(orphans[i]->c_handle);
+            if (orphans[i]->dial_ctx && orphans[i]->dial_ctx_free)
+                orphans[i]->dial_ctx_free(orphans[i]->dial_ctx);
             summa_scheme_value_free(&orphans[i]->on_complete);
             summa_scheme_value_free(&orphans[i]->on_error);
             free(orphans[i]);
         }
+        if (target->dial_ctx && target->dial_ctx_free)
+            target->dial_ctx_free(target->dial_ctx);
         free(target);
     }
 
@@ -1984,6 +2155,10 @@ static SummaSchemeError summa_http_cli_scm__native_sse_subscribe(const SummaSche
     int              connect_timeout_ms = 0;
     int              read_timeout_ms    = 0;
     int64_t          default_retry_ms   = 0;
+    SummaHttpDialFn  dial_fn            = nullptr;
+    void*            dial_ctx           = nullptr;
+    void (*dial_ctx_free)(void*)        = nullptr;
+    bool has_tls_opt                    = false;
 
     if (opts_val && opts_val->type != SummaSchemeNullType &&
         !(opts_val->type == SummaSchemeBooleanType && !opts_val->value.boolean.value)) {
@@ -2006,6 +2181,8 @@ static SummaSchemeError summa_http_cli_scm__native_sse_subscribe(const SummaSche
                         }
                         free(headers);
                         free(last_event_id);
+                        if (dial_ctx && dial_ctx_free)
+                            dial_ctx_free(dial_ctx);
                         return summa_make_error("http-sse-subscribe - out of memory");
                     }
                 } else if (v && summa_http_cli_scm__key_matches(key, "last-event-id")) {
@@ -2025,6 +2202,27 @@ static SummaSchemeError summa_http_cli_scm__native_sse_subscribe(const SummaSche
                 } else if (v && summa_http_cli_scm__key_matches(key, "default-retry-ms")) {
                     if (summa_scheme_number_to_i64(v, &iv) && iv > 0)
                         default_retry_ms = iv;
+                } else if (summa_http_cli_scm__key_matches(key, "tls")) {
+                    SummaSchemeValue tls_val   = summa_http_cli_scm__extract_alist_from_entry(entry);
+                    char             terr[256] = {0};
+                    if (dial_ctx && dial_ctx_free)
+                        dial_ctx_free(dial_ctx);
+                    dial_fn       = nullptr;
+                    dial_ctx      = nullptr;
+                    dial_ctx_free = nullptr;
+                    has_tls_opt   = true;
+                    if (!summa_http_cli_scm__resolve_tls_opt(
+                            &tls_val, &dial_fn, &dial_ctx, &dial_ctx_free, terr, sizeof(terr))) {
+                        for (size_t i = 0u; i < header_count; ++i) {
+                            free(headers[i].name);
+                            free(headers[i].value);
+                        }
+                        free(headers);
+                        free(last_event_id);
+                        snprintf(
+                            SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "http-sse-subscribe - %s", terr);
+                        return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
+                    }
                 }
             }
             cur = cur.value.pair->cdr;
@@ -2039,7 +2237,26 @@ static SummaSchemeError summa_http_cli_scm__native_sse_subscribe(const SummaSche
         }
         free(headers);
         free(last_event_id);
+        if (dial_ctx && dial_ctx_free)
+            dial_ctx_free(dial_ctx);
         return summa_make_error("http-sse-subscribe - out of memory");
+    }
+    if (!has_tls_opt && summa_http_cli_scm__url_is_tls(url_copy)) {
+        SummaHttpClientSchemeTlsHookFn hook = summa_http_cli_scm__get_tls_hook();
+        if (hook) {
+            char terr[256] = {0};
+            if (!hook(nullptr, &dial_fn, &dial_ctx, &dial_ctx_free, terr, sizeof(terr))) {
+                free(url_copy);
+                for (size_t i = 0u; i < header_count; ++i) {
+                    free(headers[i].name);
+                    free(headers[i].value);
+                }
+                free(headers);
+                free(last_event_id);
+                snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "http-sse-subscribe - %s", terr);
+                return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
+            }
+        }
     }
 
     SummaHttpCliScmSseCtx ctx = {
@@ -2060,12 +2277,16 @@ static SummaSchemeError summa_http_cli_scm__native_sse_subscribe(const SummaSche
         .read_timeout_ms    = read_timeout_ms,
         .max_reconnects     = max_reconnects,
         .default_retry_ms   = default_retry_ms,
+        .dial_fn            = dial_fn,
+        .dial_ctx           = dial_ctx,
         .on_event           = summa_http_cli_scm__sse_on_event,
         .userdata           = &ctx,
     };
 
     SummaHttpClientError err = summa_http_client_sse_connect(&scfg);
 
+    if (dial_ctx && dial_ctx_free)
+        dial_ctx_free(dial_ctx);
     free(url_copy);
     for (size_t i = 0u; i < header_count; ++i) {
         free(headers[i].name);
@@ -2112,6 +2333,9 @@ static SummaSchemeError summa_http_cli_scm__native_ws_connect([[maybe_unused]] c
     size_t                  header_cap   = 0u;
     char*                   protos[16]   = {nullptr};
     size_t                  proto_count  = 0u;
+    void*                   dial_ctx     = nullptr;
+    void (*dial_ctx_free)(void*)         = nullptr;
+    bool has_tls_opt                     = false;
 
     if (args->length == 2u) {
         const SummaSchemeValue* opts = &args->value[1];
@@ -2137,6 +2361,8 @@ static SummaSchemeError summa_http_cli_scm__native_ws_connect([[maybe_unused]] c
                         free(headers);
                         for (size_t i = 0u; i < proto_count; ++i)
                             free(protos[i]);
+                        if (dial_ctx && dial_ctx_free)
+                            dial_ctx_free(dial_ctx);
                         return summa_make_error("ws-connect - out of memory");
                     }
                 } else if (summa_http_cli_scm__key_matches(key, "protocols")) {
@@ -2171,6 +2397,29 @@ static SummaSchemeError summa_http_cli_scm__native_ws_connect([[maybe_unused]] c
                         wcfg.max_message_bytes = (size_t)iv;
                 } else if (v && summa_http_cli_scm__key_matches(key, "auto-pong?")) {
                     wcfg.disable_auto_pong = !summa_scheme_truthy(v);
+                } else if (summa_http_cli_scm__key_matches(key, "tls")) {
+                    SummaSchemeValue tls_val   = summa_http_cli_scm__extract_alist_from_entry(entry);
+                    char             terr[256] = {0};
+                    if (dial_ctx && dial_ctx_free)
+                        dial_ctx_free(dial_ctx);
+                    wcfg.dial_fn  = nullptr;
+                    wcfg.dial_ctx = nullptr;
+                    dial_ctx      = nullptr;
+                    dial_ctx_free = nullptr;
+                    has_tls_opt   = true;
+                    if (!summa_http_cli_scm__resolve_tls_opt(
+                            &tls_val, &wcfg.dial_fn, &dial_ctx, &dial_ctx_free, terr, sizeof(terr))) {
+                        for (size_t i = 0u; i < header_count; ++i) {
+                            free(headers[i].name);
+                            free(headers[i].value);
+                        }
+                        free(headers);
+                        for (size_t i = 0u; i < proto_count; ++i)
+                            free(protos[i]);
+                        snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "ws-connect - %s", terr);
+                        return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
+                    }
+                    wcfg.dial_ctx = dial_ctx;
                 }
             }
             cur = cur.value.pair->cdr;
@@ -2181,7 +2430,26 @@ static SummaSchemeError summa_http_cli_scm__native_ws_connect([[maybe_unused]] c
     for (size_t i = 0u; i < proto_count; ++i)
         proto_ptrs[i] = protos[i];
 
-    char* url_copy      = summa_http_cli_scm__strdup(args->value[0].value.string.value->value);
+    char* url_copy = summa_http_cli_scm__strdup(args->value[0].value.string.value->value);
+    if (url_copy && !has_tls_opt && summa_http_cli_scm__url_is_tls(url_copy)) {
+        SummaHttpClientSchemeTlsHookFn hook = summa_http_cli_scm__get_tls_hook();
+        if (hook) {
+            char terr[256] = {0};
+            if (!hook(nullptr, &wcfg.dial_fn, &dial_ctx, &dial_ctx_free, terr, sizeof(terr))) {
+                free(url_copy);
+                for (size_t i = 0u; i < header_count; ++i) {
+                    free(headers[i].name);
+                    free(headers[i].value);
+                }
+                free(headers);
+                for (size_t i = 0u; i < proto_count; ++i)
+                    free(protos[i]);
+                snprintf(SUMMA_HTTP_CLI_SCM__ERR, sizeof(SUMMA_HTTP_CLI_SCM__ERR), "ws-connect - %s", terr);
+                return summa_make_error(SUMMA_HTTP_CLI_SCM__ERR);
+            }
+            wcfg.dial_ctx = dial_ctx;
+        }
+    }
     wcfg.url            = url_copy;
     wcfg.headers        = headers;
     wcfg.header_count   = header_count;
@@ -2191,6 +2459,8 @@ static SummaSchemeError summa_http_cli_scm__native_ws_connect([[maybe_unused]] c
     SummaHttpClientWs*   ws  = nullptr;
     SummaHttpClientError err = url_copy ? summa_http_client_ws_connect(&wcfg, &ws) : SUMMA_HTTP_CLIENT_ERR_MEM;
 
+    if (dial_ctx && dial_ctx_free)
+        dial_ctx_free(dial_ctx);
     free(url_copy);
     for (size_t i = 0u; i < header_count; ++i) {
         free(headers[i].name);
@@ -2619,12 +2889,16 @@ void summa_http_client_scheme_shutdown_all(void) {
 
     for (size_t i = 0u; i < client_count; ++i) {
         summa_http_client_destroy(clients[i]->c_client);
+        if (clients[i]->dial_ctx && clients[i]->dial_ctx_free)
+            clients[i]->dial_ctx_free(clients[i]->dial_ctx);
         free(clients[i]);
     }
 
     bool freed_scm = false;
     for (size_t i = 0u; i < req_count; ++i) {
         summa_http_client_handle_destroy(reqs[i]->c_handle);
+        if (reqs[i]->dial_ctx && reqs[i]->dial_ctx_free)
+            reqs[i]->dial_ctx_free(reqs[i]->dial_ctx);
         if (reqs[i]->has_on_complete || reqs[i]->has_on_error)
             freed_scm = true;
         summa_scheme_value_free(&reqs[i]->on_complete);
