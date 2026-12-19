@@ -1610,7 +1610,7 @@ bool bred_bagit_status(BredEditor* ed, const char* dir_override) {
     if (ok_ref) {
         snprintf(ed->echo,
                  sizeof(ed->echo),
-                 "Bagit: %.180s (%s)",
+                 "Bagit: %.160s (%.64s)",
                  bg->repo_root,
                  bg->head_branch[0] ? bg->head_branch : "HEAD");
     }
