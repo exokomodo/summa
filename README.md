@@ -14,6 +14,7 @@ Zero external dependencies — only standard C23:
 | `bigint/`      | Arbitrary-precision signed integers                                                                           |
 | `cbor/`        | Strict RFC 8949 deterministic CBOR encoder/decoder, binary16/32/64, diagnostic notation, and Scheme bindings  |
 | `cli/`         | Declarative CLI option, positional, subcommand, and `--help` parser                                           |
+| `cron/`        | 5/6-field cron parser (`L`, `#`, macros, POSIX DOM/DOW), calendar jumper, ISO-8601 UTC, and Scheme bindings   |
 | `crypto/`      | SHA-1/256/512, HMAC, HKDF, ChaCha20-Poly1305, X25519/Ed25519, CSPRNG, X.509, TLS 1.3, and Scheme bindings     |
 | `csv/`         | RFC 4180 streaming & DOM CSV/TSV parser, header lookup, formula-safe writer, and Scheme bindings              |
 | `daw/`         | Multi-track sequencer, piano roll, synths, mixer, `^DawSong` DRON, and WAV export                             |
