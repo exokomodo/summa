@@ -53,6 +53,10 @@ cc_library(
         "include/bred/bred_xref.h",
     ],
     copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]),
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
