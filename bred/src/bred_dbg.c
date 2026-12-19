@@ -6,6 +6,7 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_backends.h>
 #include <bred/bred_dbg_scheme.h>
+#include <bred/bred_dbg_scheme_backend.h>
 #include <bred/bred_editor.h>
 #include <ctype.h>
 #include <inttypes.h>
@@ -86,6 +87,8 @@ const char* bred_dbg_backend_name(BredDbgBackendKind k) {
         return "dap";
     case BRED_DBG_BACKEND_LLDB_CLI:
         return "lldb-cli";
+    case BRED_DBG_BACKEND_SCHEME:
+        return "scheme";
     case BRED_DBG_BACKEND_MOCK:
         return "mock";
     case BRED_DBG_BACKEND_AUTO:
@@ -111,6 +114,10 @@ bool bred_dbg_backend_from_name(const char* name, BredDbgBackendKind* out) {
     }
     if (bred_dbg_streq_ci(name, "lldb-cli") || bred_dbg_streq_ci(name, "lldb")) {
         *out = BRED_DBG_BACKEND_LLDB_CLI;
+        return true;
+    }
+    if (bred_dbg_streq_ci(name, "scheme") || bred_dbg_streq_ci(name, "scm")) {
+        *out = BRED_DBG_BACKEND_SCHEME;
         return true;
     }
     if (bred_dbg_streq_ci(name, "mock")) {
@@ -529,6 +536,8 @@ BredDbgBackendKind bred_dbg_select_backend(BredDbgBackendKind requested, char* o
         out_exe[0] = '\0';
     if (requested == BRED_DBG_BACKEND_MOCK)
         return BRED_DBG_BACKEND_MOCK;
+    if (requested == BRED_DBG_BACKEND_SCHEME)
+        return BRED_DBG_BACKEND_SCHEME;
 
     char cand[BRED_PATH_CAP];
     if (requested == BRED_DBG_BACKEND_DAP) {
@@ -614,8 +623,12 @@ static bool bred_dbg_prepare_backend(BredDbgState* dbg, const BredDbgLaunchConfi
         dbg->backend = nullptr;
     }
     char               exe[BRED_PATH_CAP] = {0};
-    BredDbgBackendKind kind =
-        cfg->backend_exe[0] ? cfg->backend : bred_dbg_select_backend(cfg->backend, exe, sizeof(exe));
+    BredDbgBackendKind kind               = cfg->backend;
+    if (kind == BRED_DBG_BACKEND_AUTO && bred_dbg_is_scheme_program(cfg->program)) {
+        kind = BRED_DBG_BACKEND_SCHEME;
+    } else if (!cfg->backend_exe[0]) {
+        kind = bred_dbg_select_backend(cfg->backend, exe, sizeof(exe));
+    }
     if (cfg->backend_exe[0]) {
         snprintf(exe, sizeof(exe), "%s", cfg->backend_exe);
         if (kind == BRED_DBG_BACKEND_AUTO) {
@@ -626,6 +639,12 @@ static bool bred_dbg_prepare_backend(BredDbgState* dbg, const BredDbgLaunchConfi
             else
                 kind = BRED_DBG_BACKEND_GDB_MI;
         }
+    }
+    if (kind == BRED_DBG_BACKEND_SCHEME) {
+        dbg->backend             = bred_dbg_scheme_backend_create();
+        dbg->active_backend_kind = BRED_DBG_BACKEND_SCHEME;
+        snprintf(dbg->backend_label, sizeof(dbg->backend_label), "SCHEME");
+        return dbg->backend != nullptr;
     }
     if (kind == BRED_DBG_BACKEND_MOCK) {
         dbg->backend             = bred_dbg_mock_backend_create();
@@ -805,7 +824,7 @@ bool bred_dbg_poll(BredEditor* ed) {
         (void)bred_dbg_refresh_all(ed);
         if (dbg->pending_bp_cond_check) {
             dbg->pending_bp_cond_check = false;
-            if (dbg->frame_count > 0) {
+            if (dbg->active_backend_kind != BRED_DBG_BACKEND_SCHEME && dbg->frame_count > 0) {
                 const BredDbgFrame*      top = &dbg->frames[0];
                 const BredDbgBreakpoint* bp  = bred_dbg_breakpoint_at_line(
                     dbg, top->mapped_file[0] ? top->mapped_file : top->raw_file, top->line);
@@ -839,14 +858,14 @@ void bred_dbg_sync_breakpoints(BredEditor* ed) {
     (void)ed->dbg->backend->vt->sync_breakpoints(ed->dbg->backend, ed->dbg);
 }
 
-uint32_t bred_dbg_add_breakpoint(BredEditor* ed, const char* file, size_t line, const char* cond) {
+uint32_t bred_dbg_add_breakpoint_col(BredEditor* ed, const char* file, size_t line, size_t col, const char* cond) {
     if (!ed || !file || !file[0] || line == 0)
         return 0u;
     BredDbgState* dbg = bred_dbg_ensure(ed);
     if (!dbg)
         return 0u;
     for (size_t i = 0; i < dbg->bp_count; ++i) {
-        if (dbg->bps[i].line == line && strcmp(dbg->bps[i].file, file) == 0) {
+        if (dbg->bps[i].line == line && dbg->bps[i].col == col && strcmp(dbg->bps[i].file, file) == 0) {
             if (cond) {
                 snprintf(dbg->bps[i].condition, sizeof(dbg->bps[i].condition), "%s", cond);
             }
@@ -867,12 +886,17 @@ uint32_t bred_dbg_add_breakpoint(BredEditor* ed, const char* file, size_t line, 
     bp.id                = dbg->next_bp_id++;
     snprintf(bp.file, sizeof(bp.file), "%.511s", file);
     bp.line    = line;
+    bp.col     = col;
     bp.enabled = true;
     if (cond && cond[0])
         snprintf(bp.condition, sizeof(bp.condition), "%.255s", cond);
     dbg->bps[dbg->bp_count++] = bp;
     bred_dbg_sync_breakpoints(ed);
     return bp.id;
+}
+
+uint32_t bred_dbg_add_breakpoint(BredEditor* ed, const char* file, size_t line, const char* cond) {
+    return bred_dbg_add_breakpoint_col(ed, file, line, 0u, cond);
 }
 
 bool bred_dbg_remove_breakpoint(BredEditor* ed, uint32_t bp_id) {
