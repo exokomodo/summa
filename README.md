@@ -37,6 +37,7 @@ Zero external dependencies — only standard C23:
 | `log/`         | Thread-safe structured JSON/console logger (child scopes, rotating files, ring sink, and Scheme bindings)     |
 | `macros/`      | Token pasting & utility macros                                                                                |
 | `markdown/`    | CommonMark & GFM AST parser (tables, task lists, fences), safe HTML5 & ANSI renderers, and Scheme bindings    |
+| `mime/`        | MIME registry/sniffer, RFC 2045/2047/5987 headers, QP & multipart/form-data codec, and Scheme bindings        |
 | `modeler/`     | Half-edge/n-gon 3D mesh editor, UVs, modifiers, rigging, `.mesh.dron`, `.obj`/`.gltf`/`.glb`                  |
 | `pixelart/`    | Multi-layer sprite studio, blends, dithering, symmetry, animation tags, `^PixelSprite` DRON                   |
 | `png/`         | Zero-dependency RFC 2083 PNG encoder & decoder (adaptive filters, PLTE/tRNS, bit depths 1..16, Adam7)         |
