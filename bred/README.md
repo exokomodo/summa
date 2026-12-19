@@ -151,22 +151,22 @@ showing `<backend> | <target> | <state>`.
 
 ### Debugger Keybindings
 
-| Key / Chord     | Command                  | Action                                 |
-| --------------- | ------------------------ | -------------------------------------- |
-| `F5` / `C-c d c` | `dbg-continue`          | Continue, pause, or launch target      |
-| `F6` / `C-c d p` | `dbg-pause`             | Interrupt running target (`SIGINT`)    |
-| `F9` / `C-c d b` | `dbg-toggle-breakpoint` | Toggle breakpoint at point             |
-| `C-c d B`       | `dbg-bp-condition`       | Edit BP condition (`scm:` for Scheme)  |
-| `F10` / `C-c d n` | `dbg-step-over`        | Step over current source line          |
-| `F11` / `C-c d i` | `dbg-step-into`        | Step into function call                |
-| `S-F11` / `C-c d o` | `dbg-step-out`       | Step out of current function           |
-| `C-S-F5` / `C-c d r` | `dbg-restart`       | Restart current debug session          |
-| `S-F5` / `C-c d k` | `dbg-stop`            | Stop and disconnect session            |
-| `C-c d s` / `a` | `dbg-start` / `attach`   | Launch binary or attach to PID         |
-| `C-c d w` / `W` | `dbg-add-watch` / `-scheme-watch` | Add native or Scheme watch    |
-| `C-c d e`       | `dbg-eval`               | Evaluate C or `scm:` expression        |
-| `C-c d v` / `t` | `dbg-toggle-sidebar` / `-toolbar` | Toggle sidebar or toolbar     |
-| `C-c d g`       | `dbg-console`            | Open interactive `*dbg-console*`       |
+| Key / Chord          | Command                           | Action                                |
+| -------------------- | --------------------------------- | ------------------------------------- |
+| `F5` / `C-c d c`     | `dbg-continue`                    | Continue, pause, or launch target     |
+| `F6` / `C-c d p`     | `dbg-pause`                       | Interrupt running target (`SIGINT`)   |
+| `F9` / `C-c d b`     | `dbg-toggle-breakpoint`           | Toggle breakpoint at point            |
+| `C-c d B`            | `dbg-bp-condition`                | Edit BP condition (`scm:` for Scheme) |
+| `F10` / `C-c d n`    | `dbg-step-over`                   | Step over current source line         |
+| `F11` / `C-c d i`    | `dbg-step-into`                   | Step into function call               |
+| `S-F11` / `C-c d o`  | `dbg-step-out`                    | Step out of current function          |
+| `C-S-F5` / `C-c d r` | `dbg-restart`                     | Restart current debug session         |
+| `S-F5` / `C-c d k`   | `dbg-stop`                        | Stop and disconnect session           |
+| `C-c d s` / `a`      | `dbg-start` / `attach`            | Launch binary or attach to PID        |
+| `C-c d w` / `W`      | `dbg-add-watch` / `-scheme-watch` | Add native or Scheme watch            |
+| `C-c d e`            | `dbg-eval`                        | Evaluate C or `scm:` expression       |
+| `C-c d v` / `t`      | `dbg-toggle-sidebar` / `-toolbar` | Toggle sidebar or toolbar             |
+| `C-c d g`            | `dbg-console`                     | Open interactive `*dbg-console*`      |
 
 ### Source Mapping
 
