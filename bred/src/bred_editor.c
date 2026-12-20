@@ -1255,6 +1255,9 @@ static bool bred_cmd_toggle_word_wrap(BredEditor* ed) {
 static bool bred_cmd_indent_tab(BredEditor* ed) {
     return bred_indent_for_tab(ed);
 }
+static bool bred_cmd_dedent_tab(BredEditor* ed) {
+    return bred_dedent_for_tab(ed);
+}
 static bool bred_cmd_xref_find_definitions(BredEditor* ed) {
     return bred_xref_find_definitions(ed);
 }
@@ -2194,6 +2197,10 @@ static void bred_register_builtins(BredEditor* ed) {
         {"open-line", "Editing", "Insert newline after cursor without moving", bred_cmd_open_line},
         {"indent-tab", "Editing", "Indent current line or region", bred_cmd_indent_tab},
         {"indent-for-tab-command", "Editing", "Indent current line or region for mode", bred_cmd_indent_tab},
+        {"dedent-line-or-region",
+         "Editing",
+         "Dedent current line or active region by one indent stop",
+         bred_cmd_dedent_tab},
         {"dabbrev-expand", "Editing", "Expand dynamic abbreviation before point", bred_cmd_dabbrev_expand},
         {"point-to-register", "Editing", "Save current buffer position into a register", bred_cmd_point_to_register},
         {"jump-to-register", "Editing", "Jump to buffer position saved in a register", bred_cmd_jump_to_register},
@@ -2476,6 +2483,7 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"RET", "newline"},
         {"C-o", "open-line"},
         {"TAB", "indent-for-tab-command"},
+        {"S-TAB", "dedent-line-or-region"},
         {"M-/", "dabbrev-expand"},
         {"M-.", "xref-find-definitions"},
         {"M-,", "xref-pop-marker-stack"},

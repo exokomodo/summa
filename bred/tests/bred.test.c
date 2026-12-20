@@ -5161,6 +5161,135 @@ static void test_syntax_highlighting_extended_languages(void) {
     }
 }
 
+static void test_shift_tab_dedent(void) {
+    SCOPED_BRED_ENG(eng, 800u, 600u)
+    SCOPED_BRED_ED(ed, eng) {
+        SUMMA_TEST_ASSERT(eng != nullptr && ed != nullptr);
+        BredPane*   ap  = bred_editor_active_pane(ed);
+        BredBuffer* buf = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(ap != nullptr && buf != nullptr);
+
+        /* 1. Single-line fundamental mode (2-space step) */
+        buf->mode = BRED_MODE_FUNDAMENTAL;
+        bred_buffer_set_text(buf, "    hello");
+        buf->cursor_line = 0;
+        buf->cursor_col  = 6;
+        bred_editor_sync_pane_from_buf(ed);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("  hello", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ(4u, buf->cursor_col);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("hello", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ(2u, buf->cursor_col);
+
+        /* Odd leading spaces snap to the 2-space stop */
+        bred_buffer_set_text(buf, "   odd");
+        buf->cursor_line = 0;
+        buf->cursor_col  = 5;
+        bred_editor_sync_pane_from_buf(ed);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("  odd", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ(4u, buf->cursor_col);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("odd", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ(2u, buf->cursor_col);
+
+        /* 2. Leading tabs drop one tab per press */
+        bred_buffer_set_text(buf, "\t\tfoo");
+        buf->cursor_line = 0;
+        buf->cursor_col  = 3;
+        bred_editor_sync_pane_from_buf(ed);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("\tfoo", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ(2u, buf->cursor_col);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("foo", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ(1u, buf->cursor_col);
+
+        /* 3. Column-0 clean no-op does not dirty buffer or ring bell */
+        bred_buffer_set_text(buf, "hello");
+        buf->cursor_line   = 0;
+        buf->cursor_col    = 2;
+        buf->dirty         = false;
+        ed->bell_triggered = false;
+        bred_editor_sync_pane_from_buf(ed);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("hello", buf->lines[0].text);
+        SUMMA_TEST_ASSERT(!buf->dirty);
+        SUMMA_TEST_ASSERT(!ed->bell_triggered);
+
+        /* 4. C mode 4-space step */
+        buf->mode = BRED_MODE_C;
+        bred_buffer_set_text(buf, "int f(void) {\n    if (1) {\n        return 1;\n      }\n}\n");
+        buf->cursor_line = 2;
+        buf->cursor_col  = 10;
+        bred_editor_sync_pane_from_buf(ed);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("    return 1;", buf->lines[2].text);
+        SUMMA_TEST_ASSERT_EQ(6u, buf->cursor_col);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("return 1;", buf->lines[2].text);
+        SUMMA_TEST_ASSERT_EQ(2u, buf->cursor_col);
+
+        buf->cursor_line = 3;
+        buf->cursor_col  = 7;
+        bred_editor_sync_pane_from_buf(ed);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("    }", buf->lines[3].text);
+        SUMMA_TEST_ASSERT_EQ(5u, buf->cursor_col);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("}", buf->lines[3].text);
+        SUMMA_TEST_ASSERT_EQ(1u, buf->cursor_col);
+
+        /* 5. Multi-line active region excludes trailing line at col 0, keeps selection, atomic undo */
+        buf->mode = BRED_MODE_FUNDAMENTAL;
+        bred_buffer_set_text(buf, "    a\n    b\n    c");
+        ap->mark_active  = true;
+        ap->mark_line    = 0;
+        ap->mark_col     = 4;
+        buf->cursor_line = 2;
+        buf->cursor_col  = 0;
+        bred_editor_sync_pane_from_buf(ed);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("  a", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ_STR("  b", buf->lines[1].text);
+        SUMMA_TEST_ASSERT_EQ_STR("    c", buf->lines[2].text);
+        SUMMA_TEST_ASSERT(ap->mark_active);
+        SUMMA_TEST_ASSERT_EQ(0u, ap->mark_line);
+        SUMMA_TEST_ASSERT_EQ(2u, ap->mark_col);
+        SUMMA_TEST_ASSERT_EQ(2u, buf->cursor_line);
+        SUMMA_TEST_ASSERT_EQ(0u, buf->cursor_col);
+
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("a", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ_STR("b", buf->lines[1].text);
+        SUMMA_TEST_ASSERT_EQ_STR("    c", buf->lines[2].text);
+        SUMMA_TEST_ASSERT(ap->mark_active);
+        SUMMA_TEST_ASSERT_EQ(0u, ap->mark_col);
+
+        SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+        SUMMA_TEST_ASSERT_EQ_STR("  a", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ_STR("  b", buf->lines[1].text);
+        SUMMA_TEST_ASSERT_EQ_STR("    c", buf->lines[2].text);
+        SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+        SUMMA_TEST_ASSERT_EQ_STR("    a", buf->lines[0].text);
+        SUMMA_TEST_ASSERT_EQ_STR("    b", buf->lines[1].text);
+        SUMMA_TEST_ASSERT_EQ_STR("    c", buf->lines[2].text);
+
+        /* 6. Read-only buffer refuses dedent and rings bell */
+        ap->mark_active = false;
+        bred_buffer_set_text(buf, "    locked");
+        buf->cursor_line   = 0;
+        buf->cursor_col    = 4;
+        buf->read_only     = true;
+        ed->bell_triggered = false;
+        bred_editor_sync_pane_from_buf(ed);
+        send_key_step(eng, ed, KM_KEY_TAB, KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT_EQ_STR("    locked", buf->lines[0].text);
+        SUMMA_TEST_ASSERT(ed->bell_triggered);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -5201,5 +5330,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_bred_embedded_terminal_clipboard_and_cross_platform_shortcuts);
     SUMMA_TEST_RUN(test_multi_buffer_tab_bar_and_navigation);
     SUMMA_TEST_RUN(test_bred_fallback_font_preserved_across_zoom_and_scheme_api);
+    SUMMA_TEST_RUN(test_shift_tab_dedent);
     return summa_test_end();
 }
