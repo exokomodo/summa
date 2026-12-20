@@ -75,6 +75,7 @@ bazel test //bred/...
 | `C-c i` / `M-x imenu`                        | `imenu`                        | Fuzzy jump to symbol in current buffer     |
 | `M-/`                                        | `dabbrev-expand`               | Cycle completions across open buffers      |
 | `M-s o` / `M-x occur`                        | `occur`                        | List clickable line matches in `*occur*`   |
+| `M-x bible`                                  | `bible`                        | Open USFM Bible reader & parallel panes    |
 | `TAB`                                        | `indent-for-tab-command`       | Smart indent (C/C23, Scheme, region)       |
 | `S-TAB`                                      | `dedent-line-or-region`        | Dedent current line or selected region     |
 | `C-x r SPC` / `j` / `s` / `i`                | Register commands              | Save/jump point and copy/insert text       |
