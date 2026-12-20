@@ -6,6 +6,10 @@ cc_library(
     srcs = [
         "src/bred_bagit.c",
         "src/bred_bagit_ui.c",
+        "src/bred_bible.c",
+        "src/bred_bible_impl.c",
+        "src/bred_bible_net.c",
+        "src/bred_bible_ui.c",
         "src/bred_buffer.c",
         "src/bred_dbg.c",
         "src/bred_dbg_dap.c",
@@ -35,6 +39,7 @@ cc_library(
     ],
     hdrs = [
         "include/bred/bred_bagit.h",
+        "include/bred/bred_bible.h",
         "include/bred/bred_buffer.h",
         "include/bred/bred_dbg.h",
         "include/bred/bred_dbg_backends.h",
@@ -106,6 +111,23 @@ cc_binary(
 cc_test(
     name = "bred_bagit_test",
     srcs = ["tests/bred_bagit.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]) + [
+        "//komodo:tests/data/test_mono.ttf",
+    ],
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
+    name = "bred_bible_test",
+    srcs = ["tests/bred_bible.test.c"],
     copts = SUMMA_COPTS,
     data = glob([
         "lisp/**/*.scm",

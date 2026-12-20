@@ -1,4 +1,5 @@
 #include <bred/bred_bagit.h>
+#include <bred/bred_bible.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
@@ -238,6 +239,8 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
     if (bred_tab_bar_handle_mouse(ed, input))
         return true;
     if (bred_bagit_pane_handle_mouse(ed, input))
+        return true;
+    if (bred_bible_pane_handle_mouse(ed, input))
         return true;
 
     if (ed->mouse_dragging_scrollbar) {
@@ -614,6 +617,7 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     bred_shell_poll(ed);
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
+    bred_bible_poll(ed);
     bred_dbg_poll(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)
@@ -734,6 +738,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         }
     }
     if (bred_bagit_handle_key(ed, input))
+        return;
+    if (bred_bible_handle_key(ed, input))
         return;
     if (bred_project_handle_special_key(ed, input))
         return;

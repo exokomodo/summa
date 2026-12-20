@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_bagit.h>
+#include <bred/bred_bible.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_make.h>
 #include <bred/bred_project.h>
@@ -1730,6 +1731,136 @@ bred_scm_bagit_running(size_t argc, const KmHostValue* argv, KmHostValue* out, c
 }
 
 static bool
+bred_scm_bible_open(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    const char* id = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : "bsb";
+    *out           = km_host_bool(bred_bible_open(ed, (id && id[0]) ? id : "bsb"));
+    return true;
+}
+
+static bool
+bred_scm_bible_goto(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed  = ud;
+    const char* ref = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!ref || !ref[0]) {
+        snprintf(err, err_cap, "bred/bible-goto! expects non-empty reference string");
+        return false;
+    }
+    *out = km_host_bool(bred_bible_goto(ed, ref));
+    return true;
+}
+
+static bool bred_scm_bible_translation(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed = ud;
+    const char* id = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!id || !id[0]) {
+        snprintf(err, err_cap, "bred/bible-translation! expects translation id string");
+        return false;
+    }
+    *out = km_host_bool(bred_bible_switch_translation(ed, id));
+    return true;
+}
+
+static bool bred_scm_bible_add_translation(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed = ud;
+    const char* id = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!id || !id[0]) {
+        snprintf(err, err_cap, "bred/bible-add-translation! expects translation id string");
+        return false;
+    }
+    *out = km_host_bool(bred_bible_add_translation(ed, id));
+    return true;
+}
+
+static bool
+bred_scm_bible_link(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed  = ud;
+    const char* grp = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : "A";
+    if (!grp || !grp[0] || strcmp(grp, "unlinked") == 0 || strcmp(grp, "Unlinked") == 0 || strcmp(grp, "0") == 0) {
+        *out = km_host_bool(bred_bible_unlink(ed));
+        return true;
+    }
+    char c = (char)toupper((unsigned char)grp[0]);
+    if (c < 'A' || c > 'Z') {
+        *out = km_host_bool(false);
+        return true;
+    }
+    *out = km_host_bool(bred_bible_set_link_group(ed, (uint8_t)(c - 'A' + 1)));
+    return true;
+}
+
+static bool
+bred_scm_bible_unlink(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed = ud;
+    *out           = km_host_bool(bred_bible_unlink(ed));
+    return true;
+}
+
+static bool
+bred_scm_bible_download(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed = ud;
+    const char* id = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!id || !id[0]) {
+        snprintf(err, err_cap, "bred/bible-download! expects translation id string");
+        return false;
+    }
+    *out = km_host_bool(bred_bible_prompt_download(ed, id, false));
+    return true;
+}
+
+static bool bred_scm_bible_load_local(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed   = ud;
+    const char* id   = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
+    const char* path = (argc >= 2u) ? bred_hv_cstr(&argv[1]) : nullptr;
+    const char* name = (argc >= 3u) ? bred_hv_cstr(&argv[2]) : id;
+    if (!id || !id[0] || !path || !path[0]) {
+        snprintf(err, err_cap, "bred/bible-load-local! expects id and path strings");
+        return false;
+    }
+    *out = km_host_bool(bred_bible_load_local(ed, id, path, name));
+    return true;
+}
+
+static bool
+bred_scm_bible_search(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed = ud;
+    const char* q  = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!q || !q[0]) {
+        snprintf(err, err_cap, "bred/bible-search expects non-empty query string");
+        return false;
+    }
+    *out = km_host_bool(bred_bible_search(ed, q));
+    return true;
+}
+
+static bool
+bred_scm_bible_state(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredEditor* ed       = ud;
+    char        buf[128] = "";
+    if (!bred_bible_format_state(ed, buf, sizeof(buf))) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    *out = km_host_string_dup(buf);
+    return true;
+}
+
+static bool
 bred_scm_make_set_var(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     BredEditor* ed = ud;
     if (argc == 1) {
@@ -2111,6 +2242,26 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/bagit-unstage-all!", bred_scm_bagit_unstage_all},
         {"bred-bagit-running?", bred_scm_bagit_running},
         {"bred/bagit-running?", bred_scm_bagit_running},
+        {"bred-bible!", bred_scm_bible_open},
+        {"bred/bible!", bred_scm_bible_open},
+        {"bred-bible-goto!", bred_scm_bible_goto},
+        {"bred/bible-goto!", bred_scm_bible_goto},
+        {"bred-bible-translation!", bred_scm_bible_translation},
+        {"bred/bible-translation!", bred_scm_bible_translation},
+        {"bred-bible-add-translation!", bred_scm_bible_add_translation},
+        {"bred/bible-add-translation!", bred_scm_bible_add_translation},
+        {"bred-bible-link!", bred_scm_bible_link},
+        {"bred/bible-link!", bred_scm_bible_link},
+        {"bred-bible-unlink!", bred_scm_bible_unlink},
+        {"bred/bible-unlink!", bred_scm_bible_unlink},
+        {"bred-bible-download!", bred_scm_bible_download},
+        {"bred/bible-download!", bred_scm_bible_download},
+        {"bred-bible-load-local!", bred_scm_bible_load_local},
+        {"bred/bible-load-local!", bred_scm_bible_load_local},
+        {"bred-bible-search", bred_scm_bible_search},
+        {"bred/bible-search", bred_scm_bible_search},
+        {"bred-bible-state", bred_scm_bible_state},
+        {"bred/bible-state", bred_scm_bible_state},
         {"bred-make-set-compile!", bred_scm_make_set_compile},
         {"bred/make-set-compile!", bred_scm_make_set_compile},
         {"bred-make-set-var!", bred_scm_make_set_var},

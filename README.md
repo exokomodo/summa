@@ -71,6 +71,7 @@ Zero external dependencies — only standard C23:
 | `trie/`        | Compressed radix/Patricia trie (prefix search, longest-prefix), Aho-Corasick matcher, and Scheme bindings     |
 | `ttf/`         | Zero-dependency C23 TrueType (`.ttf`/`.ttc`) parser, AA scanline rasterizer, and glyph atlas baker            |
 | `url/`         | RFC 3986 URI/URL parser, normalizer, resolver, percent codec, query builder, and Scheme bindings              |
+| `usfm/`        | USFM 3.0 & VPL Bible parser/serializer, reference parser, canon/versification mapping, and search             |
 | `utf8/`        | Strict RFC 3629 UTF-8 codec, SWAR validation, UTF-16, and display width                                       |
 | `uuid/`        | Zero-dep C23 RFC 9562 UUID (v4, v5, monotonic v7), Crockford Base32 ULID, and Scheme bindings                 |
 | `worker_pool/` | Work-stealing thread pool, strands, cancel tokens, futures/fences, IPC (mq/shm), and Scheme bindings          |

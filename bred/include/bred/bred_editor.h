@@ -91,6 +91,14 @@ typedef enum {
     BRED_MINI_BAGIT_RESET,
     BRED_MINI_BAGIT_CHERRY_PICK,
     BRED_MINI_BAGIT_REMOTE_BRANCH,
+    BRED_MINI_BIBLE_GOTO,
+    BRED_MINI_BIBLE_TRANSLATION,
+    BRED_MINI_BIBLE_ADD_TRANSLATION,
+    BRED_MINI_BIBLE_LINK,
+    BRED_MINI_BIBLE_DOWNLOAD,
+    BRED_MINI_BIBLE_CONFIRM_DOWNLOAD,
+    BRED_MINI_BIBLE_SEARCH,
+    BRED_MINI_BIBLE_LOAD_LOCAL,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -258,6 +266,7 @@ typedef struct BredEditor {
     struct BredShellState* shells;
     struct BredDbgState*   dbg;
     struct BredBagitState* bagit;
+    struct BredBibleState* bible;
     uint32_t               dbg_cond_bp_id;
     bool                   windmove_shift_arrows;
 
@@ -405,6 +414,7 @@ void        bred_pane_clamp_cursor(const BredBuffer* buf, BredPane* p);
 bool        bred_pane_ordered_region(const BredPane* p, size_t* l0, size_t* c0, size_t* l1, size_t* c1);
 size_t      bred_editor_pane_index_by_id(const BredEditor* ed, size_t pane_id);
 const char* bred_editor_kill_newest(const BredEditor* ed);
+void        bred_editor_kill_ring_push(BredEditor* ed, const char* text);
 bool        bred_editor_split_window(BredEditor* ed, BredSplitDir dir);
 bool        bred_editor_delete_window(BredEditor* ed);
 bool        bred_editor_delete_other_windows(BredEditor* ed);

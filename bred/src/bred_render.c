@@ -1,4 +1,5 @@
 #include <bred/bred_bagit.h>
+#include <bred/bred_bible.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
@@ -100,6 +101,10 @@ static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap,
         *out_show_cursor = true;
     if (bred_bagit_is_minibuffer_mode(ed->mini_mode)) {
         bred_bagit_minibuffer_prompt(ed, out, cap, out_show_cursor);
+        return;
+    }
+    if (bred_bible_is_minibuffer_mode(ed->mini_mode)) {
+        bred_bible_minibuffer_prompt(ed, out, cap, out_show_cursor);
         return;
     }
     switch (ed->mini_mode) {
@@ -497,6 +502,10 @@ static void bred_render_pane(
 
     if (buf->kind == BRED_BUF_BAGIT) {
         bred_bagit_render_pane(ed, dl, th, pane_idx, rect);
+        return;
+    }
+    if (buf->kind == BRED_BUF_BIBLE) {
+        bred_bible_render_pane(ed, dl, th, pane_idx, rect);
         return;
     }
 
@@ -903,7 +912,10 @@ draw_modeline:;
                         ? (bred_project_compile_is_running(ed) ? "Compilation:run" : "Compilation")
                         : (buf->kind == BRED_BUF_BAGIT_COMMIT
                                ? "Bagit-Commit"
-                               : (buf->kind == BRED_BUF_BAGIT_VIEW ? "Bagit-View" : bred_mode_name(buf->mode)))),
+                               : (buf->kind == BRED_BUF_BAGIT_VIEW
+                                      ? "Bagit-View"
+                                      : (buf->kind == BRED_BUF_BIBLE_SEARCH ? "Bible-Search"
+                                                                            : bred_mode_name(buf->mode))))),
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
     km_draw_pop_clip(dl);
