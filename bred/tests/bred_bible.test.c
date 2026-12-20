@@ -61,7 +61,9 @@ static void rm_rf_dir(const char* path) {
         return;
     char cmd[640];
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", path);
-    (void)system(cmd);
+    if (system(cmd) != 0) {
+        /* best-effort test temp cleanup */
+    }
 }
 
 static char* make_temp_dir(const char* prefix) {
