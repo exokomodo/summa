@@ -199,7 +199,7 @@ static bool bred_pos_before(size_t l0, size_t c0, size_t l1, size_t c1) {
     return l0 < l1 || (l0 == l1 && c0 < c1);
 }
 
-/* The text in (l0,c0)..(l1,c1) was replaced by text ending at (nl,nc). Moves or drops the buttons this affects. */
+/* Moves or drops the buttons affected by a replacement; see bred_text_replaced. */
 static void bred_buttons_adjust(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, size_t nl, size_t nc) {
     size_t kept = 0;
     for (size_t i = 0; i < buf->button_count; ++i) {
@@ -217,6 +217,25 @@ static void bred_buttons_adjust(BredBuffer* buf, size_t l0, size_t c0, size_t l1
         buf->buttons[kept++] = b;
     }
     buf->button_count = kept;
+}
+
+/* Lines first..last became first..new_last. Merges that into the change waiting to be reported. */
+static void bred_note_change(BredBuffer* buf, size_t first, size_t last, size_t new_last) {
+    BredChange* c = &buf->change;
+    if (!c->pending) {
+        *c = (BredChange){.pending = true, .start = first, .end = new_last, .old_end = last};
+        return;
+    }
+    const size_t reach = last > c->end ? last : c->end; /* in lines as they were just before this edit */
+    c->start           = first < c->start ? first : c->start;
+    c->old_end         = reach - c->end + c->old_end;
+    c->end             = reach - last + new_last;
+}
+
+/* The text in (l0,c0)..(l1,c1) was replaced by text ending at (nl,nc). */
+static void bred_text_replaced(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, size_t nl, size_t nc) {
+    bred_note_change(buf, l0, l1, nl);
+    bred_buttons_adjust(buf, l0, c0, l1, c1, nl, nc);
 }
 
 static bool bred_raw_insert(BredBuffer* buf,
@@ -251,7 +270,7 @@ static bool bred_raw_insert(BredBuffer* buf,
         memcpy(cur->text + col, text, len);
         cur->len += len;
         bred_syntax_cache_invalidate(buf, line, line, 0);
-        bred_buttons_adjust(buf, line, col, line, col, line, col + len);
+        bred_text_replaced(buf, line, col, line, col, line, col + len);
         if (out_end_line)
             *out_end_line = line;
         if (out_end_col)
@@ -341,7 +360,7 @@ static bool bred_raw_insert(BredBuffer* buf,
 
     buf->line_count += nl_count;
     bred_syntax_cache_invalidate(buf, line, line, (ptrdiff_t)nl_count);
-    bred_buttons_adjust(buf, line, col, line, col, line + nl_count, last_seg);
+    bred_text_replaced(buf, line, col, line, col, line + nl_count, last_seg);
     if (out_end_line)
         *out_end_line = line + nl_count;
     if (out_end_col)
@@ -375,7 +394,7 @@ bred_raw_delete(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, cha
         memmove(cur->text + c0, cur->text + c1, cur->len - c1 + 1u);
         cur->len -= (c1 - c0);
         bred_syntax_cache_invalidate(buf, l0, l0, 0);
-        bred_buttons_adjust(buf, l0, c0, l1, c1, l0, c0);
+        bred_text_replaced(buf, l0, c0, l1, c1, l0, c0);
         return true;
     }
 
@@ -399,7 +418,7 @@ bred_raw_delete(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, cha
     }
     buf->line_count -= removed;
     bred_syntax_cache_invalidate(buf, l0, l1, -(ptrdiff_t)removed);
-    bred_buttons_adjust(buf, l0, c0, l1, c1, l0, c0);
+    bred_text_replaced(buf, l0, c0, l1, c1, l0, c0);
     return true;
 }
 
@@ -558,6 +577,7 @@ void bred_buffer_free(BredBuffer* buf) {
 bool bred_buffer_set_text(BredBuffer* buf, const char* text) {
     if (!buf)
         return false;
+    const size_t old_last = buf->line_count > 0 ? buf->line_count - 1u : 0u;
     bred_syntax_cache_free(&buf->syntax_cache);
     for (size_t i = 0; i < buf->line_count; ++i) {
         bred_line_free(&buf->lines[i]);
@@ -582,6 +602,7 @@ bool bred_buffer_set_text(BredBuffer* buf, const char* text) {
             break;
         p = nl + 1;
     }
+    bred_note_change(buf, 0, old_last, buf->line_count - 1u);
     buf->cursor_line    = 0;
     buf->cursor_col     = 0;
     buf->goal_col       = 0;

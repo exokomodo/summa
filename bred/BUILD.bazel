@@ -42,6 +42,7 @@ cc_library(
         "src/bred_split.c",
         "src/bred_subprocess.c",
         "src/bred_syntax.c",
+        "src/bred_timer.c",
         "src/bred_xref.c",
     ],
     hdrs = [
@@ -70,6 +71,7 @@ cc_library(
         "include/bred/bred_split.h",
         "include/bred/bred_subprocess.h",
         "include/bred/bred_syntax.h",
+        "include/bred/bred_timer.h",
         "include/bred/bred_xref.h",
     ],
     copts = SUMMA_COPTS,

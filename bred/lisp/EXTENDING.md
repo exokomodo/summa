@@ -1,6 +1,6 @@
 # Extending Bred in Scheme
 
-How to add commands, key bindings, hooks, and libraries to Bred at runtime, plus a reference for every host primitive.
+How to add commands, key bindings, hooks, timers, and libraries to Bred at runtime, plus a reference for every host primitive.
 Extensions are R7RS Scheme running in the editor's own interpreter; nothing needs to be recompiled.
 
 `bred/tests/bred.test.c` checks this file. A primitive registered in C without a reference entry here fails
@@ -229,26 +229,76 @@ MCP `bred/run_command` does the same with its `inputs`. A declared prompt cannot
 
 ## Hooks
 
-Three hooks exist, and all of them are global. Each takes a procedure of no arguments; read the state you need from the
-active buffer. An expression string also works.
+A hook takes a procedure that accepts the arguments listed here. Lines count from 1.
 
-| Hook              | Runs after                                                       |
-| ----------------- | ---------------------------------------------------------------- |
-| `find-file-hook`  | A file that was not already open is opened (existing or new)     |
-| `mode-hook`       | A major mode is set, and after `find-file-hook` on the same open |
-| `after-save-hook` | The active buffer is saved                                       |
+| Hook                 | Arguments                | Runs                                                                                 |
+| -------------------- | ------------------------ | ------------------------------------------------------------------------------------ |
+| `find-file-hook`     | none                     | After a file that was not already open is opened, existing or new                    |
+| `mode-hook`          | none                     | After a major mode is set, and after `find-file-hook` on an open                     |
+| `before-save-hook`   | `name`                   | Before the active buffer is written; its edits are saved too                         |
+| `after-save-hook`    | none                     | After the active buffer is saved                                                     |
+| `pre-command-hook`   | `command`                | Before a command, by key, `M-x`, or `bred/exec-command!`                             |
+| `post-command-hook`  | `command`                | After it, even if it failed                                                          |
+| `after-change-hook`  | `name start end old-end` | After text changed: lines `start` to `old-end` became `start` to `end`               |
+| `buffer-switch-hook` | `name`                   | After another buffer became the active one                                           |
+| `kill-buffer-hook`   | `name`                   | Before a buffer is killed                                                            |
+| `window-change-hook` | none                     | After a window opened, closed, moved, resized, was selected, or shows another buffer |
+| `exit-hook`          | none                     | Before Bred exits; nothing can cancel the exit                                       |
 
 ```scheme
 (define (my/greet-mode)
   (bred/message! (string-append "Mode: " (bred/buffer-mode))))
 
 (bred/add-hook! "mode-hook" my/greet-mode)
+
+(define (my/log-change name start end old-end)
+  (bred/message! (string-append name " changed from line " (number->string start))))
+
+(bred/add-hook! "after-change-hook" my/log-change #t) ; #t: only for the active buffer
 ```
 
-A mode's own `#:on-enter` runs before `find-file-hook` and `mode-hook`.
-Adding the same procedure (by `eq?`) or string twice keeps one copy. `reload-init` and reloading an extension replace the
-hooks that their files added, so they can be reloaded safely, and keep hooks added any other way. An error in a hook goes
-to the echo area and `*messages*`, and the remaining hooks still run.
+Timing:
+
+- `after-change-hook`, `buffer-switch-hook`, and `window-change-hook` run in that order at the end of the command or
+  update that caused them, before `post-command-hook`. Each runs once per step however much happened, and
+  `after-change-hook` once per changed buffer with a range that covers every edit.
+- The buffer named by `after-change-hook` or `kill-buffer-hook` may not be the active one, since panels and process
+  output change too. Opening a file and logging to `*messages*` are not reported as changes.
+- What an `after-change-hook` procedure edits is not reported, so it cannot set itself off. A `buffer-switch-hook` or
+  `window-change-hook` procedure that switches or moves something does cause another run in the next step.
+- Typing plain text is not a command; use `after-change-hook`. Commands run from another command, a hook, or a keyboard
+  macro do not run the command hooks again.
+- Saving modified buffers as part of `compile` runs neither save hook.
+
+A hook is global unless `bred/add-hook!` gets a true third argument, which ties it to the active buffer. A local hook
+runs when its buffer is the one concerned: the one saved, changed, killed, or active. `exit-hook` runs them all. Killing
+the buffer removes them.
+
+Hooks run in the order they were added. A mode's own `#:on-enter` runs before `find-file-hook` and `mode-hook`. Adding
+the same procedure (`eq?`) twice in the same scope keeps one copy. `reload-init` and reloading an extension replace the
+hooks and timers that their files added, so a `lambda` does not pile up. An expression string also works in place of the
+procedure, and gets no arguments.
+
+An error in a hook is shown in the echo area and logged to `*messages*`, and the remaining hooks still run. Further
+errors in a row are silent, and the third removes the hook and says so.
+
+## Timers
+
+`bred/run-at-time` calls a procedure of no arguments after some seconds, and `bred/run-with-idle-timer` once there has
+been no key, click, or scroll for that long. Both return a handle for `bred/cancel-timer!`.
+
+```scheme
+(define my/clock
+  (bred/run-at-time 60 60 (lambda () (bred/message! "Another minute"))))
+
+(bred/run-with-idle-timer 300 #f (lambda () (bred/message! "Still there?")))
+
+(bred/cancel-timer! my/clock)
+```
+
+Timers run between frames on the UI thread, so they are never early, may be a little late, and block the editor while
+they run. A repeating timer that falls behind skips the calls it missed. A repeating idle timer runs once per idle period.
+Under `bred --mcp`, which has no frames, timers run once per request. Errors are handled as for hooks.
 
 ## Extensions
 
@@ -278,12 +328,12 @@ server does not load the directory at startup, so load what you need by name.
 | `unload-extension` | `(bred/unload-extension! name)`              | Remove everything the extension registered      |
 |                    | `(bred/set-extension-auto-reload! #f)`       | Turn the periodic check off (on by default)     |
 
-- Reloading first removes the commands, key bindings, hooks, and modes that loading the file registered, so nothing is
-  duplicated and nothing is left over from the old version. Whatever the extension had replaced, such as a built-in
+- Reloading first removes the commands, key bindings, hooks, timers, and modes that loading the file registered, so
+  nothing is duplicated and nothing is left over from the old version. Whatever the extension had replaced, such as a built-in
   key binding, comes back when it is unloaded.
 - Only registrations made while the file loads are tracked. Top-level definitions, theme colors, debugger hooks,
-  background processes, windows, buttons, status lines, and anything registered later from inside a command stay after
-  an unload.
+  background processes, windows, buttons, status lines, and anything registered later from inside a command, hook, or
+  timer stay after an unload.
 - Buffers stay in a mode while its extension reloads, and `#:on-enter` does not run again. When the mode is gone
   afterwards, they go to `Fundamental`, minor modes are switched off, and `#:on-exit` does not run. Special buffers, their
   variables, and their revert procedures stay. An extension that redefines a mode, built-in ones included, uncovers the
@@ -308,7 +358,8 @@ server does not load the directory at startup, so load what you need by name.
 | MCP `bred/eval_scheme` | Evaluate `expr` in the running editor                      |
 
 - `load-file` and `reload-init` re-evaluate into the same environment. Removed definitions, commands, bindings, and
-  modes stay until restart. Extensions do not have this problem for commands, bindings, hooks, and modes.
+  modes stay until restart. Extensions do not have this problem for commands, bindings, hooks, timers,
+  and modes.
 - A mode defined again is replaced in place. Buffers already in it use the new keymap at once.
 - An imported `.sld` library is cached. Editing the file and importing it again has no effect until Bred restarts, so
   develop in a `.scm` file and move it into a library once it settles.
@@ -481,6 +532,12 @@ of minor modes.
 - `(bred/messages [count])` → alist with `echo`, the echo area's text, and `messages`, the last `count` lines of
   `*messages*` (default 50), oldest first.
 
+### Timers
+
+- `(bred/run-at-time seconds repeat proc)` → a timer. `repeat` is the seconds between further calls, or `#f` for one call.
+- `(bred/run-with-idle-timer seconds repeat? proc)` → a timer. A true `repeat?` keeps it for later idle periods.
+- `(bred/cancel-timer! timer)` → ok. `#f` when it already ran for the last time or was canceled.
+
 ### Prompting
 
 See [Prompts](#prompts) for the options. All of these return `#t` as soon as the prompt is open.
@@ -494,9 +551,10 @@ See [Prompts](#prompts) for the options. All of these return `#t` as soon as the
 
 ### Hooks and loading
 
-- `(bred/add-hook! hook proc)` → ok. Raises for an unknown hook name.
-- `(bred/remove-hook! hook [proc])` → ok. Without `proc`, removes every entry on that hook.
-- `(bred/run-hooks! hook)` → number of entries run, including any that failed.
+- `(bred/add-hook! hook proc [local?])` → ok. A true `local?` ties it to the active buffer. Raises for an unknown name.
+- `(bred/remove-hook! hook [proc [local?]])` → ok. `#f` when `proc` is not on that hook. Without `proc`, removes every
+  global entry; with `local?`, looks only at the active buffer's own entries, and a `proc` of `#f` removes them all.
+- `(bred/run-hooks! hook arg ...)` → number of entries run, including any that failed. Passes on up to 8 arguments.
 - `(bred/load-file path)` → `#t`. Raises when the file is missing or fails to load.
 - `(bred/load-path)` → list of directories searched.
 - `(bred/add-load-path! dir)` → ok. Applies to `bred/load-file` and `import`.
@@ -711,7 +769,7 @@ From `(bred helpers)`:
 
 - `(bred/bind-keys! pairs)` → unspecified. Binds a list of `(chord command)` entries.
 - `(bred/define-simple-command! name proc [doc [category [prompts]]])` → same as `bred/define-command!`.
-- `(bred/on-hook! hook proc)` → same as `bred/add-hook!`.
+- `(bred/on-hook! hook proc [local?])` → same as `bred/add-hook!`.
 - `(bred/status! text)` → same as `bred/message!`.
 - `(bred/buffer-summary)` → string with buffer name, mode, line, and column.
 
@@ -858,6 +916,5 @@ These need C support that does not exist. Do not try to work around them; follow
 
 | Missing                                                                     | Ticket                                                |
 | --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Timers, idle callbacks, and hooks for edits, commands, or exit              | [#363](https://github.com/exokomodo/summa/issues/363) |
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
 | Async HTTPS requests and streaming                                          | [#369](https://github.com/exokomodo/summa/issues/369) |

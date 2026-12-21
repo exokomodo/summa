@@ -387,7 +387,7 @@ static void bred_mb_history_move(BredEditor* ed, int dir) {
 static bool bred_prompt_call(
     BredEditor* ed, const BredPrompt* p, const KmHostValue* proc, const KmHostValue* arg, KmHostValue* out) {
     char err[256] = {0};
-    if (bred_scheme_call(ed, proc, arg, out, err, sizeof(err)))
+    if (bred_scheme_call(ed, proc, arg ? 1u : 0u, arg, out, err, sizeof(err)))
         return true;
     snprintf(ed->echo, sizeof(ed->echo), "Prompt error (%.60s): %.170s", p->text, err);
     bred_editor_log(ed, ed->echo);

@@ -7,6 +7,7 @@
 #include <bred/bred_extension.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
+#include <bred/bred_timer.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -214,25 +215,27 @@ static void bred_ext_drop_owner(BredEditor* ed, uint32_t owner) {
     }
     bred_modes_drop_owner(&ed->modes, owner);
     bred_scheme_drop_owner_hooks(ed, owner);
+    bred_timer_drop_owner(ed, owner);
 }
 
 /* ── Rollback ─── */
 
 /* Every registry an extension can change, copied before a load so a failed one can be undone. */
 typedef struct {
-    BredCommand*     cmds;
-    size_t           cmd_count;
-    BredKeyBinding*  binds;
-    size_t           bind_count;
-    BredHookList     hooks[BRED_HOOK_COUNT];
-    BredModeRegistry modes;
-    BredCommand*     shadow_cmds;
-    size_t           shadow_cmd_count;
-    BredKeyBinding*  shadow_binds;
-    size_t           shadow_bind_count;
-    BredTheme        custom_dark;
-    BredTheme        custom_light;
-    bool             has_custom_theme;
+    BredCommand*      cmds;
+    size_t            cmd_count;
+    BredKeyBinding*   binds;
+    size_t            bind_count;
+    BredHookList      hooks[BRED_HOOK_COUNT];
+    BredModeRegistry  modes;
+    BredCommand*      shadow_cmds;
+    size_t            shadow_cmd_count;
+    BredKeyBinding*   shadow_binds;
+    size_t            shadow_bind_count;
+    struct BredTimer* timers;
+    BredTheme         custom_dark;
+    BredTheme         custom_light;
+    bool              has_custom_theme;
 } BredExtSnapshot;
 
 static void* bred_ext_copy_array(const void* items, size_t count, size_t item_size, bool* ok) {
@@ -267,6 +270,7 @@ static void bred_ext_snapshot_free(BredExtSnapshot* snap) {
     free(snap->shadow_binds);
     for (size_t h = 0; h < BRED_HOOK_COUNT; ++h)
         bred_ext_hooks_free(&snap->hooks[h]);
+    bred_timer_list_free(snap->timers);
     bred_modes_free(&snap->modes);
 }
 
@@ -282,6 +286,7 @@ static bool bred_ext_snapshot_take(const BredEditor* ed, BredExtSnapshot* snap) 
         .shadow_cmd_count  = st->shadow_cmd_count,
         .shadow_binds      = bred_ext_copy_array(st->shadow_binds, st->shadow_bind_count, sizeof(BredKeyBinding), &ok),
         .shadow_bind_count = st->shadow_bind_count,
+        .timers            = bred_timer_list_copy(ed->timers, &ok),
         .custom_dark       = ed->custom_dark,
         .custom_light      = ed->custom_light,
         .has_custom_theme  = ed->has_custom_theme,
@@ -318,6 +323,8 @@ static void bred_ext_snapshot_restore(BredEditor* ed, BredExtSnapshot* snap) {
         bred_ext_hooks_free(&ed->hooks[h]);
         ed->hooks[h] = snap->hooks[h];
     }
+    bred_timer_list_free(ed->timers);
+    ed->timers = snap->timers;
     bred_modes_restore(&ed->modes, &snap->modes);
     ed->custom_dark      = snap->custom_dark;
     ed->custom_light     = snap->custom_light;

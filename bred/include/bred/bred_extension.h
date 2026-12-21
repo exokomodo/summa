@@ -4,10 +4,10 @@
 /*
  * bred/bred_extension.h — extension files: load, hot reload, unload.
  *
- * Commands, key bindings, hooks, and modes carry the id of the extension that registered them (0 for everything else).
- * A registration that replaces one from a different owner shadows it, and removing the owner brings it back. A new
- * kind of registration joins in by storing bred_ext_current() and being handled in bred_ext_drop_owner and
- * BredExtSnapshot.
+ * Commands, key bindings, hooks, timers, and modes carry the id of the extension that registered them (0 for
+ * everything else). A registration that replaces one from a different owner shadows it, and removing the owner brings
+ * it back. A new kind of registration joins in by storing bred_ext_current() and being handled in bred_ext_drop_owner
+ * and BredExtSnapshot.
  */
 
 #include <bred/bred_editor.h>

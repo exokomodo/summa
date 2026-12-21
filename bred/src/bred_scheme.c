@@ -14,6 +14,7 @@
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_syntax.h>
+#include <bred/bred_timer.h>
 #include <ctype.h>
 #include <limits.h>
 #include <stddef.h>
@@ -417,7 +418,7 @@ static bool bred_scheme_load_runtime_files(BredEditor* ed, const char* lisp_dir_
     return true;
 }
 
-/* Hooks added while `loading_init` is set belong to init and are replaced by the next successful reload. */
+/* Hooks and timers added while `loading_init` is set belong to init and are replaced by the next successful reload. */
 static bool bred_scheme_begin_init(BredEditor* ed) {
     const bool outer = ed->loading_init;
     if (!outer)
@@ -464,6 +465,7 @@ bool bred_scheme_reload_init(BredEditor* ed) {
     ed->loading_init = outer;
     if (ok) {
         bred_hooks_drop_stale_init(ed);
+        bred_timer_drop_stale_init(ed);
         snprintf(ed->echo, sizeof(ed->echo), "Reloaded Bred Scheme init");
         bred_editor_log(ed, ed->echo);
         bred_ext_load_all(ed, true); /* extensions apply on top of init, as at startup */
@@ -472,9 +474,17 @@ bool bred_scheme_reload_init(BredEditor* ed) {
 }
 
 static const char* const BRED_HOOK_NAMES[BRED_HOOK_COUNT] = {
-    [BRED_HOOK_AFTER_SAVE] = "after-save-hook",
-    [BRED_HOOK_FIND_FILE]  = "find-file-hook",
-    [BRED_HOOK_MODE]       = "mode-hook",
+    [BRED_HOOK_AFTER_SAVE]    = "after-save-hook",
+    [BRED_HOOK_FIND_FILE]     = "find-file-hook",
+    [BRED_HOOK_MODE]          = "mode-hook",
+    [BRED_HOOK_PRE_COMMAND]   = "pre-command-hook",
+    [BRED_HOOK_POST_COMMAND]  = "post-command-hook",
+    [BRED_HOOK_AFTER_CHANGE]  = "after-change-hook",
+    [BRED_HOOK_BEFORE_SAVE]   = "before-save-hook",
+    [BRED_HOOK_BUFFER_SWITCH] = "buffer-switch-hook",
+    [BRED_HOOK_KILL_BUFFER]   = "kill-buffer-hook",
+    [BRED_HOOK_WINDOW_CHANGE] = "window-change-hook",
+    [BRED_HOOK_EXIT]          = "exit-hook",
 };
 
 const char* bred_scheme_hook_name(BredHookKind kind) {
@@ -482,11 +492,9 @@ const char* bred_scheme_hook_name(BredHookKind kind) {
 }
 
 static bool bred_parse_hook_name(const char* name, BredHookKind* out) {
-    if (!name || !out)
-        return false;
-    for (size_t h = 0; h < BRED_HOOK_COUNT; ++h) {
-        if (strcmp(name, BRED_HOOK_NAMES[h]) == 0) {
-            *out = (BredHookKind)h;
+    for (size_t i = 0; name && i < BRED_HOOK_COUNT; ++i) {
+        if (strcmp(name, BRED_HOOK_NAMES[i]) == 0) {
+            *out = (BredHookKind)i;
             return true;
         }
     }
@@ -518,26 +526,43 @@ bool bred_scheme_run_action(BredEditor* ed, const KmHostValue* action, char* err
 
 bool bred_scheme_call(BredEditor*        ed,
                       const KmHostValue* proc,
-                      const KmHostValue* arg_or_null,
+                      size_t             argc,
+                      const KmHostValue* argv,
                       KmHostValue*       out,
                       char*              err_buf,
                       size_t             err_cap) {
-    if (!proc || proc->kind != KM_HOST_PROC) {
-        snprintf(err_buf, err_cap, "not a procedure");
+    if (!proc || proc->kind != KM_HOST_PROC || argc > BRED_CALLBACK_MAX_ARGS) {
+        snprintf(err_buf, err_cap, argc > BRED_CALLBACK_MAX_ARGS ? "too many arguments" : "not a procedure");
         return false;
     }
     /* Holds its own reference: the callee may drop the one passed in. */
-    KmHostValue         held    = km_host_value_clone(proc);
-    const KmHostBinding binds[] = {{.name = "__bred_proc__", .value = held},
-                                   {.name = "__bred_arg__", .value = arg_or_null ? *arg_or_null : km_host_nil()}};
-    const char*         expr    = arg_or_null ? "(__bred_proc__ __bred_arg__)" : "(__bred_proc__)";
-    const bool          ok      = km_cartridge_eval_with_bindings_value(
-        ed->scheme, binds, arg_or_null ? 2u : 1u, expr, out, nullptr, 0u, err_buf, err_cap);
+    KmHostValue   held                                   = km_host_value_clone(proc);
+    char          names[BRED_CALLBACK_MAX_ARGS][16]      = {0};
+    char          expr[BRED_CALLBACK_MAX_ARGS * 16 + 32] = "(__bred_proc__";
+    KmHostBinding binds[BRED_CALLBACK_MAX_ARGS + 1]      = {{.name = "__bred_proc__", .value = held}};
+    size_t        len                                    = strlen(expr);
+    for (size_t i = 0; i < argc; ++i) {
+        snprintf(names[i], sizeof(names[i]), "__bred_%zu__", i);
+        binds[i + 1u] = (KmHostBinding){.name = names[i], .value = argv[i]};
+        len += (size_t)snprintf(expr + len, sizeof(expr) - len, " %s", names[i]);
+    }
+    snprintf(expr + len, sizeof(expr) - len, ")");
+    const bool ok =
+        km_cartridge_eval_with_bindings_value(ed->scheme, binds, argc + 1u, expr, out, nullptr, 0u, err_buf, err_cap);
     km_host_value_free(&held);
     return ok;
 }
 
-bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action) {
+static BredHook* bred_hook_find(BredHookList* list, const KmHostValue* action, uint64_t buffer_id, uint32_t owner) {
+    for (size_t i = 0; i < list->count; ++i) {
+        const BredHook* h = &list->items[i];
+        if (h->buffer_id == buffer_id && h->owner == owner && bred_action_same(&h->action, action))
+            return &list->items[i];
+    }
+    return nullptr;
+}
+
+bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action, uint64_t buffer_id) {
     if (!ed || !action || (size_t)kind >= BRED_HOOK_COUNT)
         return false;
     if (action->kind != KM_HOST_PROC && (action->kind != KM_HOST_STRING || !action->as.string || !*action->as.string))
@@ -545,12 +570,11 @@ bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* 
     const uint32_t gen   = ed->loading_init ? ed->init_gen : 0u;
     const uint32_t owner = bred_ext_current(ed);
     BredHookList*  list  = &ed->hooks[kind];
-    for (size_t i = 0; i < list->count; ++i) {
-        if (list->items[i].owner == owner && bred_action_same(&list->items[i].action, action)) {
-            if (list->items[i].init_gen != 0u)
-                list->items[i].init_gen = gen;
-            return true;
-        }
+    BredHook*      same  = bred_hook_find(list, action, buffer_id, owner);
+    if (same) {
+        if (same->init_gen != 0u)
+            same->init_gen = gen;
+        return true;
     }
     if (list->count == list->cap) {
         size_t    next  = list->cap ? list->cap * 2u : 4u;
@@ -563,7 +587,7 @@ bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* 
     KmHostValue held = km_host_value_clone(action);
     if (held.kind == KM_HOST_NIL)
         return false;
-    list->items[list->count++] = (BredHook){.action = held, .init_gen = gen, .owner = owner};
+    list->items[list->count++] = (BredHook){.action = held, .init_gen = gen, .owner = owner, .buffer_id = buffer_id};
     return true;
 }
 
@@ -573,23 +597,37 @@ static void bred_hook_remove_at(BredHookList* list, size_t i) {
     list->count--;
 }
 
-bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action_or_null) {
+static void bred_hooks_remove_scope(BredHookList* list, uint64_t buffer_id) {
+    for (size_t i = list->count; i > 0; --i) {
+        if (list->items[i - 1u].buffer_id == buffer_id)
+            bred_hook_remove_at(list, i - 1u);
+    }
+}
+
+bool bred_scheme_remove_hook(BredEditor*        ed,
+                             BredHookKind       kind,
+                             const KmHostValue* action_or_null,
+                             uint64_t           buffer_id) {
     if (!ed || (size_t)kind >= BRED_HOOK_COUNT)
         return false;
     BredHookList* list = &ed->hooks[kind];
     if (!action_or_null) {
-        while (list->count > 0)
-            bred_hook_remove_at(list, list->count - 1u);
+        bred_hooks_remove_scope(list, buffer_id);
         return true;
     }
     bool removed = false;
     for (size_t i = list->count; i-- > 0;) { /* one entry per owner */
-        if (bred_action_same(&list->items[i].action, action_or_null)) {
+        if (list->items[i].buffer_id == buffer_id && bred_action_same(&list->items[i].action, action_or_null)) {
             bred_hook_remove_at(list, i);
             removed = true;
         }
     }
     return removed;
+}
+
+void bred_scheme_drop_buffer_hooks(BredEditor* ed, uint64_t buffer_id) {
+    for (size_t h = 0; buffer_id != 0u && h < BRED_HOOK_COUNT; ++h)
+        bred_hooks_remove_scope(&ed->hooks[h], buffer_id);
 }
 
 void bred_scheme_drop_owner_hooks(BredEditor* ed, uint32_t owner) {
@@ -614,41 +652,160 @@ static void bred_hooks_drop_stale_init(BredEditor* ed) {
     }
 }
 
-int bred_scheme_run_hooks(BredEditor* ed, BredHookKind kind) {
+void bred_scheme_report(BredEditor* ed, const char* msg) {
+    bred_editor_log(ed, msg);
+    if (!ed->hook_report[0]) /* the first of several is the one shown */
+        snprintf(ed->hook_report, sizeof(ed->hook_report), "%.240s", msg);
+    snprintf(ed->echo, sizeof(ed->echo), "%s", ed->hook_report);
+}
+
+/* The hook may be gone from the list by now, so it is looked up again. */
+static void bred_hook_finished(BredEditor* ed, BredHookKind kind, const BredHook* ran, const char* err_or_null) {
+    BredHookList* list = &ed->hooks[kind];
+    BredHook*     live = bred_hook_find(list, &ran->action, ran->buffer_id, ran->owner);
+    if (!err_or_null) {
+        if (live)
+            live->failures = 0u;
+        return;
+    }
+    const uint32_t failures = live ? ++live->failures : 1u;
+    char           msg[320];
+    if (failures == 1u) {
+        snprintf(msg, sizeof(msg), "Hook error: %s: %.200s", BRED_HOOK_NAMES[kind], err_or_null);
+        bred_scheme_report(ed, msg);
+    } else if (failures >= BRED_CALLBACK_MAX_FAILURES) {
+        bred_hook_remove_at(list, (size_t)(live - list->items));
+        snprintf(msg,
+                 sizeof(msg),
+                 "Hook removed after %u failures: %s: %.180s",
+                 failures,
+                 BRED_HOOK_NAMES[kind],
+                 err_or_null);
+        bred_scheme_report(ed, msg);
+    }
+}
+
+int bred_scheme_run_hooks(BredEditor* ed, BredHookKind kind, size_t buf_idx, size_t argc, const KmHostValue* argv) {
     if (!ed || !ed->scheme || (size_t)kind >= BRED_HOOK_COUNT || ed->hook_depth >= 8)
         return 0;
     const BredHookList* list = &ed->hooks[kind];
     if (list->count == 0)
         return 0;
 
-    size_t       n     = list->count;
-    KmHostValue* batch = calloc(n, sizeof(*batch));
+    BredHook* batch = calloc(list->count, sizeof(*batch));
     if (!batch)
         return 0;
-    for (size_t i = 0; i < n; ++i) {
-        batch[i] = km_host_value_clone(&list->items[i].action);
+    const uint64_t buffer_id = bred_editor_buffer_id(ed, buf_idx);
+    size_t         n         = 0;
+    for (size_t i = 0; i < list->count; ++i) {
+        const BredHook* h = &list->items[i];
+        if (h->buffer_id != 0u && h->buffer_id != buffer_id && buf_idx != BRED_INVALID_IDX)
+            continue;
+        batch[n]        = *h;
+        batch[n].action = km_host_value_clone(&h->action);
+        n++;
     }
 
     ed->hook_depth++;
-    int  ran            = 0;
-    char first_err[320] = {0};
     for (size_t i = 0; i < n; ++i) {
-        char err[256] = {0};
-        if (!bred_scheme_run_action(ed, &batch[i], err, sizeof(err))) {
-            char msg[320];
-            snprintf(msg, sizeof(msg), "Hook error: %.200s", err);
-            bred_editor_log(ed, msg);
-            if (!first_err[0])
-                memcpy(first_err, msg, sizeof(msg));
-        }
-        ran++;
-        km_host_value_free(&batch[i]);
+        char       err[256] = {0};
+        const bool ok       = batch[i].action.kind == KM_HOST_PROC
+                                  ? bred_scheme_call(ed, &batch[i].action, argc, argv, nullptr, err, sizeof(err))
+                                  : bred_scheme_run_action(ed, &batch[i].action, err, sizeof(err));
+        bred_hook_finished(ed, kind, &batch[i], ok ? nullptr : err);
+        km_host_value_free(&batch[i].action);
     }
     ed->hook_depth--;
     free(batch);
-    if (first_err[0]) /* after the loop, so a later hook's message cannot hide it */
-        snprintf(ed->echo, sizeof(ed->echo), "%.240s", first_err);
-    return ran;
+    if (ed->hook_report[0]) /* a later hook's message must not hide it */
+        snprintf(ed->echo, sizeof(ed->echo), "%s", ed->hook_report);
+    return (int)n;
+}
+
+static void bred_run_change_hooks(BredEditor* ed) {
+    typedef struct {
+        uint64_t   buffer_id;
+        BredChange change;
+    } Changed;
+    Changed* changed =
+        ed->hooks[BRED_HOOK_AFTER_CHANGE].count > 0 ? calloc(ed->buffer_count, sizeof(*changed)) : nullptr;
+    size_t n = 0;
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        if (changed && ed->buffers[i].change.pending)
+            changed[n++] = (Changed){.buffer_id = bred_editor_buffer_id(ed, i), .change = ed->buffers[i].change};
+        ed->buffers[i].change = (BredChange){0};
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const size_t idx = bred_editor_buffer_index(ed, changed[i].buffer_id);
+        if (idx == BRED_INVALID_IDX)
+            continue;
+        const BredChange* c      = &changed[i].change;
+        KmHostValue       argv[] = {km_host_string_dup(ed->buffers[idx].name),
+                                    km_host_int((int64_t)c->start + 1),
+                                    km_host_int((int64_t)c->end + 1),
+                                    km_host_int((int64_t)c->old_end + 1)};
+        bred_scheme_run_hooks(ed, BRED_HOOK_AFTER_CHANGE, idx, 4u, argv);
+        km_host_value_free(&argv[0]);
+    }
+    free(changed);
+    /* What the hooks themselves edited is not reported, or a hook that edits would never stop running. */
+    for (size_t i = 0; n > 0 && i < ed->buffer_count; ++i)
+        ed->buffers[i].change = (BredChange){0};
+}
+
+static uint64_t bred_hash_bytes(uint64_t hash, const void* data, size_t len) {
+    const unsigned char* bytes = data;
+    for (size_t i = 0; i < len; ++i)
+        hash = (hash ^ bytes[i]) * 1099511628211u; /* FNV-1a */
+    return hash;
+}
+
+/* Changes when a window opens, closes, moves, resizes, shows another buffer, or becomes the selected one. */
+static uint64_t bred_windows_fingerprint(BredEditor* ed) {
+    bred_editor_ensure_layout(ed);
+    uint64_t hash = bred_hash_bytes(14695981039346656037u, &ed->active_pane, sizeof(ed->active_pane));
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        const BredPane* p         = &ed->panes[i];
+        const uint64_t  buffer_id = bred_editor_buffer_id(ed, p->buffer_idx);
+        const float     rect[]    = {p->rect.x, p->rect.y, p->rect.w, p->rect.h};
+        hash                      = bred_hash_bytes(hash, &p->id, sizeof(p->id));
+        hash                      = bred_hash_bytes(hash, &buffer_id, sizeof(buffer_id));
+        hash                      = bred_hash_bytes(hash, rect, sizeof(rect));
+    }
+    return hash;
+}
+
+void bred_scheme_run_pending_hooks(BredEditor* ed) {
+    if (!ed || !ed->scheme || ed->command_depth > 0 || ed->hook_depth > 0)
+        return;
+    bred_editor_sync_buf_from_pane(ed);
+    bred_run_change_hooks(ed);
+
+    /* The new state is stored before the hooks run, so what they switch or move is reported next time. */
+    const size_t   idx       = bred_editor_active_buffer_idx(ed);
+    const uint64_t buffer_id = bred_editor_buffer_id(ed, idx);
+    if (buffer_id != ed->seen_buffer_id) {
+        ed->seen_buffer_id = buffer_id;
+        KmHostValue name   = km_host_string_dup(ed->buffers[idx].name);
+        bred_scheme_run_hooks(ed, BRED_HOOK_BUFFER_SWITCH, idx, 1u, &name);
+        km_host_value_free(&name);
+    }
+    const uint64_t windows = bred_windows_fingerprint(ed);
+    if (windows != ed->seen_windows) {
+        ed->seen_windows = windows;
+        bred_scheme_run_hooks(ed, BRED_HOOK_WINDOW_CHANGE, bred_editor_active_buffer_idx(ed), 0u, nullptr);
+    }
+    if (ed->hook_report[0]) {
+        memcpy(ed->echo, ed->hook_report, sizeof(ed->echo));
+        ed->hook_report[0] = '\0';
+    }
+}
+
+void bred_scheme_reset_pending_hooks(BredEditor* ed) {
+    for (size_t i = 0; i < ed->buffer_count; ++i)
+        ed->buffers[i].change = (BredChange){0};
+    ed->seen_buffer_id = bred_editor_buffer_id(ed, bred_editor_active_buffer_idx(ed));
+    ed->seen_windows   = bred_windows_fingerprint(ed);
 }
 
 typedef struct {
@@ -1889,6 +2046,10 @@ bred_scm_reload_init(size_t argc, const KmHostValue* argv, KmHostValue* out, cha
     return true;
 }
 
+static uint64_t bred_hv_hook_scope(BredEditor* ed, size_t argc, const KmHostValue* argv) {
+    return argc >= 3u && bred_hv_truthy(&argv[2]) ? bred_editor_buffer_id(ed, bred_editor_active_buffer_idx(ed)) : 0u;
+}
+
 static bool
 bred_scm_list_extensions(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     (void)argc;
@@ -1989,10 +2150,10 @@ bred_scm_add_hook(size_t argc, const KmHostValue* argv, KmHostValue* out, char* 
     const char*  hstr = (argc >= 2) ? bred_hv_cstr(&argv[0]) : nullptr;
     BredHookKind kind = BRED_HOOK_AFTER_SAVE;
     if (!hstr || !bred_hv_is_action(&argv[1]) || !bred_parse_hook_name(hstr, &kind)) {
-        snprintf(err, err_cap, "bred/add-hook! expects (hook-name procedure-or-string)");
+        snprintf(err, err_cap, "bred/add-hook! expects (hook-name procedure-or-string [local?])");
         return false;
     }
-    *out = km_host_bool(bred_scheme_add_hook(ed, kind, &argv[1]));
+    *out = km_host_bool(bred_scheme_add_hook(ed, kind, &argv[1], bred_hv_hook_scope(ed, argc, argv)));
     return true;
 }
 
@@ -2005,8 +2166,10 @@ bred_scm_remove_hook(size_t argc, const KmHostValue* argv, KmHostValue* out, cha
         snprintf(err, err_cap, "bred/remove-hook! expects valid hook-name");
         return false;
     }
-    const bool all = argc < 2 || (argv[1].kind == KM_HOST_STRING && !*bred_hv_cstr(&argv[1]));
-    *out           = km_host_bool(bred_scheme_remove_hook(ed, kind, all ? nullptr : &argv[1]));
+    const bool all = argc < 2 || (argv[1].kind == KM_HOST_STRING && !*bred_hv_cstr(&argv[1])) ||
+                     (argc >= 3 && !bred_hv_truthy(&argv[1]));
+    *out =
+        km_host_bool(bred_scheme_remove_hook(ed, kind, all ? nullptr : &argv[1], bred_hv_hook_scope(ed, argc, argv)));
     return true;
 }
 
@@ -2019,7 +2182,7 @@ bred_scm_run_hooks(size_t argc, const KmHostValue* argv, KmHostValue* out, char*
         snprintf(err, err_cap, "bred/run-hooks! expects valid hook-name");
         return false;
     }
-    *out = km_host_int((int64_t)bred_scheme_run_hooks(ed, kind));
+    *out = km_host_int(bred_scheme_run_hooks(ed, kind, bred_editor_active_buffer_idx(ed), argc - 1u, argv + 1));
     return true;
 }
 
@@ -2892,6 +3055,9 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/add-hook!", bred_scm_add_hook},
         {"bred/remove-hook!", bred_scm_remove_hook},
         {"bred/run-hooks!", bred_scm_run_hooks},
+        {"bred/run-at-time", bred_scm_run_at_time},
+        {"bred/run-with-idle-timer", bred_scm_run_with_idle_timer},
+        {"bred/cancel-timer!", bred_scm_cancel_timer},
         {"bred/show-occur!", bred_scm_show_occur},
         {"bred/prompt-regex-occur!", bred_scm_prompt_regex_occur},
         {"bred-set-compile-command!", bred_scm_set_compile_command},

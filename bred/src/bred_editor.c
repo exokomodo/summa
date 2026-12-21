@@ -10,6 +10,7 @@
 #include <terminal/terminal_kernel.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
+#include <bred/bred_timer.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -162,13 +163,21 @@ void bred_editor_adjust_other_panes(BredEditor* ed,
     bred_adjust_other_panes(ed, buf_idx, before_lines, before_line, before_col, before_line_len);
 }
 
+/* Runs a hook without arguments for a buffer that callbacks may have killed. */
+static void bred_run_buffer_id_hook(BredEditor* ed, BredHookKind kind, uint64_t id) {
+    const size_t idx = bred_editor_buffer_index(ed, id);
+    if (idx != BRED_INVALID_IDX)
+        bred_scheme_run_hooks(ed, kind, idx, 0u, nullptr);
+}
+
 bool bred_editor_set_active_mode(BredEditor* ed, BredMajorMode mode) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (!buf)
         return false;
+    const uint64_t id = buf->id;
     snprintf(ed->echo, sizeof(ed->echo), "Major mode: %s", bred_mode_get(&ed->modes, mode)->name);
-    bred_editor_change_mode(ed, buf->id, mode);
-    bred_scheme_run_hooks(ed, BRED_HOOK_MODE);
+    bred_editor_change_mode(ed, id, mode);
+    bred_run_buffer_id_hook(ed, BRED_HOOK_MODE, id);
     return true;
 }
 
@@ -181,19 +190,39 @@ static void bred_settle_file_mode(BredEditor* ed, BredBuffer* buf, BredMajorMode
     bred_editor_change_mode(ed, buf->id, detected);
 }
 
+uint64_t bred_editor_buffer_id(const BredEditor* ed, size_t idx) {
+    return idx < ed->buffer_count ? ed->buffers[idx].id : 0u;
+}
+
+/* Runs a hook that takes the buffer's name. Returns where the buffer is now, or BRED_INVALID_IDX if the hook killed
+ * it. */
+static size_t bred_run_buffer_hook(BredEditor* ed, BredHookKind kind, size_t idx) {
+    const uint64_t id   = bred_editor_buffer_id(ed, idx);
+    KmHostValue    name = km_host_string_dup(ed->buffers[idx].name);
+    bred_scheme_run_hooks(ed, kind, idx, 1u, &name);
+    km_host_value_free(&name);
+    return bred_editor_buffer_index(ed, id);
+}
+
 bool bred_editor_save_active_buffer(BredEditor* ed, const char* path_override) {
-    BredBuffer*         buf = bred_editor_active_buffer(ed);
-    const BredMajorMode old = buf ? buf->mode : BRED_MODE_NONE;
-    if (buf && bred_buffer_save_file(buf, path_override)) {
-        snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
-        char path[BRED_PATH_CAP]; /* a hook or a mode can move or kill the buffer */
-        memcpy(path, buf->path, sizeof(path));
-        bred_settle_file_mode(ed, buf, old);
-        bred_scheme_run_hooks(ed, BRED_HOOK_AFTER_SAVE);
-        bred_ext_file_saved(ed, path);
-        return true;
-    }
-    return false;
+    const BredBuffer* active = bred_editor_active_buffer(ed);
+    if (!active || (!(path_override && *path_override) && !active->path[0]))
+        return false;
+    const size_t idx = bred_run_buffer_hook(ed, BRED_HOOK_BEFORE_SAVE, (size_t)(active - ed->buffers));
+    if (idx == BRED_INVALID_IDX)
+        return false;
+    BredBuffer*         buf = &ed->buffers[idx];
+    const BredMajorMode old = buf->mode;
+    if (!bred_buffer_save_file(buf, path_override))
+        return false;
+    snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
+    const uint64_t id = buf->id;
+    char           path[BRED_PATH_CAP]; /* a hook or a mode can move or kill the buffer */
+    memcpy(path, buf->path, sizeof(path));
+    bred_settle_file_mode(ed, buf, old);
+    bred_run_buffer_id_hook(ed, BRED_HOOK_AFTER_SAVE, id);
+    bred_ext_file_saved(ed, path);
+    return true;
 }
 
 size_t bred_editor_pane_index_by_id(const BredEditor* ed, size_t pane_id) {
@@ -673,14 +702,16 @@ static size_t bred_add_buffer(BredEditor* ed, const char* name) {
 bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
     if (!ed || idx >= ed->buffer_count)
         return false;
+    const uint64_t id = ed->buffers[idx].id;
     if (!ed->buffers[idx].dying) {
-        const uint64_t id      = ed->buffers[idx].id;
         ed->buffers[idx].dying = true;
-        bred_editor_leave_modes(ed, id);
+        if (bred_run_buffer_hook(ed, BRED_HOOK_KILL_BUFFER, idx) != BRED_INVALID_IDX)
+            bred_editor_leave_modes(ed, id);
         idx = bred_editor_buffer_index(ed, id);
         if (idx == BRED_INVALID_IDX)
             return true; /* a callback killed it already */
     }
+    bred_scheme_drop_buffer_hooks(ed, id);
     for (size_t i = ed->pane_count; i > 0; --i) {
         if (ed->panes[i - 1u].side != BRED_SIDE_NONE && ed->panes[i - 1u].buffer_idx == idx)
             bred_editor_delete_window_id(ed, ed->panes[i - 1u].id);
@@ -3065,6 +3096,7 @@ bool bred_editor_init_with_options(BredEditor* ed, KmEngine* engine, const BredI
 
     bred_scheme_load_runtime(ed, opts ? opts->lisp_dir : nullptr);
     bred_sync_active_pane_from_buf(ed);
+    bred_scheme_reset_pending_hooks(ed);
     return true;
 }
 
@@ -3095,6 +3127,13 @@ bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_pat
 void bred_editor_free(BredEditor* ed) {
     if (!ed)
         return;
+    /* First, while everything a hook might use still exists. */
+    ed->hook_report[0] = '\0';
+    bred_scheme_run_hooks(ed, BRED_HOOK_EXIT, BRED_INVALID_IDX, 0u, nullptr);
+    if (ed->hook_report[0]) /* the echo area will not be drawn again */
+        fprintf(stderr, "bred: %s\n", ed->hook_report);
+    bred_timer_list_free(ed->timers);
+    ed->timers = nullptr;
     bred_popup_close(ed);
     bred_process_free(ed);
     bred_shell_free(ed);
@@ -3186,11 +3225,12 @@ size_t bred_editor_open_file(BredEditor* ed, const char* path) {
     } else {
         snprintf(ed->echo, sizeof(ed->echo), "Opened %.200s", path);
     }
+    ed->buffers[idx].change = (BredChange){0}; /* loading is not an edit */
     bred_project_on_buffer_opened(ed, &ed->buffers[idx]);
     bred_editor_switch_to_buffer_idx(ed, idx);
     bred_editor_enter_mode(ed, id);
-    bred_scheme_run_hooks(ed, BRED_HOOK_FIND_FILE);
-    bred_scheme_run_hooks(ed, BRED_HOOK_MODE);
+    bred_run_buffer_id_hook(ed, BRED_HOOK_FIND_FILE, id);
+    bred_run_buffer_id_hook(ed, BRED_HOOK_MODE, id);
     return bred_editor_buffer_index(ed, id);
 }
 
@@ -3202,17 +3242,26 @@ BredBuffer* bred_editor_active_buffer(BredEditor* ed) {
     return &ed->buffers[idx];
 }
 
+size_t bred_editor_active_buffer_idx(BredEditor* ed) {
+    const BredBuffer* buf = bred_editor_active_buffer(ed);
+    return buf ? (size_t)(buf - ed->buffers) : BRED_INVALID_IDX;
+}
+
 void bred_editor_log(BredEditor* ed, const char* msg) {
-    if (!ed || !msg || ed->buffer_count < 2)
+    const size_t idx = bred_editor_find_buffer(ed, "*messages*"); /* killing a buffer can move it */
+    if (!msg || idx == BRED_INVALID_IDX)
         return;
-    BredBuffer* m   = &ed->buffers[1];
+    BredBuffer* m   = &ed->buffers[idx];
     bool        was = m->read_only;
-    m->read_only    = false;
+    /* Not reported as a change, or a change hook that logs would keep itself running. */
+    const BredChange change = m->change;
+    m->read_only            = false;
     bred_buffer_move_eob(m);
     bred_buffer_insert_char(m, '\n', false);
     bred_buffer_insert_text(m, msg, strlen(msg), false);
     m->dirty     = false;
     m->read_only = was;
+    m->change    = change;
 }
 
 KmHostValue bred_editor_messages(const BredEditor* ed, size_t count) {
@@ -3279,9 +3328,7 @@ bool bred_editor_eval_buffer(BredEditor* ed) {
     return ok;
 }
 
-bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
-    if (!ed || !cmd_name)
-        return false;
+static bool bred_exec_command_body(BredEditor* ed, const char* cmd_name) {
     if (strcmp(cmd_name, "recenter-top-bottom") != 0)
         ed->recenter_cycle = 0;
     ed->prev_cmd_was_kill    = ed->last_cmd_was_kill;
@@ -3333,6 +3380,27 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     }
     if (!keep_uarg)
         bred_uarg_reset(ed);
+    return ok;
+}
+
+bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
+    if (!ed || !cmd_name)
+        return false;
+    /* Commands run by another command or by a hook are part of it. */
+    const bool outer =
+        ed->command_depth == 0 && ed->hook_depth == 0 && bred_cmd_find(ed->cmds, ed->cmd_count, cmd_name) != nullptr;
+    /* Copied: cmd_name may point into the binding table, which a hook can change. */
+    KmHostValue name = outer ? km_host_string_dup(cmd_name) : km_host_nil();
+    if (outer)
+        bred_scheme_run_hooks(ed, BRED_HOOK_PRE_COMMAND, bred_editor_active_buffer_idx(ed), 1u, &name);
+    ed->command_depth++;
+    const bool ok = bred_exec_command_body(ed, name.kind == KM_HOST_STRING ? name.as.string : cmd_name);
+    ed->command_depth--;
+    if (outer) {
+        bred_scheme_run_pending_hooks(ed);
+        bred_scheme_run_hooks(ed, BRED_HOOK_POST_COMMAND, bred_editor_active_buffer_idx(ed), 1u, &name);
+        km_host_value_free(&name);
+    }
     return ok;
 }
 

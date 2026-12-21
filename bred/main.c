@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
             bred_editor_update(&ed, &engine.input);
             bred_editor_render(&ed, &engine);
             km_engine_end_step(&engine, (f + 1 == frames) && (capture_path != nullptr));
-            if (ed.processes) /* unpaced frames would all be over before a child could answer */
+            if (ed.processes || ed.timers) /* unpaced frames would all be over before either could fire */
                 SDL_Delay(16);
         }
         if (capture_path && !km_png_write_file(&engine.fb, capture_path)) {

@@ -478,6 +478,7 @@ static bool bred_k_register_scheme(KmCartridge* cart, void* state_or_null, char*
 static BredEditor* bred_mcp_editor(void* ud) {
     BredKernelState* st = ud;
     bred_editor_poll(&st->editor);
+    bred_scheme_run_pending_hooks(&st->editor);
     return &st->editor;
 }
 
@@ -606,6 +607,7 @@ static bool bred_mcp_eval_scheme(const SummaJsonValue* args, char* out, size_t c
         return true;
     }
     bool ok = bred_editor_eval_cstr(ed, expr, out, cap);
+    bred_scheme_run_pending_hooks(ed);
     *is_err = !ok;
     return true;
 }

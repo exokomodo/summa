@@ -1697,11 +1697,11 @@ static void test_scheme_procedure_hooks(void) {
                               " (bred/add-hook! \"mode-hook\" (lambda () (bred/message! \"later\"))))",
                               "#t"));
     summa_scheme_collect_cycles();
-    for (int i = 0; i < 2; ++i) {
-        SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "scheme-mode"));
-        SUMMA_TEST_ASSERT(strstr(ed.echo, "Hook error: ") != nullptr);
-        SUMMA_TEST_ASSERT(strstr(ed.echo, "hook-boom") != nullptr);
-    }
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "scheme-mode"));
+    SUMMA_TEST_ASSERT(strstr(ed.echo, "Hook error: ") != nullptr);
+    SUMMA_TEST_ASSERT(strstr(ed.echo, "hook-boom") != nullptr);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "scheme-mode")); /* the same failure is reported once */
+    SUMMA_TEST_ASSERT_EQ_STR("later", ed.echo);
     SUMMA_TEST_ASSERT(eval_is(&ed, "(list hits init-hits)", "(2 2)"));
 
     /* reload-init replaces init's own lambdas and keeps hooks added elsewhere. */
@@ -1719,6 +1719,470 @@ static void test_scheme_procedure_hooks(void) {
                 " (bred/run-hooks! \"mode-hook\") (list (bred/run-hooks! \"mode-hook\") hits init-hits))",
                 "(0 3 2)"));
 
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+    remove(init_path);
+}
+
+/* A headless editor whose hooks and timers append to the Scheme list `seen`; the clock only moves when told to. */
+typedef struct {
+    KmEngine   eng;
+    BredEditor ed;
+} HookEnv;
+
+static HookEnv* hook_env_make(void) {
+    HookEnv* env = calloc(1, sizeof(*env));
+    SUMMA_TEST_ASSERT(env != nullptr);
+    SUMMA_TEST_ASSERT(km_engine_init(&env->eng, 640, 400, 1));
+    const BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&env->ed, &env->eng, &opts));
+    env->ed.test_clock_s = 1000.0;
+    SUMMA_TEST_ASSERT(eval_is(&env->ed,
+                              "(begin (define seen '())"
+                              " (define (note . xs) (set! seen (cons xs seen)))"
+                              " (define (noter tag) (lambda xs (apply note tag xs)))"
+                              " (define (take-seen!) (let ((r (reverse seen))) (set! seen '()) r))"
+                              " (define (boom . xs) (note 'boom) (error \"kaboom\")) #t)",
+                              "#t"));
+    return env;
+}
+
+static void hook_env_free(HookEnv* env) {
+    bred_editor_free(&env->ed);
+    km_engine_free(&env->eng);
+    free(env);
+}
+
+typedef HookEnv* HookEnvPtr;
+#define SCOPED_HOOK_ENV(var) SUMMA_TEST_SCOPED_VALUE(HookEnvPtr, var, hook_env_make(), hook_env_free)
+
+static void hook_env_step(HookEnv* env, double seconds) {
+    env->ed.test_clock_s += seconds;
+    km_engine_begin_step(&env->eng, 0.016f);
+    bred_editor_update(&env->ed, &env->eng.input);
+    km_engine_end_step(&env->eng, false);
+}
+
+static bool seen_is(HookEnv* env, const char* expected) {
+    return eval_is(&env->ed, "(take-seen!)", expected);
+}
+
+static bool messages_count_is(const BredEditor* ed, const char* needle, size_t expected) {
+    size_t found = 0;
+    for (size_t i = 0; i < ed->buffers[1].line_count; ++i)
+        found += strncmp(ed->buffers[1].lines[i].text, needle, strlen(needle)) == 0 ? 1u : 0u;
+    return found == expected;
+}
+
+static bool file_is(const char* path, const char* expected) {
+    char  text[64] = {0};
+    FILE* f        = fopen(path, "rb");
+    if (!f)
+        return false;
+    const size_t n = fread(text, 1u, sizeof(text) - 1u, f);
+    fclose(f);
+    return n == strlen(expected) && strcmp(text, expected) == 0;
+}
+
+static void test_scheme_command_hooks(void) {
+    SCOPED_HOOK_ENV(env) {
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/define-command! \"probe\" (lambda () (note 'run) (bred/insert! \"x\")"
+                                  "   (bred/exec-command! \"forward-char\")))"
+                                  " (bred/add-hook! \"pre-command-hook\" (noter 'pre))"
+                                  " (bred/add-hook! \"post-command-hook\" (noter 'post))"
+                                  " (bred/add-hook! \"after-change-hook\" (lambda xs (note 'change)))"
+                                  " (bred/bind-key! \"C-c z\" \"probe\"))",
+                                  "#t"));
+        /* Only the outermost command counts, and its edits are reported before post-command. */
+        send_key_step(&env->eng, ed, 'c', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(seen_is(env, "()"));
+        send_key_step(&env->eng, ed, 'z', 0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((pre \"probe\") (run) (change) (post \"probe\"))"));
+
+        /* A command that fails still ends; one that does not exist never started. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/define-command! \"fails\" (lambda () (error \"no\")))", "#t"));
+        SUMMA_TEST_ASSERT(!bred_editor_exec_command(ed, "fails"));
+        SUMMA_TEST_ASSERT(!bred_editor_exec_command(ed, "no-such-command"));
+        SUMMA_TEST_ASSERT(seen_is(env, "((pre \"fails\") (post \"fails\"))"));
+
+        /* A hook may run commands, and may replace the command that is about to run. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(bred/add-hook! \"pre-command-hook\" (lambda (name)"
+                                  "  (bred/exec-command! \"backward-char\")"
+                                  "  (bred/define-command! \"fails\" (lambda () (note 'replaced)))))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "fails"));
+        SUMMA_TEST_ASSERT(seen_is(env, "((pre \"fails\") (replaced) (post \"fails\"))"));
+
+        /* A keyboard macro is one command. */
+        send_key_step(&env->eng, ed, 'x', KM_MOD_CTRL);
+        send_key_step(&env->eng, ed, '(', KM_MOD_SHIFT);
+        send_text_step(&env->eng, ed, "ab");
+        send_key_step(&env->eng, ed, 'x', KM_MOD_CTRL);
+        send_key_step(&env->eng, ed, ')', KM_MOD_SHIFT);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (take-seen!) #t)", "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "kmacro-end-and-call-macro"));
+        SUMMA_TEST_ASSERT(seen_is(env,
+                                  "((pre \"kmacro-end-and-call-macro\") (change)"
+                                  " (post \"kmacro-end-and-call-macro\"))"));
+    }
+}
+
+static void test_scheme_after_change_hook(void) {
+    SCOPED_HOOK_ENV(env) {
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/switch-buffer! \"doc\") (bred/set-buffer-text! \"a\\nb\\nc\\nd\")"
+                                  " (bred/add-hook! \"after-change-hook\" note))",
+                                  "#t"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((\"doc\" 1 4 1))"));
+
+        /* name, first line, last line, and what the last line was before. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/set-point! 2 1) (bred/insert! \"1\\n2\\n3\") #t)", "#t"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((\"doc\" 2 4 2))"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "undo"));
+        SUMMA_TEST_ASSERT(seen_is(env, "((\"doc\" 2 2 4))"));
+
+        /* Edits in one step merge: line 4 grows to 4-5, then a line goes in at the top. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/set-point! 4 0) (bred/insert! \"x\\n\")"
+                                  " (bred/set-point! 1 0) (bred/insert! \"y\\n\") #t)",
+                                  "#t"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((\"doc\" 1 6 4))"));
+
+        /* Typing reports too. Moving, a quiet step, and opening a file do not. */
+        send_text_step(&env->eng, ed, "q");
+        SUMMA_TEST_ASSERT(seen_is(env, "((\"doc\" 2 2 2))"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "next-line"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(bred_editor_open_file(ed, "bred/lisp/EXTENDING.md") != BRED_INVALID_IDX);
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "()"));
+
+        /* The hook may edit and log without setting itself off again. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/switch-buffer! \"doc\") (bred/add-hook! \"after-change-hook\""
+                                  "  (lambda xs (bred/insert! \"z\") (bred/message! \"changed\")"
+                                  "   (bred/exec-command! \"open-line\"))) (bred/insert! \"k\") #t)",
+                                  "#t"));
+        for (int i = 0; i < 3; ++i)
+            hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((\"doc\" 3 3 3))"));
+    }
+}
+
+static void test_scheme_buffer_and_window_hooks(void) {
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/bred_hooks_363_%d.txt", (int)getpid());
+    SCOPED_HOOK_ENV(env) {
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (for-each (lambda (h) (bred/add-hook! (string-append h \"-hook\")"
+                                  "  (noter (string->symbol h))))"
+                                  " '(\"window-change\" \"buffer-switch\" \"kill-buffer\" \"find-file\""
+                                  "   \"after-save\" \"before-save\")) #t)",
+                                  "#t"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "()"));
+
+        /* find-file runs at once; the switch is noticed at the end of the step. */
+        SUMMA_TEST_ASSERT(bred_editor_open_file(ed, path) != BRED_INVALID_IDX);
+        hook_env_step(env, 0.0);
+        char        expected[256];
+        const char* name = strrchr(path, '/') + 1;
+        snprintf(expected, sizeof(expected), "((find-file) (buffer-switch \"%s\") (window-change))", name);
+        SUMMA_TEST_ASSERT(seen_is(env, expected));
+
+        /* before-save can still change what is written. */
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(bred/add-hook! \"before-save-hook\" (lambda (b) (bred/insert! \"late\")))", "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "save-buffer"));
+        snprintf(expected, sizeof(expected), "((before-save \"%s\") (after-save))", name);
+        SUMMA_TEST_ASSERT(seen_is(env, expected));
+        SUMMA_TEST_ASSERT(file_is(path, "late"));
+
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "split-window-right"));
+        SUMMA_TEST_ASSERT(seen_is(env, "((window-change))"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "other-window"));
+        SUMMA_TEST_ASSERT(seen_is(env, "((window-change))"));
+
+        /* kill-buffer runs while the buffer still exists. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/add-hook! \"kill-buffer-hook\""
+                                  "  (lambda (b) (note (and (member b (bred/buffer-list)) #t))))"
+                                  " (bred/kill-buffer!))",
+                                  "#t"));
+        hook_env_step(env, 0.0);
+        snprintf(expected,
+                 sizeof(expected),
+                 "((kill-buffer \"%s\") (#t) (buffer-switch \"*messages*\") (window-change))",
+                 name);
+        SUMMA_TEST_ASSERT(seen_is(env, expected));
+
+        /* A hook that kills or switches buffers cannot misdirect the kill or the save it interrupted. */
+        SUMMA_TEST_ASSERT(
+            eval_is(ed,
+                    "(begin (bred/switch-buffer! \"victim\") (bred/create-buffer! \"other\")"
+                    " (bred/remove-hook! \"kill-buffer-hook\") (bred/remove-hook! \"before-save-hook\")"
+                    " (bred/add-hook! \"kill-buffer-hook\""
+                    "   (lambda (b) (if (equal? b \"victim\") (bred/kill-buffer! \"*scratch*\"))))"
+                    " (bred/kill-buffer! \"victim\")"
+                    " (list (member \"victim\" (bred/buffer-list)) (member \"*scratch*\" (bred/buffer-list))"
+                    "       (and (member \"other\" (bred/buffer-list)) #t)))",
+                    "(#f #f #t)"));
+        SUMMA_TEST_ASSERT(
+            eval_is(ed,
+                    "(begin (bred/switch-buffer! \"other\") (bred/set-buffer-text! \"mine\")"
+                    " (bred/add-hook! \"before-save-hook\" (lambda (b) (bred/switch-buffer! \"elsewhere\"))) #t)",
+                    "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_save_active_buffer(ed, path));
+        SUMMA_TEST_ASSERT(file_is(path, "mine"));
+    }
+    remove(path);
+}
+
+static void test_scheme_exit_hook(void) {
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/bred_exit_363_%d.txt", (int)getpid());
+    SCOPED_HOOK_ENV(env) {
+        char expr[512];
+        snprintf(expr,
+                 sizeof(expr),
+                 "(bred/add-hook! \"exit-hook\" (lambda () (bred/switch-buffer! \"last\") (bred/insert! \"bye\")"
+                 " (bred/save-buffer! \"%s\")))",
+                 path);
+        SUMMA_TEST_ASSERT(eval_is(&env->ed, expr, "#t"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(access(path, F_OK) != 0);
+    }
+    SUMMA_TEST_ASSERT(file_is(path, "bye"));
+    remove(path);
+}
+
+static void test_scheme_buffer_local_hooks(void) {
+    SCOPED_HOOK_ENV(env) {
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/switch-buffer! \"b\") (bred/switch-buffer! \"a\")"
+                                  " (bred/add-hook! \"after-change-hook\" note #t)"
+                                  " (bred/add-hook! \"after-change-hook\" note #t)"
+                                  " (bred/add-hook! \"mode-hook\" (noter 'local) #t)"
+                                  " (bred/add-hook! \"mode-hook\" (noter 'global)) #t)",
+                                  "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "c-mode"));
+        SUMMA_TEST_ASSERT(seen_is(env, "((local) (global))"));
+
+        /* The hook follows its buffer, not the window, even when indices shift. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/insert! \"1\") (bred/switch-buffer! \"b\") (bred/insert! \"2\")"
+                                  " (bred/kill-buffer! \"*scratch*\"))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "c-mode"));
+        SUMMA_TEST_ASSERT(seen_is(env, "((global) (\"a\" 1 1 1))"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/switch-buffer! \"a\") (bred/insert! \"1\") #t)", "#t"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((\"a\" 1 1 1))"));
+
+        /* Local and global entries are removed separately. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/remove-hook! \"after-change-hook\" note)", "#f"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/remove-hook! \"mode-hook\")", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/run-hooks! \"mode-hook\")", "1"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/remove-hook! \"after-change-hook\" note #t)", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/remove-hook! \"mode-hook\" #f #t)", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/run-hooks! \"mode-hook\")", "0"));
+
+        /* Killing the buffer drops its hooks, after its own kill-buffer hook has run. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (take-seen!) (bred/add-hook! \"kill-buffer-hook\" note #t)"
+                                  " (bred/kill-buffer! \"b\") (bred/kill-buffer! \"a\") (take-seen!))",
+                                  "((\"a\"))"));
+        SUMMA_TEST_ASSERT_EQ(0u, ed->hooks[BRED_HOOK_KILL_BUFFER].count);
+    }
+}
+
+/* A mode callback borrows the selected window, which must not look like the user switching buffers. */
+static void test_scheme_hooks_and_mode_callbacks(void) {
+    SCOPED_HOOK_ENV(env) {
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/define-mode! \"View\" #:on-enter (lambda () (note 'enter))"
+                                  "   #:on-exit (lambda () (note 'exit)))"
+                                  " (bred/add-hook! \"buffer-switch-hook\" (noter 'switch))"
+                                  " (bred/add-hook! \"window-change-hook\" (noter 'window))"
+                                  " (bred/add-hook! \"kill-buffer-hook\" (noter 'kill)) #t)",
+                                  "#t"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (take-seen!) (bred/create-special-buffer! \"*view*\" \"View\" #:revert"
+                                  "   (lambda () (bred/exec-command! \"next-line\") (note (bred/buffer-name)))))",
+                                  "#t"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((enter) (\"*view*\"))"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/kill-buffer! \"*view*\")", "#t"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((kill \"*view*\") (exit))"));
+
+        /* Leaving a mode may kill the buffer, and then no hook runs for it. */
+        SUMMA_TEST_ASSERT(
+            eval_is(ed,
+                    "(begin (bred/define-mode! \"Gone\" #:on-exit (lambda () (bred/kill-buffer!)))"
+                    " (bred/switch-buffer! \"g\") (bred/set-buffer-mode! \"Gone\")"
+                    " (bred/add-hook! \"mode-hook\" (noter 'mode)) (take-seen!)"
+                    " (bred/set-buffer-mode! \"C\") (list (member \"g\" (bred/buffer-list)) (take-seen!)))",
+                    "(#f ((kill \"g\")))"));
+    }
+}
+
+static void test_scheme_failing_hooks_are_removed(void) {
+    SCOPED_HOOK_ENV(env) {
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/add-hook! \"pre-command-hook\" boom)"
+                                  " (bred/add-hook! \"pre-command-hook\" (lambda (name) (note 'fine))))",
+                                  "#t"));
+        /* Shown even though the command then writes to the echo area. */
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "c-mode"));
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "Hook error: ") != nullptr && strstr(ed->echo, "kaboom") != nullptr);
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "c-mode"));
+        SUMMA_TEST_ASSERT_EQ_STR("Major mode: C", ed->echo);
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "c-mode"));
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "Hook removed after 3 failures: ") != nullptr);
+        SUMMA_TEST_ASSERT(seen_is(env, "((boom) (fine) (boom) (fine) (boom) (fine))"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "c-mode"));
+        SUMMA_TEST_ASSERT(seen_is(env, "((fine))"));
+        SUMMA_TEST_ASSERT(messages_count_is(ed, "Hook error: ", 1u));
+        SUMMA_TEST_ASSERT(messages_count_is(ed, "Hook removed ", 1u));
+
+        /* Success in between starts the count again. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define n 0) (bred/add-hook! \"mode-hook\" (lambda ()"
+                                  "  (set! n (+ n 1)) (if (not (= 0 (modulo n 3))) (error \"flaky\")))))",
+                                  "#t"));
+        for (int i = 0; i < 9; ++i)
+            SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "c-mode"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "n", "9"));
+
+        /* Unknown names and wrong types raise. */
+        char out[256] = {0};
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/add-hook! \"nope-hook\" note)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/add-hook! \"exit-hook\" 5)", out, sizeof(out)));
+    }
+}
+
+static void test_scheme_timers(void) {
+    SCOPED_HOOK_ENV(env) {
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define late (bred/run-at-time 5 #f (noter 'late)))"
+                                  " (define early (bred/run-at-time 2.5 #f (noter 'early)))"
+                                  " (define canceled (bred/run-at-time 3 #f (noter 'canceled)))"
+                                  " (bred/cancel-timer! canceled))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/cancel-timer! canceled)", "#f"));
+        hook_env_step(env, 2.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "()"));
+        hook_env_step(env, 4.0); /* both are due: the earlier one goes first */
+        SUMMA_TEST_ASSERT(seen_is(env, "((early) (late))"));
+        hook_env_step(env, 100.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "()"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/cancel-timer! late)", "#f"));
+
+        /* Repeating: a long stall gives one call, not a burst. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (define tick (bred/run-at-time 1 2 (noter 'tick))) #t)", "#t"));
+        hook_env_step(env, 1.0);
+        hook_env_step(env, 1.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((tick))"));
+        hook_env_step(env, 1.0);
+        hook_env_step(env, 50.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((tick) (tick))"));
+        hook_env_step(env, 2.0);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/cancel-timer! tick)", "#t"));
+        hook_env_step(env, 10.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((tick))"));
+
+        /* A timer may cancel itself or another due timer; one it starts waits for the next update. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define self (bred/run-at-time 1 1 (lambda () (note 'self)"
+                                  "   (bred/cancel-timer! self) (bred/cancel-timer! other)"
+                                  "   (bred/run-at-time 0 #f (noter 'next)))))"
+                                  " (define other (bred/run-at-time 1.5 #f (noter 'other))) #t)",
+                                  "#t"));
+        hook_env_step(env, 2.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((self))"));
+        hook_env_step(env, 0.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((next))"));
+
+        /* Reported once, removed after three failures in a row. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (define bad (bred/run-at-time 1 1 boom)) #t)", "#t"));
+        hook_env_step(env, 1.0);
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "Timer error: ") != nullptr && strstr(ed->echo, "kaboom") != nullptr);
+        for (int i = 0; i < 5; ++i)
+            hook_env_step(env, 1.0);
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "Timer removed after 3 failures: ") != nullptr);
+        SUMMA_TEST_ASSERT(seen_is(env, "((boom) (boom) (boom))"));
+        SUMMA_TEST_ASSERT(messages_count_is(ed, "Timer error: ", 1u));
+        SUMMA_TEST_ASSERT(ed->timers == nullptr);
+
+        static const char* const BAD[] = {
+            "(bred/run-at-time -1 #f note)",
+            "(bred/run-at-time 1 0 note)",
+            "(bred/run-at-time 1 #t note)",
+            "(bred/run-at-time \"1\" #f note)",
+            "(bred/run-at-time 1 #f 5)",
+            "(bred/run-with-idle-timer 1 #f)",
+            "(bred/cancel-timer! 'x)",
+        };
+        for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); ++i) {
+            char out[256] = {0};
+            SUMMA_TEST_ASSERT_MSG(!bred_editor_eval_cstr(ed, BAD[i], out, sizeof(out)), BAD[i]);
+        }
+    }
+}
+
+static void test_scheme_idle_timers(void) {
+    SCOPED_HOOK_ENV(env) {
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/run-with-idle-timer 2 #f (noter 'once))"
+                                  " (define idle (bred/run-with-idle-timer 3 #t (noter 'idle))) #t)",
+                                  "#t"));
+        env->ed.test_clock_s += 1.5;
+        send_text_step(&env->eng, ed, "x"); /* input starts the wait again */
+        hook_env_step(env, 1.5);
+        SUMMA_TEST_ASSERT(seen_is(env, "()"));
+        hook_env_step(env, 5.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((once) (idle))"));
+        hook_env_step(env, 50.0); /* still the same idle period */
+        SUMMA_TEST_ASSERT(seen_is(env, "()"));
+        send_key_step(&env->eng, ed, KM_KEY_LEFT, 0);
+        hook_env_step(env, 3.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "((idle))"));
+        send_text_step(&env->eng, ed, "y");
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/cancel-timer! idle)", "#t"));
+        hook_env_step(env, 10.0);
+        SUMMA_TEST_ASSERT(seen_is(env, "()"));
+    }
+}
+
+static void test_reload_init_replaces_timers_and_hooks(void) {
+    char init_path[128];
+    snprintf(init_path, sizeof(init_path), "/tmp/bred_timer_init_%d.scm", (int)getpid());
+    const char* init_src = "(define ticks 0)\n(bred/run-at-time 1 1 (lambda () (set! ticks (+ ticks 1))))\n";
+    write_test_file(init_path, init_src, strlen(init_src));
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor            ed   = {0};
+    const BredInitOptions opts = {.init_file = init_path};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "reload-init"));
+    ed.test_clock_s = 1e9;
+    bred_editor_update(&ed, &eng.input);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "ticks", "1"));
     bred_editor_free(&ed);
     km_engine_free(&eng);
     remove(init_path);
@@ -6911,6 +7375,40 @@ static void test_extension_commands_unload_and_save(void) {
     }
 }
 
+/* Timers and buffer-local hooks follow their extension through a reload, a failed reload, and an unload. */
+static void test_extension_timers_and_local_hooks(void) {
+    SCOPED_EXT_ENV(env) {
+        BredEditor* ed      = &env->ed;
+        const char* version = "(bred/run-at-time 1 1 (lambda () (set! ticks (+ ticks 1))))\n"
+                              "(bred/add-hook! \"mode-hook\" (lambda () (set! modes (+ modes 1))) #t)\n";
+        const char* counts  = "(begin (bred/run-hooks! \"mode-hook\") (list ticks modes user))";
+        char        broken[512];
+        snprintf(broken, sizeof(broken), "%s(bred/cancel-timer! user-timer)\n(error \"boom\")\n", version);
+        ext_write(env, "tick.scm", version);
+        ext_start(env, true);
+        ed->test_clock_s = 100.0;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define ticks 0) (define modes 0) (define user 0)"
+                                  " (define user-timer (bred/run-at-time 1 1 (lambda () (set! user (+ user 1)))))"
+                                  " (bred/load-extension! \"tick\") (bred/reload-extension! \"tick\"))",
+                                  "#t"));
+        ed->test_clock_s = 101.0;
+        bred_editor_poll(ed);
+        SUMMA_TEST_ASSERT(eval_is(ed, counts, "(1 1 1)"));
+
+        ext_write(env, "tick.scm", broken);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(guard (e (#t 'raised)) (bred/reload-extension! \"tick\"))", "raised"));
+        ed->test_clock_s = 102.0;
+        bred_editor_poll(ed);
+        SUMMA_TEST_ASSERT(eval_is(ed, counts, "(2 2 2)"));
+
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/unload-extension! \"tick\")", "#t"));
+        ed->test_clock_s = 103.0;
+        bred_editor_poll(ed);
+        SUMMA_TEST_ASSERT(eval_is(ed, counts, "(2 2 3)"));
+    }
+}
+
 static void test_extension_modes(void) {
     static const char* const V1 = "(define todo-km (bred/make-keymap))\n"
                                   "(bred/define-command! \"todo-n\" (lambda () (bred/message! \"v1\")))\n"
@@ -7074,6 +7572,16 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_defcmd_describe_bindings_and_ttf);
     SUMMA_TEST_RUN(test_scheme_procedure_commands);
     SUMMA_TEST_RUN(test_scheme_procedure_hooks);
+    SUMMA_TEST_RUN(test_scheme_command_hooks);
+    SUMMA_TEST_RUN(test_scheme_after_change_hook);
+    SUMMA_TEST_RUN(test_scheme_buffer_and_window_hooks);
+    SUMMA_TEST_RUN(test_scheme_exit_hook);
+    SUMMA_TEST_RUN(test_scheme_buffer_local_hooks);
+    SUMMA_TEST_RUN(test_scheme_hooks_and_mode_callbacks);
+    SUMMA_TEST_RUN(test_scheme_failing_hooks_are_removed);
+    SUMMA_TEST_RUN(test_scheme_timers);
+    SUMMA_TEST_RUN(test_scheme_idle_timers);
+    SUMMA_TEST_RUN(test_reload_init_replaces_timers_and_hooks);
     SUMMA_TEST_RUN(test_scheme_list_commands_and_eval_expression);
     SUMMA_TEST_RUN(test_scheme_prompts);
     SUMMA_TEST_RUN(test_scheme_prompt_completion);
@@ -7117,6 +7625,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_extension_load_errors_keep_previous_version);
     SUMMA_TEST_RUN(test_extension_prompt_declarations);
     SUMMA_TEST_RUN(test_extension_commands_unload_and_save);
+    SUMMA_TEST_RUN(test_extension_timers_and_local_hooks);
     SUMMA_TEST_RUN(test_extension_modes);
     SUMMA_TEST_RUN(test_scheme_mode_callbacks_replace_themselves);
     return summa_test_end();
