@@ -57,6 +57,108 @@ R7RS-large: `list`, `vector`, `sort`, `set`, `charset`, `hash-table`, `ilist`, `
 `lseq`, `stream`, `box`, `ephemeron`, `comparator`, `regex`, `mapping`, `division`, `bitwise`, `fixnum`, `flonum`,
 `bytevector`, and `show`, each imported as `(scheme name)`.
 
+### Summa libraries
+
+Every summa Scheme binding is registered at startup and can be imported from init files, `*repl*`,
+`eval-buffer`, `.sld` libraries, and the MCP `eval_scheme` tool. Nothing is added to the global
+environment until you import it. The header of each binding (`include/summa/<name>/<name>_scheme.h`)
+documents its procedures.
+
+```scheme
+(import (summa json) (prefix (summa regex) re:))
+(cdr (assoc "name" (string->json "{\"name\": \"bred\"}")))  ; => "bred"
+(re:regex-find-all "TODO\\((\\w+)\\)" (bred/buffer-text))   ; => (("TODO(ann)" "ann") ...)
+```
+
+| Library               | Provides                                                                   |
+| --------------------- | -------------------------------------------------------------------------- |
+| `(summa base)`        | base16, base32, base64, base58, base85, z85, and bech32 encoding           |
+| `(summa bloom)`       | Bloom filters, HyperLogLog, and count-min sketches                         |
+| `(summa cbor)`        | CBOR encode and decode                                                     |
+| `(summa cidr)`        | IP address and CIDR range checks                                           |
+| `(summa color)`       | Color parsing, conversion, contrast, and mixing                            |
+| `(summa cron)`        | Cron expression matching and next/previous run                             |
+| `(summa crypto cose)` | COSE and CWT signing, MAC, and encryption                                  |
+| `(summa crypto)`      | SHA-1/256/512, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, X25519, Ed25519, hex |
+| `(summa csv)`         | CSV and TSV                                                                |
+| `(summa diff)`        | Line diffs, unified patches, and three-way merge                           |
+| `(summa dns)`         | DNS messages and `dns-resolve`                                             |
+| `(summa expr)`        | Arithmetic expression evaluator                                            |
+| `(summa fuzzy)`       | Fuzzy matching, ranking, and edit distance                                 |
+| `(summa glob)`        | Glob and gitignore matching                                                |
+| `(summa graph)`       | Graph search, ordering, and spanning trees                                 |
+| `(summa http client)` | HTTP requests, SSE, and WebSocket clients                                  |
+| `(summa http)`        | HTTP/HTTPS server, router, middleware, auth, forms, SSE, and WebSockets    |
+| `(summa ini)`         | INI and dotenv                                                             |
+| `(summa json)`        | `string->json` and `json->string`                                          |
+| `(summa kv)`          | Key-value store, in memory or on disk                                      |
+| `(summa log)`         | Structured logging                                                         |
+| `(summa markdown)`    | Markdown to HTML, ANSI, plain text, or AST                                 |
+| `(summa mime)`        | MIME types, multipart, and header words                                    |
+| `(summa msgpack)`     | MessagePack encode and decode                                              |
+| `(summa otp)`         | HOTP and TOTP codes                                                        |
+| `(summa path)`        | Path cleaning, joining, and splitting                                      |
+| `(summa pdf)`         | PDF rendering                                                              |
+| `(summa qrcode)`      | QR codes as SVG, text, or PBM                                              |
+| `(summa regex)`       | Linear-time regular expressions                                            |
+| `(summa rhema)`       | Datalog queries                                                            |
+| `(summa semver)`      | Semantic version parsing and ranges                                        |
+| `(summa sql)`         | Embedded SQL database                                                      |
+| `(summa stats)`       | Descriptive statistics and regression                                      |
+| `(summa tar)`         | tar and tar.gz archives                                                    |
+| `(summa template)`    | Mustache-style templates                                                   |
+| `(summa time)`        | Clocks, RFC 3339 and HTTP dates, and durations                             |
+| `(summa toml)`        | TOML                                                                       |
+| `(summa trie)`        | Prefix lookup and multi-pattern search                                     |
+| `(summa url)`         | URL parsing, building, and escaping                                        |
+| `(summa uuid)`        | UUIDs and ULIDs                                                            |
+| `(summa worker-pool)` | Background threads and futures                                             |
+| `(summa xml)`         | XML                                                                        |
+| `(summa yaml)`        | YAML                                                                       |
+
+For strings, use `(scheme base)` and `(scheme char)`. For files, use `(scheme file)` with
+`(summa path)`. No binding covers listing a directory yet.
+
+`(summa base)` and `(summa crypto)` both export `base64-encode` and `base64-decode`. Import one of
+them with `prefix` or `only` when you need both.
+
+### Calls that block
+
+Scheme runs on the UI thread, so these freeze the editor until they return:
+
+| Library               | Blocking calls                                                                                                                                                                                                                                              |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `(summa http client)` | `http-fetch`, `http-get`, `http-head`, `http-post`, `http-put`, `http-delete`, `http-query`, their `-json` and `-form` variants, `http-download`, `http-sse-subscribe`, `ws-connect`, `ws-client-recv`, and `http-client-wait!` before the request is ready |
+| `(summa dns)`         | `dns-resolve`                                                                                                                                                                                                                                               |
+| `(summa worker-pool)` | `future-get`, `worker-pool-wait`, `worker-pool-drain`, `worker-pool-shutdown!`                                                                                                                                                                              |
+| `(summa time)`        | `time-sleep-ms`                                                                                                                                                                                                                                             |
+
+HTTP requests and `dns-resolve` take a `timeout-ms` option to bound the wait.
+
+To keep the editor responsive, submit the request to a client. It runs on a background thread, and
+`http-client-ready?` tells you when `http-client-wait!` will return at once:
+
+```scheme
+(import (summa http client))
+(define status-client #f)
+(define status-request #f)
+
+(defcmd "fetch-status"
+  (set! status-client (or status-client (make-http-client)))
+  (set! status-request (http-client-submit! status-client "http://localhost:8080/status")))
+
+(defcmd "show-status"
+  (cond ((not status-request) (bred/message! "run fetch-status first"))
+        ((http-client-ready? status-request)
+         (bred/message! (http-response-body (http-client-wait! status-request)))
+         (set! status-request #f))
+        (else (bred/message! "still loading"))))
+```
+
+`https://` URLs only work against servers with Ed25519 certificates, which rules out most public
+hosts. Worker-pool tasks run in a separate interpreter that has the standard libraries and
+`(summa worker-pool)`, but no `bred/*` primitives and no other `(summa ...)` library.
+
 ## Commands and keys
 
 A command is a name, a procedure of no arguments, and optionally a doc string (up to 255 bytes), a category, and whether
@@ -574,5 +676,4 @@ These need C support that does not exist. Do not try to work around them; follow
 | Prompting for input or offering completions                                 | [#364](https://github.com/exokomodo/summa/issues/364) |
 | New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
-| `(summa ...)` libraries such as JSON, HTTP, and URL                         | [#368](https://github.com/exokomodo/summa/issues/368) |
 | Async HTTPS requests and streaming                                          | [#369](https://github.com/exokomodo/summa/issues/369) |

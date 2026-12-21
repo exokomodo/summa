@@ -784,29 +784,29 @@ static const SummaExpr__BuiltinDef* summa_expr__find_builtin(const char* name) {
 /* ── Lexer ────────────────────────────────────────────────────────────────── */
 
 typedef enum SummaExpr__TokKind {
-    TOK_EOF = 0,
-    TOK_NUM,
-    TOK_IDENT,
-    TOK_PLUS,
-    TOK_MINUS,
-    TOK_STAR,
-    TOK_POW,
-    TOK_SLASH,
-    TOK_PERCENT,
-    TOK_BANG,
-    TOK_EQ,
-    TOK_NE,
-    TOK_LT,
-    TOK_LE,
-    TOK_GT,
-    TOK_GE,
-    TOK_AND,
-    TOK_OR,
-    TOK_QMARK,
-    TOK_COLON,
-    TOK_LPAREN,
-    TOK_RPAREN,
-    TOK_COMMA,
+    SUMMA_EXPR__TOK_EOF = 0,
+    SUMMA_EXPR__TOK_NUM,
+    SUMMA_EXPR__TOK_IDENT,
+    SUMMA_EXPR__TOK_PLUS,
+    SUMMA_EXPR__TOK_MINUS,
+    SUMMA_EXPR__TOK_STAR,
+    SUMMA_EXPR__TOK_POW,
+    SUMMA_EXPR__TOK_SLASH,
+    SUMMA_EXPR__TOK_PERCENT,
+    SUMMA_EXPR__TOK_BANG,
+    SUMMA_EXPR__TOK_EQ,
+    SUMMA_EXPR__TOK_NE,
+    SUMMA_EXPR__TOK_LT,
+    SUMMA_EXPR__TOK_LE,
+    SUMMA_EXPR__TOK_GT,
+    SUMMA_EXPR__TOK_GE,
+    SUMMA_EXPR__TOK_AND,
+    SUMMA_EXPR__TOK_OR,
+    SUMMA_EXPR__TOK_QMARK,
+    SUMMA_EXPR__TOK_COLON,
+    SUMMA_EXPR__TOK_LPAREN,
+    SUMMA_EXPR__TOK_RPAREN,
+    SUMMA_EXPR__TOK_COMMA,
 } SummaExpr__TokKind;
 
 typedef struct SummaExpr__Tok {
@@ -860,7 +860,7 @@ static SummaExprStatus summa_expr__next_tok(SummaExpr__Parser* p) {
         p->pos += 1u;
     }
     if (p->pos >= p->len) {
-        p->tok = (SummaExpr__Tok){.kind = TOK_EOF, .offset = p->pos};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_EOF, .offset = p->pos};
         return SUMMA_EXPR_OK;
     }
 
@@ -887,7 +887,7 @@ static SummaExprStatus summa_expr__next_tok(SummaExpr__Parser* p) {
                                        start,
                                        digits == 0u ? "invalid hexadecimal literal" : "hexadecimal literal overflow");
         }
-        p->tok = (SummaExpr__Tok){.kind = TOK_NUM, .offset = start, .len = p->pos - start, .num = val};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_NUM, .offset = start, .len = p->pos - start, .num = val};
         return SUMMA_EXPR_OK;
     }
 
@@ -928,7 +928,7 @@ static SummaExprStatus summa_expr__next_tok(SummaExpr__Parser* p) {
         if (!ok) {
             return summa_expr__set_err(p->err, SUMMA_EXPR_ERR_OVERFLOW, start, "numeric literal out of range");
         }
-        p->tok = (SummaExpr__Tok){.kind = TOK_NUM, .offset = start, .len = tlen, .num = val};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_NUM, .offset = start, .len = tlen, .num = val};
         return SUMMA_EXPR_OK;
     }
 
@@ -937,7 +937,7 @@ static SummaExprStatus summa_expr__next_tok(SummaExpr__Parser* p) {
         while (p->pos < p->len && summa_expr__is_ident_cont(p->src[p->pos])) {
             p->pos += 1u;
         }
-        p->tok = (SummaExpr__Tok){.kind = TOK_IDENT, .offset = start, .len = p->pos - start};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_IDENT, .offset = start, .len = p->pos - start};
         return SUMMA_EXPR_OK;
     }
 
@@ -945,87 +945,87 @@ static SummaExprStatus summa_expr__next_tok(SummaExpr__Parser* p) {
     p->pos += 1u;
     switch (c) {
     case '+':
-        p->tok = (SummaExpr__Tok){.kind = TOK_PLUS, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_PLUS, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     case '-':
-        p->tok = (SummaExpr__Tok){.kind = TOK_MINUS, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_MINUS, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     case '*':
         if (next == '*') {
             p->pos += 1u;
-            p->tok = (SummaExpr__Tok){.kind = TOK_POW, .offset = start, .len = 2u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_POW, .offset = start, .len = 2u};
         } else {
-            p->tok = (SummaExpr__Tok){.kind = TOK_STAR, .offset = start, .len = 1u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_STAR, .offset = start, .len = 1u};
         }
         return SUMMA_EXPR_OK;
     case '^':
-        p->tok = (SummaExpr__Tok){.kind = TOK_POW, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_POW, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     case '/':
-        p->tok = (SummaExpr__Tok){.kind = TOK_SLASH, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_SLASH, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     case '%':
-        p->tok = (SummaExpr__Tok){.kind = TOK_PERCENT, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_PERCENT, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     case '!':
         if (next == '=') {
             p->pos += 1u;
-            p->tok = (SummaExpr__Tok){.kind = TOK_NE, .offset = start, .len = 2u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_NE, .offset = start, .len = 2u};
         } else {
-            p->tok = (SummaExpr__Tok){.kind = TOK_BANG, .offset = start, .len = 1u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_BANG, .offset = start, .len = 1u};
         }
         return SUMMA_EXPR_OK;
     case '=':
         if (next == '=') {
             p->pos += 1u;
-            p->tok = (SummaExpr__Tok){.kind = TOK_EQ, .offset = start, .len = 2u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_EQ, .offset = start, .len = 2u};
             return SUMMA_EXPR_OK;
         }
         return summa_expr__set_err(p->err, SUMMA_EXPR_ERR_SYNTAX, start, "unexpected '=' (use '==' for equality)");
     case '<':
         if (next == '=') {
             p->pos += 1u;
-            p->tok = (SummaExpr__Tok){.kind = TOK_LE, .offset = start, .len = 2u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_LE, .offset = start, .len = 2u};
         } else {
-            p->tok = (SummaExpr__Tok){.kind = TOK_LT, .offset = start, .len = 1u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_LT, .offset = start, .len = 1u};
         }
         return SUMMA_EXPR_OK;
     case '>':
         if (next == '=') {
             p->pos += 1u;
-            p->tok = (SummaExpr__Tok){.kind = TOK_GE, .offset = start, .len = 2u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_GE, .offset = start, .len = 2u};
         } else {
-            p->tok = (SummaExpr__Tok){.kind = TOK_GT, .offset = start, .len = 1u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_GT, .offset = start, .len = 1u};
         }
         return SUMMA_EXPR_OK;
     case '&':
         if (next == '&') {
             p->pos += 1u;
-            p->tok = (SummaExpr__Tok){.kind = TOK_AND, .offset = start, .len = 2u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_AND, .offset = start, .len = 2u};
             return SUMMA_EXPR_OK;
         }
         return summa_expr__set_err(p->err, SUMMA_EXPR_ERR_SYNTAX, start, "unexpected '&' (use '&&' for logical and)");
     case '|':
         if (next == '|') {
             p->pos += 1u;
-            p->tok = (SummaExpr__Tok){.kind = TOK_OR, .offset = start, .len = 2u};
+            p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_OR, .offset = start, .len = 2u};
             return SUMMA_EXPR_OK;
         }
         return summa_expr__set_err(p->err, SUMMA_EXPR_ERR_SYNTAX, start, "unexpected '|' (use '||' for logical or)");
     case '?':
-        p->tok = (SummaExpr__Tok){.kind = TOK_QMARK, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_QMARK, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     case ':':
-        p->tok = (SummaExpr__Tok){.kind = TOK_COLON, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_COLON, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     case '(':
-        p->tok = (SummaExpr__Tok){.kind = TOK_LPAREN, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_LPAREN, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     case ')':
-        p->tok = (SummaExpr__Tok){.kind = TOK_RPAREN, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_RPAREN, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     case ',':
-        p->tok = (SummaExpr__Tok){.kind = TOK_COMMA, .offset = start, .len = 1u};
+        p->tok = (SummaExpr__Tok){.kind = SUMMA_EXPR__TOK_COMMA, .offset = start, .len = 1u};
         return SUMMA_EXPR_OK;
     default:
         return summa_expr__set_err(p->err, SUMMA_EXPR_ERR_SYNTAX, start, "unexpected character");
@@ -1120,14 +1120,14 @@ static SummaExprStatus summa_expr__parse_call(SummaExpr__Parser* p, const char* 
     }
 
     if (strcmp(name, "if") == 0) {
-        if (p->tok.kind == TOK_RPAREN) {
+        if (p->tok.kind == SUMMA_EXPR__TOK_RPAREN) {
             return summa_expr__set_err_ident(p->err, SUMMA_EXPR_ERR_ARITY, call_off, "function expects 3 args:", name);
         }
         st = summa_expr__parse_bp(p, 0);
         if (st != SUMMA_EXPR_OK) {
             return st;
         }
-        if (p->tok.kind != TOK_COMMA) {
+        if (p->tok.kind != SUMMA_EXPR__TOK_COMMA) {
             return summa_expr__set_err(p->err, SUMMA_EXPR_ERR_ARITY, p->tok.offset, "if() expects 3 arguments");
         }
         st = summa_expr__next_tok(p);
@@ -1143,7 +1143,7 @@ static SummaExprStatus summa_expr__parse_call(SummaExpr__Parser* p, const char* 
         if (st != SUMMA_EXPR_OK) {
             return st;
         }
-        if (p->tok.kind != TOK_COMMA) {
+        if (p->tok.kind != SUMMA_EXPR__TOK_COMMA) {
             return summa_expr__set_err(p->err, SUMMA_EXPR_ERR_ARITY, p->tok.offset, "if() expects 3 arguments");
         }
         st = summa_expr__next_tok(p);
@@ -1160,7 +1160,7 @@ static SummaExprStatus summa_expr__parse_call(SummaExpr__Parser* p, const char* 
         if (st != SUMMA_EXPR_OK) {
             return st;
         }
-        if (p->tok.kind != TOK_RPAREN) {
+        if (p->tok.kind != SUMMA_EXPR__TOK_RPAREN) {
             return summa_expr__set_err(p->err, SUMMA_EXPR_ERR_ARITY, p->tok.offset, "if() expects 3 arguments");
         }
         p->prog->ops[jmp_end_idx].arg = (uint32_t)p->prog->op_count;
@@ -1168,7 +1168,7 @@ static SummaExprStatus summa_expr__parse_call(SummaExpr__Parser* p, const char* 
     }
 
     size_t argc = 0u;
-    if (p->tok.kind != TOK_RPAREN) {
+    if (p->tok.kind != SUMMA_EXPR__TOK_RPAREN) {
         for (;;) {
             if (argc >= SUMMA_EXPR__MAX_ARGS) {
                 return summa_expr__set_err_ident(p->err, SUMMA_EXPR_ERR_ARITY, call_off, "too many args for", name);
@@ -1178,7 +1178,7 @@ static SummaExprStatus summa_expr__parse_call(SummaExpr__Parser* p, const char* 
                 return st;
             }
             argc += 1u;
-            if (p->tok.kind == TOK_COMMA) {
+            if (p->tok.kind == SUMMA_EXPR__TOK_COMMA) {
                 st = summa_expr__next_tok(p);
                 if (st != SUMMA_EXPR_OK) {
                     return st;
@@ -1188,9 +1188,10 @@ static SummaExprStatus summa_expr__parse_call(SummaExpr__Parser* p, const char* 
             break;
         }
     }
-    if (p->tok.kind != TOK_RPAREN) {
+    if (p->tok.kind != SUMMA_EXPR__TOK_RPAREN) {
         return summa_expr__set_err(p->err,
-                                   p->tok.kind == TOK_EOF ? SUMMA_EXPR_ERR_UNEXPECTED_EOF : SUMMA_EXPR_ERR_SYNTAX,
+                                   p->tok.kind == SUMMA_EXPR__TOK_EOF ? SUMMA_EXPR_ERR_UNEXPECTED_EOF
+                                                                      : SUMMA_EXPR_ERR_SYNTAX,
                                    p->tok.offset,
                                    "expected ')' after arguments");
     }
@@ -1225,12 +1226,12 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
     SummaExprStatus st = SUMMA_EXPR_OK;
     SummaExpr__Tok  t  = p->tok;
 
-    if (t.kind == TOK_EOF) {
+    if (t.kind == SUMMA_EXPR__TOK_EOF) {
         st = summa_expr__set_err(p->err, SUMMA_EXPR_ERR_UNEXPECTED_EOF, t.offset, "expected expression");
         goto done;
     }
 
-    if (t.kind == TOK_NUM) {
+    if (t.kind == SUMMA_EXPR__TOK_NUM) {
         uint32_t cidx = 0u;
         st            = summa_expr__add_const(p, t.num, &cidx);
         if (st == SUMMA_EXPR_OK) {
@@ -1239,7 +1240,7 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
         if (st == SUMMA_EXPR_OK) {
             st = summa_expr__next_tok(p);
         }
-    } else if (t.kind == TOK_IDENT) {
+    } else if (t.kind == SUMMA_EXPR__TOK_IDENT) {
         char* name = summa_expr__strdup_n(p->src + t.offset, t.len);
         if (!name) {
             st = summa_expr__set_err(p->err, SUMMA_EXPR_ERR_OUT_OF_MEMORY, t.offset, nullptr);
@@ -1250,7 +1251,7 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
             free(name);
             goto done;
         }
-        if (p->tok.kind == TOK_LPAREN) {
+        if (p->tok.kind == SUMMA_EXPR__TOK_LPAREN) {
             st = summa_expr__parse_call(p, name, t.offset);
         } else if (strcmp(name, "true") == 0) {
             uint32_t cidx = 0u;
@@ -1291,12 +1292,12 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
             }
         }
         free(name);
-    } else if (t.kind == TOK_PLUS) {
+    } else if (t.kind == SUMMA_EXPR__TOK_PLUS) {
         st = summa_expr__next_tok(p);
         if (st == SUMMA_EXPR_OK) {
             st = summa_expr__parse_bp(p, 75);
         }
-    } else if (t.kind == TOK_MINUS) {
+    } else if (t.kind == SUMMA_EXPR__TOK_MINUS) {
         st = summa_expr__next_tok(p);
         if (st == SUMMA_EXPR_OK) {
             st = summa_expr__parse_bp(p, 75);
@@ -1304,7 +1305,7 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
         if (st == SUMMA_EXPR_OK) {
             st = summa_expr__emit(p, (SummaExprInstr){.op = OP_NEG}, nullptr);
         }
-    } else if (t.kind == TOK_BANG) {
+    } else if (t.kind == SUMMA_EXPR__TOK_BANG) {
         st = summa_expr__next_tok(p);
         if (st == SUMMA_EXPR_OK) {
             st = summa_expr__parse_bp(p, 75);
@@ -1312,18 +1313,18 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
         if (st == SUMMA_EXPR_OK) {
             st = summa_expr__emit(p, (SummaExprInstr){.op = OP_NOT}, nullptr);
         }
-    } else if (t.kind == TOK_LPAREN) {
+    } else if (t.kind == SUMMA_EXPR__TOK_LPAREN) {
         st = summa_expr__next_tok(p);
         if (st == SUMMA_EXPR_OK) {
             st = summa_expr__parse_bp(p, 0);
         }
         if (st == SUMMA_EXPR_OK) {
-            if (p->tok.kind != TOK_RPAREN) {
-                st =
-                    summa_expr__set_err(p->err,
-                                        p->tok.kind == TOK_EOF ? SUMMA_EXPR_ERR_UNEXPECTED_EOF : SUMMA_EXPR_ERR_SYNTAX,
-                                        p->tok.offset,
-                                        "expected ')'");
+            if (p->tok.kind != SUMMA_EXPR__TOK_RPAREN) {
+                st = summa_expr__set_err(p->err,
+                                         p->tok.kind == SUMMA_EXPR__TOK_EOF ? SUMMA_EXPR_ERR_UNEXPECTED_EOF
+                                                                            : SUMMA_EXPR_ERR_SYNTAX,
+                                         p->tok.offset,
+                                         "expected ')'");
             } else {
                 st = summa_expr__next_tok(p);
             }
@@ -1341,42 +1342,42 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
         int                lbp = 0;
         int                rbp = 0;
         switch (op) {
-        case TOK_QMARK:
+        case SUMMA_EXPR__TOK_QMARK:
             lbp = 10;
             rbp = 9;
             break;
-        case TOK_OR:
+        case SUMMA_EXPR__TOK_OR:
             lbp = 20;
             rbp = 21;
             break;
-        case TOK_AND:
+        case SUMMA_EXPR__TOK_AND:
             lbp = 30;
             rbp = 31;
             break;
-        case TOK_EQ:
-        case TOK_NE:
+        case SUMMA_EXPR__TOK_EQ:
+        case SUMMA_EXPR__TOK_NE:
             lbp = 40;
             rbp = 41;
             break;
-        case TOK_LT:
-        case TOK_LE:
-        case TOK_GT:
-        case TOK_GE:
+        case SUMMA_EXPR__TOK_LT:
+        case SUMMA_EXPR__TOK_LE:
+        case SUMMA_EXPR__TOK_GT:
+        case SUMMA_EXPR__TOK_GE:
             lbp = 50;
             rbp = 51;
             break;
-        case TOK_PLUS:
-        case TOK_MINUS:
+        case SUMMA_EXPR__TOK_PLUS:
+        case SUMMA_EXPR__TOK_MINUS:
             lbp = 60;
             rbp = 61;
             break;
-        case TOK_STAR:
-        case TOK_SLASH:
-        case TOK_PERCENT:
+        case SUMMA_EXPR__TOK_STAR:
+        case SUMMA_EXPR__TOK_SLASH:
+        case SUMMA_EXPR__TOK_PERCENT:
             lbp = 70;
             rbp = 71;
             break;
-        case TOK_POW:
+        case SUMMA_EXPR__TOK_POW:
             lbp = 80;
             rbp = 79;
             break;
@@ -1391,7 +1392,7 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
             goto done;
         }
 
-        if (op == TOK_QMARK) {
+        if (op == SUMMA_EXPR__TOK_QMARK) {
             size_t jfalse_idx = 0u;
             st                = summa_expr__emit(p, (SummaExprInstr){.op = OP_JMP_IF_FALSE}, &jfalse_idx);
             if (st != SUMMA_EXPR_OK) {
@@ -1401,12 +1402,12 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
             if (st != SUMMA_EXPR_OK) {
                 goto done;
             }
-            if (p->tok.kind != TOK_COLON) {
-                st =
-                    summa_expr__set_err(p->err,
-                                        p->tok.kind == TOK_EOF ? SUMMA_EXPR_ERR_UNEXPECTED_EOF : SUMMA_EXPR_ERR_SYNTAX,
-                                        p->tok.offset,
-                                        "expected ':' in ternary expression");
+            if (p->tok.kind != SUMMA_EXPR__TOK_COLON) {
+                st = summa_expr__set_err(p->err,
+                                         p->tok.kind == SUMMA_EXPR__TOK_EOF ? SUMMA_EXPR_ERR_UNEXPECTED_EOF
+                                                                            : SUMMA_EXPR_ERR_SYNTAX,
+                                         p->tok.offset,
+                                         "expected ':' in ternary expression");
                 goto done;
             }
             st = summa_expr__next_tok(p);
@@ -1420,10 +1421,12 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
             continue;
         }
 
-        if (op == TOK_AND || op == TOK_OR) {
+        if (op == SUMMA_EXPR__TOK_AND || op == SUMMA_EXPR__TOK_OR) {
             size_t jmp_idx = 0u;
             st             = summa_expr__emit(
-                p, (SummaExprInstr){.op = (op == TOK_AND) ? OP_JMP_IF_FALSE_BOOL : OP_JMP_IF_TRUE_BOOL}, &jmp_idx);
+                p,
+                (SummaExprInstr){.op = (op == SUMMA_EXPR__TOK_AND) ? OP_JMP_IF_FALSE_BOOL : OP_JMP_IF_TRUE_BOOL},
+                &jmp_idx);
             if (st != SUMMA_EXPR_OK) {
                 goto done;
             }
@@ -1445,40 +1448,40 @@ static SummaExprStatus summa_expr__parse_bp(SummaExpr__Parser* p, int min_bp) {
         }
         uint8_t vm_op = OP_ADD;
         switch (op) {
-        case TOK_PLUS:
+        case SUMMA_EXPR__TOK_PLUS:
             vm_op = OP_ADD;
             break;
-        case TOK_MINUS:
+        case SUMMA_EXPR__TOK_MINUS:
             vm_op = OP_SUB;
             break;
-        case TOK_STAR:
+        case SUMMA_EXPR__TOK_STAR:
             vm_op = OP_MUL;
             break;
-        case TOK_SLASH:
+        case SUMMA_EXPR__TOK_SLASH:
             vm_op = OP_DIV;
             break;
-        case TOK_PERCENT:
+        case SUMMA_EXPR__TOK_PERCENT:
             vm_op = OP_MOD;
             break;
-        case TOK_POW:
+        case SUMMA_EXPR__TOK_POW:
             vm_op = OP_POW;
             break;
-        case TOK_EQ:
+        case SUMMA_EXPR__TOK_EQ:
             vm_op = OP_EQ;
             break;
-        case TOK_NE:
+        case SUMMA_EXPR__TOK_NE:
             vm_op = OP_NE;
             break;
-        case TOK_LT:
+        case SUMMA_EXPR__TOK_LT:
             vm_op = OP_LT;
             break;
-        case TOK_LE:
+        case SUMMA_EXPR__TOK_LE:
             vm_op = OP_LE;
             break;
-        case TOK_GT:
+        case SUMMA_EXPR__TOK_GT:
             vm_op = OP_GT;
             break;
-        case TOK_GE:
+        case SUMMA_EXPR__TOK_GE:
             vm_op = OP_GE;
             break;
         default:
@@ -1515,7 +1518,7 @@ SummaExprStatus summa_expr_compile(const char* src, size_t len, SummaExprProgram
     if (st == SUMMA_EXPR_OK) {
         st = summa_expr__parse_bp(&parser, 0);
     }
-    if (st == SUMMA_EXPR_OK && parser.tok.kind != TOK_EOF) {
+    if (st == SUMMA_EXPR_OK && parser.tok.kind != SUMMA_EXPR__TOK_EOF) {
         st = summa_expr__set_err(out_err, SUMMA_EXPR_ERR_SYNTAX, parser.tok.offset, "unexpected trailing token");
     }
     if (st != SUMMA_EXPR_OK) {

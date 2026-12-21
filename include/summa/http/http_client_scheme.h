@@ -1947,6 +1947,36 @@ static SummaSchemeError summa_http_cli_scm__native_client_wait(const SummaScheme
     return scm_err;
 }
 
+/* Lets a caller that must not block (an editor, a game loop) poll before http-client-wait!. */
+static SummaSchemeError summa_http_cli_scm__native_client_ready([[maybe_unused]] const SummaSchemeEnvironment env,
+                                                                const SummaList                               args,
+                                                                [[maybe_unused]] void*                        userdata,
+                                                                SummaSchemeValue*                             out) {
+    if (!args || args->length != 1u)
+        return summa_make_error("http-client-ready? - expects 1 request handle argument");
+
+    const int64_t req_id = summa_http_cli_scm__parse_handle_id(&args->value[0], "%summa-http-client-req");
+    if (req_id <= 0)
+        return summa_make_error("http-client-ready? - invalid request handle");
+
+    bool found = false;
+    bool done  = false;
+    summa_http_cli_scm__lock();
+    for (size_t i = 0u; i < SUMMA_HTTP_CLI_SCM_MAX_REQS; ++i) {
+        if (SUMMA_HTTP_CLI_SCM__REQS[i] && SUMMA_HTTP_CLI_SCM__REQS[i]->id == (uint64_t)req_id) {
+            found = true;
+            done  = summa_http_client_done(SUMMA_HTTP_CLI_SCM__REQS[i]->c_handle);
+            break;
+        }
+    }
+    summa_http_cli_scm__unlock();
+
+    if (!found)
+        return summa_make_error("http-client-ready? - unknown or already completed request handle");
+    *out = summa_make_scheme_boolean(done);
+    return summa_success();
+}
+
 static SummaSchemeError summa_http_cli_scm__native_client_cancel([[maybe_unused]] const SummaSchemeEnvironment env,
                                                                  const SummaList                               args,
                                                                  [[maybe_unused]] void* userdata,
@@ -2823,6 +2853,7 @@ bool summa_http_client_scheme_register(SummaSchemeEnvironment env) {
         {"http-download", summa_http_cli_scm__native_download},
         {"make-http-client", summa_http_cli_scm__native_make_client},
         {"http-client-submit!", summa_http_cli_scm__native_client_submit},
+        {"http-client-ready?", summa_http_cli_scm__native_client_ready},
         {"http-client-wait!", summa_http_cli_scm__native_client_wait},
         {"http-client-cancel!", summa_http_cli_scm__native_client_cancel},
         {"http-client-stats", summa_http_cli_scm__native_client_stats},

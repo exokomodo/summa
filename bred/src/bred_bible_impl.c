@@ -13,7 +13,8 @@
  * not already instantiated inside komodo/src/km_summa_impl.c.
  *
  * WORKER_POOL, ARENA, JSON, REGEX, DEFLATE, PNG, ZIP, TTF, and IMAGE live in
- * komodo/src/km_summa_impl.c and must not be defined here.
+ * komodo/src/km_summa_impl.c and must not be defined here. HTTP and the rest of
+ * the headers behind the Scheme bindings live in bred_scheme_libs_impl.c.
  */
 
 #define SUMMA_USFM_IMPLEMENTATION
@@ -24,16 +25,6 @@
 
 #define SUMMA_UTF8_IMPLEMENTATION
 #include <summa/utf8/utf8.h>
-
-#define SUMMA_HTTP_IMPLEMENTATION
-#define SUMMA_HTTP_HEADERS_IMPLEMENTATION
-#define SUMMA_HTTP_JSON_IMPLEMENTATION
-#define SUMMA_HTTP_FORM_IMPLEMENTATION
-#define SUMMA_HTTP_STREAM_IMPLEMENTATION
-#define SUMMA_HTTP_SSE_IMPLEMENTATION
-#define SUMMA_HTTP_WS_IMPLEMENTATION
-#define SUMMA_HTTP_CLIENT_IMPLEMENTATION
-#include <summa/http/http_client.h>
 
 #define SUMMA_X509_IMPLEMENTATION
 #define SUMMA_TLS13_IMPLEMENTATION

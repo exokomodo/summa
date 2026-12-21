@@ -12,6 +12,12 @@
 void bred_scheme_attach(BredEditor* ed);
 void bred_scheme_free(BredEditor* ed);
 
+/* Makes every summa Scheme binding importable as (summa ...) in the editor's interpreter. */
+void bred_scheme_register_summa_libs(BredEditor* ed);
+/* Stops the servers, clients, pools, and stores Scheme code left open. They are process-wide, so
+ * this also closes those of any other live editor. Call it while the interpreter is still alive. */
+void bred_scheme_shutdown_summa_libs(void);
+
 bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override);
 bool bred_scheme_load_file(BredEditor* ed, const char* path, char* err_buf, size_t err_cap);
 bool bred_scheme_reload_init(BredEditor* ed);
