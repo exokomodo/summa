@@ -7,7 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SUMMA_GLOB_IMPLEMENTATION
 #include <summa/glob/glob.h>
 
 /* ── Registry ───────────────────────────────────────────────────────────────── */
