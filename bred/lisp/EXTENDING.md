@@ -28,8 +28,8 @@ Everything shares one global environment, so prefix your own names (`my/...`) an
 Startup order:
 
 1. The runtime `init.scm` in `bred/lisp/`, which loads `helpers.scm`, `theme.scm`, `modes.scm`, `commands.scm`,
-   `keybindings.scm`, and `scratch.scm`. The directory comes from `--lisp-dir`, then `BRED_LISP_DIR`, then the Bazel
-   runfiles or a path relative to the executable, then `bred/lisp` in the workspace.
+   `keybindings.scm`, `scratch.scm`, and `bagit/main.scm`. The directory comes from `--lisp-dir`, then
+   `BRED_LISP_DIR`, then the Bazel runfiles or a path relative to the executable, then `bred/lisp` in the workspace.
 2. One user init file: the `--init PATH` file if given, otherwise `~/.config/bred/init.scm`, otherwise `~/.bred.scm`.
    Only the first that exists is loaded.
 3. Every [extension](#extensions) in `~/.config/bred/extensions/`.
@@ -373,7 +373,7 @@ server does not load the directory at startup, so load what you need by name.
   primitive edits another buffer by name; switch to it first.
 - Entries marked "→ ok" return `#t` on success and `#f` when the action could not be done.
 - A wrong argument type raises an error, as does editing a read-only buffer. Catch either with `guard`.
-- Older `bred-foo` spellings exist for the `bred/foo` primitives under fonts, make, project, and bagit.
+- Older `bred-foo` spellings exist for the `bred/foo` primitives under fonts, make, and project.
   Use the `bred/` names.
 - `[x]` is optional. For an optional directory, `#f` means the default.
 
@@ -473,8 +473,6 @@ read-only, closes it. A side window keeps its share of the frame when the frame 
   edits around them; an edit inside one removes it, and `bred/set-buffer-text!` removes them all.
 - `(bred/set-mode-line! text)` → `#t`. Replaces the active buffer's status line; `#f` restores it.
 - `(bred/set-header-line! text)` → `#t`. Shows a line above the active buffer's text; `#f` removes it.
-
-The Bagit status buffer draws its own status line and ignores the last two.
 
 ### Faces
 
@@ -608,8 +606,6 @@ A special buffer is a read-only view that a procedure fills, such as a list or a
 A revert procedure takes no arguments and runs with its buffer active and writable. Afterwards the buffer is
 unmodified, read-only unless it was created with `#:writable #t`, and point is back on the line it was on. `q` leaves a
 read-only buffer unless its mode binds `q`.
-Special buffers written in C, such as Bagit status, handle their own keys before a major mode's keymap, but after those
-of minor modes.
 
 ### Commands, keys, and messages
 
@@ -813,13 +809,20 @@ stopping the request.
 
 ### Git (bagit)
 
-- `(bred/bagit-status! [dir])` → ok. Opens the status buffer; the entries below act on the repository it opened.
-- `(bred/bagit-refresh!)` → ok.
-- `(bred/bagit-repo-root)` → repository root, or `""`.
-- `(bred/bagit-branch)` → current branch, or `""`.
-- `(bred/bagit-stage-all!)` → ok. Runs `git add -A`.
-- `(bred/bagit-unstage-all!)` → ok.
-- `(bred/bagit-running?)` → `#t` while a background git command is running.
+Bagit, the git client, is plain Scheme in `bred/lisp/bagit/` (`git.scm` runs and parses git, `status.scm` draws
+`*bagit*`, `ops.scm` holds the git operations and views, `menu.scm` the transient menus, and `main.scm` the commands,
+faces, modes, and `C-x g`). Keys and buttons call procedures by their global names, so reloading one of those files with
+`bred/load-file` changes the running client, and its state survives the reload. The commands are `bagit`,
+`bagit-status`, `bagit-refresh`, `bagit-log`, `bagit-diff`, and `bagit-process`. Procedures for scripts:
+
+- `(bagit/status! [dir])` opens `*bagit*` for the repository holding `dir`, the active file, or the project.
+- `(bagit/refresh!)` reruns git and redraws.
+- `(bagit/repo-root)` and `(bagit/branch)` → strings, `""` before a repository is open.
+- `(bagit/running?)` → `#t` while a background fetch, pull, or push runs. `(bagit/last-ok?)` tells how it ended.
+- `(bagit/count kind)` → number of `'untracked`, `'unstaged`, `'staged`, `'stashes`, or `'recent` entries.
+- `(bagit/stage-all!)` and `(bagit/unstage-all!)`.
+- `(bagit/flag name)` and `(bagit/set-flag! name on?)` read and set menu switches such as `'commit-signoff`.
+- `(bagit/run args)` → `(ok stdout stderr exit)` for `git` with the list `args` in the repository root.
 
 ### Bible reader
 

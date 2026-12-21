@@ -1,4 +1,3 @@
-#include <bred/bred_bagit.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
@@ -260,15 +259,12 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
     float modeline_h = 22.0f;
     bred_input_font_metrics(ed, nullptr, nullptr, &modeline_h);
 
-    if (bred_bagit_popup_handle_mouse(ed, input))
-        return true;
     if (bred_dbg_toolbar_handle_mouse(ed, input))
         return true;
     if (bred_dbg_sidebar_handle_mouse(ed, input))
         return true;
     if (bred_tab_bar_handle_mouse(ed, input))
         return true;
-    if (bred_bagit_pane_handle_mouse(ed, input))
         return true;
 
     if (ed->mouse_dragging_scrollbar) {
@@ -667,7 +663,6 @@ static bool bred_minor_mode_claims(BredEditor* ed, const KmInputState* input) {
 void bred_editor_poll(BredEditor* ed) {
     if (!ed)
         return;
-    bred_bagit_poll(ed);
     bred_process_poll(ed);
     bred_timer_poll(ed);
     bred_dbg_poll(ed);
@@ -705,8 +700,6 @@ static void bred_update_step(BredEditor* ed, const KmInputState* input) {
 
     BredBuffer* chk_buf = bred_editor_active_buffer(ed);
     if (ctrl && input->keys_pressed['g'] && (!chk_buf || chk_buf->kind != BRED_BUF_TERM)) {
-        if (bred_bagit_popup_active(ed) && bred_bagit_handle_key(ed, input))
-            return;
         bred_editor_exec_command(ed, "keyboard-quit");
         return;
     }
@@ -794,7 +787,6 @@ static void bred_update_step(BredEditor* ed, const KmInputState* input) {
             return;
         }
     }
-    if (!claimed && (bred_bagit_handle_key(ed, input) || bred_project_handle_special_key(ed, input)))
         return;
 
     size_t blines        = buf->line_count;

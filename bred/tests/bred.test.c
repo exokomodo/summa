@@ -1507,7 +1507,11 @@ static void test_disk_scheme_runtime_typed_api_and_hooks(void) {
     SUMMA_TEST_ASSERT(strcmp(out, "#t") == 0);
     SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred/region-text)", out, sizeof(out)));
     SUMMA_TEST_ASSERT(strcmp(out, "\"beta\"") == 0);
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred/region-bounds)", out, sizeof(out)));
+    SUMMA_TEST_ASSERT_EQ_STR("(1 6 1 10)", out);
     SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred/replace-region! \"OMEGA\")", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred/region-bounds)", out, sizeof(out)));
+    SUMMA_TEST_ASSERT_EQ_STR("#f", out);
     SUMMA_TEST_ASSERT(strcmp(scratch->lines[0].text, "alpha OMEGA gamma") == 0);
     SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred/set-theme-color! \"bg\" 12 34 56 255)", out, sizeof(out)));
     SUMMA_TEST_ASSERT_EQ(12u, ed.custom_dark.bg.r);

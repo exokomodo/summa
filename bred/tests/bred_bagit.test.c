@@ -7,8 +7,6 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <summa/test/test.h>
 
-#include <bred/bred_bagit.h>
-#include <bred/bred_bagit.h> /* verify include guard */
 #include <bred/bred_editor.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -215,16 +213,6 @@ static void send_text(BredEditor* ed, const char* s) {
     }
 }
 
-static void send_mouse_click(BredEditor* ed, float x, float y, uint8_t clicks) {
-    KmInputState in                 = {0};
-    in.mouse_x                      = x;
-    in.mouse_y                      = y;
-    in.mouse_pressed[KM_MOUSE_LEFT] = true;
-    in.mouse_down[KM_MOUSE_LEFT]    = true;
-    in.mouse_clicks[KM_MOUSE_LEFT]  = clicks;
-    bred_editor_update(ed, &in);
-}
-
 static void send_scroll(BredEditor* ed, float x, float y, float sy) {
     KmInputState in = {0};
     in.mouse_x      = x;
@@ -233,32 +221,59 @@ static void send_scroll(BredEditor* ed, float x, float y, float sy) {
     bred_editor_update(ed, &in);
 }
 
-static size_t find_row(const BredBagitState* bg,
-                       BredBagitRowKind      kind,
-                       BredBagitSectionKind  sec,
-                       const char*           needle,
-                       const BredBuffer*     buf) {
-    if (!bg)
-        return BRED_INVALID_IDX;
-    for (size_t i = 0u; i < bg->row_count; ++i) {
-        if (bg->rows[i].kind != kind)
-            continue;
-        if (sec != BRED_BAGIT_SEC_NONE && bg->rows[i].section != sec)
-            continue;
-        if (!needle || (buf && i < buf->line_count && strstr(buf->lines[i].text, needle) != nullptr))
-            return i;
-    }
-    return BRED_INVALID_IDX;
+/* ── Scheme Helpers ─────────────────────────────────────────────────────────── */
+
+static bool eval_is(BredEditor* ed, const char* expr, const char* expected) {
+    char       out[512] = {0};
+    const bool ok       = bred_editor_eval_cstr(ed, expr, out, sizeof(out)) && strcmp(out, expected) == 0;
+    if (!ok)
+        fprintf(stderr, "eval_is: %s\n  expected %s\n  got      %s\n", expr, expected, out);
+    return ok;
 }
 
-static void set_cursor_line(BredEditor* ed, size_t line) {
-    BredPane* ap = bred_editor_active_pane(ed);
-    SUMMA_TEST_ASSERT(ap != nullptr);
-    ap->cursor_line           = line;
-    ap->cursor_col            = 0u;
-    ap->mark_active           = false;
-    ap->ensure_cursor_visible = true;
-    bred_editor_load_pane_cursor(ed);
+static bool eval_ok(BredEditor* ed, const char* expr) {
+    return eval_is(ed, expr, "#t");
+}
+
+static long eval_int(BredEditor* ed, const char* expr) {
+    char out[128] = {0};
+    if (!bred_editor_eval_cstr(ed, expr, out, sizeof(out)))
+        return -1;
+    char*      end = nullptr;
+    const long v   = strtol(out, &end, 10);
+    return end == out ? -1 : v;
+}
+
+static long bagit_count(BredEditor* ed, const char* what) {
+    char expr[96];
+    snprintf(expr, sizeof(expr), "(bagit/count '%s)", what);
+    return eval_int(ed, expr);
+}
+
+/* Line (from 1) of the first status row of that kind and section containing needle, or -1. */
+static long find_row(BredEditor* ed, const char* kind, const char* sec, const char* needle) {
+    char expr[256];
+    snprintf(expr,
+             sizeof(expr),
+             "(bagit/find-row '%s %s%s %s%s%s)",
+             kind,
+             sec ? "'" : "",
+             sec ? sec : "#f",
+             needle ? "\"" : "",
+             needle ? needle : "#f",
+             needle ? "\"" : "");
+    return eval_int(ed, expr);
+}
+
+static void goto_line(BredEditor* ed, long line) {
+    char expr[64];
+    snprintf(expr, sizeof(expr), "(bred/goto-line! %ld)", line);
+    char out[64] = {0};
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, expr, out, sizeof(out)));
+}
+
+static const char* active_name(BredEditor* ed) {
+    return bred_editor_active_buffer(ed)->name;
 }
 
 static bool buf_contains(const BredBuffer* buf, const char* needle) {
@@ -271,12 +286,62 @@ static bool buf_contains(const BredBuffer* buf, const char* needle) {
     return false;
 }
 
+static bool active_contains(BredEditor* ed, const char* needle) {
+    return buf_contains(bred_editor_active_buffer(ed), needle);
+}
+
+/* Runs frames until the background git command ends. */
+static bool wait_idle(BredEditor* ed) {
+    char out[512] = {0};
+    for (int i = 0; i < 1000; ++i) {
+        if (bred_editor_eval_cstr(ed, "(bagit/running?)", out, sizeof(out)) && strcmp(out, "#f") == 0)
+            return true;
+        KmInputState in = {0};
+        bred_editor_update(ed, &in);
+        usleep(10000);
+    }
+    if (bred_editor_eval_cstr(ed, "(bred/messages 10)", out, sizeof(out)))
+        fprintf(stderr, "wait_idle timed out: %s\n", out);
+    return false;
+}
+
+/* Clicks the middle of the first occurrence of needle in the window showing buffer name. */
+static bool click_text(BagitTestEnvPtr env, const char* name, const char* needle) {
+    BredEditor* ed = &env->ed;
+    bred_editor_render(ed, &env->eng);
+    const size_t idx = bred_editor_find_buffer(ed, name);
+    for (size_t p = 0u; p < ed->pane_count; ++p) {
+        const BredPane* pane = &ed->panes[p];
+        if (pane->buffer_idx != idx)
+            continue;
+        const BredBuffer* buf = &ed->buffers[idx];
+        for (size_t l = pane->scroll_line; l < buf->line_count; ++l) {
+            const char* hit = strstr(buf->lines[l].text, needle);
+            if (!hit)
+                continue;
+            const BredGutterMetrics gm      = bred_editor_gutter_metrics(ed, buf);
+            const float             col     = (float)(hit - buf->lines[l].text) + (float)strlen(needle) * 0.5f;
+            KmInputState            in      = {0};
+            in.mouse_x                      = pane->rect.x + gm.gutter_w + 8.0f + col * gm.char_w;
+            in.mouse_y                      = pane->rect.y + bred_pane_top_inset(ed, pane, buf) + 4.0f +
+                                              ((float)(l - pane->scroll_line) + 0.5f) * gm.line_h;
+            in.mouse_pressed[KM_MOUSE_LEFT] = true;
+            in.mouse_down[KM_MOUSE_LEFT]    = true;
+            in.mouse_clicks[KM_MOUSE_LEFT]  = 1u;
+            bred_editor_update(ed, &in);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* ── Test 1: Status, Sections, Navigation, Folding & Scheme API ─────────────── */
 
 static void test_bagit_status_sections_navigation_folding_and_scheme_api(void) {
     SCOPED_DIR(dir, "bagit_status")
     SCOPED_ENV(env) {
         SUMMA_TEST_ASSERT(dir != nullptr && env != nullptr && env->eng_ok && env->ed_ok);
+        BredEditor* ed = &env->ed;
         init_repo(dir);
         write_repo_file(dir, "hello.txt", "line1\nline2\n");
         commit_all(dir, "initial commit");
@@ -286,74 +351,70 @@ static void test_bagit_status_sections_navigation_folding_and_scheme_api(void) {
         /* Open file so C-x g detects repo root from active buffer. */
         char file_path[BRED_PATH_CAP];
         snprintf(file_path, sizeof(file_path), "%.400s/hello.txt", dir);
-        bred_editor_open_file(&env->ed, file_path);
+        bred_editor_open_file(ed, file_path);
 
-        send_key(&env->ed, 'x', KM_MOD_CTRL);
-        send_char(&env->ed, 'g');
+        send_key(ed, 'x', KM_MOD_CTRL);
+        send_char(ed, 'g');
 
-        BredBuffer* buf = bred_editor_active_buffer(&env->ed);
-        SUMMA_TEST_ASSERT(buf != nullptr && buf->kind == BRED_BUF_BAGIT);
-        SUMMA_TEST_ASSERT_EQ_STR("*bagit*", buf->name);
-        SUMMA_TEST_ASSERT(buf_contains(buf, "Head:"));
-        SUMMA_TEST_ASSERT(buf_contains(buf, "initial commit"));
-        SUMMA_TEST_ASSERT(buf_contains(buf, "Untracked files (1)"));
-        SUMMA_TEST_ASSERT(buf_contains(buf, "Unstaged changes (1)"));
-        SUMMA_TEST_ASSERT(buf_contains(buf, "Recent commits (1)"));
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit*", active_name(ed));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/buffer-mode)", "\"Bagit\""));
+        SUMMA_TEST_ASSERT(active_contains(ed, "Head:"));
+        SUMMA_TEST_ASSERT(active_contains(ed, "initial commit"));
+        SUMMA_TEST_ASSERT(active_contains(ed, "Untracked files (1)"));
+        SUMMA_TEST_ASSERT(active_contains(ed, "Unstaged changes (1)"));
+        SUMMA_TEST_ASSERT(active_contains(ed, "Recent commits (1)"));
 
         /* Visibility levels 1..4 & S-TAB */
-        send_char(&env->ed, '4');
-        SUMMA_TEST_ASSERT(buf_contains(buf, "@@ "));
-        SUMMA_TEST_ASSERT(buf_contains(buf, "+line2 changed"));
+        send_char(ed, '4');
+        SUMMA_TEST_ASSERT(active_contains(ed, "@@ "));
+        SUMMA_TEST_ASSERT(active_contains(ed, "+line2 changed"));
 
-        send_char(&env->ed, '1');
-        SUMMA_TEST_ASSERT(!buf_contains(buf, "untracked.txt"));
-        send_char(&env->ed, '2');
-        SUMMA_TEST_ASSERT(buf_contains(buf, "untracked.txt"));
-        SUMMA_TEST_ASSERT(!buf_contains(buf, "@@ "));
+        send_char(ed, '1');
+        SUMMA_TEST_ASSERT(!active_contains(ed, "untracked.txt"));
+        send_char(ed, '2');
+        SUMMA_TEST_ASSERT(active_contains(ed, "untracked.txt"));
+        SUMMA_TEST_ASSERT(!active_contains(ed, "@@ "));
 
-        send_key(&env->ed, KM_KEY_TAB, KM_MOD_SHIFT); /* cycle 2 -> 3 */
-        SUMMA_TEST_ASSERT(env->ed.bagit->visibility_level == 3);
-        SUMMA_TEST_ASSERT(buf_contains(buf, "@@ "));
-        SUMMA_TEST_ASSERT(!buf_contains(buf, "+line2 changed"));
+        send_key(ed, KM_KEY_TAB, KM_MOD_SHIFT); /* cycle 2 -> 3 */
+        SUMMA_TEST_ASSERT(eval_int(ed, "(bagit/visibility)") == 3);
+        SUMMA_TEST_ASSERT(active_contains(ed, "@@ "));
+        SUMMA_TEST_ASSERT(!active_contains(ed, "+line2 changed"));
 
         /* Fold file manually with TAB, verify refresh (g) preserves fold */
-        size_t file_row = find_row(env->ed.bagit, BRED_BAGIT_ROW_FILE, BRED_BAGIT_SEC_UNSTAGED, "hello.txt", buf);
-        SUMMA_TEST_ASSERT(file_row != BRED_INVALID_IDX);
-        set_cursor_line(&env->ed, file_row);
-        send_key(&env->ed, KM_KEY_TAB, 0u);
-        SUMMA_TEST_ASSERT(env->ed.bagit->unstaged[0].folded);
-        send_char(&env->ed, 'g');
-        SUMMA_TEST_ASSERT(env->ed.bagit->unstaged[0].folded);
+        const long file_row = find_row(ed, "file", "unstaged", "hello.txt");
+        SUMMA_TEST_ASSERT(file_row > 0);
+        goto_line(ed, file_row);
+        send_key(ed, KM_KEY_TAB, 0u);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/file-folded? 'unstaged \"hello.txt\")"));
+        send_char(ed, 'g');
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/file-folded? 'unstaged \"hello.txt\")"));
 
         /* n/p and M-n/M-p navigation */
-        size_t sec_u = find_row(env->ed.bagit, BRED_BAGIT_ROW_SECTION, BRED_BAGIT_SEC_UNTRACKED, nullptr, buf);
-        set_cursor_line(&env->ed, sec_u);
-        send_key(&env->ed, 'n', KM_MOD_ALT);
-        BredPane* ap = bred_editor_active_pane(&env->ed);
-        SUMMA_TEST_ASSERT(env->ed.bagit->rows[ap->cursor_line].kind == BRED_BAGIT_ROW_SECTION);
-        SUMMA_TEST_ASSERT(env->ed.bagit->rows[ap->cursor_line].section == BRED_BAGIT_SEC_UNSTAGED);
-        send_key(&env->ed, 'p', KM_MOD_ALT);
-        SUMMA_TEST_ASSERT(env->ed.bagit->rows[ap->cursor_line].section == BRED_BAGIT_SEC_UNTRACKED);
-        send_char(&env->ed, 'n');
-        SUMMA_TEST_ASSERT(env->ed.bagit->rows[ap->cursor_line].kind == BRED_BAGIT_ROW_FILE);
-        send_char(&env->ed, 'p');
-        SUMMA_TEST_ASSERT(env->ed.bagit->rows[ap->cursor_line].kind == BRED_BAGIT_ROW_SECTION);
+        goto_line(ed, find_row(ed, "section", "untracked", nullptr));
+        send_key(ed, 'n', KM_MOD_ALT);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/row-kind (bred/point-line))", "section"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/row-section (bred/point-line))", "unstaged"));
+        send_key(ed, 'p', KM_MOD_ALT);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/row-section (bred/point-line))", "untracked"));
+        send_char(ed, 'n');
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/row-kind (bred/point-line))", "file"));
+        send_char(ed, 'p');
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/row-kind (bred/point-line))", "section"));
 
         /* Scheme API */
         char out[256] = {};
-        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&env->ed, "(bred/bagit-branch)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(bagit/branch)", out, sizeof(out)));
         SUMMA_TEST_ASSERT(strstr(out, "main") != nullptr);
-        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&env->ed, "(bred/bagit-repo-root)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(bagit/repo-root)", out, sizeof(out)));
         SUMMA_TEST_ASSERT(strstr(out, "bagit_status_") != nullptr);
-        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&env->ed, "(bred/bagit-running?)", out, sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "#f") != nullptr);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/running?)", "#f"));
 
         /* $ opens *bagit-process*, q returns from *bagit* */
-        send_char(&env->ed, '$');
-        SUMMA_TEST_ASSERT_EQ_STR("*bagit-process*", bred_editor_active_buffer(&env->ed)->name);
-        send_char(&env->ed, 'q');
-        send_char(&env->ed, 'q');
-        SUMMA_TEST_ASSERT(bred_editor_active_buffer(&env->ed)->kind != BRED_BUF_BAGIT);
+        send_char(ed, '$');
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit-process*", active_name(ed));
+        send_char(ed, 'q');
+        send_char(ed, 'q');
+        SUMMA_TEST_ASSERT(strcmp(active_name(ed), "*bagit*") != 0);
     }
 }
 
@@ -364,18 +425,21 @@ static void test_bagit_stage_unstage_file_hunk_region_and_unborn(void) {
     SCOPED_DIR(dir, "bagit_stage")
     SCOPED_ENV(env) {
         SUMMA_TEST_ASSERT(unborn_dir && dir && env && env->eng_ok && env->ed_ok);
+        BredEditor* ed       = &env->ed;
+        char        cmd[600] = {};
 
         /* Unborn (0-commit) repo: stage & unstage use git rm --cached */
         init_repo(unborn_dir);
         write_repo_file(unborn_dir, "first.txt", "hello\n");
-        SUMMA_TEST_ASSERT(bred_bagit_status(&env->ed, unborn_dir));
-        SUMMA_TEST_ASSERT(env->ed.bagit->unborn);
-        SUMMA_TEST_ASSERT(env->ed.bagit->untracked_count == 1u);
-        SUMMA_TEST_ASSERT(bred_bagit_stage_all(&env->ed));
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 1u);
-        SUMMA_TEST_ASSERT(bred_bagit_unstage_all(&env->ed));
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 0u);
-        SUMMA_TEST_ASSERT(env->ed.bagit->untracked_count == 1u);
+        snprintf(cmd, sizeof(cmd), "(bagit/status! \"%s\")", unborn_dir);
+        SUMMA_TEST_ASSERT(eval_ok(ed, cmd));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/unborn?)"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "untracked") == 1);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/stage-all!)"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 1);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/unstage-all!)"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 0);
+        SUMMA_TEST_ASSERT(bagit_count(ed, "untracked") == 1);
 
         /* Multi-hunk repo */
         init_repo(dir);
@@ -390,30 +454,28 @@ static void test_bagit_stage_unstage_file_hunk_region_and_unborn(void) {
             "multi.txt",
             "L1\nL2_H1A\nL3_H1B\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nL11\nL12\nL13\nL14\nL15\nL16\nL17\nL18_H2\nL19\nL20\n");
         write_repo_file(dir, "whole.txt", "b\n");
-        SUMMA_TEST_ASSERT(bred_bagit_status(&env->ed, dir));
-        send_char(&env->ed, '4');
+        snprintf(cmd, sizeof(cmd), "(bagit/status! \"%s\")", dir);
+        SUMMA_TEST_ASSERT(eval_ok(ed, cmd));
+        send_char(ed, '4');
 
-        BredBuffer* buf = bred_editor_active_buffer(&env->ed);
         /* Stage whole file */
-        size_t wf = find_row(env->ed.bagit, BRED_BAGIT_ROW_FILE, BRED_BAGIT_SEC_UNSTAGED, "whole.txt", buf);
-        SUMMA_TEST_ASSERT(wf != BRED_INVALID_IDX);
-        set_cursor_line(&env->ed, wf);
-        send_char(&env->ed, 's');
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 1u);
-        size_t swf = find_row(env->ed.bagit, BRED_BAGIT_ROW_FILE, BRED_BAGIT_SEC_STAGED, "whole.txt", buf);
-        SUMMA_TEST_ASSERT(swf != BRED_INVALID_IDX);
-        set_cursor_line(&env->ed, swf);
-        send_char(&env->ed, 'u');
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 0u);
+        const long wf = find_row(ed, "file", "unstaged", "whole.txt");
+        SUMMA_TEST_ASSERT(wf > 0);
+        goto_line(ed, wf);
+        send_char(ed, 's');
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 1);
+        const long swf = find_row(ed, "file", "staged", "whole.txt");
+        SUMMA_TEST_ASSERT(swf > 0);
+        goto_line(ed, swf);
+        send_char(ed, 'u');
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 0);
 
         /* Stage single hunk (hunk 1: L18_H2) */
-        send_char(&env->ed, '4');
-        size_t h2 = find_row(env->ed.bagit, BRED_BAGIT_ROW_HUNK, BRED_BAGIT_SEC_UNSTAGED, "@@ -15", buf);
-        if (h2 == BRED_INVALID_IDX)
-            h2 = find_row(env->ed.bagit, BRED_BAGIT_ROW_HUNK, BRED_BAGIT_SEC_UNSTAGED, "+15", buf);
-        SUMMA_TEST_ASSERT(h2 != BRED_INVALID_IDX);
-        set_cursor_line(&env->ed, h2);
-        send_char(&env->ed, 's');
+        send_char(ed, '4');
+        const long h2 = find_row(ed, "hunk", "unstaged", "@@ -15");
+        SUMMA_TEST_ASSERT(h2 > 0);
+        goto_line(ed, h2);
+        send_char(ed, 's');
 
         char        cached[1024] = {};
         const char* dc[]         = {"git", "diff", "--cached"};
@@ -422,45 +484,41 @@ static void test_bagit_stage_unstage_file_hunk_region_and_unborn(void) {
         SUMMA_TEST_ASSERT(strstr(cached, "L2_H1A") == nullptr);
 
         /* Unstage single hunk */
-        send_char(&env->ed, '4');
-        size_t sh2 = find_row(env->ed.bagit, BRED_BAGIT_ROW_HUNK, BRED_BAGIT_SEC_STAGED, "@@", buf);
-        SUMMA_TEST_ASSERT(sh2 != BRED_INVALID_IDX);
-        set_cursor_line(&env->ed, sh2);
-        send_char(&env->ed, 'u');
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 0u);
+        send_char(ed, '4');
+        const long sh2 = find_row(ed, "hunk", "staged", "@@");
+        SUMMA_TEST_ASSERT(sh2 > 0);
+        goto_line(ed, sh2);
+        send_char(ed, 'u');
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 0);
 
         /* Stage single marked line (+L2_H1A) inside multi-line hunk */
-        send_char(&env->ed, '4');
-        size_t add_line = find_row(env->ed.bagit, BRED_BAGIT_ROW_DIFF_LINE, BRED_BAGIT_SEC_UNSTAGED, "+L2_H1A", buf);
-        SUMMA_TEST_ASSERT(add_line != BRED_INVALID_IDX);
-        BredPane* ap    = bred_editor_active_pane(&env->ed);
-        ap->mark_active = true;
-        ap->mark_line   = add_line;
-        ap->cursor_line = add_line;
-        bred_editor_load_pane_cursor(&env->ed);
-        send_char(&env->ed, 's');
+        send_char(ed, '4');
+        const long add_line = find_row(ed, "diff", "unstaged", "+L2_H1A");
+        SUMMA_TEST_ASSERT(add_line > 0);
+        goto_line(ed, add_line);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bred/set-mark!)"));
+        send_char(ed, 's');
 
         SUMMA_TEST_ASSERT(run_git(dir, dc, 3u, cached, sizeof(cached)));
         SUMMA_TEST_ASSERT(strstr(cached, "+L2_H1A") != nullptr);
         SUMMA_TEST_ASSERT(strstr(cached, "+L3_H1B") == nullptr);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/region-active?)", "#f"));
 
         /* Unstage single marked line (+L2_H1A) */
-        send_char(&env->ed, '4');
-        size_t s_add = find_row(env->ed.bagit, BRED_BAGIT_ROW_DIFF_LINE, BRED_BAGIT_SEC_STAGED, "+L2_H1A", buf);
-        SUMMA_TEST_ASSERT(s_add != BRED_INVALID_IDX);
-        ap->mark_active = true;
-        ap->mark_line   = s_add;
-        ap->cursor_line = s_add;
-        bred_editor_load_pane_cursor(&env->ed);
-        send_char(&env->ed, 'u');
+        send_char(ed, '4');
+        const long s_add = find_row(ed, "diff", "staged", "+L2_H1A");
+        SUMMA_TEST_ASSERT(s_add > 0);
+        goto_line(ed, s_add);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bred/set-mark!)"));
+        send_char(ed, 'u');
         SUMMA_TEST_ASSERT(run_git(dir, dc, 3u, cached, sizeof(cached)));
         SUMMA_TEST_ASSERT(strstr(cached, "+L2_H1A") == nullptr);
 
         /* S / U stage-all / unstage-all */
-        send_char(&env->ed, 'S');
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 2u);
-        send_char(&env->ed, 'U');
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 0u);
+        send_char(ed, 'S');
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 2);
+        send_char(ed, 'U');
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 0);
     }
 }
 
@@ -470,56 +528,67 @@ static void test_bagit_discard_confirm_and_commit_amend_extend_reword(void) {
     SCOPED_DIR(dir, "bagit_commit")
     SCOPED_ENV(env) {
         SUMMA_TEST_ASSERT(dir && env && env->eng_ok && env->ed_ok);
+        BredEditor* ed       = &env->ed;
+        char        cmd[600] = {};
         init_repo(dir);
         write_repo_file(dir, "a.txt", "v1\n");
         commit_all(dir, "first");
         write_repo_file(dir, "a.txt", "v2\n");
         write_repo_file(dir, "junk.txt", "temp\n");
 
-        SUMMA_TEST_ASSERT(bred_bagit_status(&env->ed, dir));
-        BredBuffer* buf = bred_editor_active_buffer(&env->ed);
+        snprintf(cmd, sizeof(cmd), "(bagit/status! \"%s\")", dir);
+        SUMMA_TEST_ASSERT(eval_ok(ed, cmd));
 
         /* Discard cancel (n) keeps file, confirm (y) deletes untracked & reverts tracked */
-        size_t uf = find_row(env->ed.bagit, BRED_BAGIT_ROW_FILE, BRED_BAGIT_SEC_UNTRACKED, "junk.txt", buf);
-        SUMMA_TEST_ASSERT(uf != BRED_INVALID_IDX);
-        set_cursor_line(&env->ed, uf);
-        send_char(&env->ed, 'k');
-        SUMMA_TEST_ASSERT(env->ed.mini_mode == BRED_MINI_BAGIT_CONFIRM_DISCARD);
-        send_char(&env->ed, 'n');
-        SUMMA_TEST_ASSERT(env->ed.bagit->untracked_count == 1u);
+        const long uf = find_row(ed, "file", "untracked", "junk.txt");
+        SUMMA_TEST_ASSERT(uf > 0);
+        goto_line(ed, uf);
+        send_char(ed, 'k');
+        SUMMA_TEST_ASSERT(ed->mini_mode != BRED_MINI_NONE);
+        send_char(ed, 'n');
+        SUMMA_TEST_ASSERT(ed->mini_mode == BRED_MINI_NONE);
+        SUMMA_TEST_ASSERT(bagit_count(ed, "untracked") == 1);
 
-        send_char(&env->ed, 'k');
-        send_char(&env->ed, 'y');
-        SUMMA_TEST_ASSERT(env->ed.bagit->untracked_count == 0u);
+        send_char(ed, 'k');
+        send_char(ed, 'y');
+        SUMMA_TEST_ASSERT(bagit_count(ed, "untracked") == 0);
 
-        size_t tf = find_row(env->ed.bagit, BRED_BAGIT_ROW_FILE, BRED_BAGIT_SEC_UNSTAGED, "a.txt", buf);
-        set_cursor_line(&env->ed, tf);
-        send_char(&env->ed, 'k');
-        send_char(&env->ed, 'y');
-        SUMMA_TEST_ASSERT(env->ed.bagit->unstaged_count == 0u);
+        goto_line(ed, find_row(ed, "file", "unstaged", "a.txt"));
+        send_char(ed, 'k');
+        send_char(ed, 'y');
+        SUMMA_TEST_ASSERT(bagit_count(ed, "unstaged") == 0);
 
         /* Commit with -s signoff: test abort (C-c C-k) then commit (C-c C-c) */
         write_repo_file(dir, "a.txt", "v3\n");
-        SUMMA_TEST_ASSERT(bred_bagit_refresh(&env->ed));
-        SUMMA_TEST_ASSERT(bred_bagit_stage_all(&env->ed));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/refresh!)"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/stage-all!)"));
 
-        send_char(&env->ed, 'c');
-        SUMMA_TEST_ASSERT(env->ed.bagit->popup == BRED_BAGIT_POPUP_COMMIT);
-        send_char(&env->ed, '-');
-        send_char(&env->ed, 's');
-        SUMMA_TEST_ASSERT(env->ed.bagit->flag_commit_signoff);
-        send_char(&env->ed, 'c');
-        SUMMA_TEST_ASSERT_EQ_STR("*bagit-commit*", bred_editor_active_buffer(&env->ed)->name);
-        send_key(&env->ed, 'c', KM_MOD_CTRL);
-        send_key(&env->ed, 'k', KM_MOD_CTRL);
-        SUMMA_TEST_ASSERT_EQ_STR("*bagit*", bred_editor_active_buffer(&env->ed)->name);
+        send_char(ed, 'c');
+        SUMMA_TEST_ASSERT(eval_is(ed, "bagit/menu", "commit"));
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit-menu*", active_name(ed));
+        send_char(ed, '-');
+        send_char(ed, 's');
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/flag 'commit-signoff)"));
+        send_char(ed, 'c');
+        SUMMA_TEST_ASSERT(eval_is(ed, "bagit/menu", "#f"));
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit-commit*", active_name(ed));
+        send_key(ed, 'c', KM_MOD_CTRL);
+        send_key(ed, 'k', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit*", active_name(ed));
 
-        send_char(&env->ed, 'c');
-        send_char(&env->ed, 'c');
-        send_text(&env->ed, "feat: add v3");
-        send_key(&env->ed, 'c', KM_MOD_CTRL);
-        send_key(&env->ed, 'c', KM_MOD_CTRL);
-        SUMMA_TEST_ASSERT_EQ_STR("*bagit*", bred_editor_active_buffer(&env->ed)->name);
+        /* C-g closes a menu */
+        send_char(ed, 'c');
+        SUMMA_TEST_ASSERT(eval_is(ed, "bagit/menu", "commit"));
+        send_key(ed, 'g', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(eval_is(ed, "bagit/menu", "#f"));
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit*", active_name(ed));
+
+        send_char(ed, 'c');
+        send_char(ed, 'c');
+        send_text(ed, "feat: add v3");
+        send_key(ed, 'c', KM_MOD_CTRL);
+        send_key(ed, 'c', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit*", active_name(ed));
 
         char        log_buf[1024] = {};
         const char* lg[]          = {"git", "log", "-1", "--format=%B"};
@@ -529,34 +598,35 @@ static void test_bagit_discard_confirm_and_commit_amend_extend_reword(void) {
 
         /* Extend (c e) */
         write_repo_file(dir, "b.txt", "ext\n");
-        SUMMA_TEST_ASSERT(bred_bagit_refresh(&env->ed));
-        SUMMA_TEST_ASSERT(bred_bagit_stage_all(&env->ed));
-        send_char(&env->ed, 'c');
-        send_char(&env->ed, 'e');
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/refresh!)"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/stage-all!)"));
+        send_char(ed, 'c');
+        send_char(ed, 'e');
         const char* cnt_a[] = {"git", "rev-list", "--count", "HEAD"};
         SUMMA_TEST_ASSERT(run_git(dir, cnt_a, 4u, log_buf, sizeof(log_buf)));
         SUMMA_TEST_ASSERT(log_buf[0] == '2');
 
         /* Reword (c w) */
-        send_char(&env->ed, 'c');
-        send_char(&env->ed, 'w');
-        BredBuffer* cb = bred_editor_active_buffer(&env->ed);
-        SUMMA_TEST_ASSERT(cb->kind == BRED_BUF_BAGIT_COMMIT);
-        bred_buffer_set_text(cb, "chore: reworded message\n\n# ignored comment\n");
-        SUMMA_TEST_ASSERT(bred_bagit_commit_finish(&env->ed));
+        send_char(ed, 'c');
+        send_char(ed, 'w');
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit-commit*", active_name(ed));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/buffer-mode)", "\"Bagit-Commit\""));
+        SUMMA_TEST_ASSERT(
+            eval_ok(ed, "(bred/set-buffer-text! \"chore: reworded message\\n\\n# ignored comment\\n\")"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/commit-finish!)"));
         SUMMA_TEST_ASSERT(run_git(dir, lg, 4u, log_buf, sizeof(log_buf)));
         SUMMA_TEST_ASSERT(strstr(log_buf, "chore: reworded message") != nullptr);
         SUMMA_TEST_ASSERT(strstr(log_buf, "ignored comment") == nullptr);
 
         /* Amend (c a) */
         write_repo_file(dir, "c.txt", "amend\n");
-        SUMMA_TEST_ASSERT(bred_bagit_refresh(&env->ed));
-        SUMMA_TEST_ASSERT(bred_bagit_stage_all(&env->ed));
-        send_char(&env->ed, 'c');
-        send_char(&env->ed, 'a');
-        cb = bred_editor_active_buffer(&env->ed);
-        bred_buffer_set_text(cb, "feat: amended final\n");
-        SUMMA_TEST_ASSERT(bred_bagit_commit_finish(&env->ed));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/refresh!)"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/stage-all!)"));
+        send_char(ed, 'c');
+        send_char(ed, 'a');
+        SUMMA_TEST_ASSERT(active_contains(ed, "chore: reworded message"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bred/set-buffer-text! \"feat: amended final\\n\")"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/commit-finish!)"));
         SUMMA_TEST_ASSERT(run_git(dir, lg, 4u, log_buf, sizeof(log_buf)));
         SUMMA_TEST_ASSERT(strstr(log_buf, "feat: amended final") != nullptr);
     }
@@ -569,7 +639,9 @@ static void test_bagit_branches_stashes_log_diff_merge_cherry_reset_and_local_re
     SCOPED_DIR(dir, "bagit_ops")
     SCOPED_ENV(env) {
         SUMMA_TEST_ASSERT(remote_dir && dir && env && env->eng_ok && env->ed_ok);
-        const char* bare[] = {"git", "init", "--bare", "-b", "main"};
+        BredEditor* ed       = &env->ed;
+        char        cmd[600] = {};
+        const char* bare[]   = {"git", "init", "--bare", "-b", "main"};
         SUMMA_TEST_ASSERT(run_git(remote_dir, bare, 5u, nullptr, 0u));
 
         init_repo(dir);
@@ -578,86 +650,107 @@ static void test_bagit_branches_stashes_log_diff_merge_cherry_reset_and_local_re
         write_repo_file(dir, "f.txt", "root\n");
         commit_all(dir, "root commit");
 
-        SUMMA_TEST_ASSERT(bred_bagit_status(&env->ed, dir));
+        snprintf(cmd, sizeof(cmd), "(bagit/status! \"%s\")", dir);
+        SUMMA_TEST_ASSERT(eval_ok(ed, cmd));
 
-        /* Push with -u via async runner + wait */
-        env->ed.bagit->flag_push_set_upstream = true;
-        SUMMA_TEST_ASSERT(bred_bagit_push(&env->ed, "origin", "main"));
-        SUMMA_TEST_ASSERT(bred_bagit_wait(&env->ed, 5000u));
-        SUMMA_TEST_ASSERT(env->ed.bagit->last_cmd_ok);
-        SUMMA_TEST_ASSERT_EQ_STR("origin/main", env->ed.bagit->upstream_name);
+        /* Push with -u in the background */
+        SUMMA_TEST_ASSERT(
+            eval_ok(ed, "(begin (bagit/set-flag! 'push-set-upstream #t) (bagit/push \"origin\" \"main\"))"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/running?)"));
+        SUMMA_TEST_ASSERT(wait_idle(ed));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/last-ok?)"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/upstream)", "\"origin/main\""));
+        SUMMA_TEST_ASSERT(active_contains(ed, "Merge:    origin/main"));
 
-        /* Fetch & Pull async */
-        SUMMA_TEST_ASSERT(bred_bagit_fetch(&env->ed, true));
-        SUMMA_TEST_ASSERT(bred_bagit_wait(&env->ed, 5000u));
-        SUMMA_TEST_ASSERT(bred_bagit_pull(&env->ed, nullptr, nullptr));
-        SUMMA_TEST_ASSERT(bred_bagit_wait(&env->ed, 5000u));
+        /* Fetch & Pull in the background */
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/fetch #t)"));
+        SUMMA_TEST_ASSERT(wait_idle(ed));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/pull #f #f)"));
+        SUMMA_TEST_ASSERT(wait_idle(ed));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/last-ok?)"));
 
         /* Branch create/checkout/new/rename/delete */
-        SUMMA_TEST_ASSERT(bred_bagit_branch_create(&env->ed, "feat", true));
-        SUMMA_TEST_ASSERT_EQ_STR("feat", env->ed.bagit->head_branch);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/branch-create \"feat\" #t)"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/branch)", "\"feat\""));
         write_repo_file(dir, "feat.txt", "hello feat\n");
         commit_all(dir, "feat commit");
-        SUMMA_TEST_ASSERT(bred_bagit_branch_create(&env->ed, "tmp-b", false));
-        SUMMA_TEST_ASSERT(bred_bagit_branch_rename(&env->ed, "tmp-b", "tmp-b2"));
-        SUMMA_TEST_ASSERT(bred_bagit_branch_delete(&env->ed, "tmp-b2"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/branch-create \"tmp-b\" #f)"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/branch-rename \"tmp-b\" \"tmp-b2\")"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/branch-delete \"tmp-b2\")"));
 
-        /* Stash push / apply / pop / drop */
+        /* Stash push / apply / drop */
         write_repo_file(dir, "f.txt", "dirty work\n");
-        SUMMA_TEST_ASSERT(bred_bagit_refresh(&env->ed));
-        SUMMA_TEST_ASSERT(bred_bagit_stash_push(&env->ed, "wip", false));
-        SUMMA_TEST_ASSERT(env->ed.bagit->stash_count == 1u);
-        SUMMA_TEST_ASSERT(bred_bagit_stash_apply_or_pop(&env->ed, "stash@{0}", false));
-        SUMMA_TEST_ASSERT(env->ed.bagit->stash_count == 1u);
-        SUMMA_TEST_ASSERT(env->ed.bagit->unstaged_count == 1u);
-        SUMMA_TEST_ASSERT(bred_bagit_request_stash_drop(&env->ed, "stash@{0}"));
-        send_char(&env->ed, 'y');
-        SUMMA_TEST_ASSERT(env->ed.bagit->stash_count == 0u);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/refresh!)"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/stash-push \"wip\" #f)"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "stashes") == 1);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/stash-apply \"stash@{0}\" #f)"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "stashes") == 1);
+        SUMMA_TEST_ASSERT(bagit_count(ed, "unstaged") == 1);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/stash-drop-request \"stash@{0}\")"));
+        send_char(ed, 'y');
+        SUMMA_TEST_ASSERT(bagit_count(ed, "stashes") == 0);
 
         /* Discard dirty f.txt, merge feat into main */
-        SUMMA_TEST_ASSERT(bred_bagit_reset(&env->ed, "--hard", "HEAD"));
-        SUMMA_TEST_ASSERT(bred_bagit_branch_checkout(&env->ed, "main"));
-        SUMMA_TEST_ASSERT(bred_bagit_merge(&env->ed, "feat"));
-        SUMMA_TEST_ASSERT(env->ed.bagit->recent_count == 2u);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/reset \"--hard\" \"HEAD\")"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/checkout \"main\")"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/merge \"feat\")"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "recent") == 2);
 
         /* Log + RET opens *bagit-diff* with git show */
-        SUMMA_TEST_ASSERT(bred_bagit_show_log(&env->ed, true, true));
-        BredBuffer* lbuf = bred_editor_active_buffer(&env->ed);
-        SUMMA_TEST_ASSERT_EQ_STR("*bagit-log*", lbuf->name);
-        set_cursor_line(&env->ed, 2u);
-        send_key(&env->ed, KM_KEY_ENTER, 0u);
-        SUMMA_TEST_ASSERT_EQ_STR("*bagit-diff*", bred_editor_active_buffer(&env->ed)->name);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/show-log #t #t)"));
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit-log*", active_name(ed));
+        goto_line(ed, 3);
+        send_key(ed, KM_KEY_ENTER, 0u);
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit-diff*", active_name(ed));
+        SUMMA_TEST_ASSERT(active_contains(ed, "feat commit"));
+
+        /* RET on an added line of the diff visits the file there */
+        SUMMA_TEST_ASSERT(eval_ok(ed,
+                                  "(let loop ((n 1)) (cond ((> n (bred/line-count)) #f)"
+                                  " ((begin (bred/goto-line! n) (string=? (bred/current-line) \"+hello feat\")) #t)"
+                                  " (else (loop (+ n 1)))))"));
+        send_key(ed, KM_KEY_ENTER, 0u);
+        SUMMA_TEST_ASSERT_EQ_STR("feat.txt", active_name(ed));
+        SUMMA_TEST_ASSERT(eval_int(ed, "(bred/point-line)") == 1);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bred/switch-buffer! \"*bagit*\")"));
 
         /* Cherry-pick & Soft/Mixed Reset */
-        SUMMA_TEST_ASSERT(bred_bagit_branch_create(&env->ed, "side", true));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/branch-create \"side\" #t)"));
         write_repo_file(dir, "side.txt", "cp\n");
         commit_all(dir, "side commit");
-        SUMMA_TEST_ASSERT(bred_bagit_branch_checkout(&env->ed, "main"));
-        SUMMA_TEST_ASSERT(bred_bagit_cherry_pick(&env->ed, "side"));
-        SUMMA_TEST_ASSERT(env->ed.bagit->recent_count == 3u);
-        SUMMA_TEST_ASSERT(bred_bagit_reset(&env->ed, "--soft", "HEAD~1"));
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 1u);
-        SUMMA_TEST_ASSERT(bred_bagit_reset(&env->ed, "--mixed", "HEAD"));
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 0u);
-        SUMMA_TEST_ASSERT(env->ed.bagit->untracked_count == 1u);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/checkout \"main\")"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/cherry-pick \"side\")"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "recent") == 3);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/reset \"--soft\" \"HEAD~1\")"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 1);
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/reset \"--mixed\" \"HEAD\")"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 0);
+        SUMMA_TEST_ASSERT(bagit_count(ed, "untracked") == 1);
 
         /* Rebase */
-        SUMMA_TEST_ASSERT(bred_bagit_branch_checkout(&env->ed, "feat"));
-        SUMMA_TEST_ASSERT(bred_bagit_rebase(&env->ed, "main"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/checkout \"feat\")"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/rebase \"main\")"));
 
         /* Diff view */
-        SUMMA_TEST_ASSERT(bred_bagit_show_diff(&env->ed, "HEAD~1..HEAD"));
-        SUMMA_TEST_ASSERT_EQ_STR("*bagit-diff*", bred_editor_active_buffer(&env->ed)->name);
-        SUMMA_TEST_ASSERT(buf_contains(bred_editor_active_buffer(&env->ed), "feat.txt"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/show-diff \"HEAD~1..HEAD\")"));
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit-diff*", active_name(ed));
+        SUMMA_TEST_ASSERT(active_contains(ed, "feat.txt"));
+
+        /* The process log recorded the commands */
+        send_char(ed, '$');
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit-process*", active_name(ed));
+        SUMMA_TEST_ASSERT(active_contains(ed, "$ git cherry-pick side (exit 0)"));
     }
 }
 
-/* ── Test 5: Mouse Controls (Toolbar, Chevrons, Inline Pills, Popup, Scroll) ─ */
+/* ── Test 5: Mouse Controls (Toolbar, Chevrons, Inline Pills, Menus, Scroll) ── */
 
 static void test_bagit_mouse_controls_toolbar_chevrons_row_pills_and_popup(void) {
     SCOPED_DIR(dir, "bagit_mouse")
     SCOPED_ENV(env) {
         SUMMA_TEST_ASSERT(dir && env && env->eng_ok && env->ed_ok);
+        BredEditor* ed       = &env->ed;
+        char        cmd[600] = {};
         init_repo(dir);
         write_repo_file(dir, "m.txt", "one\ntwo\nthree\nfour\n");
         commit_all(dir, "mouse base");
@@ -666,88 +759,95 @@ static void test_bagit_mouse_controls_toolbar_chevrons_row_pills_and_popup(void)
         commit_all(dir, "stash base");
         write_repo_file(dir, "m.txt", "one\ntwo edited again\nthree\nfour\n");
 
-        SUMMA_TEST_ASSERT(bred_bagit_status(&env->ed, dir));
-        bred_editor_render(&env->ed, &env->eng);
-        BredPane*   ap  = bred_editor_active_pane(&env->ed);
-        BredBuffer* buf = bred_editor_active_buffer(&env->ed);
-        SUMMA_TEST_ASSERT(buf->kind == BRED_BUF_BAGIT);
+        snprintf(cmd, sizeof(cmd), "(bagit/status! \"%s\")", dir);
+        SUMMA_TEST_ASSERT(eval_ok(ed, cmd));
 
-        /* Click chevron on Unstaged section to collapse then expand */
-        size_t sec_r = find_row(env->ed.bagit, BRED_BAGIT_ROW_SECTION, BRED_BAGIT_SEC_UNSTAGED, nullptr, buf);
-        SUMMA_TEST_ASSERT(sec_r != BRED_INVALID_IDX);
-        float line_h = bred_editor_gutter_metrics(&env->ed, nullptr).line_h;
-        float top_h  = bred_bagit_top_bar_height(&env->ed, buf);
-        float sec_y  = ap->rect.y + top_h + 4.0f + (float)(sec_r - ap->scroll_line) * line_h + line_h * 0.4f;
-        send_mouse_click(&env->ed, ap->rect.x + 12.0f, sec_y, 1u);
-        SUMMA_TEST_ASSERT(env->ed.bagit->sec_folded[BRED_BAGIT_SEC_UNSTAGED]);
-        /* Double-click section header to re-expand */
-        send_mouse_click(&env->ed, ap->rect.x + 60.0f, sec_y, 2u);
-        SUMMA_TEST_ASSERT(!env->ed.bagit->sec_folded[BRED_BAGIT_SEC_UNSTAGED]);
+        /* Click the Unstaged section header to collapse, then again to expand */
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit*", "Unstaged changes"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/section-folded? 'unstaged)"));
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit*", "Unstaged changes"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/section-folded? 'unstaged)", "#f"));
 
-        /* Click inline [Stage] pill on unstaged file */
-        size_t file_r = find_row(env->ed.bagit, BRED_BAGIT_ROW_FILE, BRED_BAGIT_SEC_UNSTAGED, "m.txt", buf);
-        SUMMA_TEST_ASSERT(file_r != BRED_INVALID_IDX);
-        KmRect      pr  = {0};
-        const char* lbl = nullptr;
-        SUMMA_TEST_ASSERT(bred_bagit_row_action_rect(&env->ed, ap, file_r, 0u, &pr, &lbl));
-        SUMMA_TEST_ASSERT_EQ_STR("Stage", lbl);
-        send_mouse_click(&env->ed, pr.x + pr.w * 0.5f, pr.y + pr.h * 0.5f, 1u);
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 1u);
+        /* Click the chevron of the file to unfold its hunks */
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit*", "> modified"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bagit/file-folded? 'unstaged \"m.txt\")", "#f"));
+        SUMMA_TEST_ASSERT(active_contains(ed, "@@ "));
 
-        /* Click inline [Unstage] pill on staged file */
-        bred_editor_render(&env->ed, &env->eng);
-        size_t s_r = find_row(env->ed.bagit, BRED_BAGIT_ROW_FILE, BRED_BAGIT_SEC_STAGED, "m.txt", buf);
-        SUMMA_TEST_ASSERT(s_r != BRED_INVALID_IDX);
-        SUMMA_TEST_ASSERT(bred_bagit_row_action_rect(&env->ed, ap, s_r, 0u, &pr, &lbl));
-        SUMMA_TEST_ASSERT_EQ_STR("Unstage", lbl);
-        send_mouse_click(&env->ed, pr.x + pr.w * 0.5f, pr.y + pr.h * 0.5f, 1u);
-        SUMMA_TEST_ASSERT(env->ed.bagit->staged_count == 0u);
+        /* Click inline [Stage] pill on unstaged file, then [Unstage] on the staged one */
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit*", "[Stage]"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 1);
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit*", "[Unstage]"));
+        SUMMA_TEST_ASSERT(bagit_count(ed, "staged") == 0);
 
-        /* Expand to level 4 and double-click diff line '+two edited again' -> opens m.txt at line 2 */
-        send_char(&env->ed, '4');
-        bred_editor_render(&env->ed, &env->eng);
-        size_t dl_r =
-            find_row(env->ed.bagit, BRED_BAGIT_ROW_DIFF_LINE, BRED_BAGIT_SEC_UNSTAGED, "+two edited again", buf);
-        SUMMA_TEST_ASSERT(dl_r != BRED_INVALID_IDX);
-        float dl_y = ap->rect.y + top_h + 4.0f + (float)(dl_r - ap->scroll_line) * line_h + line_h * 0.4f;
-        send_mouse_click(&env->ed, ap->rect.x + 80.0f, dl_y, 2u);
-        BredBuffer* opened = bred_editor_active_buffer(&env->ed);
-        SUMMA_TEST_ASSERT_EQ_STR("m.txt", opened->name);
-        SUMMA_TEST_ASSERT(bred_editor_active_pane(&env->ed)->cursor_line == 1u); /* line 2 (0-based 1) */
+        /* Expand to level 4, RET on diff line '+two edited again' -> opens m.txt at line 2 */
+        send_char(ed, '4');
+        goto_line(ed, find_row(ed, "diff", "unstaged", "+two edited again"));
+        send_key(ed, KM_KEY_ENTER, 0u);
+        SUMMA_TEST_ASSERT_EQ_STR("m.txt", active_name(ed));
+        SUMMA_TEST_ASSERT(bred_editor_active_pane(ed)->cursor_line == 1u); /* line 2 (0-based 1) */
 
-        /* Switch back to *bagit*, click toolbar Commit -> click -s flag pill -> click Commit action -> Abort */
-        size_t bidx = bred_editor_find_buffer(&env->ed, "*bagit*");
-        bred_editor_switch_to_buffer_idx(&env->ed, bidx);
-        bred_editor_render(&env->ed, &env->eng);
-        ap        = bred_editor_active_pane(&env->ed);
-        KmRect tb = {0};
-        SUMMA_TEST_ASSERT(bred_bagit_toolbar_button_rect(&env->ed, ap, BRED_BAGIT_TB_COMMIT, &tb, &lbl));
-        SUMMA_TEST_ASSERT_EQ_STR("Commit", lbl);
-        send_mouse_click(&env->ed, tb.x + tb.w * 0.5f, tb.y + tb.h * 0.5f, 1u);
-        SUMMA_TEST_ASSERT(env->ed.bagit->popup == BRED_BAGIT_POPUP_COMMIT);
-        bred_editor_render(&env->ed, &env->eng);
+        /* Back to *bagit*: toolbar Commit -> signoff switch -> Commit action -> Abort button */
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bred/switch-buffer! \"*bagit*\")"));
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit*", "[Commit]"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "bagit/menu", "commit"));
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit-menu*", "signoff"));
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bagit/flag 'commit-signoff)"));
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit-menu*", "c   Commit"));
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit-commit*", active_name(ed));
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit-commit*", "[Abort]"));
+        SUMMA_TEST_ASSERT_EQ_STR("*bagit*", active_name(ed));
 
-        KmRect sw_r  = {0};
-        bool   is_sw = false, sw_on = false;
-        SUMMA_TEST_ASSERT(bred_bagit_popup_item_rect(&env->ed, 1u, &sw_r, &lbl, &is_sw, &sw_on));
-        SUMMA_TEST_ASSERT(is_sw && !sw_on);
-        send_mouse_click(&env->ed, sw_r.x + sw_r.w * 0.5f, sw_r.y + sw_r.h * 0.5f, 1u);
-        SUMMA_TEST_ASSERT(env->ed.bagit->flag_commit_signoff);
+        /* Toolbar Refresh, and a menu closed with its Close line */
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit*", "[Refresh]"));
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit*", "[Log]"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "bagit/menu", "log"));
+        SUMMA_TEST_ASSERT(click_text(env, "*bagit-menu*", "q   Close"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "bagit/menu", "#f"));
 
-        KmRect act_r = {0};
-        SUMMA_TEST_ASSERT(bred_bagit_popup_item_rect(&env->ed, 3u, &act_r, &lbl, &is_sw, &sw_on));
-        SUMMA_TEST_ASSERT(!is_sw);
-        send_mouse_click(&env->ed, act_r.x + act_r.w * 0.5f, act_r.y + act_r.h * 0.5f, 1u);
-        SUMMA_TEST_ASSERT(bred_editor_active_buffer(&env->ed)->kind == BRED_BUF_BAGIT_COMMIT);
-        bred_editor_render(&env->ed, &env->eng);
+        /* Mouse wheel scrolling doesn't crash */
+        BredPane* ap = bred_editor_active_pane(ed);
+        send_scroll(ed, ap->rect.x + 100.0f, ap->rect.y + 100.0f, -1.0f);
+    }
+}
 
-        KmRect ab_r = {0};
-        SUMMA_TEST_ASSERT(bred_bagit_commit_bar_button_rect(&env->ed, ap, 1, &ab_r, &lbl));
-        send_mouse_click(&env->ed, ab_r.x + ab_r.w * 0.5f, ab_r.y + ab_r.h * 0.5f, 1u);
-        SUMMA_TEST_ASSERT_EQ_STR("*bagit*", bred_editor_active_buffer(&env->ed)->name);
+/* ── Test 6: Reloading bagit code changes the running editor ────────────────── */
 
-        /* Mouse wheel scrolling doesn't crash and updates scroll position when scrollable */
-        send_scroll(&env->ed, ap->rect.x + 100.0f, ap->rect.y + 100.0f, -1.0f);
+static void test_bagit_reload_changes_behavior(void) {
+    SCOPED_DIR(dir, "bagit_reload")
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(dir && env && env->eng_ok && env->ed_ok);
+        BredEditor* ed       = &env->ed;
+        char        cmd[600] = {};
+        init_repo(dir);
+        write_repo_file(dir, "r.txt", "r\n");
+        commit_all(dir, "reload base");
+
+        snprintf(cmd, sizeof(cmd), "(bagit/status! \"%s\")", dir);
+        SUMMA_TEST_ASSERT(eval_ok(ed, cmd));
+        SUMMA_TEST_ASSERT(active_contains(ed, "Head:     main"));
+
+        /* A changed bagit file, loaded over the running one, takes effect on the next refresh. */
+        char patch[600];
+        snprintf(patch, sizeof(patch), "%s/patch.scm", dir);
+        FILE* f = fopen(patch, "wb");
+        SUMMA_TEST_ASSERT(f != nullptr);
+        if (f) {
+            fputs("(define (bagit/header-lines) (list \"Head:     RELOADED\"))\n", f);
+            fclose(f);
+        }
+        snprintf(cmd, sizeof(cmd), "(bred/load-file \"%s\")", patch);
+        SUMMA_TEST_ASSERT(eval_ok(ed, cmd));
+        send_char(ed, 'g');
+        SUMMA_TEST_ASSERT(active_contains(ed, "RELOADED"));
+
+        /* Loading the shipped files again restores them and keeps the repository state. */
+        SUMMA_TEST_ASSERT(eval_ok(ed, "(bred/load-file \"bagit/main.scm\")"));
+        send_char(ed, 'g');
+        SUMMA_TEST_ASSERT(!active_contains(ed, "RELOADED"));
+        SUMMA_TEST_ASSERT(active_contains(ed, "Head:     main"));
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(bagit/repo-root)", cmd, sizeof(cmd)));
+        SUMMA_TEST_ASSERT(strstr(cmd, "bagit_reload_") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(ed->buffers[bred_editor_find_buffer(ed, "*bagit*")].lines[0].text, "[Refresh]"));
     }
 }
 
@@ -758,5 +858,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_bagit_discard_confirm_and_commit_amend_extend_reword);
     SUMMA_TEST_RUN(test_bagit_branches_stashes_log_diff_merge_cherry_reset_and_local_remote);
     SUMMA_TEST_RUN(test_bagit_mouse_controls_toolbar_chevrons_row_pills_and_popup);
+    SUMMA_TEST_RUN(test_bagit_reload_changes_behavior);
     return summa_test_end();
 }

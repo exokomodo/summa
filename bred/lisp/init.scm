@@ -8,3 +8,4 @@
 (bred/load-file "commands.scm")
 (bred/load-file "keybindings.scm")
 (bred/load-file "scratch.scm")
+(bred/load-file "bagit/main.scm")
