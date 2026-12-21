@@ -76,7 +76,7 @@ cc_library(
     data = glob([
         "lisp/**/*.scm",
         "lisp/**/*.sld",
-    ]),
+    ]) + ["lisp/EXTENDING.md"],
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [

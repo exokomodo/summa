@@ -86,6 +86,7 @@ bool                bred_project_echo_diagnostic_at_point(struct BredEditor* ed)
 bool                bred_project_next_error_in_file(struct BredEditor* ed);
 bool                bred_project_previous_error(struct BredEditor* ed);
 
+bool bred_mkdir_p(const char* path);
 bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* input);
 void bred_project_free(struct BredEditor* ed);
 

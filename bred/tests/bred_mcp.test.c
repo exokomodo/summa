@@ -1,3 +1,6 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_dbg.h>
@@ -139,7 +142,7 @@ static size_t command_count(const McpReply* reply) {
 /* ── tools/list ─────────────────────────────────────────────────────────── */
 
 /* Runs the shipped binary, so tools added by main.c count too. */
-static void test_mcp_binary_lists_at_most_ten_tools(void) {
+static void test_mcp_binary_lists_at_most_fifteen_tools(void) {
     static char out[RESPONSE_CAP];
     FILE*       pipe = popen("echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' | bred/bred --mcp", "r");
     SUMMA_TEST_ASSERT(pipe != nullptr);
@@ -159,6 +162,11 @@ static void test_mcp_binary_lists_at_most_ten_tools(void) {
         "bred/save",
         "bred/eval_scheme",
         "bred/diagnostics",
+        "bred/extension_guide",
+        "bred/write_extension",
+        "bred/reload_extension",
+        "bred/list_extensions",
+        "bred/get_messages",
     };
     const size_t          expected = sizeof(EXPECTED) / sizeof(EXPECTED[0]);
     SummaJsonResult       parsed   = summa_json_parse_cstr(out);
@@ -166,7 +174,7 @@ static void test_mcp_binary_lists_at_most_ten_tools(void) {
     const SummaJsonValue* tools    = result ? summa_json_object_get(result, "tools") : nullptr;
     SUMMA_TEST_ASSERT(tools != nullptr);
     if (tools) {
-        SUMMA_TEST_ASSERT(summa_json_array_len(tools) <= 10u);
+        SUMMA_TEST_ASSERT(summa_json_array_len(tools) <= 15u);
         SUMMA_TEST_ASSERT_EQ(expected, summa_json_array_len(tools));
         for (size_t i = 0; i < summa_json_array_len(tools) && i < expected; ++i) {
             const SummaJsonValue* tool = summa_json_array_get(tools, i);
@@ -632,9 +640,300 @@ static void test_eval_scheme_returns_long_results(void) {
     }
 }
 
+/* ── Extensions ─────────────────────────────────────────────────────────── */
+
+typedef struct {
+    char dir[64];
+    char old[512];
+} TempHome;
+
+/* A private $HOME, so nothing here touches the real ~/.config/bred. */
+static TempHome temp_home_make(void) {
+    TempHome    home = {.dir = "/tmp/bred_mcp_home_XXXXXX"};
+    const char* old  = getenv("HOME");
+    snprintf(home.old, sizeof(home.old), "%s", old ? old : "");
+    SUMMA_TEST_ASSERT(mkdtemp(home.dir) != nullptr);
+    setenv("HOME", home.dir, 1);
+    return home;
+}
+
+static void temp_home_free(TempHome home) {
+    if (home.old[0])
+        setenv("HOME", home.old, 1);
+    else
+        unsetenv("HOME");
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", home.dir);
+    SUMMA_TEST_ASSERT_EQ(0, system(cmd));
+}
+
+#define SCOPED_HOME(var) SUMMA_TEST_SCOPED_VALUE(TempHome, var, temp_home_make(), temp_home_free)
+
+static void home_sh(const TempHome* home, const char* script) {
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "cd '%s' && %s", home->dir, script);
+    SUMMA_TEST_ASSERT_MSG(system(cmd) == 0, script);
+}
+
+/* The whole loop an external agent goes through, against the shipped binary. */
+static void test_extension_workflow_over_stdio(void) {
+    static const char* const REQUESTS[] = {
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/write_extension\","
+        "\"arguments\":{\"path\":\"greet\",\"text\":\"(bred/define-command! \\\"agent-greet\\\""
+        " (lambda () (bred/message! \\\"hello from an agent\\\")) \\\"Say hello\\\")\\n\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/reload_extension\","
+        "\"arguments\":{\"name\":\"greet\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/list_commands\","
+        "\"arguments\":{\"filter\":\"agent-greet\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/run_command\","
+        "\"arguments\":{\"name\":\"agent-greet\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/get_messages\"}}",
+    };
+    static const char* const EXPECTED[] = {
+        "bred/extension_guide",
+        "reload_extension",
+        "agent-greet",
+        "Say hello",
+        "hello from an agent",
+        "hello from an agent",
+    };
+    const size_t count = sizeof(REQUESTS) / sizeof(REQUESTS[0]);
+    SCOPED_HOME(home) {
+        char path[128];
+        snprintf(path, sizeof(path), "%s/requests", home.dir);
+        FILE* in = fopen(path, "w");
+        SUMMA_TEST_ASSERT(in != nullptr);
+        for (size_t i = 0; in && i < count; ++i)
+            fprintf(in, "%s\n", REQUESTS[i]);
+        if (in)
+            fclose(in);
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "bred/bred --mcp < '%s'", path);
+        FILE* pipe = popen(cmd, "r");
+        SUMMA_TEST_ASSERT(pipe != nullptr);
+        static char line[RESPONSE_CAP];
+        size_t      seen = 0u;
+        while (pipe && seen < count && fgets(line, sizeof(line), pipe)) {
+            SummaJsonResult       parsed = summa_json_parse_cstr(line);
+            const SummaJsonValue* result = summa_json_object_get(&parsed.value, "result");
+            SUMMA_TEST_ASSERT_MSG(result != nullptr, line);
+            SUMMA_TEST_ASSERT_MSG(strstr(line, "\"isError\":true") == nullptr, line);
+            SUMMA_TEST_ASSERT_MSG(strstr(line, EXPECTED[seen]) != nullptr, line);
+            if (seen == 0u && result) {
+                const SummaJsonValue* text = summa_json_object_get(result, "instructions");
+                SUMMA_TEST_ASSERT(text != nullptr);
+                size_t breaks = 0u;
+                for (const char* p = text ? text->as.string.data : ""; *p; ++p)
+                    breaks += *p == '\n';
+                SUMMA_TEST_ASSERT_EQ(2u, breaks);
+            }
+            summa_json_free(&parsed.value);
+            seen++;
+        }
+        SUMMA_TEST_ASSERT_EQ(count, seen);
+        if (pipe)
+            SUMMA_TEST_ASSERT_EQ(0, pclose(pipe));
+    }
+}
+
+static void test_extension_guide_sections(void) {
+    SCOPED_MCP(env) {
+        SCOPED_CALL(r, env, "bred/extension_guide", "{}") {
+            SUMMA_TEST_ASSERT(!r.is_error);
+            SUMMA_TEST_ASSERT(strncmp(r.text, "# Extending Bred", 16u) == 0);
+            SUMMA_TEST_ASSERT(strstr(r.text, "## Not possible yet") != nullptr);
+        }
+        /* A section runs to the next heading of its own level, so it keeps its subsections. */
+        SCOPED_CALL(r, env, "bred/extension_guide", "{\"section\":\"worked EXAMPLES\"}") {
+            SUMMA_TEST_ASSERT(!r.is_error);
+            SUMMA_TEST_ASSERT(strncmp(r.text, "## Worked examples\n", 19u) == 0);
+            SUMMA_TEST_ASSERT(strstr(r.text, "### Open a side panel") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(r.text, "## Not possible yet") == nullptr);
+        }
+        SCOPED_CALL(r, env, "bred/extension_guide", "{\"section\":\"Region\"}") {
+            SUMMA_TEST_ASSERT(strncmp(r.text, "### Region\n", 11u) == 0);
+            SUMMA_TEST_ASSERT(strstr(r.text, "### Buffers") == nullptr);
+        }
+        SCOPED_CALL(r, env, "bred/extension_guide", "{\"section\":\"Not possible yet\"}")
+        SUMMA_TEST_ASSERT(!r.is_error);
+        /* An unknown section answers with the ones that exist. */
+        SCOPED_CALL(r, env, "bred/extension_guide", "{\"section\":\"nope\"}") {
+            SUMMA_TEST_ASSERT(r.is_error);
+            SUMMA_TEST_ASSERT(strstr(r.text, "Quick start") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(r.text, "Not possible yet") != nullptr);
+        }
+    }
+}
+
+static void test_write_extension_stays_in_directory(void) {
+    static const char* const BAD[] = {
+        "",
+        ".",
+        "..",
+        "../out.scm",
+        "../../out",
+        "sub/../../out.scm",
+        "sub/..",
+        "/tmp/bred_mcp_out.scm",
+        "sub//x.scm",
+        "sub/",
+        ".hidden.scm",
+        "dirlink/out.scm",
+        "dirlink/new/out.scm",
+        "filelink.scm",
+        "dangling.scm",
+        "sub/uplink/out.scm",
+        "a-directory.scm",
+    };
+    SCOPED_HOME(home)
+    SCOPED_MCP(env) {
+        home_sh(&home,
+                "mkdir -p .config/bred/extensions/sub .config/bred/extensions/a-directory.scm outside"
+                " && echo keep > outside/target.scm && cd .config/bred/extensions"
+                " && ln -s ../../../outside dirlink && ln -s ../../../outside/target.scm filelink.scm"
+                " && ln -s ../../../outside/created.scm dangling.scm && ln -s .. sub/uplink");
+        for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); ++i) {
+            char args[256];
+            snprintf(args, sizeof(args), "{\"path\":\"%s\",\"text\":\"evil\"}", BAD[i]);
+            SCOPED_CALL(r, env, "bred/write_extension", args)
+            SUMMA_TEST_ASSERT_MSG(r.is_error, BAD[i]);
+        }
+        /* A NUL would hide the rest of the path from C. */
+        SCOPED_CALL(r, env, "bred/write_extension", "{\"path\":\"x\\u0000/../../out\",\"text\":\"evil\"}")
+        SUMMA_TEST_ASSERT(r.is_error);
+        home_sh(&home, "! grep -rq evil . && test \"$(ls outside)\" = target.scm && test ! -e /tmp/bred_mcp_out.scm");
+        home_sh(&home, "test -L .config/bred/extensions/filelink.scm && grep -q keep outside/target.scm");
+
+        SCOPED_CALL(r, env, "bred/write_extension", "{\"path\":\"greet\"}")
+        SUMMA_TEST_ASSERT(r.is_error);
+        SCOPED_CALL(r, env, "bred/write_extension", "{\"text\":\"\"}")
+        SUMMA_TEST_ASSERT(r.is_error);
+    }
+}
+
+/* The record of extension `name` in a list_extensions reply. */
+static const SummaJsonValue* find_extension(const McpReply* reply, const char* name) {
+    for (size_t i = 0; i < summa_json_array_len(&reply->json); ++i) {
+        const SummaJsonValue* rec = summa_json_array_get(&reply->json, i);
+        if (strcmp(summa_json_object_get(rec, "name")->as.string.data, name) == 0)
+            return rec;
+    }
+    return nullptr;
+}
+
+static void test_write_list_and_reload_extension(void) {
+    SCOPED_HOME(home)
+    SCOPED_MCP(env) {
+        SCOPED_CALL(r, env, "bred/list_extensions", "{}")
+        SUMMA_TEST_ASSERT_EQ_STR("[]", r.text);
+
+        /* The directory is created on demand, and so are directories inside it. */
+        SCOPED_CALL(r,
+                    env,
+                    "bred/write_extension",
+                    "{\"path\":\"notes/part.scm\",\"text\":\"(define notes-text \\\"caf\xc3\xa9\\\")\\n\"}")
+        SUMMA_TEST_ASSERT_MSG(!r.is_error && strstr(r.text, "\"notes\"") != nullptr, r.text);
+        SCOPED_CALL(r,
+                    env,
+                    "bred/write_extension",
+                    "{\"path\":\"notes/main.scm\",\"text\":\"(bred/load-file \\\"part.scm\\\")\\n"
+                    "(bred/define-command! \\\"notes\\\" (lambda () (bred/message! notes-text)))\\n"
+                    "(bred/bind-key! \\\"C-c n\\\" \\\"notes\\\")\\n\"}")
+        SUMMA_TEST_ASSERT_MSG(!r.is_error, r.text);
+
+        /* A file that is not loaded is listed, so an agent does not overwrite it unawares. */
+        SCOPED_CALL(r, env, "bred/list_extensions", "{}") {
+            const SummaJsonValue* rec = find_extension(&r, "notes");
+            SUMMA_TEST_ASSERT(rec != nullptr && summa_json_array_len(&r.json) == 1u);
+            if (rec) {
+                SUMMA_TEST_ASSERT(!summa_json_object_get(rec, "loaded")->as.boolean);
+                SUMMA_TEST_ASSERT_EQ(SUMMA_JSON_ARRAY, summa_json_object_get(rec, "commands")->type);
+            }
+        }
+        SCOPED_CALL(r, env, "bred/reload_extension", "{\"name\":\"notes\"}") {
+            SUMMA_TEST_ASSERT_MSG(!r.is_error, r.text);
+            const SummaJsonValue* commands = summa_json_object_get(&r.json, "commands");
+            SUMMA_TEST_ASSERT(commands && summa_json_array_len(commands) == 1u);
+            SUMMA_TEST_ASSERT(strstr(r.text, "C-c n") != nullptr);
+        }
+        SCOPED_CALL(r, env, "bred/run_command", "{\"name\":\"notes\"}")
+        SUMMA_TEST_ASSERT_EQ_STR("caf\xc3\xa9", reply_str(&r, "message"));
+
+        /* A broken version reports where, stays out, and shows up in the list and the messages. */
+        SCOPED_CALL(r, env, "bred/write_extension", "{\"path\":\"notes/main.scm\",\"text\":\"\\n(car 5)\\n\"}")
+        SUMMA_TEST_ASSERT(!r.is_error);
+        SCOPED_CALL(r, env, "bred/reload_extension", "{\"name\":\"notes\"}")
+        SUMMA_TEST_ASSERT_MSG(r.is_error && strstr(r.text, "notes:2: ") != nullptr, r.text);
+        SCOPED_CALL(r, env, "bred/list_extensions", "{}") {
+            const SummaJsonValue* rec = find_extension(&r, "notes");
+            SUMMA_TEST_ASSERT(rec && summa_json_object_get(rec, "loaded")->as.boolean);
+            SUMMA_TEST_ASSERT(rec &&
+                              strncmp(summa_json_object_get(rec, "error")->as.string.data, "line 2: ", 8u) == 0);
+        }
+        SCOPED_CALL(r, env, "bred/get_messages", "{}")
+        SUMMA_TEST_ASSERT(strstr(r.text, "notes/main.scm:2: ") != nullptr);
+        SCOPED_CALL(r, env, "bred/run_command", "{\"name\":\"notes\"}")
+        SUMMA_TEST_ASSERT_EQ_STR("caf\xc3\xa9", reply_str(&r, "message"));
+
+        SCOPED_CALL(r, env, "bred/reload_extension", "{\"name\":\"nope\"}")
+        SUMMA_TEST_ASSERT(r.is_error && strstr(r.text, "nope") != nullptr);
+        SCOPED_CALL(r, env, "bred/reload_extension", "{}")
+        SUMMA_TEST_ASSERT(r.is_error);
+
+        /* The same operations from Scheme, which the in-editor agent uses. */
+        SUMMA_TEST_ASSERT(eval_has(env,
+                                   "(let ((name (bred/write-extension! \\\"own\\\""
+                                   " \\\"(bred/define-command! \\\\\\\"own\\\\\\\" (lambda () #t))\\\")))"
+                                   " (list name (bred/reload-extension! name)))",
+                                   "(\"own\" #t)"));
+        SUMMA_TEST_ASSERT(
+            eval_has(env, "(guard (e (#t 'refused)) (bred/write-extension! \\\"../own\\\" \\\"\\\"))", "refused"));
+        SUMMA_TEST_ASSERT(eval_has(env, "(bred/extension-guide \\\"Region\\\")", "### Region"));
+        SUMMA_TEST_ASSERT(bred_cmd_find(env->ed->cmds, env->ed->cmd_count, "own") != nullptr);
+        home_sh(&home, "test -z \"$(find . -name '*.tmp')\"");
+    }
+}
+
+static void test_get_messages(void) {
+    SCOPED_MCP(env) {
+        SUMMA_TEST_ASSERT(
+            eval_has(env, "(begin (bred/message! \\\"first\\\") (bred/message! \\\"second\\\") 'done)", "done"));
+        SCOPED_CALL(r, env, "bred/get_messages", "{\"count\":2}") {
+            SUMMA_TEST_ASSERT(!r.is_error);
+            const SummaJsonValue* lines = summa_json_object_get(&r.json, "messages");
+            SUMMA_TEST_ASSERT(lines && summa_json_array_len(lines) == 2u);
+            if (lines && summa_json_array_len(lines) == 2u)
+                SUMMA_TEST_ASSERT_EQ_STR("second", summa_json_array_get(lines, 0u)->as.string.data);
+        }
+        /* The echo area holds things that never reach the log. */
+        snprintf(env->ed->echo, sizeof(env->ed->echo), "only echoed");
+        SCOPED_CALL(r, env, "bred/get_messages", "{}")
+        SUMMA_TEST_ASSERT_EQ_STR("only echoed", reply_str(&r, "echo"));
+        SCOPED_CALL(r, env, "bred/get_messages", "{\"count\":0}")
+        SUMMA_TEST_ASSERT(r.is_error);
+        SCOPED_CALL(r, env, "bred/get_messages", "{\"count\":\"2\"}")
+        SUMMA_TEST_ASSERT(r.is_error);
+
+        /* A log too large for one response keeps the newest lines and stays valid JSON. */
+        SUMMA_TEST_ASSERT(eval_has(env,
+                                   "(do ((i 0 (+ i 1))) ((= i 2000) 'done)"
+                                   " (bred/message! (string-append (number->string i) (make-string 200 #\\\\\\\\))))",
+                                   "done"));
+        SCOPED_CALL(r, env, "bred/get_messages", "{\"count\":5000}") {
+            SUMMA_TEST_ASSERT(!r.is_error);
+            const SummaJsonValue* lines = summa_json_object_get(&r.json, "messages");
+            const size_t          n     = lines ? summa_json_array_len(lines) : 0u;
+            SUMMA_TEST_ASSERT(n > 50u && n < 2000u);
+            if (n > 1u)
+                SUMMA_TEST_ASSERT(strncmp(summa_json_array_get(lines, n - 2u)->as.string.data, "1999", 4u) == 0);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_mcp", argc, argv);
-    SUMMA_TEST_RUN(test_mcp_binary_lists_at_most_ten_tools);
+    SUMMA_TEST_RUN(test_mcp_binary_lists_at_most_fifteen_tools);
     SUMMA_TEST_RUN(test_list_commands);
     SUMMA_TEST_RUN(test_list_commands_overflow);
     SUMMA_TEST_RUN(test_describe_command);
@@ -657,5 +956,10 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_removed_dbg_stack);
     SUMMA_TEST_RUN(test_removed_dbg_watch_eval);
     SUMMA_TEST_RUN(test_eval_scheme_returns_long_results);
+    SUMMA_TEST_RUN(test_extension_workflow_over_stdio);
+    SUMMA_TEST_RUN(test_extension_guide_sections);
+    SUMMA_TEST_RUN(test_write_extension_stays_in_directory);
+    SUMMA_TEST_RUN(test_write_list_and_reload_extension);
+    SUMMA_TEST_RUN(test_get_messages);
     return summa_test_end();
 }

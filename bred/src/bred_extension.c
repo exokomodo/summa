@@ -5,13 +5,18 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_extension.h>
+#include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 enum {
     BRED_EXT_POLL_TICKS = 60,
@@ -368,6 +373,14 @@ static bool bred_ext_dir(char* out, size_t cap) {
     return home && *home && bred_ext_path(out, cap, "%s/.config/bred/extensions", home);
 }
 
+/* The main file of directory entry `entry`: NAME.scm itself, or main.scm inside NAME/. */
+static bool bred_ext_entry_path(const char* dir, const char* entry, char* out, size_t cap) {
+    const size_t len    = strlen(entry);
+    const bool   is_scm = len > 4u && strcmp(entry + len - 4u, ".scm") == 0;
+    return entry[0] != '.' && bred_ext_path(out, cap, is_scm ? "%s/%s" : "%s/%s/main.scm", dir, entry) &&
+           bred_ext_is_file(out);
+}
+
 /* `entry` is a file name in the extension directory, with or without .scm, or a directory holding main.scm. */
 static bool bred_ext_resolve_in_dir(const char* entry, char* out, size_t cap) {
     char dir[BRED_PATH_CAP];
@@ -427,6 +440,164 @@ bool bred_ext_sibling(const BredEditor* ed, const char* name, char* out, size_t 
                (bred_ext_path(out, cap, "%.*s/%s.scm", dir_len, ext->path, name) && bred_ext_is_file(out));
     }
     return false;
+}
+
+/* ── Writing ─── */
+
+/* Every component must be a plain name: no "", ".", "..", or hidden file, and so no absolute path either. */
+static bool bred_ext_path_is_plain(const char* path) {
+    for (const char* part = path; part; part = strchr(part, '/')) {
+        part += *part == '/' && part != path;
+        if (*part == '\0' || *part == '/' || *part == '.')
+            return false;
+    }
+    return true;
+}
+
+/* Writes a temporary file and renames it, so a failed write cannot damage the old version. */
+static bool bred_ext_write_at(int dir, const char* file, const char* text, size_t len) {
+    struct stat st = {0};
+    if (fstatat(dir, file, &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(st.st_mode)) {
+        errno = S_ISLNK(st.st_mode) ? ELOOP : S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        return false;
+    }
+    char tmp[BRED_PATH_CAP];
+    if (!bred_ext_path(tmp, sizeof(tmp), ".%s.%ld.tmp", file, (long)getpid())) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    (void)unlinkat(dir, tmp, 0); /* left by a crash */
+    const int fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return false;
+    bool ok = true;
+    for (size_t done = 0u; ok && done < len;) {
+        const ssize_t n = write(fd, text + done, len - done);
+        if (n > 0)
+            done += (size_t)n;
+        else
+            ok = n < 0 && errno == EINTR;
+    }
+    ok = close(fd) == 0 && ok;
+    ok = ok && renameat(dir, tmp, dir, file) == 0;
+    if (!ok) {
+        const int saved = errno;
+        (void)unlinkat(dir, tmp, 0);
+        errno = saved;
+    }
+    return ok;
+}
+
+bool bred_ext_write(
+    const char* path, const char* text, size_t len, char* name, size_t name_cap, char* err, size_t err_cap) {
+    char root[BRED_PATH_CAP];
+    char rel[BRED_PATH_CAP];
+    if (!bred_ext_path_is_plain(path)) {
+        snprintf(err,
+                 err_cap,
+                 "'%.120s' must be a relative path inside ~/.config/bred/extensions/, without .. or hidden names",
+                 path);
+        return false;
+    }
+    const char* slash    = strrchr(path, '/');
+    const bool  suffixed = strchr(slash ? slash : path, '.') != nullptr;
+    if (!bred_ext_path(rel, sizeof(rel), "%s%s", path, suffixed ? "" : ".scm")) {
+        snprintf(err, err_cap, "path too long");
+        return false;
+    }
+    if (!bred_ext_dir(root, sizeof(root)) || !bred_mkdir_p(root)) {
+        snprintf(err, err_cap, "cannot create ~/.config/bred/extensions/; check $HOME");
+        return false;
+    }
+    /* "notes/render.scm" belongs to "notes", as "notes.scm" does. */
+    const size_t first = strcspn(rel, "/");
+    const char*  dot   = rel[first] ? nullptr : strrchr(rel, '.');
+    const size_t n     = dot ? (size_t)(dot - rel) : first;
+    if (n >= name_cap || n >= BRED_NAME_CAP) {
+        snprintf(err, err_cap, "extension name too long; the limit is %d bytes", BRED_NAME_CAP - 1);
+        return false;
+    }
+    snprintf(name, name_cap, "%.*s", (int)n, rel);
+
+    /* Opening one component at a time without following links leaves no gap for a symlink to be swapped in. */
+    int   dir  = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char* part = rel;
+    for (char* sep = strchr(part, '/'); dir >= 0 && sep; sep = strchr(part, '/')) {
+        *sep     = '\0';
+        int next = -1;
+        if (mkdirat(dir, part, 0755) == 0 || errno == EEXIST)
+            next = openat(dir, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const int saved = errno;
+        close(dir);
+        errno = saved;
+        dir   = next;
+        part  = sep + 1;
+    }
+    const bool ok    = dir >= 0 && bred_ext_write_at(dir, part, text, len);
+    const int  saved = errno;
+    if (dir >= 0)
+        close(dir);
+    if (!ok)
+        snprintf(err, err_cap, "cannot write '%.120s': %s (symlinks are not followed)", path, strerror(saved));
+    return ok;
+}
+
+/* ── Guide ─── */
+
+/* Heading depth of `line`, with its title in `title`, or 0. */
+static size_t bred_ext_heading(const BredLine* line, const char** title) {
+    const size_t depth = strspn(line->text, "#");
+    if (depth == 0u || line->text[depth] != ' ')
+        return 0u;
+    *title = line->text + depth + 1u;
+    return depth;
+}
+
+static char* bred_ext_guide_section(const BredBuffer* guide, const char* section, char* err, size_t err_cap) {
+    size_t used   = (size_t)snprintf(err, err_cap, "no section '%.60s'; sections: ", section);
+    size_t from   = 0u;
+    size_t depth  = 0u; /* of the section being collected; 0 until it is found */
+    size_t end    = guide->line_count;
+    bool   fence  = false;
+    size_t listed = 0u;
+    for (size_t i = 0; i < guide->line_count && end == guide->line_count; ++i) {
+        const char* title = nullptr;
+        fence             = fence != (strncmp(guide->lines[i].text, "```", 3u) == 0);
+        const size_t d    = fence ? 0u : bred_ext_heading(&guide->lines[i], &title);
+        if (d == 0u)
+            continue;
+        if (depth != 0u && d <= depth) {
+            end = i;
+        } else if (depth == 0u && strcasecmp(title, section) == 0) {
+            from  = i;
+            depth = d;
+        } else if (depth == 0u && d > 1u && used < err_cap) {
+            used += (size_t)snprintf(err + used, err_cap - used, "%s%s", listed++ ? "; " : "", title);
+        }
+    }
+    if (depth == 0u)
+        return nullptr;
+    err[0] = '\0';
+    return bred_buffer_get_range(guide, from, 0u, end - 1u, guide->lines[end - 1u].len, nullptr);
+}
+
+char* bred_ext_guide(const BredEditor* ed, const char* section_or_null, char* err, size_t err_cap) {
+    char       path[BRED_PATH_CAP + 16];
+    BredBuffer guide = {0};
+    snprintf(path, sizeof(path), "%s/EXTENDING.md", ed->lisp_dir);
+    if (!bred_ext_is_file(path) || !bred_buffer_init(&guide, "EXTENDING.md")) {
+        snprintf(err, err_cap, "cannot read the guide at %.200s", path);
+        return nullptr;
+    }
+    char* text = nullptr;
+    if (!bred_buffer_load_file(&guide, path))
+        snprintf(err, err_cap, "cannot read the guide at %.200s", path);
+    else if (section_or_null && *section_or_null)
+        text = bred_ext_guide_section(&guide, section_or_null, err, err_cap);
+    else
+        text = bred_buffer_to_string(&guide, nullptr);
+    bred_buffer_free(&guide);
+    return text;
 }
 
 /* ── Load, reload, unload ─── */
@@ -529,10 +700,8 @@ bool bred_ext_reload(BredEditor* ed, const char* name, char* err, size_t err_cap
     if (!bred_ext_check_idle(ed, err, err_cap))
         return false;
     BredExtension* ext = bred_ext_find(ed, name);
-    if (!ext) {
-        snprintf(err, err_cap, "extension '%.200s' is not loaded; use load-extension", name);
-        return false;
-    }
+    if (!ext)
+        return bred_ext_load(ed, name, err, err_cap);
     return bred_ext_run(ed, ext, err, err_cap);
 }
 
@@ -565,14 +734,8 @@ void bred_ext_load_all(BredEditor* ed, bool reload) {
     struct dirent** entries = nullptr;
     const int       n       = scandir(dir, &entries, nullptr, alphasort);
     for (int i = 0; i < n; ++i) {
-        const char*  entry = entries[i]->d_name;
-        const size_t len   = strlen(entry);
-        char         path[BRED_PATH_CAP];
-        const bool   is_scm = len > 4u && strcmp(entry + len - 4u, ".scm") == 0;
-        const bool   found  = entry[0] != '.' &&
-                              (is_scm ? bred_ext_path(path, sizeof(path), "%s/%s", dir, entry)
-                                      : bred_ext_path(path, sizeof(path), "%s/%s/main.scm", dir, entry)) &&
-                              bred_ext_is_file(path);
+        char       path[BRED_PATH_CAP];
+        const bool found = bred_ext_entry_path(dir, entries[i]->d_name, path, sizeof(path));
         free(entries[i]);
         if (!found)
             continue;
@@ -634,6 +797,60 @@ static void bred_ext_put(KmHostValue* rec, const char* field, KmHostValue val) {
     km_host_list_push(rec, km_host_pair_new(km_host_symbol_dup(field), val));
 }
 
+static KmHostValue bred_ext_record(const char* name,
+                                   const char* path,
+                                   bool        loaded,
+                                   const char* error,
+                                   KmHostValue commands,
+                                   KmHostValue keys,
+                                   KmHostValue hooks,
+                                   KmHostValue modes) {
+    KmHostValue rec = km_host_list_new(8u);
+    bred_ext_put(&rec, "name", km_host_string_dup(name));
+    bred_ext_put(&rec, "path", km_host_string_dup(path));
+    bred_ext_put(&rec, "loaded", km_host_bool(loaded));
+    bred_ext_put(&rec, "error", km_host_string_dup(error));
+    bred_ext_put(&rec, "commands", commands);
+    bred_ext_put(&rec, "keys", keys);
+    bred_ext_put(&rec, "hooks", hooks);
+    bred_ext_put(&rec, "modes", modes);
+    return rec;
+}
+
+static bool bred_ext_listed(const KmHostValue* list, const char* name) {
+    for (size_t i = 0; i < list->as.list.count; ++i) {
+        if (strcmp(list->as.list.items[i].as.list.items[0].as.pair.cdr->as.string, name) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void bred_ext_list_unloaded(KmHostValue* list) {
+    char            dir[BRED_PATH_CAP];
+    struct dirent** entries = nullptr;
+    const int       n       = bred_ext_dir(dir, sizeof(dir)) ? scandir(dir, &entries, nullptr, alphasort) : 0;
+    for (int i = 0; i < n; ++i) {
+        char       path[BRED_PATH_CAP];
+        char       name[BRED_NAME_CAP];
+        const bool found = bred_ext_entry_path(dir, entries[i]->d_name, path, sizeof(path));
+        free(entries[i]);
+        if (!found)
+            continue;
+        bred_ext_name_of(path, name, sizeof(name));
+        if (!bred_ext_listed(list, name))
+            km_host_list_push(list,
+                              bred_ext_record(name,
+                                              path,
+                                              false,
+                                              "",
+                                              km_host_list_new(0u),
+                                              km_host_list_new(0u),
+                                              km_host_list_new(0u),
+                                              km_host_list_new(0u)));
+    }
+    free(entries);
+}
+
 KmHostValue bred_ext_list(const BredEditor* ed) {
     KmHostValue list = km_host_list_new(0u);
     for (size_t e = 0; ed->ext && e < ed->ext->count; ++e) {
@@ -663,17 +880,10 @@ KmHostValue bred_ext_list(const BredEditor* ed) {
             if (ed->modes.items[i].owner == ext->id)
                 km_host_list_push(&modes, km_host_string_dup(ed->modes.items[i].name));
         }
-        KmHostValue rec = km_host_list_new(8u);
-        bred_ext_put(&rec, "name", km_host_string_dup(ext->name));
-        bred_ext_put(&rec, "path", km_host_string_dup(ext->path));
-        bred_ext_put(&rec, "loaded", km_host_bool(ext->loaded));
-        bred_ext_put(&rec, "error", km_host_string_dup(ext->error));
-        bred_ext_put(&rec, "commands", commands);
-        bred_ext_put(&rec, "keys", keys);
-        bred_ext_put(&rec, "hooks", hooks);
-        bred_ext_put(&rec, "modes", modes);
-        km_host_list_push(&list, rec);
+        km_host_list_push(
+            &list, bred_ext_record(ext->name, ext->path, ext->loaded, ext->error, commands, keys, hooks, modes));
     }
+    bred_ext_list_unloaded(&list);
     return list;
 }
 
@@ -686,13 +896,17 @@ bool bred_ext_show_list(BredEditor* ed) {
     fprintf(out, "# Extensions\n\nLoaded at startup from ~/.config/bred/extensions/ (q closes this list)\n");
     KmHostValue list = bred_ext_list(ed);
     if (list.as.list.count == 0u)
-        fprintf(out, "\nNo extensions loaded. Add NAME.scm there, then run M-x load-extension.\n");
+        fprintf(out, "\nNo extensions. Add NAME.scm there, then run M-x load-extension.\n");
     for (size_t e = 0; e < list.as.list.count; ++e) {
-        const BredExtension* ext = &ed->ext->items[e];
-        fprintf(out, "\n## %s%s\n  %s\n", ext->name, ext->loaded ? "" : " (not loaded)", ext->path);
-        if (ext->error[0])
-            fprintf(out, "  error: %s\n", ext->error);
         const KmHostValue* fields = list.as.list.items[e].as.list.items;
+        const char*        error  = fields[3].as.pair.cdr->as.string;
+        fprintf(out,
+                "\n## %s%s\n  %s\n",
+                fields[0].as.pair.cdr->as.string,
+                fields[2].as.pair.cdr->as.boolean ? "" : " (not loaded)",
+                fields[1].as.pair.cdr->as.string);
+        if (error[0])
+            fprintf(out, "  error: %s\n", error);
         for (size_t f = 4u; f < 8u; ++f) {
             const KmHostValue* names = fields[f].as.pair.cdr;
             if (names->as.list.count == 0u)
@@ -722,7 +936,7 @@ void bred_ext_complete(BredEditor* ed, const char* prefix) {
     for (const struct dirent* ent = d ? readdir(d) : nullptr; ent; ent = readdir(d)) {
         char path[BRED_PATH_CAP];
         char name[BRED_NAME_CAP];
-        if (ent->d_name[0] == '.' || !bred_ext_resolve_in_dir(ent->d_name, path, sizeof(path)))
+        if (!bred_ext_entry_path(dir, ent->d_name, path, sizeof(path)))
             continue;
         bred_ext_name_of(path, name, sizeof(name));
         if (strncmp(name, prefix, plen) == 0)

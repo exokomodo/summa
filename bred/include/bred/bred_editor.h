@@ -500,10 +500,15 @@ bool bred_editor_shrink_window(BredEditor* ed);
 void bred_editor_tick(BredEditor* ed);
 
 void bred_editor_log(BredEditor* ed, const char* msg);
-bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap);
-bool bred_editor_eval_before_point(BredEditor* ed);
-bool bred_editor_eval_buffer(BredEditor* ed);
-bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name);
+enum {
+    BRED_MESSAGES_DEFAULT = 50
+};
+/* ((echo . str) (messages str ...)): the echo area and the last `count` lines of *messages*, oldest first. */
+KmHostValue bred_editor_messages(const BredEditor* ed, size_t count);
+bool        bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap);
+bool        bred_editor_eval_before_point(BredEditor* ed);
+bool        bred_editor_eval_buffer(BredEditor* ed);
+bool        bred_editor_exec_command(BredEditor* ed, const char* cmd_name);
 /* Runs a command without waiting for the user: each prompt it opens takes the next of `answers` (strings, or
  * booleans for yes/no). A prompt left without a usable answer is canceled and reported in err_buf. */
 bool bred_editor_exec_command_with_answers(

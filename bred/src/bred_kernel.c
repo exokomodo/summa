@@ -1,5 +1,6 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
+#include <bred/bred_extension.h>
 #include <bred/bred_kernel.h>
 #include <bred/bred_scheme.h>
 #include <stdio.h>
@@ -810,6 +811,117 @@ static bool bred_mcp_run_command(const SummaJsonValue* args, char* out, size_t c
     return true;
 }
 
+/* Lists become arrays, and lists of (symbol . value) pairs become objects. */
+static SummaJsonValue bred_mcp_json(const KmHostValue* v) {
+    if (v->kind == KM_HOST_BOOL)
+        return summa_json_bool(v->as.boolean);
+    if (v->kind == KM_HOST_STRING)
+        return summa_json_string(v->as.string ? v->as.string : "");
+    if (v->kind != KM_HOST_LIST)
+        return summa_json_null();
+    const bool     is_alist = v->as.list.count > 0u && v->as.list.items[0].kind == KM_HOST_PAIR;
+    SummaJsonValue out      = is_alist ? summa_json_object() : summa_json_array();
+    for (size_t i = 0; i < v->as.list.count; ++i) {
+        const KmHostValue* item = &v->as.list.items[i];
+        if (is_alist)
+            summa_json_object_set(&out, item->as.pair.car->as.string, bred_mcp_json(item->as.pair.cdr));
+        else
+            summa_json_array_push(&out, bred_mcp_json(item));
+    }
+    return out;
+}
+
+/* False, with an error reply, when the string argument `key` is missing or holds a NUL that would cut it short. */
+static bool bred_mcp_need_str(
+    const SummaJsonValue* args, const char* key, const char** text, size_t* len, char* out, size_t cap, bool* is_err) {
+    const SummaJsonValue* v = summa_json_object_get(args, key);
+    if (v && v->type == SUMMA_JSON_STRING && v->as.string.data && strlen(v->as.string.data) == v->as.string.len) {
+        *text = v->as.string.data;
+        *len  = v->as.string.len;
+        return true;
+    }
+    *is_err = true;
+    snprintf(out, cap, "requires '%s', a string without NUL characters", key);
+    return false;
+}
+
+static bool bred_mcp_extension_guide(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    char* text = bred_ext_guide(bred_mcp_editor(ud), km_mcp_arg_str(args, "section"), out, cap);
+    *is_err    = !text;
+    if (text)
+        snprintf(out, cap, "%s", text);
+    free(text);
+    return true;
+}
+
+static bool bred_mcp_write_extension(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    (void)bred_mcp_editor(ud);
+    const char* path     = nullptr;
+    const char* text     = nullptr;
+    size_t      path_len = 0u;
+    size_t      text_len = 0u;
+    if (!bred_mcp_need_str(args, "path", &path, &path_len, out, cap, is_err) ||
+        !bred_mcp_need_str(args, "text", &text, &text_len, out, cap, is_err))
+        return true;
+    char name[BRED_NAME_CAP];
+    *is_err = !bred_ext_write(path, text, text_len, name, sizeof(name), out, cap);
+    if (!*is_err)
+        snprintf(out, cap, "wrote %zu bytes; load it with reload_extension \"%s\"", text_len, name);
+    return true;
+}
+
+static bool bred_mcp_reload_extension(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    BredEditor* ed   = bred_mcp_editor(ud);
+    const char* name = nullptr;
+    size_t      len  = 0u;
+    if (!bred_mcp_need_str(args, "name", &name, &len, out, cap, is_err))
+        return true;
+    *is_err = !bred_ext_reload(ed, name, out, cap);
+    if (*is_err)
+        return true;
+    snprintf(out, cap, "loaded %.200s", name);
+    KmHostValue list = bred_ext_list(ed);
+    for (size_t i = 0; i < list.as.list.count; ++i) {
+        const KmHostValue* rec = &list.as.list.items[i];
+        if (strcmp(rec->as.list.items[0].as.pair.cdr->as.string, name) == 0)
+            bred_mcp_reply_json(bred_mcp_json(rec), out, cap);
+    }
+    km_host_value_free(&list);
+    return true;
+}
+
+static bool bred_mcp_list_extensions(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    (void)args;
+    KmHostValue list = bred_ext_list(bred_mcp_editor(ud));
+    bred_mcp_reply_json(bred_mcp_json(&list), out, cap);
+    km_host_value_free(&list);
+    *is_err = false;
+    return true;
+}
+
+static bool bred_mcp_get_messages(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    const BredEditor* ed    = bred_mcp_editor(ud);
+    size_t            count = BRED_MESSAGES_DEFAULT;
+    *is_err                 = !bred_mcp_arg_count(args, "count", 1, &count);
+    if (*is_err) {
+        snprintf(out, cap, "'count' must be an integer >= 1");
+        return true;
+    }
+    /* Keep the newest lines when they do not all fit. */
+    for (bool fits = false; !fits; count /= 2u) {
+        KmHostValue           val  = bred_editor_messages(ed, count);
+        SummaJsonValue        json = bred_mcp_json(&val);
+        SummaJsonStringResult sr   = summa_json_stringify(&json, false);
+        fits                       = count == 0u || (sr.ok && sr.len + 256u < cap);
+        if (fits)
+            snprintf(out, cap, "%s", sr.ok && sr.data ? sr.data : "out of memory");
+        summa_json_free_string(&sr);
+        summa_json_free(&json);
+        km_host_value_free(&val);
+    }
+    return true;
+}
+
 void bred_kernel_register_mcp(KmMcpServer* srv, void* state, const char* prefix) {
     if (!srv || !state)
         return;
@@ -859,6 +971,27 @@ void bred_kernel_register_mcp(KmMcpServer* srv, void* state, const char* prefix)
          "Inspect inline diagnostics count for active buffer.",
          "{\"type\":\"object\"}",
          bred_mcp_diagnostics},
+        {"extension_guide",
+         "Read how to extend Bred in Scheme, whole or one 'section' by heading; a wrong one lists them all.",
+         "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\"}}}",
+         bred_mcp_extension_guide},
+        {"write_extension",
+         "Create or replace a file in ~/.config/bred/extensions/; 'path' is relative, like greet.scm.",
+         "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+         "\"text\":{\"type\":\"string\"}},\"required\":[\"path\",\"text\"]}",
+         bred_mcp_write_extension},
+        {"reload_extension",
+         "Load or reload an extension by name. A failure says where and keeps the version that was running.",
+         "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+         bred_mcp_reload_extension},
+        {"list_extensions",
+         "List extensions: path, loaded, last error, and the commands, keys, hooks and modes each registered.",
+         "{\"type\":\"object\"}",
+         bred_mcp_list_extensions},
+        {"get_messages",
+         "Read the echo area and the last 'count' (default 50) lines of *messages*, load errors included.",
+         "{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"}}}",
+         bred_mcp_get_messages},
     };
     for (size_t i = 0; i < sizeof(TOOLS) / sizeof(TOOLS[0]); ++i) {
         char name[64];

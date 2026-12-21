@@ -277,7 +277,7 @@ auto-loaded on startup when `-q` is not passed).
 
 When embedded inside `studio/`, Bred renders the toolbar and sidebar within its pane
 bounds, appends `| dbg:<state>` to the pane status line, persists breakpoints/watches/
-source maps/sidebar layout in DRON `BredSession`, and registers 10 MCP tools. `bred --mcp` serves the same 10 and
+source maps/sidebar layout in DRON `BredSession`, and registers 15 MCP tools. `bred --mcp` serves the same 15 and
 nothing else:
 
 | Tool                    | Arguments                                         | Purpose                                         |
@@ -292,9 +292,19 @@ nothing else:
 | `bred/save`             | optional `path`                                   | Save the active buffer                          |
 | `bred/eval_scheme`      | `expr`                                            | Evaluate Scheme in the editor                   |
 | `bred/diagnostics`      |                                                   | Count diagnostics                               |
+| `bred/extension_guide`  | optional `section`                                | Read `lisp/EXTENDING.md`, or one section        |
+| `bred/write_extension`  | `path`, `text`                                    | Write a file in the extension directory         |
+| `bred/reload_extension` | `name`                                            | Load or reload an extension                     |
+| `bred/list_extensions`  |                                                   | Extensions, their errors and registrations      |
+| `bred/get_messages`     | optional `count`                                  | Echo area and recent `*messages*` lines         |
 
 There is no tool per command. Built-in and Scheme-defined commands all run through `bred/run_command`, and anything
 that returns data goes through `bred/eval_scheme`.
+
+To add a feature to the running editor, read `bred/extension_guide`, save the code with `bred/write_extension`, load it
+with `bred/reload_extension`, and run the new command with `bred/run_command`. A failed load reports the line and keeps
+the old version. Writes cannot leave `~/.config/bred/extensions/`, and symlinks inside it are refused. `bred --mcp`
+does not load that directory at startup; `bred/list_extensions` shows what is there.
 
 `filter` keeps commands whose name or category contains the text, ignoring case. When a response fills up, `omitted`
 says how many matches were left out.

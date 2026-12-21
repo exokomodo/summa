@@ -6849,7 +6849,10 @@ static void test_extension_commands_unload_and_save(void) {
 
         /* -q skips the directory, but an extension can still be loaded by name. */
         ext_start(env, true);
-        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/list-extensions)", "()"));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(map (lambda (e) (map (lambda (k) (cdr (assq k e))) '(name loaded commands)))"
+                                  " (bred/list-extensions))",
+                                  "((\"over\" #f ()) (\"over2\" #f ()))"));
         const size_t cmds  = ed->cmd_count;
         const size_t binds = ed->bind_count;
 

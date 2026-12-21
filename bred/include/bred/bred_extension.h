@@ -22,6 +22,7 @@ void bred_ext_load_all(BredEditor* ed, bool reload);
 
 /* `name_or_path` is a name in the extension directory, a .scm file, or a directory holding main.scm. */
 bool bred_ext_load(BredEditor* ed, const char* name_or_path, char* err, size_t err_cap);
+/* Loads it from the extension directory when it is not loaded yet. */
 bool bred_ext_reload(BredEditor* ed, const char* name, char* err, size_t err_cap);
 bool bred_ext_unload(BredEditor* ed, const char* name, char* err, size_t err_cap);
 
@@ -30,7 +31,18 @@ void bred_ext_poll(BredEditor* ed);
 void bred_ext_file_saved(BredEditor* ed, const char* path);
 void bred_ext_set_auto_reload(BredEditor* ed, bool on);
 
-/* Alists: ((name . str) (path . str) (loaded . bool) (error . str) (commands str ...) (keys str ...) (hooks str ...)
+/* Creates or replaces one file inside ~/.config/bred/extensions/. `path` is relative to it, gets .scm when it has no
+ * suffix, and may not leave the directory by any route, symlinks included. `name` receives the extension it is part
+ * of.
+ */
+bool bred_ext_write(
+    const char* path, const char* text, size_t len, char* name, size_t name_cap, char* err, size_t err_cap);
+
+/* The extension guide, or the section under one heading (any case). Caller frees; null fills `err`. */
+char* bred_ext_guide(const BredEditor* ed, const char* section_or_null, char* err, size_t err_cap);
+
+/* Loaded extensions, then files in the extension directory that are not loaded.
+ * Alists: ((name . str) (path . str) (loaded . bool) (error . str) (commands str ...) (keys str ...) (hooks str ...)
  * (modes str ...)) */
 KmHostValue bred_ext_list(const BredEditor* ed);
 bool        bred_ext_show_list(BredEditor* ed);
