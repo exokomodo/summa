@@ -437,7 +437,6 @@ server does not load the directory at startup, so load what you need by name.
 - `(bred/save-buffer! [path])` → ok. `#f` when the buffer has no path and none is given.
 - `(bred/mark-clean!)` → ok. Marks the active buffer unmodified.
 - `(bred/directory-files dir)` → sorted list of the names in `dir`, without `.` and `..`, or `#f` when it cannot be read.
-- `(bred/make-directory! dir)` → ok. Creates `dir` and any missing parents.
 - `(bred/kill-new! text)` → ok. Puts `text` on the kill ring, as if it was cut.
 - `(bred/split! direction)` → ok. `"right"` or `"below"`; any other string closes the other windows.
 

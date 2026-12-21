@@ -35,9 +35,12 @@ bool summa_zip_scheme_register(SummaSchemeEnvironment env);
 #include <stdlib.h>
 #include <string.h>
 
+/* summa_make_error keeps the pointer, so the message must outlive this call. */
+static _Thread_local char SUMMA_ZIP_SCM__ERR[256];
+
 static SummaSchemeError summa_zip_scm__err(const char* who, const char* what) {
-    char msg[256];
-    snprintf(msg, sizeof(msg), "%s - %s", who, what);
+    char* msg = SUMMA_ZIP_SCM__ERR;
+    snprintf(msg, sizeof(SUMMA_ZIP_SCM__ERR), "%s - %s", who, what);
     return summa_make_error(msg);
 }
 

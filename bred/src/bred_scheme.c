@@ -1960,18 +1960,6 @@ bred_scm_directory_files(size_t argc, const KmHostValue* argv, KmHostValue* out,
 }
 
 static bool
-bred_scm_make_directory(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)ud;
-    const char* dir = argc == 1 ? bred_hv_cstr(&argv[0]) : nullptr;
-    if (!dir || !*dir) {
-        snprintf(err, err_cap, "bred/make-directory! expects (directory)");
-        return false;
-    }
-    *out = km_host_bool(bred_mkdir_p(dir));
-    return true;
-}
-
-static bool
 bred_scm_kill_new(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     const char* text = argc == 1 ? bred_hv_cstr(&argv[0]) : nullptr;
     if (!text) {
@@ -3135,7 +3123,6 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/process-alive?", bred_scm_process_alive},
         {"bred/process-list", bred_scm_process_list},
         {"bred/file-attributes", bred_scm_file_attributes},
-        {"bred/make-directory!", bred_scm_make_directory},
         {"bred/delete-file!", bred_scm_delete_file},
         {"bred/set-diagnostics!", bred_scm_set_diagnostics},
         {"bred/modified-buffers", bred_scm_modified_buffers},

@@ -66,9 +66,12 @@ void summa_usfm_scheme_close_all(void) {
     }
 }
 
+/* summa_make_error keeps the pointer, so the message must outlive this call. */
+static _Thread_local char SUMMA_USFM_SCM__ERR[192];
+
 static SummaSchemeError summa_usfm_scm__err(const char* who, const char* what) {
-    char msg[192];
-    snprintf(msg, sizeof(msg), "%s - %s", who, what);
+    char* msg = SUMMA_USFM_SCM__ERR;
+    snprintf(msg, sizeof(SUMMA_USFM_SCM__ERR), "%s - %s", who, what);
     return summa_make_error(msg);
 }
 
