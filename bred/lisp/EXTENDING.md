@@ -1,0 +1,435 @@
+# Extending Bred in Scheme
+
+How to add commands, key bindings, hooks, and libraries to Bred at runtime, plus a reference for every host primitive.
+Extensions are R7RS Scheme running in the editor's own interpreter; nothing needs to be recompiled.
+
+`bred/tests/bred.test.c` checks this file. A primitive registered in C without a reference entry here fails
+`//bred:bred_test`, as does an entry for something that no longer exists or a `scheme` block that does not evaluate.
+
+## Quick start
+
+Put this in `~/.config/bred/init.scm`, then run `M-x reload-init`. `C-c u` now upcases the buffer.
+
+```scheme
+(import (scheme char))
+
+(define (my/upcase-buffer!)
+  (bred/set-buffer-text! (string-upcase (bred/buffer-text)))
+  (bred/message! "Upcased buffer"))
+
+(bred/define-command! "upcase-buffer" "(my/upcase-buffer!)" "Upcase the whole buffer")
+(bred/bind-key! "C-c u" "upcase-buffer")
+```
+
+Everything shares one global environment, so prefix your own names (`my/...`) and leave `bred/` and `dbg/` to Bred.
+
+## Where code loads from
+
+Startup order:
+
+1. The runtime `init.scm` in `bred/lisp/`, which loads `helpers.scm`, `theme.scm`, `modes.scm`, `commands.scm`,
+   `keybindings.scm`, and `scratch.scm`. The directory comes from `--lisp-dir`, then `BRED_LISP_DIR`, then the Bazel
+   runfiles or a path relative to the executable, then `bred/lisp` in the workspace.
+2. One user init file: the `--init PATH` file if given, otherwise `~/.config/bred/init.scm`, otherwise `~/.bred.scm`.
+   Only the first that exists is loaded.
+3. Debugger config: `.bred-debug.scm` in the project root and working directory, then `~/.config/bred/debug.scm`.
+
+`-q` skips steps 2 and 3.
+
+`(import (my tools))` looks for `my/tools.sld` in `bred/lisp/`, then `~/.bred/lib/`, then any directory added with
+`bred/add-load-path!`. `bred/load-file` searches `(bred/load-path)`, which starts as just `bred/lisp/`, and then the
+working directory. It also accepts absolute, `./`, `../`, and `~/` paths, and the `.scm` suffix is optional.
+
+## Available libraries
+
+Init files, `*scratch*`, and the REPL see the primitives below without importing anything. Code inside a
+`define-library` must import what it uses:
+
+| Library                           | Contents                                                       |
+| --------------------------------- | -------------------------------------------------------------- |
+| `(bred core)`                     | Every `bred/*` primitive registered in C                       |
+| `(bred helpers)`, `(bred extras)` | See [Scheme helpers](#scheme-helpers)                          |
+| `(bred debug)`                    | Every `dbg/*` procedure; the C-registered ones are also global |
+| `(scheme ...)`                    | All of R7RS-small, and the R7RS-large libraries below          |
+
+R7RS-large: `list`, `vector`, `sort`, `set`, `charset`, `hash-table`, `ilist`, `rlist`, `ideque`, `text`, `generator`,
+`lseq`, `stream`, `box`, `ephemeron`, `comparator`, `regex`, `mapping`, `division`, `bitwise`, `fixnum`, `flonum`,
+`bytevector`, and `show`, each imported as `(scheme name)`.
+
+## Commands and keys
+
+A command is a name, an expression **string**, and an optional doc string (up to 255 bytes). The string is evaluated in
+the global environment on each call, so it can only reach global names. Passing a procedure is an error.
+
+`defcmd`, a macro from `commands.scm`, wraps a body in a closure and registers it for you, without a doc string:
+
+```scheme
+(defcmd "insert-todo"
+  (bred/insert! "TODO: ")
+  (bred/message! "Inserted TODO"))
+```
+
+Defining a command again under the same name replaces it, including built-in commands. Scheme commands appear in `M-x`,
+`describe-command`, and `apropos-command`.
+
+A chord is one to four strokes separated by spaces, such as `"C-c u"` or `"C-x r k"`. Modifiers are `C-`, `M-`, `S-`,
+and `Cmd-`. Named keys are `SPC`, `TAB`, `RET`, `ESC`, `BACKSPACE`, `DELETE`, `LEFT`, `RIGHT`, `UP`, `DOWN`, `HOME`,
+`END`, `PGUP`, `PGDN`, and `F1` to `F12`. An uppercase letter implies `S-`. Bindings are global and the last one wins;
+`bred/bind-key!` does not check that the command exists. `C-h b` lists what is already bound.
+
+## Hooks
+
+Three hooks exist, and all of them are global. Each takes an expression string, evaluated with no arguments; read the
+state you need from the active buffer.
+
+| Hook              | Runs after                                                       |
+| ----------------- | ---------------------------------------------------------------- |
+| `find-file-hook`  | A file that was not already open is opened (existing or new)     |
+| `mode-hook`       | A major mode is set, and after `find-file-hook` on the same open |
+| `after-save-hook` | The active buffer is saved                                       |
+
+```scheme
+(define (my/greet-mode)
+  (bred/message! (string-append "Mode: " (bred/buffer-mode))))
+
+(bred/add-hook! "mode-hook" "(my/greet-mode)")
+```
+
+Adding the same string twice keeps one copy, so an init file can be reloaded safely. Register a call to a named
+procedure, as above, and redefining the procedure updates the hook. Changing the string adds a second hook instead.
+An error in a hook goes to `*messages*` and the remaining hooks still run.
+
+## Evaluate and reload
+
+| How                    | What it does                                               |
+| ---------------------- | ---------------------------------------------------------- |
+| `C-x C-e`              | Evaluate the expression before point                       |
+| `M-x eval-buffer`      | Evaluate the whole active buffer                           |
+| `M-x repl`             | Open `*repl*`; it also shows `display` output              |
+| `M-x load-file`        | Load one `.scm` file                                       |
+| `M-x reload-init`      | Load the runtime `init.scm` and the user init file again   |
+| `--eval EXPR`          | Evaluate at startup; combine with `--headless` for scripts |
+| MCP `bred/eval_scheme` | Evaluate `expr` in the running editor                      |
+
+- Reloading re-evaluates into the same environment. Removed definitions, commands, bindings, and hooks stay until
+  restart.
+- An imported `.sld` library is cached. Editing the file and importing it again has no effect until Bred restarts, so
+  develop in a `.scm` file and move it into a library once it settles.
+- Loading stops at the first error, and definitions before it remain. Load, eval, and hook errors are logged to
+  `*messages*` without a line number. Command errors only appear in the echo area.
+- Printed results are cut at 511 bytes, and at 240 in the echo area and `*messages*`.
+- Outside the REPL, `display` and `write` go to the process's stdout, not to a buffer. Under `bred --mcp` that is the
+  protocol stream, so use `bred/message!` or return a value instead.
+- Everything runs on the UI thread. A long loop freezes the editor.
+
+## Conventions
+
+- Lines count from 1 and columns from 0. **Columns are byte offsets**, while `string-length` counts characters.
+- "Active" means the focused window and its buffer. No primitive takes a buffer argument; switch to the buffer first.
+- Entries marked "→ ok" return `#t` on success and `#f` when the action could not be done.
+- A wrong argument type raises an error, as does editing a read-only buffer. Catch either with `guard`.
+- Older `bred-foo` spellings exist for the `bred/foo` primitives under fonts, compile, make, project, bagit, and bible.
+  Use the `bred/` names.
+- `[x]` is optional. For an optional directory, `#f` means the default.
+
+## Primitive reference
+
+### Text and point
+
+- `(bred/buffer-text)` → the active buffer's whole text.
+- `(bred/set-buffer-text! text [clean?])` → ok. Replaces everything, moves point to the start, and **discards undo
+  history**. A true `clean?` also marks the buffer unmodified.
+- `(bred/insert! text)` → ok. Inserts at point and moves point after it.
+- `(bred/current-line)` → text of the line at point, without its newline.
+- `(bred/line-count)` → number of lines.
+- `(bred/point-line)` → line of point.
+- `(bred/point-col)` → column of point.
+- `(bred/set-point! line col)` → ok. Clamps to the buffer.
+- `(bred/goto-line! line)` → the line moved to, after clamping. Column becomes 0.
+- `(bred/move-eol!)` → the new column, at the end of the line.
+
+### Region
+
+- `(bred/region-active?)` → `#t` when a region is selected.
+- `(bred/region-text)` → selected text, or `#f` when there is no region.
+- `(bred/replace-region! text)` → ok. Undoable; clears the region.
+- `(bred/delete-region!)` → ok. Undoable; clears the region.
+- `(bred/set-mark! [active?])` → ok. Sets the mark at point and activates it unless `active?` is `#f`.
+
+### Buffers, files, and windows
+
+- `(bred/buffer-name)` → name of the active buffer.
+- `(bred/buffer-path)` → its file path, or `""`.
+- `(bred/buffer-list)` → list of all buffer names.
+- `(bred/switch-buffer! name)` → ok. Creates the buffer if it does not exist.
+- `(bred/create-buffer! name)` → ok. Creates it without switching.
+- `(bred/kill-buffer! [name])` → ok. Defaults to the active buffer; **does not ask about unsaved changes**.
+- `(bred/close-tab! [name-or-index])` → ok. Like `bred/kill-buffer!`, but prompts when a file has unsaved changes.
+  Index counts from 0.
+- `(bred/next-tab!)` → ok. Shows the next buffer tab.
+- `(bred/previous-tab!)` → ok. Shows the previous buffer tab.
+- `(bred/find-file! path)` → ok. Opens or switches to a file; a directory opens in dired.
+- `(bred/save-buffer! [path])` → ok. `#f` when the buffer has no path and none is given.
+- `(bred/mark-clean!)` → ok. Marks the active buffer unmodified.
+- `(bred/split! direction)` → ok. `"right"` or `"below"`; any other string closes the other windows.
+
+### Modes
+
+- `(bred/buffer-mode)` → display name of the major mode, such as `"C"`.
+- `(bred/set-buffer-mode! name)` → ok. Case-insensitive; raises for an unknown name; runs `mode-hook`.
+
+The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `Bazel`, `Clojure`, `Rust`, `Go`,
+`TypeScript`, `JavaScript`, `HTML`, `CSS`, `JSON`, `YAML`, `TOML`, `Shell`, and `Makefile`.
+
+### Commands, keys, and messages
+
+- `(bred/define-command! name expr [doc])` → ok. `expr` is a string.
+- `(bred/exec-command! name)` → ok. Runs any command, as `M-x` would.
+- `(bred/bind-key! chord command)` → ok. `#f` when the chord does not parse.
+- `(bred/bind-cx! key command)` → ok. Same as binding `"C-x key"`.
+- `(bred/message! text)` → the text shown. Goes to the echo area and `*messages*`; cut at 240 bytes.
+
+### Hooks and loading
+
+- `(bred/add-hook! hook expr)` → ok. Raises for an unknown hook name.
+- `(bred/remove-hook! hook [expr])` → ok. Without `expr`, removes every entry on that hook.
+- `(bred/run-hooks! hook)` → number of entries run, including any that failed.
+- `(bred/load-file path)` → `#t`. Raises when the file is missing or fails to load.
+- `(bred/load-path)` → list of directories searched.
+- `(bred/add-load-path! dir)` → ok. Applies to `bred/load-file` and `import`.
+- `(bred/reload-init!)` → ok. Same as `M-x reload-init`.
+
+### Theme and fonts
+
+- `(bred/theme-toggle!)` → `"dark"` or `"light"`, the theme now in use.
+- `(bred/set-theme-color! slot r g b [a [theme]])` → `#t`. Channels are 0 to 255. `theme` is `"dark"` or `"light"` and
+  defaults to the current one. Raises for an unknown slot.
+- `(bred/reset-theme-colors!)` → `#t`. Restores both default themes.
+- `(bred/load-font! path [size])` → ok. Loads a TTF, TTC, or OTF file.
+- `(bred/add-fallback-font! path)` → ok. `#f` when the bitmap font is in use.
+
+Color slots:
+
+- Editor: `bg`, `bg-inactive`, `fg`, `accent`, `border`, `gutter-bg`, `gutter-fg`, `cursor-bg`, `cursor-fg`,
+  `current-line-bg`, `region-bg`, `modeline-active-bg`, `modeline-inactive-bg`, `modeline-fg`, `scrollbar-bg`,
+  `scrollbar-fg`, `search-match-bg`, `search-cur-bg`, `paren-match-bg`, `paren-mismatch-bg`.
+- Syntax: `comment-fg`, `keyword-fg`, `builtin-fg`, `type-fg`, `string-fg`, `number-fg`, `constant-fg`, `preproc-fg`,
+  `operator-fg`.
+- Diagnostics: `diag-error-fg`, `diag-error-bg`, `diag-warn-fg`, `diag-warn-bg`, `diag-info-fg`, `diag-info-bg`.
+- Debugger: `dbg-bp-fg`, `dbg-bp-disabled-fg`, `dbg-bp-cond-fg`, `dbg-pc-bg`, `dbg-pc-fg`, `dbg-frame-bg`,
+  `dbg-changed-fg`.
+
+### Search results
+
+- `(bred/show-occur! header body [source-name])` → ok. Shows `*occur*`. Each `body` line should look like
+  `buffer-name:line: text` so that `RET` can jump to it.
+- `(bred/prompt-regex-occur!)` → `#t`. Opens the built-in regex prompt.
+
+### Project and compile
+
+- `(bred/project-root)` → root directory of the active buffer's project, or `""`.
+- `(bred/project-transient-dir)` → the temporary project directory, or `""`.
+- `(bred/project-set-transient-dir! dir)` → ok. `#f` as `dir` clears it.
+- `(bred/project-clear-transient-dir!)` → `#t`.
+- `(bred/compile! command [dir])` → ok, once started. Runs a shell command in the background, with output in
+  `*compilation*`. `dir` defaults to the project root.
+- `(bred/recompile!)` → ok. Repeats the last compile, or prompts when there is none.
+- `(bred/compile-kill!)` → ok. `#f` when nothing is running.
+- `(bred/compile-running?)` → `#t` while a compile is running.
+- `(bred/set-compile-command! command [dir])` → ok. Sets what `bred/recompile!` runs, without running it.
+- `(bred/compile-command)` → the last compile command, or `""`.
+- `(bred/compile-dir)` → the last compile directory, or `""`.
+- `(bred/set-compile-save-all! on?)` → `#t`. Whether compiling first saves every modified file.
+
+### Make
+
+- `(bred/make-targets [filter [dir]])` → list of alists with `name`, `phony`, and `line`; empty without a Makefile.
+  `filter` is `"all"`, `"phony"`, or `"file"`.
+- `(bred/make-run! target [set-compile?])` → ok, once started. A true `set-compile?` also makes it the compile command.
+- `(bred/make-set-compile! target)` → ok. Makes the target the compile command without running it.
+- `(bred/make-set-var! name value)` → ok. Overrides a variable on later runs; an empty or `#f` value unsets it. Also
+  accepts one `"NAME=value"` string.
+- `(bred/make-toggle-var! name [on?])` → ok. Turns an override on or off; `#f` when it does not exist.
+- `(bred/make-clear-vars!)` → `#t`.
+- `(bred/make-vars)` → list of alists with `name`, `value`, and `enabled`.
+
+### Git (bagit)
+
+- `(bred/bagit-status! [dir])` → ok. Opens the status buffer; the entries below act on the repository it opened.
+- `(bred/bagit-refresh!)` → ok.
+- `(bred/bagit-repo-root)` → repository root, or `""`.
+- `(bred/bagit-branch)` → current branch, or `""`.
+- `(bred/bagit-stage-all!)` → ok. Runs `git add -A`.
+- `(bred/bagit-unstage-all!)` → ok.
+- `(bred/bagit-running?)` → `#t` while a background git command is running.
+
+### Bible reader
+
+- `(bred/bible! [id])` → ok. Opens a translation (default `"bsb"`), or prompts to download it.
+- `(bred/bible-goto! reference)` → ok. For example `"John 3:16"`; needs an active reader.
+- `(bred/bible-translation! id)` → ok. Changes the active reader's translation.
+- `(bred/bible-add-translation! id)` → ok. Opens another translation in a split.
+- `(bred/bible-link! [group])` → ok. Links scrolling with group `"A"` to `"Z"` (default `"A"`).
+- `(bred/bible-unlink!)` → ok.
+- `(bred/bible-download! id)` → ok. Opens the download confirmation.
+- `(bred/bible-load-local! id path [name])` → ok. Loads local USFM or VPL text.
+- `(bred/bible-search query)` → ok. Shows matches in a search buffer.
+- `(bred/bible-state)` → a string such as `"(bsb JHN 3:16 A)"`, or `#f` outside a reader.
+
+### Debugger
+
+Without a session, queries return an empty list or `#f`, and `dbg/state` returns `"idle"`. `backend` is a name such as
+`"auto"`, `"gdb-mi"`, `"dap"`, `"lldb-cli"`, or `"mock"`. `bred/README.md` covers the debugger UI.
+
+Session and stepping:
+
+- `(dbg/state)` → session state as a string.
+- `(dbg/launch! program [args [backend]])` → ok. `args` is one string.
+- `(dbg/stop!)` → ok. Ends the session.
+- `(dbg/continue!)` → ok.
+- `(dbg/pause!)` → ok.
+- `(dbg/step-over!)` → ok.
+- `(dbg/step-into!)` → ok.
+- `(dbg/step-out!)` → ok.
+- `(dbg/select-frame! index)` → ok.
+- `(dbg/select-thread! id)` → ok.
+- `(dbg/define-target! name program [args [backend [cwd]]])` → `#t`. Saves a named launch preset.
+
+Inspection:
+
+- `(dbg/locals)` → alist from symbol to value for the selected frame.
+- `(dbg/var name)` → value of a local or native expression, or `#f`.
+- `(dbg/eval expr)` → result of a native expression, as a string. Raises on failure.
+- `(dbg/mem address [length])` → bytevector (default 64 bytes), empty on failure. `address` is a string.
+- `(dbg/reg name)` → register value as a string, or `#f`.
+- `(dbg/stack)` → list of alists with `index`, `func`, `file`, and `line`.
+- `(dbg/threads)` → list of alists with `id` and `name`.
+- `(dbg/field alist key [default])` → a struct field from a value above; `key` is a symbol.
+- `(dbg/ptr-addr pointer)` → address of a pointer value.
+- `(dbg/ptr-null? pointer)` → `#t` for a null pointer.
+- `(dbg/slice sequence start count)` → part of a vector or bytevector.
+
+Breakpoints, watches, and display:
+
+- `(dbg/breakpoints)` → list of alists with `id`, `file`, `line`, and `enabled`.
+- `(dbg/toggle-breakpoint! file line)` → ok.
+- `(dbg/add-watch! expr)` → id of a new native watch.
+- `(dbg/add-scheme-watch! expr)` → id of a new Scheme watch; `expr` is a string.
+- `(dbg/remove-watch! id)` → ok.
+- `(dbg/add-hook! expr)` → ok. Evaluates the string on every stop. Duplicates are kept.
+- `(dbg/register-printer! type-pattern proc-expr)` → ok. `proc-expr` is a string holding a one-argument procedure, used
+  for types whose name contains `type-pattern`.
+- `(dbg/pair-array! pointer length [function])` → ok. Shows a pointer as an array sized by another expression.
+- `(dbg/pair-array-fields! struct pointer-field length-field)` → ok. Same, for a struct's fields.
+- `(dbg/unpair-array! pointer)` → ok.
+- `(dbg/clear-array-pairs!)` → `#t`.
+- `(dbg/set-page-size! count)` → the page size now used for arrays.
+
+Source maps and Daybreak:
+
+- `(dbg/add-source-map! from to)` → ok. Maps a path prefix in debug info to a local one.
+- `(dbg/clear-source-maps!)` → `#t`.
+- `(bred/dbg-add-source-map! from to)` → older name for `dbg/add-source-map!`.
+- `(bred/dbg-clear-source-maps!)` → older name for `dbg/clear-source-maps!`.
+- `(dbg/load-daybreak-map! path)` → ok.
+- `(dbg/daybreak-launch! program [include-dir [map-path [backend]]])` → ok.
+- `(dbg/define-daybreak-target! name program [include-dir [map-path [backend]]])` → `#t`. Saves a preset.
+- `(dbg/daybreak-active?)` → `#t` when the session has a Daybreak map.
+- `(dbg/daybreak-step-filter! on?)` → ok. `on?` must be a boolean.
+- `(dbg/daybreak-enum-name enum value)` → variant name, or `#f`.
+
+### Scheme helpers
+
+These are written in Scheme, so their source doubles as sample code.
+
+From `bred/lisp/*.scm`, defined globally:
+
+- `(bred/run-command name)` → `#t` if a `defcmd` command of that name exists. Prefer `bred/exec-command!`.
+- `(bred/register-command-proc! name proc)` → the name. This is what `defcmd` expands to.
+- `(bred/mode-comment-prefix)` → comment opener for the active mode, such as `"// "`.
+
+From `(bred helpers)`:
+
+- `(bred/bind-keys! pairs)` → unspecified. Binds a list of `(chord command)` entries.
+- `(bred/define-simple-command! name expr [doc])` → same as `bred/define-command!`.
+- `(bred/on-hook! hook expr)` → same as `bred/add-hook!`.
+- `(bred/status! text)` → same as `bred/message!`.
+- `(bred/buffer-summary)` → string with buffer name, mode, line, and column.
+
+From `(bred extras)`, pure functions behind the commands of the same names:
+
+- `(bred/sort-lines-text text)` → text with its lines sorted.
+- `(bred/delete-duplicate-lines-text text)` → two values: the text and the number of lines removed.
+- `(bred/count-words-text text)` → three values: words, lines, and characters.
+- `(bred/regex-occur-matches pattern text)` → list of `(line-number . line)`. `pattern` is a string or an SRE.
+
+## Worked examples
+
+### Report on the buffer
+
+From `helpers.scm` and `commands.scm`: read state, then show it in the echo area.
+
+```scheme
+(define (bred/describe-point!)
+  (bred/message!
+    (string-append (bred/buffer-name)
+                   " [" (bred/buffer-mode) "]"
+                   " L" (number->string (bred/point-line))
+                   "/" (number->string (bred/line-count))
+                   " C" (number->string (bred/point-col)))))
+
+(bred/define-command! "describe-point" "(bred/describe-point!)" "Report buffer mode, point, and line count")
+```
+
+### Insert text that depends on the mode
+
+From `modes.scm` and `commands.scm`: branch on the major mode, then edit at point.
+
+```scheme
+(define (bred/insert-banner!)
+  (let ((pfx (bred/mode-comment-prefix)))
+    (bred/insert! (string-append pfx "=== Bred x summa/scheme ===\n"))
+    (bred/message! "Inserted banner")))
+
+(bred/define-command! "insert-banner" "(bred/insert-banner!)" "Insert comment banner matching buffer mode")
+```
+
+### Package a command as a library
+
+Condensed from `bred/extras.sld`: work on the region if there is one, otherwise on the whole buffer. Saved as
+`~/.bred/lib/my/lines.sld`, the first form can be imported from an init file. The last two forms go in the init file.
+
+```scheme
+(define-library (my lines)
+  (export my/sort-lines!)
+  (import (scheme base)
+          (bred core)
+          (bred extras))
+  (begin
+    (define (my/sort-lines!)
+      (if (bred/region-active?)
+          (bred/replace-region! (bred/sort-lines-text (or (bred/region-text) "")))
+          (bred/set-buffer-text! (bred/sort-lines-text (bred/buffer-text))))
+      (bred/message! "Sorted lines"))))
+
+(import (my lines))
+(bred/define-command! "my-sort-lines" "(my/sort-lines!)" "Sort the region or the whole buffer")
+```
+
+## Not possible yet
+
+These need C support that does not exist. Do not try to work around them; follow the ticket. All of them are part of
+[#359](https://github.com/exokomodo/summa/issues/359).
+
+| Missing                                                                     | Ticket                                                |
+| --------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Procedures as commands or hooks, listing commands, `M-:`                    | [#361](https://github.com/exokomodo/summa/issues/361) |
+| Running a subprocess and reading its output (`bred/compile!` only shows it) | [#362](https://github.com/exokomodo/summa/issues/362) |
+| Timers, idle callbacks, and hooks for edits, commands, or exit              | [#363](https://github.com/exokomodo/summa/issues/363) |
+| Prompting for input or offering completions                                 | [#364](https://github.com/exokomodo/summa/issues/364) |
+| New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
+| Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
+| Listing or selecting windows, side panels, popups, clickable text           | [#367](https://github.com/exokomodo/summa/issues/367) |
+| `(summa ...)` libraries such as JSON, HTTP, and URL                         | [#368](https://github.com/exokomodo/summa/issues/368) |
+| Async HTTPS requests and streaming                                          | [#369](https://github.com/exokomodo/summa/issues/369) |
+| An extensions directory, unloading, reloading when a file changes           | [#370](https://github.com/exokomodo/summa/issues/370) |

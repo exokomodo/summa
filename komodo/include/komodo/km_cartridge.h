@@ -95,12 +95,15 @@ void         km_cartridge_destroy(KmCartridge* cart);
 void         km_cartridge_set_host_dispatch(KmCartridge* cart, KmHostDispatchFn fn, void* userdata);
 void         km_cartridge_set_host_dispatch_alloc(KmCartridge* cart, KmHostDispatchAllocFn fn, void* userdata);
 bool         km_cartridge_define_native(KmCartridge* cart, const char* name, KmHostNativeFn fn, void* userdata);
-bool         km_cartridge_add_library_path(KmCartridge* cart, const char* dir_path);
-bool         km_cartridge_register_library(KmCartridge*             cart,
-                                           const char* const*       lib_name_parts,
-                                           size_t                   part_count,
-                                           const KmHostNativeEntry* entries,
-                                           size_t                   entry_count);
+/* Name of the index-th host native registered on cart, or nullptr past the end. A name registered both
+ * globally and in a library is listed twice. */
+const char* km_cartridge_native_name(const KmCartridge* cart, size_t index);
+bool        km_cartridge_add_library_path(KmCartridge* cart, const char* dir_path);
+bool        km_cartridge_register_library(KmCartridge*             cart,
+                                          const char* const*       lib_name_parts,
+                                          size_t                   part_count,
+                                          const KmHostNativeEntry* entries,
+                                          size_t                   entry_count);
 
 KmEngine* km_cartridge_engine(KmCartridge* cart);
 bool      km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf, size_t err_cap);
