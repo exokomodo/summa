@@ -736,7 +736,7 @@ static void bred_run_change_hooks(BredEditor* ed) {
         ed->buffers[i].change = (BredChange){0};
     }
     for (size_t i = 0; i < n; ++i) {
-        const size_t idx = bred_editor_find_buffer_id(ed, changed[i].buffer_id);
+        const size_t idx = bred_editor_buffer_index(ed, changed[i].buffer_id);
         if (idx == BRED_INVALID_IDX)
             continue;
         const BredChange* c      = &changed[i].change;
@@ -1069,7 +1069,7 @@ bred_scm_buffer_mode(size_t argc, const KmHostValue* argv, KmHostValue* out, cha
     (void)err;
     (void)err_cap;
     BredBuffer* buf = bred_editor_active_buffer(ud);
-    *out            = km_host_string_dup(buf ? bred_mode_name(buf->mode) : "Fundamental");
+    *out            = km_host_string_dup(buf ? bred_mode_get(buf->modes, buf->mode)->name : "Fundamental");
     return true;
 }
 
@@ -1078,7 +1078,7 @@ bred_scm_set_buffer_mode(size_t argc, const KmHostValue* argv, KmHostValue* out,
     BredEditor*   ed   = ud;
     const char*   name = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
     BredMajorMode mode = BRED_MODE_FUNDAMENTAL;
-    if (!name || !bred_mode_from_name(name, &mode)) {
+    if (!name || !bred_mode_find(&ed->modes, name, &mode) || ed->modes.items[mode].minor) {
         snprintf(err, err_cap, "unknown mode name");
         return false;
     }
@@ -1467,20 +1467,14 @@ static bool bred_scm_window_arg(
     return false;
 }
 
-typedef struct {
-    const char*        name;
-    const KmHostValue* value; /* null when the call left it out */
-} BredScmOption;
-
-/* Reads the #:name value pairs from argv[first] on. Keywords arrive as strings. */
-static bool bred_scm_options(const char*        who,
-                             size_t             first,
-                             size_t             argc,
-                             const KmHostValue* argv,
-                             BredScmOption*     opts,
-                             size_t             opt_count,
-                             char*              err,
-                             size_t             err_cap) {
+bool bred_scm_options(const char*        who,
+                      size_t             first,
+                      size_t             argc,
+                      const KmHostValue* argv,
+                      BredScmOption*     opts,
+                      size_t             opt_count,
+                      char*              err,
+                      size_t             err_cap) {
     for (size_t i = first; i < argc; i += 2u) {
         const char* key = bred_hv_cstr(&argv[i]);
         size_t      o   = 0;
@@ -2947,6 +2941,17 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/buffer-path", bred_scm_buffer_path},
         {"bred/buffer-mode", bred_scm_buffer_mode},
         {"bred/set-buffer-mode!", bred_scm_set_buffer_mode},
+        {"bred/define-mode!", bred_scm_define_mode},
+        {"bred/define-minor-mode!", bred_scm_define_minor_mode},
+        {"bred/toggle-minor-mode!", bred_scm_toggle_minor_mode},
+        {"bred/buffer-minor-modes", bred_scm_buffer_minor_modes},
+        {"bred/mode-comment-prefix", bred_scm_mode_comment_prefix},
+        {"bred/create-special-buffer!", bred_scm_create_special_buffer},
+        {"bred/revert-buffer!", bred_scm_revert_buffer},
+        {"bred/buffer-local-ref", bred_scm_buffer_local_ref},
+        {"bred/buffer-local-set!", bred_scm_buffer_local_set},
+        {"bred/make-keymap", bred_scm_make_keymap},
+        {"bred/keymap-set!", bred_scm_keymap_set},
         {"bred/point-line", bred_scm_point_line},
         {"bred/point-col", bred_scm_point_col},
         {"bred/line-count", bred_scm_line_count},
@@ -3107,6 +3112,8 @@ void bred_scheme_attach(BredEditor* ed) {
     const char* core_parts[2] = {"bred", "core"};
     km_cartridge_register_library(
         ed->scheme, core_parts, 2u, lib_entries, sizeof(lib_entries) / sizeof(lib_entries[0]));
+    (void)km_cartridge_keep_native_args(ed->scheme, "bred/buffer-local-ref", 1u);
+    (void)km_cartridge_keep_native_args(ed->scheme, "bred/buffer-local-set!", 1u);
     bred_dbg_scheme_attach(ed);
     bred_scheme_register_summa_libs(ed);
 }

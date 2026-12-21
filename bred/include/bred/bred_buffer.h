@@ -5,6 +5,7 @@
  * bred/bred_buffer.h — line-array text buffer with delta undo/redo and s-expr scanner.
  */
 
+#include <bred/bred_mode.h>
 #include <bred/bred_syntax.h>
 #include <komodo/km_cartridge.h>
 #include <stdbool.h>
@@ -86,12 +87,11 @@ typedef struct {
 } BredChange;
 
 typedef struct BredBuffer {
-    uint64_t        id; /* set by bred_editor_buffer_id on first use; indices and names can change, this cannot */
     BredChange      change;
     char            name[BRED_NAME_CAP];
     char            path[BRED_PATH_CAP];
     char            project_dir[BRED_PATH_CAP];
-    BredMajorMode   mode;
+    BredMajorMode   mode; /* index in `modes` */
     BredBufferKind  kind;
     BredDiredEntry* dired_entries;
     size_t          dired_entry_count;
@@ -132,6 +132,16 @@ typedef struct BredBuffer {
     size_t      button_cap;
     char*       mode_line;   /* replaces the default status text when set */
     char*       header_line; /* shown above the text when set */
+
+    uint64_t                id;     /* unique within the editor, unlike the name and the index */
+    const BredModeRegistry* modes;  /* the editor's; null outside one */
+    BredMajorMode*          minors; /* enabled minor modes, latest last */
+    size_t                  minor_count;
+    BredLocal*              locals;
+    size_t                  local_count;
+    KmHostValue             revert;  /* owned Scheme procedure that fills the buffer, or nil */
+    bool                    special; /* made by bred/create-special-buffer! */
+    bool                    dying;   /* being killed; its modes have been left */
 } BredBuffer;
 
 bool bred_buffer_init(BredBuffer* buf, const char* name);

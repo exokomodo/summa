@@ -163,30 +163,35 @@ void bred_editor_adjust_other_panes(BredEditor* ed,
     bred_adjust_other_panes(ed, buf_idx, before_lines, before_line, before_col, before_line_len);
 }
 
+/* Runs a hook without arguments for a buffer that callbacks may have killed. */
+static void bred_run_buffer_id_hook(BredEditor* ed, BredHookKind kind, uint64_t id) {
+    const size_t idx = bred_editor_buffer_index(ed, id);
+    if (idx != BRED_INVALID_IDX)
+        bred_scheme_run_hooks(ed, kind, idx, 0u, nullptr);
+}
+
 bool bred_editor_set_active_mode(BredEditor* ed, BredMajorMode mode) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (!buf)
         return false;
-    buf->mode = mode;
-    snprintf(ed->echo, sizeof(ed->echo), "Major mode: %s", bred_mode_name(mode));
-    bred_scheme_run_hooks(ed, BRED_HOOK_MODE, (size_t)(buf - ed->buffers), 0u, nullptr);
+    const uint64_t id = buf->id;
+    snprintf(ed->echo, sizeof(ed->echo), "Major mode: %s", bred_mode_get(&ed->modes, mode)->name);
+    bred_editor_change_mode(ed, id, mode);
+    bred_run_buffer_id_hook(ed, BRED_HOOK_MODE, id);
     return true;
 }
 
-uint64_t bred_editor_buffer_id(BredEditor* ed, size_t idx) {
-    if (!ed || idx >= ed->buffer_count)
-        return 0u;
-    if (ed->buffers[idx].id == 0u)
-        ed->buffers[idx].id = ++ed->last_buffer_id;
-    return ed->buffers[idx].id;
+/* Loading and saving pick a mode for the file. When that differs from `old`, leave the one and enter the other. */
+static void bred_settle_file_mode(BredEditor* ed, BredBuffer* buf, BredMajorMode old) {
+    const BredMajorMode detected = buf->mode;
+    if (detected == old)
+        return;
+    buf->mode = old;
+    bred_editor_change_mode(ed, buf->id, detected);
 }
 
-size_t bred_editor_find_buffer_id(const BredEditor* ed, uint64_t id) {
-    for (size_t i = 0; ed && id != 0u && i < ed->buffer_count; ++i) {
-        if (ed->buffers[i].id == id)
-            return i;
-    }
-    return BRED_INVALID_IDX;
+uint64_t bred_editor_buffer_id(const BredEditor* ed, size_t idx) {
+    return idx < ed->buffer_count ? ed->buffers[idx].id : 0u;
 }
 
 /* Runs a hook that takes the buffer's name. Returns where the buffer is now, or BRED_INVALID_IDX if the hook killed
@@ -196,7 +201,7 @@ static size_t bred_run_buffer_hook(BredEditor* ed, BredHookKind kind, size_t idx
     KmHostValue    name = km_host_string_dup(ed->buffers[idx].name);
     bred_scheme_run_hooks(ed, kind, idx, 1u, &name);
     km_host_value_free(&name);
-    return bred_editor_find_buffer_id(ed, id);
+    return bred_editor_buffer_index(ed, id);
 }
 
 bool bred_editor_save_active_buffer(BredEditor* ed, const char* path_override) {
@@ -204,12 +209,18 @@ bool bred_editor_save_active_buffer(BredEditor* ed, const char* path_override) {
     if (!active || (!(path_override && *path_override) && !active->path[0]))
         return false;
     const size_t idx = bred_run_buffer_hook(ed, BRED_HOOK_BEFORE_SAVE, (size_t)(active - ed->buffers));
-    if (idx == BRED_INVALID_IDX || !bred_buffer_save_file(&ed->buffers[idx], path_override))
+    if (idx == BRED_INVALID_IDX)
         return false;
-    snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", ed->buffers[idx].path);
-    char path[BRED_PATH_CAP]; /* a hook can move or kill the buffer */
-    memcpy(path, ed->buffers[idx].path, sizeof(path));
-    bred_scheme_run_hooks(ed, BRED_HOOK_AFTER_SAVE, idx, 0u, nullptr);
+    BredBuffer*         buf = &ed->buffers[idx];
+    const BredMajorMode old = buf->mode;
+    if (!bred_buffer_save_file(buf, path_override))
+        return false;
+    snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
+    const uint64_t id = buf->id;
+    char           path[BRED_PATH_CAP]; /* a hook or a mode can move or kill the buffer */
+    memcpy(path, buf->path, sizeof(path));
+    bred_settle_file_mode(ed, buf, old);
+    bred_run_buffer_id_hook(ed, BRED_HOOK_AFTER_SAVE, id);
     bred_ext_file_saved(ed, path);
     return true;
 }
@@ -556,6 +567,61 @@ void bred_editor_set_window_buffer(BredEditor* ed, size_t pane_idx, size_t buf_i
         bred_load_pane_into_buf(ed);
 }
 
+size_t bred_editor_buffer_index(const BredEditor* ed, uint64_t buffer_id) {
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        if (ed->buffers[i].id == buffer_id)
+            return i;
+    }
+    return BRED_INVALID_IDX;
+}
+
+bool bred_editor_run_in_buffer(
+    BredEditor* ed, uint64_t buffer_id, const KmHostValue* proc, char* err, size_t err_cap) {
+    const size_t    idx = bred_editor_buffer_index(ed, buffer_id);
+    const BredPane* ap  = bred_editor_active_pane(ed);
+    if (idx == BRED_INVALID_IDX || !ap || !ed->scheme) {
+        snprintf(err, err_cap, "no such buffer");
+        return false;
+    }
+    const BredBuffer* shown = bred_editor_active_buffer(ed);
+    bool              ok    = false;
+    if (shown->id == buffer_id) {
+        ok = bred_scheme_run_action(ed, proc, err, err_cap);
+    } else {
+        bred_sync_buf_from_active_pane(ed);
+        const BredPane saved    = *ap;
+        const uint64_t shown_id = shown->id;
+        bred_pane_show_buffer(ed, &ed->panes[ed->active_pane], idx);
+        bred_load_pane_into_buf(ed);
+        ok = bred_scheme_run_action(ed, proc, err, err_cap);
+        bred_sync_buf_from_active_pane(ed);
+        const size_t back = bred_editor_buffer_index(ed, shown_id);
+        const size_t now  = bred_editor_buffer_index(ed, buffer_id);
+        for (size_t i = 0; i < ed->pane_count && back != BRED_INVALID_IDX; ++i) {
+            BredPane* p = &ed->panes[i];
+            if (p->id != saved.id || (now != BRED_INVALID_IDX && p->buffer_idx != now))
+                continue;
+            p->buffer_idx            = back;
+            p->cursor_line           = saved.cursor_line;
+            p->cursor_col            = saved.cursor_col;
+            p->goal_col              = saved.goal_col;
+            p->scroll_line           = saved.scroll_line;
+            p->scroll_col            = saved.scroll_col;
+            p->mark_active           = saved.mark_active;
+            p->mark_from_shift       = saved.mark_from_shift;
+            p->mark_line             = saved.mark_line;
+            p->mark_col              = saved.mark_col;
+            p->ensure_cursor_visible = saved.ensure_cursor_visible;
+        }
+        bred_load_pane_into_buf(ed);
+    }
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        if (ed->panes[i].buffer_idx < ed->buffer_count)
+            bred_pane_clamp_cursor(&ed->buffers[ed->panes[i].buffer_idx], &ed->panes[i]);
+    }
+    return ok;
+}
+
 bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {
     if (!ed || idx >= ed->buffer_count)
         return false;
@@ -620,13 +686,31 @@ bool bred_editor_close_tab(BredEditor* ed, size_t idx) {
     return true;
 }
 
+/* Appends an empty buffer with a fresh id, in the mode its name calls for but without entering it. */
+static size_t bred_add_buffer(BredEditor* ed, const char* name) {
+    if (!bred_buffers_ensure_cap(ed, ed->buffer_count + 1u))
+        return BRED_INVALID_IDX;
+    BredBuffer* buf = &ed->buffers[ed->buffer_count];
+    if (!bred_buffer_init(buf, name))
+        return BRED_INVALID_IDX;
+    buf->id    = ++ed->last_buffer_id;
+    buf->modes = &ed->modes;
+    buf->mode  = bred_modes_detect(&ed->modes, name, nullptr, nullptr, 0u);
+    return ed->buffer_count++;
+}
+
 bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
     if (!ed || idx >= ed->buffer_count)
         return false;
-    const uint64_t id = bred_editor_buffer_id(ed, idx);
-    idx               = bred_run_buffer_hook(ed, BRED_HOOK_KILL_BUFFER, idx);
-    if (idx == BRED_INVALID_IDX)
-        return true; /* the hook killed it already */
+    const uint64_t id = ed->buffers[idx].id;
+    if (!ed->buffers[idx].dying) {
+        ed->buffers[idx].dying = true;
+        if (bred_run_buffer_hook(ed, BRED_HOOK_KILL_BUFFER, idx) != BRED_INVALID_IDX)
+            bred_editor_leave_modes(ed, id);
+        idx = bred_editor_buffer_index(ed, id);
+        if (idx == BRED_INVALID_IDX)
+            return true; /* a callback killed it already */
+    }
     bred_scheme_drop_buffer_hooks(ed, id);
     for (size_t i = ed->pane_count; i > 0; --i) {
         if (ed->panes[i - 1u].side != BRED_SIDE_NONE && ed->panes[i - 1u].buffer_idx == idx)
@@ -642,9 +726,8 @@ bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
     }
     ed->buffer_count--;
     if (ed->buffer_count == 0) {
-        if (!bred_buffers_ensure_cap(ed, 1u) || !bred_buffer_init(&ed->buffers[0], "*scratch*"))
+        if (bred_add_buffer(ed, "*scratch*") == BRED_INVALID_IDX)
             return false;
-        ed->buffer_count = 1;
     }
     size_t fallback = idx < ed->buffer_count ? idx : (ed->buffer_count - 1u);
     for (size_t i = 0; i < ed->pane_count; ++i) {
@@ -1131,7 +1214,7 @@ static bool bred_cmd_comment_dwim(BredEditor* ed) {
             l1--;
     }
 
-    const char* cmt     = bred_mode_line_comment(buf->mode);
+    const char* cmt     = bred_mode_line_comment(bred_buffer_language(buf));
     size_t      cmt_len = strlen(cmt);
     char        tok[16] = {0};
     size_t      tok_len = cmt_len;
@@ -1737,16 +1820,19 @@ static bool bred_cmd_write_file(BredEditor* ed) {
 }
 static bool bred_cmd_revert_buffer(BredEditor* ed) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->revert.kind == KM_HOST_PROC)
+        return bred_editor_run_revert(ed, buf->id);
     if (!buf || !buf->path[0]) {
         snprintf(ed->echo, sizeof(ed->echo), "Buffer has no file on disk");
         return false;
     }
     char path_copy[BRED_PATH_CAP];
     snprintf(path_copy, sizeof(path_copy), "%.511s", buf->path);
-    bool was_ro    = buf->read_only;
-    buf->read_only = false;
-    bool ok        = bred_buffer_load_file(buf, path_copy);
-    buf->read_only = was_ro;
+    const BredMajorMode old_mode = buf->mode;
+    bool                was_ro   = buf->read_only;
+    buf->read_only               = false;
+    bool ok                      = bred_buffer_load_file(buf, path_copy);
+    buf->read_only               = was_ro;
     if (!ok) {
         snprintf(ed->echo, sizeof(ed->echo), "Failed to revert %.200s", path_copy);
         return false;
@@ -1759,6 +1845,7 @@ static bool bred_cmd_revert_buffer(BredEditor* ed) {
     }
     bred_load_pane_into_buf(ed);
     snprintf(ed->echo, sizeof(ed->echo), "Reverted %.200s", path_copy);
+    bred_settle_file_mode(ed, buf, old_mode);
     return true;
 }
 static bool bred_cmd_read_only_mode(BredEditor* ed) {
@@ -2101,7 +2188,18 @@ static bool bred_cmd_help_menu(BredEditor* ed) {
     return bred_show_help_text(ed, txt);
 }
 static bool bred_cmd_describe_bindings(BredEditor* ed) {
-    char* txt = bred_help_build_bindings(ed->cmds, ed->cmd_count, ed->binds, ed->bind_count);
+    const BredBuffer* buf   = bred_editor_active_buffer(ed);
+    BredKeyLayer      layer = {0};
+    size_t            count = 0;
+    while (bred_key_layer_at(ed, buf, count, &layer))
+        count++;
+    BredKeyLayer* layers = calloc(count, sizeof(*layers));
+    if (!layers)
+        return false;
+    for (size_t i = 0; i < count; ++i)
+        (void)bred_key_layer_at(ed, buf, i, &layers[i]);
+    char* txt = bred_help_build_bindings(ed->cmds, ed->cmd_count, layers, count);
+    free(layers);
     snprintf(ed->echo, sizeof(ed->echo), "Active keybindings (*help*)");
     return bred_show_help_text(ed, txt);
 }
@@ -2952,21 +3050,11 @@ bool bred_editor_init_with_options(BredEditor* ed, KmEngine* engine, const BredI
             snprintf(ed->user_init_path, sizeof(ed->user_init_path), "%.511s", opts->init_file);
     }
 
-    if (!bred_buffers_ensure_cap(ed, 8u))
-        return false;
-
-    if (!bred_buffer_init(&ed->buffers[0], "*scratch*")) {
+    if (!bred_modes_init(&ed->modes) || bred_add_buffer(ed, "*scratch*") == BRED_INVALID_IDX ||
+        bred_add_buffer(ed, "*messages*") == BRED_INVALID_IDX) {
         bred_editor_free(ed);
         return false;
     }
-    ed->buffers[0].mode = BRED_MODE_SCHEME;
-    ed->buffer_count    = 1;
-
-    if (!bred_buffer_init(&ed->buffers[1], "*messages*")) {
-        bred_editor_free(ed);
-        return false;
-    }
-    ed->buffer_count = 2;
     bred_buffer_set_text(&ed->buffers[1], "; *messages* - live summa/scheme evaluation log");
     ed->buffers[1].read_only = true;
 
@@ -3065,6 +3153,7 @@ void bred_editor_free(BredEditor* ed) {
     free(ed->last_clipboard_pushed);
     bred_cmds_free(ed->cmds, ed->cmd_count);
     free(ed->binds);
+    bred_modes_free(&ed->modes);
     bred_minibuffer_free(ed);
     bred_project_free(ed);
     bred_xref_free(ed);
@@ -3095,18 +3184,16 @@ size_t bred_editor_find_or_create_buffer(BredEditor* ed, const char* name) {
     size_t existing = bred_editor_find_buffer(ed, name);
     if (existing != BRED_INVALID_IDX)
         return existing;
-    if (!bred_buffers_ensure_cap(ed, ed->buffer_count + 1u))
+    const size_t idx = bred_add_buffer(ed, name);
+    if (idx == BRED_INVALID_IDX)
         return BRED_INVALID_IDX;
-    size_t idx = ed->buffer_count;
-    if (!bred_buffer_init(&ed->buffers[idx], name))
-        return BRED_INVALID_IDX;
-    ed->buffers[idx].mode = bred_mode_detect(name, nullptr);
     if (ed->transient_project_dir[0] != '\0' && name[0] != '*') {
         snprintf(
             ed->buffers[idx].project_dir, sizeof(ed->buffers[idx].project_dir), "%.511s", ed->transient_project_dir);
     }
-    ed->buffer_count++;
-    return idx;
+    const uint64_t id = ed->buffers[idx].id;
+    bred_editor_enter_mode(ed, id);
+    return bred_editor_buffer_index(ed, id);
 }
 
 size_t bred_editor_open_file(BredEditor* ed, const char* path) {
@@ -3124,17 +3211,16 @@ size_t bred_editor_open_file(BredEditor* ed, const char* path) {
             return i;
         }
     }
-    if (!bred_buffers_ensure_cap(ed, ed->buffer_count + 1u))
+    const char*  slash = strrchr(path, '/');
+    const char*  name  = slash ? slash + 1 : path;
+    const size_t idx   = bred_add_buffer(ed, name);
+    if (idx == BRED_INVALID_IDX)
         return BRED_INVALID_IDX;
-    size_t      idx   = ed->buffer_count;
-    const char* slash = strrchr(path, '/');
-    const char* name  = slash ? slash + 1 : path;
-    if (!bred_buffer_init(&ed->buffers[idx], name))
-        return BRED_INVALID_IDX;
-    ed->buffer_count++;
+    const uint64_t id = ed->buffers[idx].id;
     if (!bred_buffer_load_file(&ed->buffers[idx], path)) {
         snprintf(ed->buffers[idx].path, sizeof(ed->buffers[idx].path), "%.511s", path);
-        ed->buffers[idx].mode = bred_mode_detect(ed->buffers[idx].name, ed->buffers[idx].path);
+        ed->buffers[idx].mode =
+            bred_modes_detect(&ed->modes, ed->buffers[idx].name, ed->buffers[idx].path, nullptr, 0u);
         snprintf(ed->echo, sizeof(ed->echo), "(New file) %.200s", path);
     } else {
         snprintf(ed->echo, sizeof(ed->echo), "Opened %.200s", path);
@@ -3142,12 +3228,10 @@ size_t bred_editor_open_file(BredEditor* ed, const char* path) {
     ed->buffers[idx].change = (BredChange){0}; /* loading is not an edit */
     bred_project_on_buffer_opened(ed, &ed->buffers[idx]);
     bred_editor_switch_to_buffer_idx(ed, idx);
-    const uint64_t id = bred_editor_buffer_id(ed, idx);
-    bred_scheme_run_hooks(ed, BRED_HOOK_FIND_FILE, idx, 0u, nullptr);
-    idx = bred_editor_find_buffer_id(ed, id);
-    if (idx != BRED_INVALID_IDX)
-        bred_scheme_run_hooks(ed, BRED_HOOK_MODE, idx, 0u, nullptr);
-    return bred_editor_find_buffer_id(ed, id);
+    bred_editor_enter_mode(ed, id);
+    bred_run_buffer_id_hook(ed, BRED_HOOK_FIND_FILE, id);
+    bred_run_buffer_id_hook(ed, BRED_HOOK_MODE, id);
+    return bred_editor_buffer_index(ed, id);
 }
 
 BredBuffer* bred_editor_active_buffer(BredEditor* ed) {

@@ -221,7 +221,7 @@ bool bred_dabbrev_expand(BredEditor* ed) {
     const BredLine* cur_ln  = &buf->lines[buf->cursor_line];
     size_t          end_c   = buf->cursor_col <= cur_ln->len ? buf->cursor_col : cur_ln->len;
     size_t          start_c = end_c;
-    while (start_c > 0 && bred_dabbrev_word_char(buf->mode, (unsigned char)cur_ln->text[start_c - 1u]))
+    while (start_c > 0 && bred_dabbrev_word_char(bred_buffer_language(buf), (unsigned char)cur_ln->text[start_c - 1u]))
         start_c--;
     size_t plen = end_c - start_c;
     if (plen == 0) {
@@ -234,17 +234,17 @@ bool bred_dabbrev_expand(BredEditor* ed) {
     ed->dabbrev_prefix[plen] = '\0';
 
     /* 1. Active buffer backward from point */
-    bred_dabbrev_scan_line_range(ed, buf->mode, cur_ln->text, 0u, start_c, plen, true);
+    bred_dabbrev_scan_line_range(ed, bred_buffer_language(buf), cur_ln->text, 0u, start_c, plen, true);
     for (size_t li = buf->cursor_line; li > 0; --li) {
         const BredLine* ln = &buf->lines[li - 1u];
-        bred_dabbrev_scan_line_range(ed, buf->mode, ln->text, 0u, ln->len, plen, true);
+        bred_dabbrev_scan_line_range(ed, bred_buffer_language(buf), ln->text, 0u, ln->len, plen, true);
     }
 
     /* 2. Active buffer forward from point */
-    bred_dabbrev_scan_line_range(ed, buf->mode, cur_ln->text, end_c, cur_ln->len, plen, false);
+    bred_dabbrev_scan_line_range(ed, bred_buffer_language(buf), cur_ln->text, end_c, cur_ln->len, plen, false);
     for (size_t li = buf->cursor_line + 1u; li < buf->line_count; ++li) {
         const BredLine* ln = &buf->lines[li];
-        bred_dabbrev_scan_line_range(ed, buf->mode, ln->text, 0u, ln->len, plen, false);
+        bred_dabbrev_scan_line_range(ed, bred_buffer_language(buf), ln->text, 0u, ln->len, plen, false);
     }
 
     /* 3. Other open buffers */
@@ -259,7 +259,7 @@ bool bred_dabbrev_expand(BredEditor* ed) {
             continue;
         for (size_t li = 0; li < ob->line_count; ++li) {
             const BredLine* ln = &ob->lines[li];
-            bred_dabbrev_scan_line_range(ed, ob->mode, ln->text, 0u, ln->len, plen, false);
+            bred_dabbrev_scan_line_range(ed, bred_buffer_language(ob), ln->text, 0u, ln->len, plen, false);
         }
     }
 
@@ -990,10 +990,11 @@ bool bred_indent_for_tab(BredEditor* ed) {
     size_t bcol    = buf->cursor_col;
     size_t bllen   = buf->lines[bline].len;
 
-    bool is_lisp   = (buf->mode == BRED_MODE_SCHEME || buf->mode == BRED_MODE_CLOJURE);
-    bool is_cbrace = (buf->mode == BRED_MODE_C || buf->mode == BRED_MODE_RUST || buf->mode == BRED_MODE_GO ||
-                      buf->mode == BRED_MODE_TYPESCRIPT || buf->mode == BRED_MODE_JAVASCRIPT ||
-                      buf->mode == BRED_MODE_CSS || buf->mode == BRED_MODE_JSON);
+    const BredMajorMode lang    = bred_buffer_language(buf);
+    bool                is_lisp = (lang == BRED_MODE_SCHEME || lang == BRED_MODE_CLOJURE);
+    bool                is_cbrace =
+        (lang == BRED_MODE_C || lang == BRED_MODE_RUST || lang == BRED_MODE_GO || lang == BRED_MODE_TYPESCRIPT ||
+         lang == BRED_MODE_JAVASCRIPT || lang == BRED_MODE_CSS || lang == BRED_MODE_JSON);
 
     if (!is_cbrace && !is_lisp) {
         bool ok = bred_buffer_insert_text(buf, "  ", 2u, true);
@@ -1058,7 +1059,7 @@ bool bred_dedent_for_tab(BredEditor* ed) {
     if (!any)
         return true;
 
-    size_t step = (buf->mode == BRED_MODE_C) ? bred_detect_c_indent_step(buf) : 2u;
+    size_t step = (bred_buffer_language(buf) == BRED_MODE_C) ? bred_detect_c_indent_step(buf) : 2u;
     if (step == 0u)
         step = 2u;
 
