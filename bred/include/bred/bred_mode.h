@@ -27,7 +27,7 @@ typedef struct BredMode {
     const char* const* aliases;
     const char* const* patterns; /* "*.ext" ignores case; anything else is a glob on the file name */
     const char* const* shebangs; /* interpreter names */
-    const char*        comment;  /* opener of a line comment; built-in modes only */
+    const char*        comment;  /* opener of a line comment, or null to use the parent's */
     BredMajorMode      parent;
     bool               minor;
     size_t             keymap; /* handle, or 0 for none */
@@ -35,6 +35,7 @@ typedef struct BredMode {
     KmHostValue        on_exit;
     char**             owned_patterns;
     char**             owned_shebangs;
+    char*              owned_comment;
     uint32_t           owner;    /* extension that defined it, or 0 */
     struct BredMode*   shadowed; /* owned; at most one definition per owner */
     bool               dead;     /* only the name is left, until a mode of that name is defined again */
@@ -98,6 +99,8 @@ bred_mode_detect_content(const char* name, const char* path, const char* first_l
 const char* bred_mode_name(BredMajorMode mode);
 bool        bred_mode_from_name(const char* name, BredMajorMode* out);
 const char* bred_mode_line_comment(BredMajorMode mode);
+/* The line comment opener of the mode or its nearest parent with one, else of its built-in language. Never null. */
+const char* bred_modes_line_comment(const BredModeRegistry* reg, BredMajorMode mode);
 
 /* Runs on-enter procedures, parents first, in the given buffer. Does nothing when no mode in the chain has one. */
 void bred_editor_enter_mode(struct BredEditor* ed, uint64_t buffer_id);

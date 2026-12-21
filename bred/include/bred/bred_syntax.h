@@ -77,6 +77,9 @@ typedef struct {
     bool     in_tag;
     uint8_t  frontmatter_state;
     int64_t  highlighter_state; /* see bred_highlight.h */
+    int64_t  inner_state;       /* highlighter_state of the highlighter inside an #:inner region */
+    uint16_t inner_depth;       /* its block_comment_depth */
+    bool     past_first_line;   /* set by highlighters after any line, for #:first-line */
 } BredLexState;
 
 typedef struct {

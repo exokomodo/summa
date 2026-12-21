@@ -2760,7 +2760,8 @@ static bool bred_lex_state_eq(BredLexState a, BredLexState b) {
            a.string_delim == b.string_delim && a.in_triple_quote == b.in_triple_quote &&
            a.in_code_fence == b.in_code_fence && a.in_preproc_cont == b.in_preproc_cont &&
            a.in_raw_string == b.in_raw_string && a.raw_delim_hashes == b.raw_delim_hashes && a.in_tag == b.in_tag &&
-           a.frontmatter_state == b.frontmatter_state && a.highlighter_state == b.highlighter_state;
+           a.frontmatter_state == b.frontmatter_state && a.highlighter_state == b.highlighter_state &&
+           a.inner_state == b.inner_state && a.inner_depth == b.inner_depth && a.past_first_line == b.past_first_line;
 }
 
 void bred_syntax_cache_free(BredSyntaxCache* cache) {

@@ -181,6 +181,7 @@ static void bred_mode_release(BredMode* m) {
     km_host_value_free(&m->on_exit);
     bred_strs_free(m->owned_patterns);
     bred_strs_free(m->owned_shebangs);
+    free(m->owned_comment);
     if (m->shadowed)
         bred_mode_release(m->shadowed);
     free(m->shadowed);
@@ -202,6 +203,12 @@ void bred_modes_free(BredModeRegistry* reg) {
     free(reg->keymaps);
     bred_highlighters_free(reg);
     *reg = (BredModeRegistry){0};
+}
+
+static char* bred_str_dup(const char* s) {
+    const size_t n    = strlen(s) + 1u;
+    char*        copy = malloc(n);
+    return copy ? memcpy(copy, s, n) : nullptr;
 }
 
 static bool bred_strs_dup(char* const* strs, char*** out) {
@@ -230,6 +237,10 @@ static bool bred_mode_copy(const BredMode* m, BredMode* out) {
         out->patterns = (const char* const*)out->owned_patterns;
     if (m->owned_shebangs)
         out->shebangs = (const char* const*)out->owned_shebangs;
+    out->owned_comment = m->owned_comment ? bred_str_dup(m->owned_comment) : nullptr;
+    ok                 = ok && (!m->owned_comment || out->owned_comment);
+    if (m->owned_comment)
+        out->comment = out->owned_comment;
     if (ok && m->shadowed) {
         out->shadowed = calloc(1u, sizeof(*out->shadowed));
         ok            = out->shadowed && bred_mode_copy(m->shadowed, out->shadowed);
@@ -405,6 +416,14 @@ bool bred_mode_from_name(const char* name, BredMajorMode* out) {
 
 const char* bred_mode_line_comment(BredMajorMode mode) {
     return bred_mode_get(nullptr, mode)->comment;
+}
+
+const char* bred_modes_line_comment(const BredModeRegistry* reg, BredMajorMode mode) {
+    for (BredMajorMode m = mode; m < bred_mode_count(reg); m = bred_mode_parent(reg, m)) {
+        if (bred_mode_get(reg, m)->comment)
+            return bred_mode_get(reg, m)->comment;
+    }
+    return bred_mode_line_comment(bred_mode_language(reg, mode));
 }
 
 /* ── Detection ──────────────────────────────────────────────────────────────── */
@@ -753,6 +772,7 @@ static bool bred_scm_define(
         PARENT = MINOR_OPTIONS,
         PATTERNS,
         SHEBANGS,
+        COMMENT,
         OPTIONS
     };
     const char*       who           = minor ? "bred/define-minor-mode!" : "bred/define-mode!";
@@ -765,6 +785,7 @@ static bool bred_scm_define(
         [PARENT]   = {.name = "#:parent"},
         [PATTERNS] = {.name = "#:file-patterns"},
         [SHEBANGS] = {.name = "#:shebangs"},
+        [COMMENT]  = {.name = "#:comment"},
     };
     if (!name || strlen(name) >= BRED_MODE_NAME_CAP) {
         snprintf(err, err_cap, "%s expects a name of 1 to %d bytes", who, BRED_MODE_NAME_CAP - 1);
@@ -789,6 +810,9 @@ static bool bred_scm_define(
         } else if (o == PARENT) {
             ok   = v->kind == KM_HOST_STRING;
             want = "the name of a major mode";
+        } else if (o == COMMENT) {
+            ok   = v->kind == KM_HOST_STRING && v->as.string;
+            want = "a string";
         } else {
             ok = v->kind == KM_HOST_LIST;
             for (size_t i = 0; ok && i < v->as.list.count; ++i)
@@ -837,6 +861,11 @@ static bool bred_scm_define(
     if (ok && opts[SHEBANGS].value) {
         ok            = bred_strs_copy(opts[SHEBANGS].value, &next.owned_shebangs);
         next.shebangs = (const char* const*)next.owned_shebangs;
+    }
+    if (ok && opts[COMMENT].value) {
+        next.owned_comment = bred_str_dup(opts[COMMENT].value->as.string);
+        next.comment       = next.owned_comment;
+        ok                 = next.owned_comment != nullptr;
     }
     BredMode* under = nullptr;
     if (ok && known && reg->items[idx].owner != owner) {
@@ -921,7 +950,8 @@ bool bred_scm_mode_comment_prefix(
     (void)err;
     (void)err_cap;
     const BredBuffer* buf = bred_editor_active_buffer(ud);
-    *out = km_host_string_dup(bred_mode_line_comment(buf ? bred_buffer_language(buf) : BRED_MODE_FUNDAMENTAL));
+    *out                  = km_host_string_dup(buf ? bred_modes_line_comment(buf->modes, buf->mode)
+                                                   : bred_mode_line_comment(BRED_MODE_FUNDAMENTAL));
     return true;
 }
 

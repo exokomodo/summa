@@ -557,6 +557,8 @@ Options for `bred/define-mode!` only:
   patterns are globs (`*`, `?`, `[a-z]`, `{a,b}`).
 - `#:shebangs list` names interpreters, such as `"python3"`, for files whose name matches no pattern. `env` is seen
   through.
+- `#:comment string` is the opener of a line comment, such as `"-- "`, for `M-;` and `bred/mode-comment-prefix`.
+  Without one, a mode uses its parent's, or that of its nearest built-in ancestor.
 
 The mode defined last wins when several match, so yours come before the built-in ones. Files already open keep their
 mode. Defining a built-in mode again keeps its highlighting, and also its patterns and shebangs unless you give new
@@ -584,6 +586,20 @@ The 19 built-in modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Mar
 - `#:escape regex` is text inside the construct that cannot end it, such as `"\\\\."` for a backslash and what follows.
 - `#:nested #t` counts starts inside the construct, which then needs as many ends.
 - `#:end "$"` ends it with the line.
+- `#:inner what` highlights the text between the match and its end with something else, while the two matches keep
+  `face`. `what` is the name of a major mode, whose highlighter (or its nearest parent's) applies, with no highlighting
+  when it has none; or a list of rules of its own, which cannot use `#:inner` again. Not with `#:escape` or `#:nested`.
+  Regions inside a mode that is itself embedded are colored with one face. For example, YAML front matter in Markdown:
+  `("^---$" preproc #:end "^(---|\\.\\.\\.)$" #:inner "YAML" #:first-line #t)`, and a code fence whose lines are all
+  strings: ``("^```.*" comment #:end "^```.*" #:inner ((".+" string)))``.
+
+Options for any rule:
+
+- `#:first-line #t` lets the rule match on the first line of the buffer only, such as a shebang.
+- `#:words ((face "word" ...) ...)` colors a match that is exactly one of the words, case and all, with that word's
+  face, and any other match with the rule's own. Only for a rule of one face without `#:end`. The face `default` leaves
+  other matches uncolored, so `("[a-z!?*<>=-]+" default #:words ((keyword "if" "define")))` colors whole Scheme
+  identifiers, where `\\b(if|define)\\b` would also catch the `if` in `if-ready?`.
 
 For what regexes cannot express, pass a procedure instead of rules. It is called with a line and an integer state, and
 returns a list of `(start end face)` in order, counted in characters. The list may begin with an integer: that is the
