@@ -5594,6 +5594,241 @@ static void test_multibyte_editing(void) {
     }
 }
 
+static bool eval_fails(BredEditor* ed, const char* expr, const char* fragment) {
+    char       out[512] = {0};
+    const bool ok       = !bred_editor_eval_cstr(ed, expr, out, sizeof(out)) && strstr(out, fragment) != nullptr;
+    if (!ok)
+        fprintf(stderr, "eval_fails: %s\n  expected %s\n  got      %s\n", expr, fragment, out);
+    return ok;
+}
+
+static void test_scheme_prompts(void) {
+    SCOPED_BRED_ENG(eng, 640u, 400u)
+    SCOPED_BRED_ED(ed, eng) {
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define got '()) (define (note tag) (lambda xs (set! got (cons tag xs))))"
+                                  " (bred/define-command! \"greet\" (lambda ()"
+                                  "   (bred/read-string \"Name: \" (note 'name) #:initial \"Ada\" #:history 'names"
+                                  "                     #:on-cancel (note 'cancel)))))",
+                                  "#t"));
+        summa_scheme_collect_cycles();
+
+        /* Accept, from M-x, with the initial text edited. Nothing but the prompt holds the callbacks. */
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "greet"));
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed->mini_mode);
+        SUMMA_TEST_ASSERT_EQ_STR("Ada", ed->mini_input);
+        SUMMA_TEST_ASSERT_EQ_STR("Name: ", ed->prompt.text);
+        bred_editor_render(ed, eng);
+        summa_scheme_collect_cycles();
+        send_text_step(eng, ed, " L");
+        send_key_step(eng, ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+        SUMMA_TEST_ASSERT(eval_is(ed, "got", "(name \"Ada L\")"));
+
+        /* C-g calls on-cancel, not on-accept, and is harmless without one. */
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "greet"));
+        send_key_step(eng, ed, 'g', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+        SUMMA_TEST_ASSERT(eval_is(ed, "got", "(cancel)"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "greet"));
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(begin (set! got '()) (bred/exec-command! \"keyboard-quit\") got)", "(cancel)"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (set! got '()) (bred/read-string \"X: \" (note 'x)))", "#t"));
+        send_key_step(eng, ed, KM_KEY_ESCAPE, 0);
+        SUMMA_TEST_ASSERT(eval_is(ed, "got", "()"));
+
+        /* A named history is shared by prompts that name it, and separate from the others. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/read-string \"Other: \" (note 'o) #:history 'names)", "#t"));
+        send_text_step(eng, ed, "Grace");
+        send_key_step(eng, ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "greet"));
+        send_key_step(eng, ed, KM_KEY_UP, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("Grace", ed->mini_input);
+        send_key_step(eng, ed, 'p', KM_MOD_ALT);
+        SUMMA_TEST_ASSERT_EQ_STR("Ada L", ed->mini_input);
+        send_key_step(eng, ed, KM_KEY_DOWN, 0);
+        send_key_step(eng, ed, KM_KEY_DOWN, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("Ada", ed->mini_input);
+        send_key_step(eng, ed, 'g', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/read-string \"Else: \" (note 'e) #:history 'elsewhere)", "#t"));
+        send_key_step(eng, ed, KM_KEY_UP, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("", ed->mini_input);
+
+        /* A prompt replaced by another is canceled. A callback may open the next prompt. */
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "greet"));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (set! got '()) (bred/read-string \"First: \" (lambda (a)"
+                                  " (bred/y-or-n? (string-append a \"?\") (lambda (yes) (set! got (list a yes))))))"
+                                  " got)",
+                                  "(cancel)"));
+        send_text_step(eng, ed, "go");
+        send_key_step(eng, ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("go? (y or n) ", ed->prompt.text);
+        send_key_step(eng, ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed->mini_mode);
+        send_text_step(eng, ed, "n");
+        SUMMA_TEST_ASSERT(eval_is(ed, "got", "(\"go\" #f)"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/y-or-n? \"Sure\" (note 'yn))", "#t"));
+        send_text_step(eng, ed, "Y");
+        SUMMA_TEST_ASSERT(eval_is(ed, "got", "(yn #t)"));
+
+        /* An on-cancel that always asks again cannot trap the editor. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define (nag) (bred/read-string \"Nag: \" (note 'nag) #:on-cancel nag))"
+                                  " (nag) (bred/y-or-n? \"Really\" (note 'r)))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("Really (y or n) ", ed->prompt.text);
+        send_text_step(eng, ed, "y");
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+
+        /* A callback error reaches the echo area and leaves the prompt closed. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/read-string \"Boom: \" (lambda (s) (error \"kaboom\")))", "#t"));
+        send_key_step(eng, ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "Prompt error (Boom: ): ") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "kaboom") != nullptr);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+
+        /* Bad calls raise and open nothing. */
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/read-string \"P: \" \"(car 1)\")", "expects (prompt procedure"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/read-string \"P: \" car #:nope 1)", "#:nope"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/read-string \"P: \" car #:initial)", "#:initial"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/y-or-n? \"P: \" car #:initial \"y\")", "#:initial"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/completing-read \"P: \" '(1 2) car)", "list-or-procedure"));
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/read-string \"P: \" car #:initial #f #:on-cancel #f)", "#t"));
+
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(bred/message \"~a and ~s ~~ ~a\" \"x\" \"y\" '(1 b))", "\"x and \"y\" ~ (1 b)\""));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/message \"~a\")", "not enough arguments"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/message \"100~\")", "unknown directive"));
+        /* The editor is freed with a prompt still open. */
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed->mini_mode);
+    }
+}
+
+static void test_scheme_prompt_completion(void) {
+    char dir[128];
+    char file[192];
+    snprintf(dir, sizeof(dir), "/tmp/bred_prompt_%d", (int)getpid());
+    snprintf(file, sizeof(file), "%s/notes.txt", dir);
+    SUMMA_TEST_ASSERT_EQ(0, mkdir(dir, 0700));
+    write_test_file(file, "x", 1u);
+
+    SCOPED_BRED_ENG(eng, 640u, 400u)
+    SCOPED_BRED_ED(ed, eng) {
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (define got #f) (define (take s) (set! got s)) #t)", "#t"));
+
+        /* A list is filtered by prefix; Tab extends, then cycles. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/completing-read \"Fruit: \" '(\"plum\" \"peach\" \"pear\") take)", "#t"));
+        send_text_step(eng, ed, "pe");
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        SUMMA_TEST_ASSERT_EQ(2u, ed->mini_cand_count);
+        SUMMA_TEST_ASSERT_EQ_STR("pea", ed->mini_input);
+        bred_editor_render(ed, eng);
+        send_text_step(eng, ed, "r");
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        send_key_step(eng, ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT(eval_is(ed, "got", "\"pear\""));
+
+        /* A procedure sees the current input; its order and matching are its own. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define asked '()) (bred/completing-read \"Dyn: \""
+                                  " (lambda (in) (set! asked (cons in asked))"
+                                  "   (list (string-append \"z-\" in) (string-append in \"-a\"))) take))",
+                                  "#t"));
+        send_text_step(eng, ed, "q");
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("z-q", ed->mini_input);
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("q-a", ed->mini_input);
+        send_text_step(eng, ed, "b");
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        SUMMA_TEST_ASSERT(eval_is(ed, "asked", "(\"q-ab\" \"q\")"));
+        send_key_step(eng, ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT(eval_is(ed, "got", "\"z-q-ab\""));
+
+        /* The common prefix never ends inside a character: U+00E9 and U+00E8 share their first byte. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/completing-read \"U: \" '(\"ab\\xe9;\" \"ab\\xe8;\") take)", "#t"));
+        send_text_step(eng, ed, "a");
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("ab", ed->mini_input);
+
+        /* Failing procedures report and keep the prompt; one that replaces the prompt is left alone. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/completing-read \"E: \" (lambda (in) (error \"kaboom\")) take)", "#t"));
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "kaboom") != nullptr);
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed->mini_mode);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/completing-read \"E: \" (lambda (in) 7) take)", "#t"));
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "must return a list of strings") != nullptr);
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(bred/completing-read \"E: \""
+                                  " (lambda (in) (bred/read-string \"New: \" take) '(\"stale\")) take)",
+                                  "#t"));
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("New: ", ed->prompt.text);
+        SUMMA_TEST_ASSERT_EQ(0u, ed->mini_cand_count);
+
+        /* File names complete from disk and arrive as absolute paths. */
+        char expr[320];
+        snprintf(expr, sizeof(expr), "(bred/read-file-name \"File: \" take #:initial \"%s/../%s/no\")", dir, dir + 5);
+        SUMMA_TEST_ASSERT(eval_is(ed, expr, "#t"));
+        send_key_step(eng, ed, KM_KEY_TAB, 0);
+        SUMMA_TEST_ASSERT(strstr(ed->mini_input, "/notes.txt") != nullptr);
+        send_key_step(eng, ed, KM_KEY_ENTER, 0);
+        snprintf(expr, sizeof(expr), "\"%s\"", file);
+        SUMMA_TEST_ASSERT(eval_is(ed, "got", expr));
+    }
+    remove(file);
+    rmdir(dir);
+}
+
+static void test_scheme_prompt_answers(void) {
+    SCOPED_BRED_ENG(eng, 640u, 400u)
+    SCOPED_BRED_ED(ed, eng) {
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define got '()) (bred/define-command! \"order\" (lambda ()"
+                                  " (bred/completing-read \"Item: \" '(\"tea\") (lambda (item)"
+                                  "  (bred/y-or-n? \"Milk?\" (lambda (milk) (set! got (list item milk)))))"
+                                  "  #:on-cancel (lambda () (set! got 'canceled))))"
+                                  " \"Order a drink\" \"Cafe\" '(\"Item: \" \"Milk? \")))",
+                                  "#t"));
+
+        /* The declaration is visible to callers and in help. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(let loop ((cs (bred/list-commands)))"
+                                  " (if (equal? (cdr (assq 'name (car cs))) \"order\")"
+                                  "     (cdr (assq 'prompts (car cs))) (loop (cdr cs))))",
+                                  "(\"Item: \" \"Milk? \")"));
+        const BredCommand* order = bred_cmd_find(ed->cmds, ed->cmd_count, "order");
+        SCOPED_CSTR(desc, bred_help_build_command(order, ed->binds, ed->bind_count)) {
+            SUMMA_TEST_ASSERT(strstr(desc, "Prompt 2 : Milk? ") != nullptr);
+        }
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-command! \"bad\" car \"\" \"\" '(1))", "list of strings"));
+
+        /* Answers go to successive prompts without waiting for the user. */
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(list (bred/exec-command! \"order\" '(\"tea\" \"y\")) got)", "(#t (\"tea\" #t))"));
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(list (bred/exec-command! \"order\" '(\"mate\" #f)) got)", "(#t (\"mate\" #f))"));
+
+        /* Too few or unusable answers name the prompt and leave nothing open. */
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/exec-command! \"order\" '())", "no answer for prompt \"Item: \""));
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+        SUMMA_TEST_ASSERT(eval_is(ed, "got", "canceled"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/exec-command! \"order\" '(\"tea\"))", "no answer for prompt \"Milk?"));
+        SUMMA_TEST_ASSERT(eval_fails(
+            ed, "(bred/exec-command! \"order\" '(\"tea\" \"maybe\"))", "unusable answer for prompt \"Milk?"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/exec-command! \"goto-line\" '(\"3\"))", "built-in prompt"));
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
+
+        /* Answers never land in a prompt the user already has open. */
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "order"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/exec-command! \"order\" '(\"tea\" \"y\"))", "prompt is active"));
+        SUMMA_TEST_ASSERT_EQ_STR("Item: ", ed->prompt.text);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -5615,6 +5850,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_procedure_commands);
     SUMMA_TEST_RUN(test_scheme_procedure_hooks);
     SUMMA_TEST_RUN(test_scheme_list_commands_and_eval_expression);
+    SUMMA_TEST_RUN(test_scheme_prompts);
+    SUMMA_TEST_RUN(test_scheme_prompt_completion);
+    SUMMA_TEST_RUN(test_scheme_prompt_answers);
     SUMMA_TEST_RUN(test_dired_and_fuzzy_project_find_file);
     SUMMA_TEST_RUN(test_grep_compile_and_jump_to_error);
     SUMMA_TEST_RUN(test_compile_recompile_history_async_and_scheme_api);

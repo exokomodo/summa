@@ -15,6 +15,8 @@
 
 static const char* bred_mini_prompt(const BredEditor* ed) {
     switch (ed->mini_mode) {
+    case BRED_MINI_SCHEME:
+        return ed->prompt.text;
     case BRED_MINI_MX:
         return "M-x ";
     case BRED_MINI_SWITCH_BUFFER:

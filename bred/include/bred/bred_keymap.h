@@ -22,7 +22,8 @@ typedef struct {
     BredCommandFn fn;
     KmHostValue   action; /* Scheme commands: procedure, or legacy expression string */
     bool          is_scheme;
-    bool          prompts; /* may wait for user input before finishing */
+    bool          prompts;       /* may wait for user input before finishing */
+    KmHostValue   prompt_labels; /* list of strings when the command declares its prompts, else nil */
 } BredCommand;
 
 enum {
@@ -64,7 +65,7 @@ bool               bred_cmd_register_scheme(BredCommand**      cmds,
                                             const KmHostValue* action,
                                             const char*        doc,
                                             const char*        category,
-                                            bool               prompts);
+                                            const KmHostValue* prompts_or_null);
 const BredCommand* bred_cmd_find(const BredCommand* cmds, size_t count, const char* name);
 void               bred_cmds_free(BredCommand* cmds, size_t count);
 

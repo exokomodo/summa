@@ -337,6 +337,7 @@ static BredCommand* bred_cmd_slot(
     }
     if (slot) {
         km_host_value_free(&slot->action);
+        km_host_value_free(&slot->prompt_labels);
     } else {
         if (*count == *cap) {
             size_t       next  = *cap ? (*cap * 2u) : 32u;
@@ -378,7 +379,7 @@ bool bred_cmd_register_scheme(BredCommand**      cmds,
                               const KmHostValue* action,
                               const char*        doc,
                               const char*        category,
-                              bool               prompts) {
+                              const KmHostValue* prompts_or_null) {
     if (!cmds || !count || !cap || !name || !*name || !action ||
         (action->kind != KM_HOST_STRING && action->kind != KM_HOST_PROC))
         return false;
@@ -394,7 +395,13 @@ bool bred_cmd_register_scheme(BredCommand**      cmds,
     }
     slot->action    = held;
     slot->is_scheme = true;
-    slot->prompts   = prompts;
+    if (prompts_or_null && prompts_or_null->kind == KM_HOST_LIST) {
+        slot->prompts = prompts_or_null->as.list.count > 0;
+        if (slot->prompts)
+            slot->prompt_labels = km_host_value_clone(prompts_or_null);
+    } else {
+        slot->prompts = prompts_or_null && prompts_or_null->kind == KM_HOST_BOOL && prompts_or_null->as.boolean;
+    }
     return true;
 }
 
@@ -413,6 +420,7 @@ void bred_cmds_free(BredCommand* cmds, size_t count) {
         return;
     for (size_t i = 0; i < count; ++i) {
         km_host_value_free(&cmds[i].action);
+        km_host_value_free(&cmds[i].prompt_labels);
     }
     free(cmds);
 }
@@ -638,6 +646,8 @@ char* bred_help_build_command(const BredCommand* cmd, const BredKeyBinding* bind
     bred_tb_appendf(&tb, "Category : %s\n", cmd->category);
     bred_tb_appendf(&tb, "Bindings : %s\n", kbuf);
     bred_tb_appendf(&tb, "Summary  : %s\n", cmd->doc[0] ? cmd->doc : "(no documentation)");
+    for (size_t i = 0; cmd->prompt_labels.kind == KM_HOST_LIST && i < cmd->prompt_labels.as.list.count; ++i)
+        bred_tb_appendf(&tb, "Prompt %zu : %s\n", i + 1u, cmd->prompt_labels.as.list.items[i].as.string);
     if (cmd->is_scheme)
         bred_tb_appendf(
             &tb, "Scheme   : %s\n", cmd->action.kind == KM_HOST_STRING ? cmd->action.as.string : "#<procedure>");

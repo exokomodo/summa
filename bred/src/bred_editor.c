@@ -1898,29 +1898,16 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     ed->prefix_cx   = false;
     ed->pending_len = 0;
     memset(ed->pending_strokes, 0, sizeof(ed->pending_strokes));
-    bred_uarg_reset(ed);
-    bred_project_find_file_clear(ed);
-    bred_make_picker_clear(ed);
-    bred_xref_clear_selection(ed);
     bred_dabbrev_reset(ed);
     bred_kmacro_abort_recording(ed);
-    if (ed->kmacro_replaying)
-        ed->bell_triggered = true;
-    ed->mouse_dragging_text    = false;
-    ed->mouse_drag_divider     = nullptr;
-    ed->mini_mode              = BRED_MINI_NONE;
-    ed->mini_input[0]          = '\0';
-    ed->mini_cursor            = 0;
-    ed->mini_select_all        = false;
-    ed->compile_pending_cmd[0] = '\0';
-    ed->compile_pending_dir[0] = '\0';
-    bred_minibuffer_clear_candidates(ed);
-    BredPane* ap = bred_editor_active_pane(ed);
+    ed->mouse_dragging_text = false;
+    ed->mouse_drag_divider  = nullptr;
+    BredPane* ap            = bred_editor_active_pane(ed);
     if (ap) {
         ap->mark_active     = false;
         ap->mark_from_shift = false;
     }
-    snprintf(ed->echo, sizeof(ed->echo), "Quit");
+    bred_minibuffer_cancel(ed);
     return true;
 }
 static bool bred_cmd_quit_window(BredEditor* ed) {

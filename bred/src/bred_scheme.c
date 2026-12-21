@@ -505,6 +505,27 @@ bool bred_scheme_run_action(BredEditor* ed, const KmHostValue* action, char* err
     return ok;
 }
 
+bool bred_scheme_call(BredEditor*        ed,
+                      const KmHostValue* proc,
+                      const KmHostValue* arg_or_null,
+                      KmHostValue*       out,
+                      char*              err_buf,
+                      size_t             err_cap) {
+    if (!proc || proc->kind != KM_HOST_PROC) {
+        snprintf(err_buf, err_cap, "not a procedure");
+        return false;
+    }
+    /* Holds its own reference: the callee may drop the one passed in. */
+    KmHostValue         held    = km_host_value_clone(proc);
+    const KmHostBinding binds[] = {{.name = "__bred_proc__", .value = held},
+                                   {.name = "__bred_arg__", .value = arg_or_null ? *arg_or_null : km_host_nil()}};
+    const char*         expr    = arg_or_null ? "(__bred_proc__ __bred_arg__)" : "(__bred_proc__)";
+    const bool          ok      = km_cartridge_eval_with_bindings_value(
+        ed->scheme, binds, arg_or_null ? 2u : 1u, expr, out, nullptr, 0u, err_buf, err_cap);
+    km_host_value_free(&held);
+    return ok;
+}
+
 bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action) {
     if (!ed || !action || (size_t)kind >= BRED_HOOK_COUNT)
         return false;
@@ -673,6 +694,16 @@ static const char* bred_hv_cstr(const KmHostValue* v) {
 
 static bool bred_hv_is_action(const KmHostValue* v) {
     return v->kind == KM_HOST_PROC || v->kind == KM_HOST_STRING;
+}
+
+static bool bred_hv_is_string_list(const KmHostValue* v) {
+    if (v->kind != KM_HOST_LIST)
+        return false;
+    for (size_t i = 0; i < v->as.list.count; ++i) {
+        if (v->as.list.items[i].kind != KM_HOST_STRING)
+            return false;
+    }
+    return true;
 }
 
 static bool bred_hv_int(const KmHostValue* v, int64_t* out) {
@@ -1296,12 +1327,17 @@ bred_scm_define_command(size_t argc, const KmHostValue* argv, KmHostValue* out, 
     const char* doc  = (argc >= 3) ? bred_hv_cstr(&argv[2]) : nullptr;
     const char* cat  = (argc >= 4) ? bred_hv_cstr(&argv[3]) : nullptr;
     if (!name || !*name || !bred_hv_is_action(&argv[1])) {
-        snprintf(err, err_cap, "bred/define-command! expects (name procedure-or-string [doc [category [prompts?]]])");
+        snprintf(err, err_cap, "bred/define-command! expects (name procedure-or-string [doc [category [prompts]]])");
         return false;
     }
-    const bool prompts = argc >= 5 && bred_hv_truthy(&argv[4]);
+    if (argc >= 5 && argv[4].kind == KM_HOST_LIST && !bred_hv_is_string_list(&argv[4])) {
+        snprintf(err, err_cap, "bred/define-command!: prompts must be a boolean or a list of strings");
+        return false;
+    }
+    const KmHostValue prompts =
+        (argc >= 5 && argv[4].kind == KM_HOST_LIST) ? argv[4] : km_host_bool(argc >= 5 && bred_hv_truthy(&argv[4]));
     const bool ok =
-        bred_cmd_register_scheme(&ed->cmds, &ed->cmd_count, &ed->cmd_cap, name, &argv[1], doc, cat, prompts);
+        bred_cmd_register_scheme(&ed->cmds, &ed->cmd_count, &ed->cmd_cap, name, &argv[1], doc, cat, &prompts);
     *out = km_host_bool(ok);
     return true;
 }
@@ -1310,7 +1346,8 @@ static void bred_record_push(KmHostValue* rec, const char* field, KmHostValue va
     km_host_list_push(rec, km_host_pair_new(km_host_symbol_dup(field), val));
 }
 
-/* Alist records: ((name . str) (doc . str) (category . str) (keys str ...) (prompts . bool) (scheme . bool)) */
+/* Alist records: ((name . str) (doc . str) (category . str) (keys str ...) (prompts . bool-or-list) (scheme . bool))
+ */
 static bool
 bred_scm_list_commands(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     (void)argc;
@@ -1334,7 +1371,10 @@ bred_scm_list_commands(size_t argc, const KmHostValue* argv, KmHostValue* out, c
         bred_record_push(&rec, "doc", km_host_string_dup(cmd->doc));
         bred_record_push(&rec, "category", km_host_string_dup(cmd->category));
         bred_record_push(&rec, "keys", keys);
-        bred_record_push(&rec, "prompts", km_host_bool(cmd->prompts));
+        bred_record_push(&rec,
+                         "prompts",
+                         cmd->prompt_labels.kind == KM_HOST_LIST ? km_host_value_clone(&cmd->prompt_labels)
+                                                                 : km_host_bool(cmd->prompts));
         bred_record_push(&rec, "scheme", km_host_bool(cmd->is_scheme));
         km_host_list_push(&list, rec);
     }
@@ -1401,8 +1441,99 @@ bred_scm_exec_command(size_t argc, const KmHostValue* argv, KmHostValue* out, ch
         snprintf(err, err_cap, "bred/exec-command! expects command name");
         return false;
     }
+    if (argc >= 2) {
+        if (argv[1].kind != KM_HOST_LIST) {
+            snprintf(err, err_cap, "bred/exec-command! expects (name [answers]), with answers a list");
+            return false;
+        }
+        const bool ok =
+            bred_editor_exec_command_with_answers(ed, cmd, argv[1].as.list.items, argv[1].as.list.count, err, err_cap);
+        *out = km_host_bool(ok);
+        return ok || !err[0];
+    }
     *out = km_host_bool(bred_editor_exec_command(ed, cmd));
     return true;
+}
+
+/* Fills `p` from (prompt [candidates] callback) and the #:option value pairs after it. Keywords arrive as strings. */
+static bool bred_scm_open_prompt(const char*        who,
+                                 BredPromptStyle    style,
+                                 bool               has_candidates,
+                                 size_t             argc,
+                                 const KmHostValue* argv,
+                                 KmHostValue*       out,
+                                 char*              err,
+                                 size_t             err_cap,
+                                 BredEditor*        ed) {
+    const size_t       fixed    = has_candidates ? 3u : 2u;
+    const char*        text     = argc >= fixed ? bred_hv_cstr(&argv[0]) : nullptr;
+    const KmHostValue* accept   = argc >= fixed ? &argv[fixed - 1u] : nullptr;
+    const KmHostValue* cands    = has_candidates && argc >= fixed ? &argv[1] : nullptr;
+    const bool         cands_ok = !cands || cands->kind == KM_HOST_PROC || bred_hv_is_string_list(cands);
+    if (!text || accept->kind != KM_HOST_PROC || !cands_ok) {
+        snprintf(err,
+                 err_cap,
+                 "%s expects (prompt %sprocedure [#:option value ...])",
+                 who,
+                 has_candidates ? "list-or-procedure " : "");
+        return false;
+    }
+    const char*        initial = "";
+    const char*        history = "minibuffer";
+    const KmHostValue* cancel  = nullptr;
+    for (size_t i = fixed; i < argc; i += 2u) {
+        const char*        key     = bred_hv_cstr(&argv[i]);
+        const KmHostValue* val     = i + 1u < argc ? &argv[i + 1u] : nullptr;
+        const char*        str     = bred_hv_cstr(val);
+        const bool         is_text = style != BRED_PROMPT_YES_NO;
+        const bool         unset   = val && val->kind == KM_HOST_BOOL && !val->as.boolean; /* #f keeps the default */
+        if (key && is_text && (str || unset) && strcmp(key, "#:initial") == 0) {
+            initial = str ? str : initial;
+        } else if (key && is_text && (str || unset) && strcmp(key, "#:history") == 0) {
+            history = str ? str : history;
+        } else if (key && val && (val->kind == KM_HOST_PROC || unset) && strcmp(key, "#:on-cancel") == 0) {
+            cancel = unset ? cancel : val;
+        } else {
+            snprintf(err,
+                     err_cap,
+                     "%s: bad option or value for %.40s (options: %s#:on-cancel procedure)",
+                     who,
+                     key ? key : "argument",
+                     is_text ? "#:initial string, #:history symbol, " : "");
+            return false;
+        }
+    }
+    BredPrompt p = {.style = style};
+    snprintf(p.text, sizeof(p.text), style == BRED_PROMPT_YES_NO ? "%.115s (y or n) " : "%.127s", text);
+    snprintf(p.history, sizeof(p.history), "%.63s", history);
+    p.on_accept = km_host_value_clone(accept);
+    if (cancel)
+        p.on_cancel = km_host_value_clone(cancel);
+    if (cands)
+        p.candidates = km_host_value_clone(cands);
+    bred_prompt_open(ed, p, initial);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool
+bred_scm_read_string(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    return bred_scm_open_prompt("bred/read-string", BRED_PROMPT_TEXT, false, argc, argv, out, err, err_cap, ud);
+}
+
+static bool
+bred_scm_completing_read(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    return bred_scm_open_prompt("bred/completing-read", BRED_PROMPT_TEXT, true, argc, argv, out, err, err_cap, ud);
+}
+
+static bool
+bred_scm_read_file_name(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    return bred_scm_open_prompt("bred/read-file-name", BRED_PROMPT_FILE, false, argc, argv, out, err, err_cap, ud);
+}
+
+static bool
+bred_scm_y_or_n(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    return bred_scm_open_prompt("bred/y-or-n?", BRED_PROMPT_YES_NO, false, argc, argv, out, err, err_cap, ud);
 }
 
 static bool
@@ -2251,7 +2382,7 @@ static bool bred_host_alloc_dispatch(
         if (doc && action.as.string)
             action.as.string[doc - rest] = '\0';
         bred_cmd_register_scheme(
-            &ed->cmds, &ed->cmd_count, &ed->cmd_cap, cname, &action, doc ? doc + 1 : nullptr, nullptr, false);
+            &ed->cmds, &ed->cmd_count, &ed->cmd_cap, cname, &action, doc ? doc + 1 : nullptr, nullptr, nullptr);
         km_host_value_free(&action);
         *out_owned = bred_scm_strdup("ok");
         return true;
@@ -2322,6 +2453,10 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/bind-key!", bred_scm_bind_key},
         {"bred/bind-cx!", bred_scm_bind_cx},
         {"bred/exec-command!", bred_scm_exec_command},
+        {"bred/read-string", bred_scm_read_string},
+        {"bred/completing-read", bred_scm_completing_read},
+        {"bred/read-file-name", bred_scm_read_file_name},
+        {"bred/y-or-n?", bred_scm_y_or_n},
         {"bred/load-file", bred_scm_load_file},
         {"bred/load-path", bred_scm_load_path},
         {"bred/add-load-path!", bred_scm_add_load_path},
