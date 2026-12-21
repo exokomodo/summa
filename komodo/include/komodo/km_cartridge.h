@@ -29,6 +29,7 @@ typedef enum {
     KM_HOST_LIST,
     KM_HOST_VECTOR,
     KM_HOST_BYTEVECTOR,
+    KM_HOST_PROC,
 } KmHostValueKind;
 
 typedef struct KmHostValue {
@@ -52,6 +53,7 @@ typedef struct KmHostValue {
             uint8_t* data;
             size_t   len;
         } bytes;
+        void* proc; /* owned reference that keeps the Scheme procedure alive */
     } as;
 } KmHostValue;
 
@@ -83,7 +85,10 @@ bool        km_host_list_push(KmHostValue* list, KmHostValue item);
 KmHostValue km_host_vector_new(size_t initial_cap);
 bool        km_host_vector_push(KmHostValue* vec, KmHostValue item);
 KmHostValue km_host_bytevector_dup(const uint8_t* bytes, size_t len);
-void        km_host_value_free(KmHostValue* val);
+KmHostValue km_host_value_clone(const KmHostValue* src);
+/* True when both values are the same procedure (eq?); false for any other kind. */
+bool km_host_proc_same(const KmHostValue* a, const KmHostValue* b);
+void km_host_value_free(KmHostValue* val);
 
 KmCartridge* km_cartridge_create(KmEngine* engine);
 void         km_cartridge_destroy(KmCartridge* cart);

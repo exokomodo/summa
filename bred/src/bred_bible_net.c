@@ -9,6 +9,7 @@
 #endif
 
 #include <bred/bred_bible.h>
+#include <bred/bred_subprocess.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -288,63 +289,42 @@ static bool bible_download_http(struct BredBibleDownloadJob* job, const char* ur
 /* ── HTTPS Download via OS curl (for ECDSA/RSA public TLS 1.3 hosts) ──────── */
 
 static bool bible_download_https_curl(struct BredBibleDownloadJob* job, const char* url, const char* tmp_path) {
-    pid_t pid = fork();
-    if (pid < 0) {
-        snprintf(job->error, sizeof(job->error), "fork() failed for curl");
+    const char* const argv[] = {
+        "curl", "-fLsS", "--connect-timeout", "15", "--max-time", "180", "-o", tmp_path, url, nullptr};
+    BredSubprocess proc = {0};
+    if (!bred_subprocess_spawn(&(BredSubprocessSpec){.argv = argv}, &proc, job->error, sizeof(job->error)))
         return false;
-    }
-    if (pid == 0) {
-        setpgid(0, 0);
-        char* const argv[] = {"curl",
-                              "-fLsS",
-                              "--connect-timeout",
-                              "15",
-                              "--max-time",
-                              "180",
-                              "-o",
-                              (char*)tmp_path,
-                              (char*)url,
-                              nullptr};
-        execvp("curl", argv);
-        _exit(127);
-    }
+    /* Nothing reads these: curl writes the body to -o and at most one error line to stderr. */
+    const pid_t group = proc.pid;
 
-    int  status     = 0;
+    int  code       = -1;
     bool cancelled  = false;
     int  kill_ticks = 0;
-    for (;;) {
-        pid_t wr = waitpid(pid, &status, WNOHANG);
-        if (wr == pid)
-            break;
-        if (wr < 0) {
-            if (errno == EINTR)
-                continue;
-            snprintf(job->error, sizeof(job->error), "waitpid() failed");
-            return false;
-        }
+    while (!bred_subprocess_reap(&proc.pid, &code)) {
         struct stat st;
         if (stat(tmp_path, &st) == 0 && st.st_size >= 0)
             atomic_store(&job->bytes_rx, (uint64_t)st.st_size);
         if (atomic_load(&job->cancel)) {
             if (!cancelled) {
                 cancelled = true;
-                kill(-pid, SIGTERM);
+                kill(-group, SIGTERM);
             } else if (++kill_ticks >= 80) {
-                kill(-pid, SIGKILL);
+                kill(-group, SIGKILL);
             }
         }
         bible_sleep_ms(25);
     }
+    bred_subprocess_close(&proc.stdout_fd);
+    bred_subprocess_close(&proc.stderr_fd);
 
     if (cancelled) {
         unlink(tmp_path);
         snprintf(job->error, sizeof(job->error), "Download cancelled");
         return false;
     }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (code != 0) {
         unlink(tmp_path);
-        int ec = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        snprintf(job->error, sizeof(job->error), "curl failed (exit %d)", ec);
+        snprintf(job->error, sizeof(job->error), "curl failed (exit %d)", code);
         return false;
     }
     atomic_store(&job->phase, BRED_BIBLE_DL_VERIFYING);

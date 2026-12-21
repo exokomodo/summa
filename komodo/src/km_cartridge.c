@@ -1672,6 +1672,73 @@ KmHostValue km_host_bytevector_dup(const uint8_t* bytes, size_t len) {
     return v;
 }
 
+static KmHostValue km_host_proc_retain(const SummaSchemeValue* proc) {
+    SummaSchemeValue* held = calloc(1, sizeof(*held));
+    if (!held)
+        return km_host_nil();
+    summa_scheme_value_copy(held, proc);
+    return (KmHostValue){.kind = KM_HOST_PROC, .as.proc = held};
+}
+
+KmHostValue km_host_value_clone(const KmHostValue* src) {
+    if (!src)
+        return km_host_nil();
+    switch (src->kind) {
+    case KM_HOST_BOOL:
+        return km_host_bool(src->as.boolean);
+    case KM_HOST_INT:
+        return km_host_int(src->as.integer);
+    case KM_HOST_UINT64:
+        return km_host_uint64(src->as.uinteger);
+    case KM_HOST_FLOAT:
+        return km_host_float(src->as.floating);
+    case KM_HOST_STRING:
+        return km_host_string_dup(src->as.string ? src->as.string : "");
+    case KM_HOST_SYMBOL:
+        return km_host_symbol_dup(src->as.string ? src->as.string : "");
+    case KM_HOST_PAIR:
+        return km_host_pair_new(km_host_value_clone(src->as.pair.car), km_host_value_clone(src->as.pair.cdr));
+    case KM_HOST_LIST: {
+        KmHostValue lv = km_host_list_new(src->as.list.count);
+        for (size_t i = 0; i < src->as.list.count; ++i) {
+            km_host_list_push(&lv, km_host_value_clone(&src->as.list.items[i]));
+        }
+        return lv;
+    }
+    case KM_HOST_VECTOR: {
+        KmHostValue vec = km_host_vector_new(src->as.list.count);
+        for (size_t i = 0; i < src->as.list.count; ++i) {
+            km_host_vector_push(&vec, km_host_value_clone(&src->as.list.items[i]));
+        }
+        return vec;
+    }
+    case KM_HOST_BYTEVECTOR:
+        return km_host_bytevector_dup(src->as.bytes.data, src->as.bytes.len);
+    case KM_HOST_PROC:
+        return src->as.proc ? km_host_proc_retain(src->as.proc) : km_host_nil();
+    case KM_HOST_NIL:
+    default:
+        return km_host_nil();
+    }
+}
+
+bool km_host_proc_same(const KmHostValue* a, const KmHostValue* b) {
+    if (!a || !b || a->kind != KM_HOST_PROC || b->kind != KM_HOST_PROC || !a->as.proc || !b->as.proc)
+        return false;
+    const SummaSchemeValue* va = a->as.proc;
+    const SummaSchemeValue* vb = b->as.proc;
+    if (va->type != vb->type)
+        return false;
+    switch (va->type) {
+    case SummaSchemeContinuationType:
+        return va->value.continuation == vb->value.continuation;
+    case SummaSchemeParameterType:
+        return va->value.parameter == vb->value.parameter;
+    default:
+        return va->value.procedure == vb->value.procedure;
+    }
+}
+
 void km_host_value_free(KmHostValue* val) {
     if (!val)
         return;
@@ -1693,6 +1760,9 @@ void km_host_value_free(KmHostValue* val) {
         free(val->as.list.items);
     } else if (val->kind == KM_HOST_BYTEVECTOR) {
         free(val->as.bytes.data);
+    } else if (val->kind == KM_HOST_PROC && val->as.proc) {
+        summa_scheme_value_free(val->as.proc);
+        free(val->as.proc);
     }
     memset(val, 0, sizeof(*val));
 }
@@ -1744,6 +1814,14 @@ static KmHostValue km_scm_to_host_val(SummaSchemeValue v) {
             }
             advance_slow = !advance_slow;
         }
+        if (cur->type != SummaSchemeNullType && cur->type != SummaSchemePairType) {
+            /* Dotted: keep the tail, so an alist entry such as ("NAME" . "value") arrives as a KM_HOST_PAIR. */
+            KmHostValue acc = km_scm_to_host_val(*cur);
+            for (size_t i = lv.as.list.count; i > 0; --i)
+                acc = km_host_pair_new(lv.as.list.items[i - 1], acc);
+            free(lv.as.list.items);
+            return acc;
+        }
         return lv;
     }
     case SummaSchemeVectorType: {
@@ -1764,6 +1842,10 @@ static KmHostValue km_scm_to_host_val(SummaSchemeValue v) {
         }
         return lv;
     }
+    case SummaSchemeProcedureType:
+    case SummaSchemeContinuationType:
+    case SummaSchemeParameterType:
+        return km_host_proc_retain(&v);
     default:
         return km_host_nil();
     }
@@ -1825,6 +1907,13 @@ static SummaSchemeValue km_host_to_scm_val(const KmHostValue* hv) {
                 ? summa_scheme_bytevector_make_from_bytes(hv->as.bytes.data, hv->as.bytes.len)
                 : summa_scheme_bytevector_make(0u, 0u);
         return summa_make_scheme_bytevector(bv);
+    }
+    case KM_HOST_PROC: {
+        if (!hv->as.proc)
+            return summa_scheme_unspecified();
+        SummaSchemeValue proc = {};
+        summa_scheme_value_copy(&proc, hv->as.proc);
+        return proc;
     }
     case KM_HOST_NIL:
     default:

@@ -298,6 +298,8 @@ typedef struct BredEditor {
     bool                    compile_save_all;
     bool                    compile_prompt_save;
     struct BredCompileProc* compile_proc;
+    struct BredProcess*     processes; /* started from Scheme, oldest first */
+    int64_t                 last_process_id;
     BredErrorLoc*           error_locs;
     size_t                  error_loc_count;
     size_t                  error_loc_cap;
