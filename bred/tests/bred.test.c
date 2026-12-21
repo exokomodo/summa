@@ -5473,6 +5473,133 @@ static void test_shift_tab_dedent(void) {
     }
 }
 
+typedef BredBuffer* BredGuide;
+
+static BredGuide guide_load(void) {
+    BredGuide guide = calloc(1, sizeof(*guide));
+    SUMMA_TEST_ASSERT(guide != nullptr);
+    SUMMA_TEST_ASSERT_MSG(guide && bred_buffer_init(guide, "EXTENDING.md") &&
+                              bred_buffer_load_file(guide, "bred/lisp/EXTENDING.md"),
+                          "cannot read bred/lisp/EXTENDING.md");
+    return guide;
+}
+
+static void guide_free(BredGuide guide) {
+    if (guide)
+        bred_buffer_free(guide);
+    free(guide);
+}
+
+#define SCOPED_GUIDE(var) SUMMA_TEST_SCOPED_VALUE(BredGuide, var, guide_load(), guide_free)
+
+/* A reference entry is a list item that opens with a call form: "- `(name args ...)` ...". */
+static bool guide_entry_name(const char* line, char* out, size_t cap) {
+    static const char OPEN[] = "- `(";
+    if (strncmp(line, OPEN, sizeof(OPEN) - 1u) != 0)
+        return false;
+    const char* const name = line + sizeof(OPEN) - 1u;
+    const size_t      len  = strcspn(name, " )`");
+    if (len == 0 || len >= cap)
+        return false;
+    memcpy(out, name, len);
+    out[len] = '\0';
+    return true;
+}
+
+static bool guide_has_entry(const BredBuffer* guide, const char* name) {
+    for (size_t i = 0; i < guide->line_count; ++i) {
+        char entry[128] = {0};
+        if (guide_entry_name(guide->lines[i].text, entry, sizeof(entry)) && strcmp(entry, name) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void test_extension_guide_matches_registered_primitives(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor            ed   = {0};
+    const BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+
+    SCOPED_GUIDE(guide) {
+        /* Registered but undocumented. bred-foo is the legacy spelling of bred/foo and shares its entry. */
+        size_t      checked = 0;
+        const char* name    = nullptr;
+        for (size_t i = 0; (name = km_cartridge_native_name(ed.scheme, i)) != nullptr; ++i) {
+            char canonical[128] = {0};
+            snprintf(canonical, sizeof(canonical), "%.127s", name);
+            if (strncmp(canonical, "bred-", 5u) == 0)
+                canonical[4] = '/';
+            char msg[256] = {0};
+            snprintf(msg, sizeof(msg), "%.127s has no \"- `(name ...)`\" entry in bred/lisp/EXTENDING.md", canonical);
+            SUMMA_TEST_ASSERT_MSG(guide_has_entry(guide, canonical), msg);
+            checked++;
+        }
+        SUMMA_TEST_ASSERT(checked > 100u);
+
+        /* Documented but no longer defined. */
+        char out[256] = {0};
+        SUMMA_TEST_ASSERT(
+            bred_editor_eval_cstr(&ed, "(import (bred helpers) (bred extras) (bred debug))", out, sizeof(out)));
+        for (size_t i = 0; i < guide->line_count; ++i) {
+            char entry[128] = {0};
+            if (!guide_entry_name(guide->lines[i].text, entry, sizeof(entry)))
+                continue;
+            char msg[256] = {0};
+            snprintf(msg, sizeof(msg), "bred/lisp/EXTENDING.md documents undefined %.127s", entry);
+            SUMMA_TEST_ASSERT_MSG(bred_editor_eval_cstr(&ed, entry, out, sizeof(out)), msg);
+        }
+    }
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
+static void test_extension_guide_examples_evaluate(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor            ed   = {0};
+    const BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+
+    size_t blocks = 0;
+    SCOPED_GUIDE(guide) {
+        for (size_t i = 0; i < guide->line_count; ++i) {
+            if (strcmp(guide->lines[i].text, "```scheme") != 0)
+                continue;
+            const size_t first = i + 1u;
+            while (i + 1u < guide->line_count && strcmp(guide->lines[i + 1u].text, "```") != 0)
+                ++i;
+            SCOPED_CSTR(src, bred_buffer_get_range(guide, first, 0u, i, guide->lines[i].len, nullptr)) {
+                char out[256] = {0};
+                char msg[384] = {0};
+                bool ok       = src && bred_editor_eval_cstr(&ed, src, out, sizeof(out));
+                snprintf(msg, sizeof(msg), "EXTENDING.md example at line %zu: %.255s", first, out);
+                SUMMA_TEST_ASSERT_MSG(ok, msg);
+            }
+            blocks++;
+        }
+    }
+    SUMMA_TEST_ASSERT(blocks >= 3u);
+
+    /* The worked examples do what the guide says they do. */
+    char out[256] = {0};
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(
+        &ed, "(begin (bred/switch-buffer! \"guide-test\") (bred/set-buffer-text! \"one two\"))", out, sizeof(out)));
+    send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'u', 0);
+    SUMMA_TEST_ASSERT_EQ_STR("ONE TWO", bred_editor_active_buffer(&ed)->lines[0].text);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "describe-point"));
+    SUMMA_TEST_ASSERT_EQ_STR("guide-test [Fundamental] L1/1 C0", ed.echo);
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred/set-buffer-text! \"b\\na\")", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "my-sort-lines"));
+    SUMMA_TEST_ASSERT_EQ_STR("a", bred_editor_active_buffer(&ed)->lines[0].text);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 /* Editing and motion step by whole codepoints; invalid bytes step one at a time. */
 static void test_multibyte_editing(void) {
     const char* const chars[] = {"\xc3\xa9", "\xe2\x80\x99", "\xf0\x9f\x98\x80"}; /* 2, 3 and 4 bytes */
@@ -5876,6 +6003,8 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_multi_buffer_tab_bar_and_navigation);
     SUMMA_TEST_RUN(test_bred_fallback_font_preserved_across_zoom_and_scheme_api);
     SUMMA_TEST_RUN(test_shift_tab_dedent);
+    SUMMA_TEST_RUN(test_extension_guide_matches_registered_primitives);
+    SUMMA_TEST_RUN(test_extension_guide_examples_evaluate);
     SUMMA_TEST_RUN(test_multibyte_editing);
     return summa_test_end();
 }

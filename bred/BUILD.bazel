@@ -150,6 +150,7 @@ cc_test(
         "lisp/**/*.scm",
         "lisp/**/*.sld",
     ]) + [
+        "lisp/EXTENDING.md",
         "//komodo:tests/data/test_mono.ttf",
     ],
     deps = [

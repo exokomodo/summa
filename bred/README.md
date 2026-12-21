@@ -22,9 +22,10 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
   `C-x r s`, `C-x r i`).
 - Binary split-tree window management (`C-x 2`, `C-x 3`, `C-x 0`, `C-x 1`, `C-x o`, `C-x ^/{/}/+`)
   with per-pane cursors and outline inactive cursors.
-- Language major modes and stateful multi-line syntax highlighting (Scheme, C/C23, Daybreak, DRON,
-  Markdown, Bazel) with `show-paren-mode`, smart mode-aware `TAB` indentation (`indent-for-tab-command`),
-  and dark/light themes (`M-x theme-toggle`).
+- 19 major modes (Fundamental, Scheme, C/C23, Daybreak, DRON, Markdown, Bazel, Clojure, Rust, Go, TypeScript,
+  JavaScript, HTML, CSS, JSON, YAML, TOML, Shell, Makefile) with stateful multi-line syntax highlighting,
+  `show-paren-mode`, smart mode-aware `TAB` indentation (`indent-for-tab-command`), and dark/light themes
+  (`M-x theme-toggle`).
 - Incremental search (`C-s`, `C-r`, `Cmd-f`), clickable `*occur*` search (`M-s o` / `M-x occur`), query-replace
   (`M-%`), `M-g g` (`goto-line`), dynamic abbreviation completion (`M-/` `dabbrev-expand`), minibuffer Tab
   completion, history, and OS clipboard shortcuts (`Cmd-c`/`v`/`x`/`a`), mark/region/32-entry kill ring
@@ -119,11 +120,8 @@ R7RS libraries seamlessly:
   `(scheme sort)`, `(scheme comparator)`, `(scheme set)`, and `(scheme regex)`: `sort-lines`,
   `delete-duplicate-lines`, `count-words`, and `regex-occur`.
 
-Typed Scheme primitives include `defcmd`, `bred/point-line`, `bred/point-col`, `bred/line-count`,
-`bred/buffer-list`, `bred/region-active?`, `bred/region-text`, `bred/replace-region!`,
-`bred/bind-key!`, `bred/define-command!`, `bred/set-theme-color!`, `bred/load-file`,
-`bred/reload-init!`, and hooks (`after-save-hook`, `find-file-hook`, `mode-hook`) via
-`bred/add-hook!`.
+See [`lisp/EXTENDING.md`](lisp/EXTENDING.md) for how to write an extension: commands, key bindings, hooks,
+reloading, worked examples, and a reference for every `bred/*` and `dbg/*` primitive.
 
 ### Defining Commands & Hooks
 
@@ -265,9 +263,9 @@ etc.) are never shadowed — reference them as `$name` or `(dbg/var "name")`.
 ;; Custom type pretty-printer shown in the sidebar Locals tree
 (dbg/register-printer!
   "Vec2"
-  (lambda (v)
-    (string-append "V(" (number->string (dbg/field v 'x)) ", "
-                        (number->string (dbg/field v 'y)) ")")))
+  "(lambda (v)
+     (string-append \"V(\" (number->string (dbg/field v 'x)) \", \"
+                         (number->string (dbg/field v 'y)) \")\"))")
 ```
 
 Conditional breakpoints accept Scheme predicates prefixed with `scm:` (for example,
@@ -278,8 +276,17 @@ auto-loaded on startup when `-q` is not passed).
 
 When embedded inside `studio/`, Bred renders the toolbar and sidebar within its pane
 bounds, appends `| dbg:<state>` to the pane status line, persists breakpoints/watches/
-source maps/sidebar layout in DRON `BredSession`, and registers 8 MCP tools:
+source maps/sidebar layout in DRON `BredSession`, and registers 16 MCP tools (also served standalone by
+`bred --mcp`):
 
+- `bred/list_buffers`
+- `bred/open_file` (`path`)
+- `bred/get_text` (optional `buffer`)
+- `bred/set_text` (`text`, optional `buffer`)
+- `bred/save` (optional `path`)
+- `bred/eval_scheme` (`expr`)
+- `bred/diagnostics`
+- `bred/open_term`
 - `bred/dbg_launch` (`program`, optional `args`, `backend`, `cwd`, `stop_on_entry`)
 - `bred/dbg_stop`
 - `bred/dbg_step` (`mode`: `"over"`, `"into"`, or `"out"`)
