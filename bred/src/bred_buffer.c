@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/utf8/utf8.h>
 #include <terminal/terminal_kernel.h>
 
 enum {
@@ -96,6 +97,30 @@ static bool bred_undo_ensure_cap(BredBuffer* buf, size_t need) {
     return true;
 }
 
+/* Start of the valid character that contains byte `off`, or `off` itself if there is none. */
+static size_t bred_utf8_char_start(const char* text, size_t len, size_t off) {
+    for (size_t back = 1u; back < SUMMA_UTF8_MAX_BYTES && back <= off; ++back) {
+        size_t end = off - back;
+        if (summa_utf8_decode(text, len, &end, nullptr) && end > off)
+            return off - back;
+    }
+    return off;
+}
+
+size_t bred_utf8_next(const char* text, size_t len, size_t off) {
+    if (off >= len)
+        return len;
+    size_t end = bred_utf8_char_start(text, len, off);
+    return summa_utf8_decode(text, len, &end, nullptr) ? end : off + 1u;
+}
+
+size_t bred_utf8_prev(const char* text, size_t len, size_t off) {
+    if (off > len)
+        off = len;
+    return off > 0 ? bred_utf8_char_start(text, len, off - 1u) : 0;
+}
+
+/* Keeps the cursor inside the buffer and off the interior bytes of a multi-byte character. */
 static void bred_clamp_cursor(BredBuffer* buf) {
     if (buf->line_count == 0) {
         buf->cursor_line = 0;
@@ -104,9 +129,10 @@ static void bred_clamp_cursor(BredBuffer* buf) {
     }
     if (buf->cursor_line >= buf->line_count)
         buf->cursor_line = buf->line_count - 1u;
-    size_t max_col = buf->lines[buf->cursor_line].len;
-    if (buf->cursor_col > max_col)
-        buf->cursor_col = max_col;
+    const BredLine* cur = &buf->lines[buf->cursor_line];
+    if (buf->cursor_col > cur->len)
+        buf->cursor_col = cur->len;
+    buf->cursor_col = bred_utf8_char_start(cur->text, cur->len, buf->cursor_col);
 }
 
 static void bred_clamp_pos(const BredBuffer* buf, size_t* line, size_t* col) {
@@ -340,15 +366,15 @@ static bool bred_record_edit(BredBuffer*  buf,
         pause_ok = (buf->current_time_ms - buf->undo_last_time_ms) <= BRED_UNDO_PAUSE_MS;
     }
 
-    if (allow_coalesce && !buf->in_group && buf->undo_can_coalesce && buf->undo_len > 0 && len == 1 &&
-        text[0] != '\n' && pause_ok) {
+    if (allow_coalesce && !buf->in_group && buf->undo_can_coalesce && buf->undo_len > 0 && pause_ok) {
         BredEditOp* top = &buf->undo_ops[buf->undo_len - 1u];
         if (top->rev_after != buf->saved_revision && !(buf->undo_last_was_space && !is_space)) {
             if (kind == BRED_EDIT_INSERT && !is_backspace && top->kind == BRED_EDIT_INSERT && l0 == top->end_line &&
                 c0 == top->end_col) {
-                char* grown = realloc(top->text, top->len + 2u);
+                char* grown = realloc(top->text, top->len + len + 1u);
                 if (grown) {
-                    grown[top->len++]        = text[0];
+                    memcpy(grown + top->len, text, len);
+                    top->len += len;
                     grown[top->len]          = '\0';
                     top->text                = grown;
                     top->end_line            = l1;
@@ -362,11 +388,11 @@ static bool bred_record_edit(BredBuffer*  buf,
                 }
             } else if (kind == BRED_EDIT_DELETE && is_backspace && top->kind == BRED_EDIT_DELETE && l1 == top->line &&
                        c1 == top->col) {
-                char* grown = realloc(top->text, top->len + 2u);
+                char* grown = realloc(top->text, top->len + len + 1u);
                 if (grown) {
-                    memmove(grown + 1u, grown, top->len + 1u);
-                    grown[0] = text[0];
-                    top->len++;
+                    memmove(grown + len, grown, top->len + 1u);
+                    memcpy(grown, text, len);
+                    top->len += len;
                     top->text                = grown;
                     top->line                = l0;
                     top->col                 = c0;
@@ -409,7 +435,7 @@ static bool bred_record_edit(BredBuffer*  buf,
     };
     buf->undo_cursor = buf->undo_len;
 
-    if (allow_coalesce && len == 1 && text[0] != '\n') {
+    if (allow_coalesce) {
         buf->undo_can_coalesce   = true;
         buf->undo_last_kind      = kind;
         buf->undo_last_was_space = is_space;
@@ -871,7 +897,7 @@ bool bred_buffer_backspace(BredBuffer* buf, bool record_undo) {
     size_t l0      = cb_line;
     size_t c0      = cb_col;
     if (c0 > 0) {
-        c0--;
+        c0 = bred_utf8_prev(buf->lines[l0].text, buf->lines[l0].len, c0);
     } else {
         l0--;
         c0 = buf->lines[l0].len;
@@ -899,7 +925,7 @@ bool bred_buffer_backspace(BredBuffer* buf, bool record_undo) {
                          cb_col,
                          l0,
                          c0,
-                         dlen == 1 && deleted[0] != '\n',
+                         deleted[0] != '\n',
                          true);
         free(deleted);
     } else {
@@ -918,7 +944,7 @@ bool bred_buffer_delete_char(BredBuffer* buf, bool record_undo) {
     size_t l1      = cb_line;
     size_t c1      = cb_col;
     if (cb_col < buf->lines[cb_line].len) {
-        c1 = cb_col + 1u;
+        c1 = bred_utf8_next(buf->lines[cb_line].text, buf->lines[cb_line].len, cb_col);
     } else if (cb_line + 1u < buf->line_count) {
         l1 = cb_line + 1u;
         c1 = 0;
@@ -1001,8 +1027,9 @@ void bred_buffer_move(BredBuffer* buf, int dline, int dcol) {
     }
     if (dcol > 0) {
         for (int i = 0; i < dcol; ++i) {
-            if (buf->cursor_col < buf->lines[buf->cursor_line].len) {
-                buf->cursor_col++;
+            const BredLine* cur = &buf->lines[buf->cursor_line];
+            if (buf->cursor_col < cur->len) {
+                buf->cursor_col = bred_utf8_next(cur->text, cur->len, buf->cursor_col);
             } else if (buf->cursor_line + 1u < buf->line_count) {
                 buf->cursor_line++;
                 buf->cursor_col = 0;
@@ -1010,8 +1037,9 @@ void bred_buffer_move(BredBuffer* buf, int dline, int dcol) {
         }
     } else if (dcol < 0) {
         for (int i = 0; i < -dcol; ++i) {
+            const BredLine* cur = &buf->lines[buf->cursor_line];
             if (buf->cursor_col > 0) {
-                buf->cursor_col--;
+                buf->cursor_col = bred_utf8_prev(cur->text, cur->len, buf->cursor_col);
             } else if (buf->cursor_line > 0) {
                 buf->cursor_line--;
                 buf->cursor_col = buf->lines[buf->cursor_line].len;

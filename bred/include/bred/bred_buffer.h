@@ -129,6 +129,11 @@ bool  bred_buffer_delete_range(BredBuffer* buf, size_t l0, size_t c0, size_t l1,
 bool  bred_buffer_replace_range(
     BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, const char* text, size_t len, bool record_undo);
 
+/* Byte offset one codepoint after / before `off` in `text[0..len)`. An offset inside a character
+ * steps to that character's end / start. Invalid bytes step one at a time. */
+size_t bred_utf8_next(const char* text, size_t len, size_t off);
+size_t bred_utf8_prev(const char* text, size_t len, size_t off);
+
 bool  bred_buffer_insert_char(BredBuffer* buf, char ch, bool record_undo);
 bool  bred_buffer_insert_text(BredBuffer* buf, const char* text, size_t len, bool record_undo);
 bool  bred_buffer_backspace(BredBuffer* buf, bool record_undo);
