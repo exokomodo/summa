@@ -17,7 +17,7 @@ Put this in `~/.config/bred/init.scm`, then run `M-x reload-init`. `C-c u` now u
   (bred/set-buffer-text! (string-upcase (bred/buffer-text)))
   (bred/message! "Upcased buffer"))
 
-(bred/define-command! "upcase-buffer" "(my/upcase-buffer!)" "Upcase the whole buffer")
+(bred/define-command! "upcase-buffer" my/upcase-buffer! "Upcase the whole buffer")
 (bred/bind-key! "C-c u" "upcase-buffer")
 ```
 
@@ -58,10 +58,11 @@ R7RS-large: `list`, `vector`, `sort`, `set`, `charset`, `hash-table`, `ilist`, `
 
 ## Commands and keys
 
-A command is a name, an expression **string**, and an optional doc string (up to 255 bytes). The string is evaluated in
-the global environment on each call, so it can only reach global names. Passing a procedure is an error.
+A command is a name, a procedure of no arguments, and an optional doc string (up to 255 bytes), category, and list of
+prompts. An expression string still works in place of the procedure; it is evaluated in the global environment on each
+call.
 
-`defcmd`, a macro from `commands.scm`, wraps a body in a closure and registers it for you, without a doc string:
+`defcmd`, a macro from `commands.scm`, wraps a body in a procedure and registers it for you, without a doc string:
 
 ```scheme
 (defcmd "insert-todo"
@@ -77,10 +78,42 @@ and `Cmd-`. Named keys are `SPC`, `TAB`, `RET`, `ESC`, `BACKSPACE`, `DELETE`, `L
 `END`, `PGUP`, `PGDN`, and `F1` to `F12`. An uppercase letter implies `S-`. Bindings are global and the last one wins;
 `bred/bind-key!` does not check that the command exists. `C-h b` lists what is already bound.
 
+## Prompts
+
+A prompt returns at once. The answer goes to a procedure later, when the user presses `RET`, so the rest of the command
+belongs in that procedure. It can open the next prompt.
+
+```scheme
+(define (my/greet)
+  (bred/read-string "Name: "
+    (lambda (name)
+      (bred/completing-read "Greeting: " '("hello" "hi" "good evening")
+        (lambda (greeting) (bred/message "~a, ~a" greeting name))))
+    #:history 'my/names
+    #:on-cancel (lambda () (bred/message "Never mind"))))
+
+(bred/define-command! "my-greet" my/greet "Greet someone" "My Tools" '("Name: " "Greeting: "))
+```
+
+Options go after the other arguments, each a `#:keyword` and a value. `#f` as a value means the default.
+
+| Option               | Meaning                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------- |
+| `#:initial string`   | Text to start with                                                                    |
+| `#:history symbol`   | History that `Up` and `Down` recall; prompts that name the same one share it          |
+| `#:on-cancel proc`   | Called with no arguments on `C-g`, `ESC`, or when another prompt replaces this one    |
+
+`TAB` completes. A list of candidates is filtered by prefix. A procedure is called with the current input on `TAB` and
+returns the candidates to offer, in order, with no further filtering. The user can still enter something that is not a
+candidate. An error in any of these procedures is reported in the echo area.
+
+The last argument of `my-greet` declares its prompts, so that a caller who cannot wait for a user knows what to supply:
+`(bred/exec-command! "my-greet" '("Ada" "hello"))`. Answers go to the prompts in order.
+
 ## Hooks
 
-Three hooks exist, and all of them are global. Each takes an expression string, evaluated with no arguments; read the
-state you need from the active buffer.
+Three hooks exist, and all of them are global. Each takes a procedure of no arguments; read the state you need from the
+active buffer. An expression string also works.
 
 | Hook              | Runs after                                                       |
 | ----------------- | ---------------------------------------------------------------- |
@@ -92,18 +125,19 @@ state you need from the active buffer.
 (define (my/greet-mode)
   (bred/message! (string-append "Mode: " (bred/buffer-mode))))
 
-(bred/add-hook! "mode-hook" "(my/greet-mode)")
+(bred/add-hook! "mode-hook" my/greet-mode)
 ```
 
-Adding the same string twice keeps one copy, so an init file can be reloaded safely. Register a call to a named
-procedure, as above, and redefining the procedure updates the hook. Changing the string adds a second hook instead.
-An error in a hook goes to `*messages*` and the remaining hooks still run.
+Adding the same procedure (by `eq?`) or string twice keeps one copy. `reload-init` replaces the hooks that init files
+added, so they can be reloaded safely, and keeps hooks added any other way. An error in a hook goes to the echo area and
+`*messages*`, and the remaining hooks still run.
 
 ## Evaluate and reload
 
 | How                    | What it does                                               |
 | ---------------------- | ---------------------------------------------------------- |
 | `C-x C-e`              | Evaluate the expression before point                       |
+| `M-:`                  | Evaluate an expression typed in the minibuffer             |
 | `M-x eval-buffer`      | Evaluate the whole active buffer                           |
 | `M-x repl`             | Open `*repl*`; it also shows `display` output              |
 | `M-x load-file`        | Load one `.scm` file                                       |
@@ -111,7 +145,7 @@ An error in a hook goes to `*messages*` and the remaining hooks still run.
 | `--eval EXPR`          | Evaluate at startup; combine with `--headless` for scripts |
 | MCP `bred/eval_scheme` | Evaluate `expr` in the running editor                      |
 
-- Reloading re-evaluates into the same environment. Removed definitions, commands, bindings, and hooks stay until
+- Reloading re-evaluates into the same environment. Removed definitions, commands, and bindings stay until
   restart.
 - An imported `.sld` library is cached. Editing the file and importing it again has no effect until Bred restarts, so
   develop in a `.scm` file and move it into a library once it settles.
@@ -183,16 +217,33 @@ The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `
 
 ### Commands, keys, and messages
 
-- `(bred/define-command! name expr [doc])` → ok. `expr` is a string.
-- `(bred/exec-command! name)` → ok. Runs any command, as `M-x` would.
+- `(bred/define-command! name proc [doc [category [prompts]]])` → ok. `prompts` is a list of prompt strings, or `#t` when
+  the command prompts but does not declare how.
+- `(bred/exec-command! name [answers])` → ok. Runs any command, as `M-x` would. With a list of `answers`, never waits:
+  each Scheme prompt takes the next one (a string, or a boolean for yes or no), and a prompt left without a usable
+  answer is canceled and raises an error that names it. Built-in C prompts cannot take answers yet.
+- `(bred/list-commands)` → list of alists with `name`, `doc`, `category`, `keys`, `prompts`, and `scheme`. `prompts` is
+  the declared list or a boolean.
+- `(bred/list-bindings)` → list of alists with `key` and `command`.
 - `(bred/bind-key! chord command)` → ok. `#f` when the chord does not parse.
 - `(bred/bind-cx! key command)` → ok. Same as binding `"C-x key"`.
 - `(bred/message! text)` → the text shown. Goes to the echo area and `*messages*`; cut at 240 bytes.
 
+### Prompting
+
+See [Prompts](#prompts) for the options. All of these return `#t` as soon as the prompt is open.
+
+- `(bred/read-string prompt proc [option value ...])` → `#t`. Calls `proc` with the text, which may be empty.
+- `(bred/completing-read prompt candidates proc [option value ...])` → `#t`. `candidates` is a list of strings, or a
+  procedure from the input to such a list.
+- `(bred/read-file-name prompt proc [option value ...])` → `#t`. Completes file names and calls `proc` with an absolute
+  path, or `""` when nothing was entered.
+- `(bred/y-or-n? prompt proc [#:on-cancel proc])` → `#t`. Calls `proc` with a boolean.
+
 ### Hooks and loading
 
-- `(bred/add-hook! hook expr)` → ok. Raises for an unknown hook name.
-- `(bred/remove-hook! hook [expr])` → ok. Without `expr`, removes every entry on that hook.
+- `(bred/add-hook! hook proc)` → ok. Raises for an unknown hook name.
+- `(bred/remove-hook! hook [proc])` → ok. Without `proc`, removes every entry on that hook.
 - `(bred/run-hooks! hook)` → number of entries run, including any that failed.
 - `(bred/load-file path)` → `#t`. Raises when the file is missing or fails to load.
 - `(bred/load-path)` → list of directories searched.
@@ -344,15 +395,15 @@ These are written in Scheme, so their source doubles as sample code.
 
 From `bred/lisp/*.scm`, defined globally:
 
-- `(bred/run-command name)` → `#t` if a `defcmd` command of that name exists. Prefer `bred/exec-command!`.
-- `(bred/register-command-proc! name proc)` → the name. This is what `defcmd` expands to.
+- `(bred/message format arg ...)` → the text shown. Like `bred/message!`, with `~a` to display an argument, `~s` to write
+  it, and `~~` for a tilde. Libraries import it from `(bred helpers)`.
 - `(bred/mode-comment-prefix)` → comment opener for the active mode, such as `"// "`.
 
 From `(bred helpers)`:
 
 - `(bred/bind-keys! pairs)` → unspecified. Binds a list of `(chord command)` entries.
-- `(bred/define-simple-command! name expr [doc])` → same as `bred/define-command!`.
-- `(bred/on-hook! hook expr)` → same as `bred/add-hook!`.
+- `(bred/define-simple-command! name proc [doc [category [prompts]]])` → same as `bred/define-command!`.
+- `(bred/on-hook! hook proc)` → same as `bred/add-hook!`.
 - `(bred/status! text)` → same as `bred/message!`.
 - `(bred/buffer-summary)` → string with buffer name, mode, line, and column.
 
@@ -378,7 +429,7 @@ From `helpers.scm` and `commands.scm`: read state, then show it in the echo area
                    "/" (number->string (bred/line-count))
                    " C" (number->string (bred/point-col)))))
 
-(bred/define-command! "describe-point" "(bred/describe-point!)" "Report buffer mode, point, and line count")
+(bred/define-command! "describe-point" bred/describe-point! "Report buffer mode, point, and line count")
 ```
 
 ### Insert text that depends on the mode
@@ -391,7 +442,7 @@ From `modes.scm` and `commands.scm`: branch on the major mode, then edit at poin
     (bred/insert! (string-append pfx "=== Bred x summa/scheme ===\n"))
     (bred/message! "Inserted banner")))
 
-(bred/define-command! "insert-banner" "(bred/insert-banner!)" "Insert comment banner matching buffer mode")
+(bred/define-command! "insert-banner" bred/insert-banner! "Insert comment banner matching buffer mode")
 ```
 
 ### Package a command as a library
@@ -413,7 +464,7 @@ Condensed from `bred/extras.sld`: work on the region if there is one, otherwise 
       (bred/message! "Sorted lines"))))
 
 (import (my lines))
-(bred/define-command! "my-sort-lines" "(my/sort-lines!)" "Sort the region or the whole buffer")
+(bred/define-command! "my-sort-lines" my/sort-lines! "Sort the region or the whole buffer")
 ```
 
 ## Not possible yet
@@ -423,10 +474,8 @@ These need C support that does not exist. Do not try to work around them; follow
 
 | Missing                                                                     | Ticket                                                |
 | --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Procedures as commands or hooks, listing commands, `M-:`                    | [#361](https://github.com/exokomodo/summa/issues/361) |
 | Running a subprocess and reading its output (`bred/compile!` only shows it) | [#362](https://github.com/exokomodo/summa/issues/362) |
 | Timers, idle callbacks, and hooks for edits, commands, or exit              | [#363](https://github.com/exokomodo/summa/issues/363) |
-| Prompting for input or offering completions                                 | [#364](https://github.com/exokomodo/summa/issues/364) |
 | New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
 | Listing or selecting windows, side panels, popups, clickable text           | [#367](https://github.com/exokomodo/summa/issues/367) |

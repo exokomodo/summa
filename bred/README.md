@@ -126,9 +126,9 @@ reloading, worked examples, and a reference for every `bred/*` and `dbg/*` primi
 ### Defining Commands & Hooks
 
 `bred/define-command!` takes a name, a procedure of no arguments, and optionally a doc string, a
-category, and either whether the command prompts for input or a list of its prompts. The command shows up in `M-x`, `help-menu`,
-`describe-command`, and `apropos-command` like a built-in one, and defining the same name again
-replaces it in place.
+category, and either whether the command prompts for input or a list of its prompts. The command
+shows up in `M-x`, `help-menu`, `describe-command`, and `apropos-command` like a built-in one, and
+defining the same name again replaces it in place.
 
 ```scheme
 (let ((runs 0))
@@ -161,28 +161,7 @@ Two procedures describe the running editor as association lists:
 ```
 
 `prompts` is true when a command may wait for input before it finishes, or the list of prompts it
-declared.
-
-### Prompting for Input
-
-A prompt returns at once and calls a procedure with the answer later. `C-g` calls the `#:on-cancel`
-procedure, if there is one.
-
-```scheme
-(define (greet)
-  (bred/read-string "Name: "
-    (lambda (name)
-      (bred/completing-read "Greeting: " '("hello" "hi" "good evening")
-        (lambda (greeting) (bred/message "~a, ~a" greeting name))))
-    #:history 'names
-    #:on-cancel (lambda () (bred/message "Never mind"))))
-
-(bred/define-command! "greet" greet "Greet someone" "My Tools" '("Name: " "Greeting: "))
-```
-
-`bred/read-file-name` and `bred/y-or-n?` work the same way. A caller that cannot wait for a user
-supplies the answers: `(bred/exec-command! "greet" '("Ada" "hello"))`. If a prompt has no answer it is
-canceled and the call raises an error that names it.
+declared. The guide covers [prompting for input](lisp/EXTENDING.md#prompts).
 
 ## Visual Debugger (GDB & LLDB)
 
