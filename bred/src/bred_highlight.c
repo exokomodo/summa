@@ -219,13 +219,29 @@ static size_t bred_inner_line(BredHighlighter*         hl,
                               size_t                   pos,
                               BredLexState*            state,
                               BredSpanList*            out) {
-    SummaRegexMatch end    = {0};
-    end.matched            = summa_regex_find_at(rule->end, text, len, pos, nullptr, 0u, &end); /* may be empty */
-    const size_t     body  = end.matched ? end.start : len;
     BredHighlighter* inner = rule->inner;
     BredMajorMode    mode  = BRED_MODE_NONE;
     if (!inner && bred_mode_find(&hl->ed->modes, rule->inner_mode, &mode))
         inner = bred_mode_highlighter(&hl->ed->modes, mode);
+    SummaRegexMatch end    = {0};
+    SummaRegexMatch escape = {0};
+    size_t          at     = pos;
+    /* With #:escape, a region of the inner highlighter still open from the line before (a quoted string, say) counts
+     * as an escape match up to its end. */
+    if (rule->escape && inner && inner->proc.kind != KM_HOST_PROC && state->inner_state > 0 &&
+        (size_t)state->inner_state <= inner->rule_count) {
+        const SummaRegex* open = inner->rules[state->inner_state - 1].end;
+        at = open && summa_regex_find_at(open, text, len, pos, nullptr, 0u, &escape) ? escape.end : len;
+    }
+    /* An #:escape match cannot end the region: it is skipped over. */
+    for (;;) {
+        end.matched = summa_regex_find_at(rule->end, text, len, at, nullptr, 0u, &end); /* may be empty */
+        bred_next_match(rule->escape, text, len, at, &escape);
+        if (!escape.matched || (end.matched && end.start < escape.start))
+            break;
+        at = escape.end;
+    }
+    const size_t body = end.matched ? end.start : len;
     /* A procedure gets a string of its own, so the slice needs its terminator. */
     char*       copy  = inner && inner->proc.kind == KM_HOST_PROC ? malloc(body - pos + 1u) : nullptr;
     const char* slice = copy ? copy : text + pos;
@@ -546,8 +562,8 @@ static bool bred_rule_read(
         snprintf(err, err_cap, "#:words needs a rule of one face and no #:end");
         return false;
     }
-    if (opts[INNER].value && (!rule->end || rule->escape || rule->nested || rule->grouped)) {
-        snprintf(err, err_cap, "#:inner needs #:end and one face, and no #:escape or #:nested");
+    if (opts[INNER].value && (!rule->end || rule->nested || rule->grouped)) {
+        snprintf(err, err_cap, "#:inner needs #:end and one face, and no #:nested");
         return false;
     }
     const KmHostValue* names = rule->grouped ? items[1].as.list.items : &items[1];

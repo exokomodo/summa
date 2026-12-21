@@ -9,8 +9,8 @@
     ;; <!DOCTYPE ...> and <?xml ...?>, on one line.
     ("<[!?][^>]*>?" preproc)
     ;; A tag, which may span lines: < or </ right before its name (\b stands in for a lookahead), to > or />. A name
-    ;; that starts with : or - gives that character to the <.
-    ("</?(?:\\b|[:-])" operator #:end "/?>"
+    ;; that starts with : or - gives that character to the <. A > inside a quoted attribute value does not end it.
+    ("</?(?:\\b|[:-])" operator #:end "/?>" #:escape "\"[^\"]*\"?|'[^']*'?"
      #:inner (;; The name, right after the <; ^ is where the tag's text starts on each of its lines.
               ("^[A-Za-z0-9_:-]+" keyword)
               ("\"" string #:end "\"")

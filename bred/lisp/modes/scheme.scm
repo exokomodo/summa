@@ -17,7 +17,7 @@
     ("#\\(|,@|[][()'`,]" operator)
     ("(?:km/|bred/)[^\\x00-\\x20()[\\]\";'`,]*" builtin)
     (":[^\\x00-\\x20()[\\]\";'`,]*" constant)
-    ; Bytes 0x80-0xff cannot start a word, as in the C tokenizer (signed char), but can continue one.
+    ; Bytes 0x80-0xff cannot start a word, as in the former C tokenizer (signed char), but can continue one.
     ; A word that is not a number: digits and dots then something else, or no digit after an optional sign. A sign on
     ; its own is left to the rule after next.
     ("[-+]?[0-9][0-9.]*[^\\x00-\\x20()[\\]\";'`,0-9.][^\\x00-\\x20()[\\]\";'`,]*|[^\\x00-\\x20\\x80-\\xff()[\\]\";'`,+0-9-][^\\x00-\\x20()[\\]\";'`,]*|[-+][^\\x00-\\x20()[\\]\";'`,0-9][^\\x00-\\x20()[\\]\";'`,]*"

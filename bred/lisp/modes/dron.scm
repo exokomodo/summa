@@ -2,7 +2,7 @@
 ;
 ; A word is a run of anything but whitespace and ( ) { } ; ". Each word is matched whole from its start: rules that
 ; start earlier win, so a later rule never fires inside a word. Bytes 0x80-0xff end a word or a :keyword, as in the
-; C tokenizer (signed char).
+; former C tokenizer (signed char).
 
 (bred/define-mode! "DRON"
   #:file-patterns '("*.dron")

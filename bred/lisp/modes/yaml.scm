@@ -1,7 +1,7 @@
 ;;; yaml.scm — the YAML mode and its highlighter.
 ;;;
-;;; Every line is read on its own. In the regexes below, "white space" is what the old tokenizer took for it: control
-;;; characters, the space, and bytes of 0x80 and above.
+;;; Every line is read on its own. In the regexes below, "white space" is what the former C tokenizer took for it:
+;;; control characters, the space, and bytes of 0x80 and above.
 
 (bred/define-mode! "YAML"
   #:file-patterns '("*.yml" "*.yaml")

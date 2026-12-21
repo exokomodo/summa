@@ -1,5 +1,6 @@
 ;;; makefile.scm — the Makefile mode: GNU make files.
-;;; Regexes see bytes: [\x00- \x80-\xff] is the C tokenizer's "<= ' '" on a signed char, so UTF-8 counts as space.
+;;; Regexes see bytes: [\x00- \x80-\xff] is the former C tokenizer's "<= ' '" on a signed char, so UTF-8 counts as
+;;; space.
 
 (bred/define-mode! "Makefile"
   #:file-patterns '("Makefile" "makefile" "GNUmakefile" "*.mk" "*.mak")

@@ -84,22 +84,16 @@ const BredMode* bred_mode_get(const BredModeRegistry* reg, BredMajorMode mode);
 bool bred_mode_find(const BredModeRegistry* reg, const char* name, BredMajorMode* out);
 /* The parent, or BRED_MODE_NONE while no major mode has that name. */
 BredMajorMode bred_mode_parent(const BredModeRegistry* reg, BredMajorMode mode);
-/* The nearest built-in mode among a mode and its parents. It decides indentation, comments, and highlighting
- * where no highlighter is defined. */
+/* The nearest built-in mode among a mode and its parents. It decides indentation, xref and dabbrev rules. */
 BredMajorMode bred_mode_language(const BredModeRegistry* reg, BredMajorMode mode);
 BredMajorMode bred_buffer_language(const struct BredBuffer* buf);
 /* File name patterns first, then the shebang line. Later definitions win, so Scheme modes precede built-in ones. */
 BredMajorMode bred_modes_detect(
     const BredModeRegistry* reg, const char* name, const char* path, const char* first_line, size_t first_line_len);
 
-/* The same, for the built-in modes. */
-BredMajorMode bred_mode_detect(const char* name, const char* path);
-BredMajorMode
-bred_mode_detect_content(const char* name, const char* path, const char* first_line, size_t first_line_len);
 const char* bred_mode_name(BredMajorMode mode);
 bool        bred_mode_from_name(const char* name, BredMajorMode* out);
-const char* bred_mode_line_comment(BredMajorMode mode);
-/* The line comment opener of the mode or its nearest parent with one, else of its built-in language. Never null. */
+/* The line comment opener of the mode or its nearest parent with one, else Fundamental's. Never null. */
 const char* bred_modes_line_comment(const BredModeRegistry* reg, BredMajorMode mode);
 
 /* Runs on-enter procedures, parents first, in the given buffer. Does nothing when no mode in the chain has one. */

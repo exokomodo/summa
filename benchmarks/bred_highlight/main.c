@@ -1,4 +1,4 @@
-/* Benchmark for bred's highlighters: the C tokenizer against the same language as a table of Scheme rules. */
+/* Benchmark for bred's highlighting: the built-in C mode, as bred/lisp/modes/c.scm defines it, on generated C. */
 
 #include <bred/bred_editor.h>
 #include <bred/bred_highlight.h>
@@ -9,26 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-/* What the C tokenizer recognizes, in the same order. */
-static const char* const DEFINE =
-    "(begin (bred/define-mode! \"C rules\")"
-    " (bred/define-highlighter! \"C rules\" '("
-    "  (\"^\\\\s*#.*\" preproc)"
-    "  (\"//.*\" comment)"
-    "  (\"/\\\\*\" comment #:end \"\\\\*/\" #:nested #t)"
-    "  (\"\\\"\" string #:end \"\\\"\" #:escape \"\\\\\\\\.\")"
-    "  (\"'\" string #:end \"'\" #:escape \"\\\\\\\\.\")"
-    "  (\"\\\\b[0-9][0-9a-fA-FxX.uUlL]*\" number)"
-    "  "
-    "(\"\\\\b(auto|break|case|const|continue|default|do|else|enum|extern|for|goto|if|inline|register|restrict|return|"
-    "sizeof|static|struct|switch|typedef|typeof|union|volatile|while|constexpr|alignas|alignof|static_assert)\\\\b\""
-    " keyword)"
-    "  "
-    "(\"\\\\b(void|char|short|int|long|float|double|signed|unsigned|bool|size_t|ssize_t|ptrdiff_t|u?int(8|16|32|64)_t|"
-    "FILE)\\\\b\" type)"
-    "  (\"\\\\b(true|false|nullptr|NULL|EOF)\\\\b\" constant)"
-    "  (\"[^\\\\w\\\\s]\" operator))))";
 
 static const char* const SOURCE[] = {
     "#include <stdio.h>",
@@ -123,44 +103,28 @@ static void report(const char* name, Times t, size_t bytes) {
 }
 
 static int run(BredEditor* ed, size_t lines, int runs) {
-    char  err[256] = {0};
-    char* text     = make_source(lines);
-    if (!text || !bred_editor_eval_cstr(ed, DEFINE, err, sizeof(err))) {
-        fprintf(stderr, "setup failed: %s\n", err);
+    if (!bred_mode_highlighter(&ed->modes, BRED_MODE_C)) {
+        fprintf(stderr,
+                "the C mode has no highlighter: bred/lisp/modes/c.scm did not load (%s); run it with bazel run, or "
+                "from the repository root\n",
+                ed->echo);
+        return 1;
+    }
+    char*      text = make_source(lines);
+    BredBuffer buf  = {0};
+    if (!text || !bred_buffer_init(&buf, "bench.c") || !bred_buffer_set_text(&buf, text)) {
+        fprintf(stderr, "setup failed: out of memory\n");
         free(text);
+        bred_buffer_free(&buf);
         return 1;
     }
-    BredBuffer    c     = {0};
-    BredBuffer    rules = {0};
-    const size_t  bytes = strlen(text);
-    BredMajorMode mode  = BRED_MODE_NONE;
-    if (!bred_mode_find(&ed->modes, "C rules", &mode) || !bred_buffer_init(&c, "c") ||
-        !bred_buffer_init(&rules, "r") || !bred_buffer_set_text(&c, text) || !bred_buffer_set_text(&rules, text)) {
-        fprintf(stderr, "setup failed\n");
-        return 1;
-    }
+    const size_t bytes = strlen(text);
     free(text);
-    c.modes = rules.modes = &ed->modes;
-    c.mode                = BRED_MODE_C;
-    rules.mode            = mode;
-
+    buf.modes = &ed->modes;
+    buf.mode  = BRED_MODE_C;
     printf("%zu lines, %zu bytes, best of %d\n", lines, bytes, runs);
-    report("tokenizer", measure(&c, runs), bytes);
-    report("rules", measure(&rules, runs), bytes);
-
-    size_t differ = 0u;
-    for (size_t i = 0u; i < c.line_count; i++) {
-        const BredSpanList* a    = bred_syntax_cache_get_line(&c, i);
-        const BredSpanList* b    = bred_syntax_cache_get_line(&rules, i);
-        bool                same = a->count == b->count;
-        for (size_t s = 0u; same && s < a->count; s++)
-            same = a->items[s].start == b->items[s].start && a->items[s].len == b->items[s].len &&
-                   a->items[s].kind == b->items[s].kind;
-        differ += !same;
-    }
-    printf("lines highlighted differently: %zu\n", differ);
-    bred_buffer_free(&c);
-    bred_buffer_free(&rules);
+    report("C mode", measure(&buf, runs), bytes);
+    bred_buffer_free(&buf);
     return 0;
 }
 
@@ -177,7 +141,7 @@ int main(int argc, char** argv) {
             fprintf(
                 help ? stdout : stderr,
                 "Usage: %s [--lines N] [--runs N] [--help]\n"
-                "Highlights N lines of C (default 100000) with bred's C tokenizer and with Scheme-defined rules.\n",
+                "Highlights N lines of C (default 100000) with bred's built-in C mode from bred/lisp/modes/c.scm.\n",
                 argv[0]);
             return help ? 0 : 2;
         }

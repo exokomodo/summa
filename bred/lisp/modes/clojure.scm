@@ -18,7 +18,7 @@
     ("\\^[^\\x00-\\x20()[\\]{}\";,'`~^@]*" preproc)
     (":[^\\x00-\\x20()[\\]{}\";,'`~^@]*" constant)
     ("[][(){}'`~@,]" operator)
-    ; Bytes 0x80-0xff cannot start a word, as in the C tokenizer (signed char), but can continue one.
+    ; Bytes 0x80-0xff cannot start a word, as in the former C tokenizer (signed char), but can continue one.
     ; A word that is not a number: one that starts with a digit (after an optional sign) and then has a character no
     ; number has, or one with no digit there.
     ("[-+]?[0-9][-+0-9a-fA-F./_xXrNM]*[^\\x00-\\x20()[\\]{}\";,'`~^@0-9a-fA-F./_xXrNM+-][^\\x00-\\x20()[\\]{}\";,'`~^@]*|[^\\x00-\\x20\\x80-\\xff()[\\]{}\";,'`~^@+0-9-][^\\x00-\\x20()[\\]{}\";,'`~^@]*|[-+][^\\x00-\\x20()[\\]{}\";,'`~^@0-9][^\\x00-\\x20()[\\]{}\";,'`~^@]*"

@@ -1,5 +1,6 @@
 ;;; shell.scm — the Shell mode: sh, bash and zsh scripts and rc files.
-;;; Regexes see bytes: [\x00- \x80-\xff] is the C tokenizer's "<= ' '" on a signed char, so UTF-8 counts as space.
+;;; Regexes see bytes: [\x00- \x80-\xff] is the former C tokenizer's "<= ' '" on a signed char, so UTF-8 counts as
+;;; space.
 
 (bred/define-mode! "Shell"
   #:file-patterns '(".bashrc" ".zshrc" ".profile" ".bash_profile" ".zprofile" "*.sh" "*.bash" "*.zsh")

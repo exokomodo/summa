@@ -16,8 +16,8 @@ struct BredBuffer;
 
 typedef struct BredHighlighter BredHighlighter;
 
-/* The highlighter of the buffer's mode, or of the nearest parent mode with one; null when the built-in tokenizer
- * applies. */
+/* The highlighter of the buffer's mode, or of the nearest parent mode with one; null when there is none, and the
+ * buffer is plain text. */
 BredHighlighter* bred_buffer_highlighter(const struct BredBuffer* buf);
 /* The highlighter of `mode`, or of its nearest parent with one; null when there is none. */
 BredHighlighter* bred_mode_highlighter(const BredModeRegistry* reg, BredMajorMode mode);

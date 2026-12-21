@@ -16,6 +16,6 @@
               (type "int" "i8" "i16" "i32" "i64" "u8" "u16" "u32" "u64" "f32" "f64" "bool" "str" "void")
               (constant "true" "false")
               (builtin "print" "println" "len" "push")))
-    ; Bytes 0x80-0xff are left uncolored, as in the C tokenizer (signed char).
+    ; Bytes 0x80-0xff are left uncolored, as in the former C tokenizer (signed char).
     ; every other character that is not whitespace, a byte at a time
     ("[^\\x00-\\x20\\x80-\\xff]" operator)))

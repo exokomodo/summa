@@ -668,7 +668,11 @@ static void test_highlighter_modes_and_errors(void) {
         SUMMA_TEST_ASSERT_EQ_STR("kk..", faces_of(env, 0u));
         SUMMA_TEST_ASSERT(eval_is(env, "(bred/define-highlighter! \"C\" '((\"i\" string)))", "#t"));
         SUMMA_TEST_ASSERT_EQ_STR("s...", faces_of(env, 0u));
+        /* The built-in C highlighter was defined by init too, so it went with the redefinition; loading
+         * modes/c.scm again brings it back. */
         SUMMA_TEST_ASSERT(eval_is(env, "(bred/define-highlighter! \"C\" #f)", "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("....", faces_of(env, 0u));
+        SUMMA_TEST_ASSERT(eval_is(env, "(bred/load-file \"modes/c.scm\")", "#t"));
         SUMMA_TEST_ASSERT_EQ_STR("kk..", faces_of(env, 0u));
 
         /* Matches that are empty, or that start with one another, still make progress. */
@@ -891,12 +895,26 @@ static void test_highlighter_inner(void) {
                     "#t"));
         SUMMA_TEST_ASSERT_EQ_STR("k.kkk..", faces_of(env, 0u));
 
+        /* #:escape with #:inner: an escape match inside the region cannot end it, here a quoted > in a tag. A quote
+         * left open runs to the end of the line, and an inner region still open from the line before counts as an
+         * escape match up to its end. */
+        SUMMA_TEST_ASSERT(eval_is(env,
+                                  "(begin (bred/define-highlighter! \"Md\" '((\"<\" keyword #:end \">\""
+                                  " #:escape \"\\\"[^\\\"]*\\\"?\" #:inner ((\"\\\"\" string #:end \"\\\"\")))))"
+                                  " (bred/set-buffer-text! \"<a \\\"x>y\\\" b>c\\n<b \\\"open>\\nz>w\\nq\\\" r>t\"))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("k..sssss..k.", faces_of(env, 0u));
+        SUMMA_TEST_ASSERT_EQ_STR("k..ssssss", faces_of(env, 1u));
+        SUMMA_TEST_ASSERT_EQ_STR("sss", faces_of(env, 2u)); /* still in the quote from the line before */
+        SUMMA_TEST_ASSERT_EQ_STR("ss..k.", faces_of(env, 3u));
+        SUMMA_TEST_ASSERT(
+            eval_is(env,
+                    "(begin (bred/define-highlighter! \"Md\" '((\"<\" keyword #:end \">\" #:inner \"Md\")))"
+                    " (bred/set-buffer-text! \"<a<b>c>\"))",
+                    "#t"));
+
         SUMMA_TEST_ASSERT(
             eval_fails(env, "(bred/define-highlighter! \"Md\" '((\"a\" string #:inner \"Md\")))", "#:inner"));
-        SUMMA_TEST_ASSERT(
-            eval_fails(env,
-                       "(bred/define-highlighter! \"Md\" '((\"a\" string #:end \"b\" #:escape \"c\" #:inner \"Md\")))",
-                       "#:inner"));
         SUMMA_TEST_ASSERT(
             eval_fails(env,
                        "(bred/define-highlighter! \"Md\" '((\"a\" string #:end \"b\" #:nested #t #:inner \"Md\")))",
