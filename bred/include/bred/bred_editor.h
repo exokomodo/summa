@@ -132,6 +132,16 @@ typedef struct {
     size_t count;
 } BredMiniHistory;
 
+/* Transient list drawn over the panes; open while `lines` is not empty. */
+typedef struct {
+    KmHostValue lines;     /* list of strings */
+    KmHostValue on_select; /* procedure of the chosen index, or nil for plain text */
+    size_t      index;     /* highlighted line */
+    size_t      top;       /* first visible line */
+    size_t      pane_id;
+    bool        at_point; /* below the pane's cursor, rather than centered over the pane */
+} BredPopup;
+
 typedef struct {
     size_t buf_idx;
     KmRect rect;       /* visible tab hit/draw rect clipped to tab strip */
@@ -150,6 +160,7 @@ typedef struct BredEditor {
     size_t         pane_cap;
     size_t         next_pane_id;
     size_t         active_pane;
+    size_t         last_main_pane_id; /* ordinary window that was active most recently */
     BredSplitNode* split_root;
     bool           has_viewport_bounds;
     KmRect         viewport_bounds;
@@ -200,6 +211,8 @@ typedef struct BredEditor {
     size_t             mini_cand_index;
     bool               mini_cand_cycled;
     size_t             confirm_buf_idx;
+
+    BredPopup popup;
 
     char   last_search[BRED_PATH_CAP];
     size_t isearch_orig_line;
@@ -425,14 +438,22 @@ const char* bred_editor_kill_newest(const BredEditor* ed);
 void        bred_editor_kill_ring_push(BredEditor* ed, const char* text);
 bool        bred_editor_split_window(BredEditor* ed, BredSplitDir dir);
 bool        bred_editor_delete_window(BredEditor* ed);
+bool        bred_editor_delete_window_id(BredEditor* ed, size_t pane_id);
 bool        bred_editor_delete_other_windows(BredEditor* ed);
-bool        bred_editor_other_window(BredEditor* ed);
-bool        bred_editor_windmove(BredEditor* ed, int dx, int dy);
-bool        bred_editor_swap_window(BredEditor* ed);
-bool        bred_editor_rotate_window(BredEditor* ed);
-bool        bred_editor_transpose_frame(BredEditor* ed);
-bool        bred_editor_shrink_window(BredEditor* ed);
-void        bred_editor_tick(BredEditor* ed);
+bool        bred_editor_select_window(BredEditor* ed, size_t pane_idx);
+void        bred_editor_set_window_buffer(BredEditor* ed, size_t pane_idx, size_t buf_idx);
+/* Shows a buffer in the side window docked at `side`, creating it if needed, without selecting it. `size` counts text
+ * columns (left, right) or lines (top, bottom); 0 keeps the current size. Returns the pane id, or 0. */
+size_t bred_editor_display_side_buffer(BredEditor* ed, size_t buf_idx, BredSide side, size_t size);
+/* Whole text columns and lines that fit in a pane. */
+void bred_editor_window_size(BredEditor* ed, size_t pane_idx, size_t* out_cols, size_t* out_lines);
+bool bred_editor_other_window(BredEditor* ed);
+bool bred_editor_windmove(BredEditor* ed, int dx, int dy);
+bool bred_editor_swap_window(BredEditor* ed);
+bool bred_editor_rotate_window(BredEditor* ed);
+bool bred_editor_transpose_frame(BredEditor* ed);
+bool bred_editor_shrink_window(BredEditor* ed);
+void bred_editor_tick(BredEditor* ed);
 
 void bred_editor_log(BredEditor* ed, const char* msg);
 bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap);
@@ -440,6 +461,9 @@ bool bred_editor_eval_before_point(BredEditor* ed);
 bool bred_editor_eval_buffer(BredEditor* ed);
 bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name);
 bool bred_editor_open_term(BredEditor* ed);
+/* Horizontal space in a pane, beside the gutter, that text never uses: left pad, scrollbar, right pad. */
+static const float BRED_PANE_TEXT_PAD = 18.0f;
+
 typedef struct {
     int   digits;
     float scale;
@@ -457,6 +481,10 @@ typedef struct {
 } BredGutterMetrics;
 
 BredGutterMetrics bred_editor_gutter_metrics(const BredEditor* ed, const BredBuffer* buf);
+/* Height taken above the text by the header line or a built-in toolbar. */
+float bred_pane_top_inset(const BredEditor* ed, const BredPane* pane, const BredBuffer* buf);
+/* Screen rectangle of the character cell at the pane's cursor. */
+KmRect bred_pane_point_rect(const BredEditor* ed, const BredPane* pane);
 
 void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl, KmRect bounds);
 

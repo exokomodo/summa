@@ -4,6 +4,7 @@
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_popup.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
 #include <math.h>
@@ -45,14 +46,16 @@ static size_t bred_pane_vis_lines_est(const BredEditor* ed, const BredPane* pane
     float line_h     = 18.0f;
     float modeline_h = 22.0f;
     bred_input_font_metrics(ed, nullptr, &line_h, &modeline_h);
-    float h = pane->rect.h - modeline_h;
+    const BredBuffer* buf = pane->buffer_idx < ed->buffer_count ? &ed->buffers[pane->buffer_idx] : nullptr;
+    float             h   = pane->rect.h - modeline_h - bred_pane_top_inset(ed, pane, buf);
     if (h < line_h)
         h = line_h;
     size_t vis = (size_t)(h / line_h);
     return vis > 0 ? vis : 1u;
 }
 
-static void bred_hit_test_pane_pos(const BredEditor* ed,
+/* False when the position is past the last line; the outputs are clamped to it. */
+static bool bred_hit_test_pane_pos(const BredEditor* ed,
                                    const BredPane*   pane,
                                    const BredBuffer* buf,
                                    float             mx,
@@ -62,7 +65,7 @@ static void bred_hit_test_pane_pos(const BredEditor* ed,
     if (!buf || buf->line_count == 0) {
         *out_line = 0;
         *out_col  = 0;
-        return;
+        return false;
     }
 
     float char_w = 12.0f;
@@ -70,21 +73,22 @@ static void bred_hit_test_pane_pos(const BredEditor* ed,
     bred_input_font_metrics(ed, &char_w, &line_h, nullptr);
     float gutter_w = bred_pane_gutter_w(ed, pane, buf);
     float text_x   = pane->rect.x + gutter_w + 8.0f;
-    float text_y   = pane->rect.y + bred_bagit_top_bar_height(ed, buf) + 4.0f;
+    float text_y   = pane->rect.y + bred_pane_top_inset(ed, pane, buf) + 4.0f;
 
     size_t vis_row = (my <= text_y) ? 0u : (size_t)((my - text_y) / line_h);
     size_t col_off = (mx <= text_x) ? 0u : (size_t)((mx - text_x + char_w * 0.5f) / char_w);
 
     if (!ed->soft_wrap) {
-        size_t line = pane->scroll_line + vis_row;
-        if (line >= buf->line_count)
+        size_t     line    = pane->scroll_line + vis_row;
+        const bool on_line = line < buf->line_count;
+        if (!on_line)
             line = buf->line_count - 1u;
         size_t col = pane->scroll_col + col_off;
         if (col > buf->lines[line].len)
             col = buf->lines[line].len;
         *out_line = line;
         *out_col  = col;
-        return;
+        return on_line;
     }
 
     float  sb_w   = 6.0f;
@@ -109,7 +113,7 @@ static void bred_hit_test_pane_pos(const BredEditor* ed,
                 col = cend;
             *out_line = li;
             *out_col  = col;
-            return;
+            return true;
         }
         cur_row += chunks;
     }
@@ -117,6 +121,29 @@ static void bred_hit_test_pane_pos(const BredEditor* ed,
     size_t last = buf->line_count - 1u;
     *out_line   = last;
     *out_col    = buf->lines[last].len;
+    return false;
+}
+
+static const BredButton* bred_button_at_mouse(
+    const BredEditor* ed, const BredPane* pane, const BredBuffer* buf, float mx, float my, size_t* line, size_t* col) {
+    if (buf->button_count == 0 || my < pane->rect.y + bred_pane_top_inset(ed, pane, buf))
+        return nullptr;
+    /* Hit testing rounds to the nearest gap between characters; half a cell left of the mouse is the one under it. */
+    const BredGutterMetrics gm = bred_editor_gutter_metrics(ed, buf);
+    if (mx < pane->rect.x + gm.gutter_w + 8.0f ||
+        !bred_hit_test_pane_pos(ed, pane, buf, mx - gm.char_w * 0.5f, my, line, col))
+        return nullptr;
+    return bred_buffer_button_at(buf, *line, *col);
+}
+
+/* May run arbitrary Scheme: buffer, pane and button pointers are stale afterwards. */
+static void bred_press_button(BredEditor* ed, const BredButton* button) {
+    char err[256] = {0};
+    if (bred_scheme_run_action(ed, &button->action, err, sizeof(err)))
+        return;
+    snprintf(ed->echo, sizeof(ed->echo), "Button error: %.200s", err);
+    bred_editor_log(ed, ed->echo);
+    ed->bell_triggered = true;
 }
 
 static void
@@ -128,10 +155,11 @@ bred_apply_scrollbar_drag(const BredEditor* ed, BredPane* p, const BredBuffer* b
         p->scroll_line = 0u;
         return;
     }
-    float text_h = p->rect.h - modeline_h;
+    const float top    = bred_pane_top_inset(ed, p, buf);
+    float       text_h = p->rect.h - modeline_h - top;
     if (text_h < 8.0f)
         text_h = 8.0f;
-    float frac = (my - p->rect.y) / text_h;
+    float frac = (my - p->rect.y - top) / text_h;
     if (frac < 0.0f)
         frac = 0.0f;
     if (frac > 1.0f)
@@ -354,8 +382,19 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
                     bred_apply_scrollbar_drag(ed, p, buf, my, modeline_h);
                     return true;
                 }
-                size_t line = 0;
-                size_t col  = 0;
+                size_t            line   = 0;
+                size_t            col    = 0;
+                const BredButton* button = bred_button_at_mouse(ed, p, buf, mx, my, &line, &col);
+                if (button) {
+                    p->cursor_line          = line;
+                    p->cursor_col           = col;
+                    p->goal_col             = col;
+                    p->mark_active          = false;
+                    ed->mouse_dragging_text = false;
+                    bred_editor_load_pane_cursor(ed);
+                    bred_press_button(ed, button);
+                    return true;
+                }
                 bred_hit_test_pane_pos(ed, p, buf, mx, my, &line, &col);
                 bool shift_click = (input->mods & KM_MOD_SHIFT) != 0u;
                 if (clicks == 1u) {
@@ -636,6 +675,9 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         return;
     }
 
+    if (bred_popup_handle_input(ed, input))
+        return;
+
     bool mouse_consumed = bred_handle_mouse(ed, input);
 
     bool ctrl = (input->mods & KM_MOD_CTRL) != 0;
@@ -765,6 +807,12 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
 
         if (buf->read_only && !has_mod && k == 'q') {
             bred_editor_exec_command(ed, "quit-window");
+            return;
+        }
+        const BredButton* button =
+            (buf->read_only && !has_mod && k == KM_KEY_ENTER) ? bred_buffer_button_at(buf, bline, bcol) : nullptr;
+        if (button) {
+            bred_press_button(ed, button);
             return;
         }
 

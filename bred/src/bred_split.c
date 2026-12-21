@@ -3,11 +3,12 @@
 #include <stdlib.h>
 
 static float bred_clamp_ratio(float r) {
-    if (r < 0.15f)
-        return 0.15f;
-    if (r > 0.85f)
-        return 0.85f;
-    return r;
+    return fminf(fmaxf(r, 0.15f), 0.85f);
+}
+
+static float bred_node_ratio(const BredSplitNode* node) {
+    /* A side window may be a few columns wide or a few lines tall. */
+    return node->dock == BRED_SIDE_NONE ? bred_clamp_ratio(node->ratio) : fminf(fmaxf(node->ratio, 0.02f), 0.98f);
 }
 
 BredSplitNode* bred_split_make_leaf(size_t pane_id) {
@@ -121,6 +122,45 @@ bool bred_split_keep_only(BredSplitNode** root_ptr, size_t keep_pane_id) {
     return true;
 }
 
+static bool bred_dock_side_is_first(BredSide side) {
+    return side == BRED_SIDE_LEFT || side == BRED_SIDE_TOP;
+}
+
+bool bred_split_dock(BredSplitNode** root_ptr, BredSide side, size_t new_pane_id) {
+    if (!root_ptr || !*root_ptr || side == BRED_SIDE_NONE)
+        return false;
+    BredSplitNode* node = bred_split_make_leaf(0);
+    BredSplitNode* leaf = bred_split_make_leaf(new_pane_id);
+    if (!node || !leaf) {
+        bred_split_free(node);
+        bred_split_free(leaf);
+        return false;
+    }
+    const bool leaf_first = bred_dock_side_is_first(side);
+    node->dir             = (side == BRED_SIDE_LEFT || side == BRED_SIDE_RIGHT) ? BRED_SPLIT_RIGHT : BRED_SPLIT_BELOW;
+    node->dock            = side;
+    node->ratio           = leaf_first ? 0.3f : 0.7f;
+    node->first           = leaf_first ? leaf : *root_ptr;
+    node->second          = leaf_first ? *root_ptr : leaf;
+    *root_ptr             = node;
+    return true;
+}
+
+BredSplitNode* bred_split_dock_node(BredSplitNode* root, BredSide side) {
+    while (root && root->dock != BRED_SIDE_NONE) {
+        if (root->dock == side)
+            return root;
+        root = bred_dock_side_is_first(root->dock) ? root->second : root->first;
+    }
+    return nullptr;
+}
+
+BredSplitNode** bred_split_main(BredSplitNode** root_ptr) {
+    while (*root_ptr && (*root_ptr)->dock != BRED_SIDE_NONE)
+        root_ptr = bred_dock_side_is_first((*root_ptr)->dock) ? &(*root_ptr)->second : &(*root_ptr)->first;
+    return root_ptr;
+}
+
 void bred_split_layout(BredSplitNode* node, KmRect area, BredPane* panes, size_t pane_count) {
     if (!node)
         return;
@@ -135,7 +175,7 @@ void bred_split_layout(BredSplitNode* node, KmRect area, BredPane* panes, size_t
         return;
     }
 
-    float r = bred_clamp_ratio(node->ratio);
+    float r = bred_node_ratio(node);
     if (node->dir == BRED_SPLIT_RIGHT) {
         float  w1 = floorf(area.w * r);
         KmRect r1 = {area.x, area.y, w1, area.h};
@@ -193,11 +233,12 @@ bool bred_split_resize(BredSplitNode* root, size_t active_pane_id, BredSplitDir 
     if (!target)
         return false;
     float signed_delta = in_second ? -delta : delta;
-    target->ratio      = bred_clamp_ratio(target->ratio + signed_delta);
+    target->ratio += signed_delta;
+    target->ratio = bred_node_ratio(target);
     return true;
 }
 
-static size_t bred_split_count_leaves(const BredSplitNode* node) {
+size_t bred_split_count_leaves(const BredSplitNode* node) {
     if (!node)
         return 0;
     if (node->dir == BRED_SPLIT_LEAF)
@@ -229,11 +270,11 @@ BredSplitNode* bred_split_hit_divider(BredSplitNode* node, float x, float y, flo
         return child;
 
     if (node->dir == BRED_SPLIT_RIGHT) {
-        float dx = node->rect.x + floorf(node->rect.w * bred_clamp_ratio(node->ratio));
+        float dx = node->rect.x + floorf(node->rect.w * bred_node_ratio(node));
         if (fabsf(x - dx) <= tol && y >= node->rect.y && y <= node->rect.y + node->rect.h)
             return node;
     } else if (node->dir == BRED_SPLIT_BELOW) {
-        float dy = node->rect.y + floorf(node->rect.h * bred_clamp_ratio(node->ratio));
+        float dy = node->rect.y + floorf(node->rect.h * bred_node_ratio(node));
         if (fabsf(y - dy) <= tol && x >= node->rect.x && x <= node->rect.x + node->rect.w)
             return node;
     }

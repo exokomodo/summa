@@ -3561,6 +3561,21 @@ static SummaSchemeError summa_scheme_read_atom_state(const char*           input
             }
             return summa_success();
         }
+        if (len > 2 && input[1] == ':') {
+            /* `#:name` keyword: read as (quote #:name), so a call can label its arguments. Inside a quoted datum it is
+             * therefore that two-element list, not a bare symbol. */
+            char* name = malloc(len + 1u);
+            assert(name);
+            memcpy(name, input, len);
+            name[len]                       = '\0';
+            const SummaSchemeValue quoted[] = {summa_make_scheme_symbol("quote"), summa_make_scheme_symbol(name)};
+            free(name);
+            *out = summa_scheme_list_from_array(quoted, 2u);
+            if (rest) {
+                *rest = input + len;
+            }
+            return summa_success();
+        }
         if (bad_prefix) {
             return summa_make_error("summa_scheme_read - invalid numeric literal");
         }

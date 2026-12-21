@@ -6,6 +6,7 @@
      (bred/define-command! name (lambda () body ...)))))
 
 (import (bred extras))
+(import (bred panel))
 
 (bred/define-command! "word-count" bred/word-count! "Count words, lines, and characters in buffer")
 (bred/define-command! "sort-lines" bred/sort-lines! "Sort lines lexicographically using (scheme sort)")
@@ -19,3 +20,4 @@
 (bred/define-command! "describe-point" bred/describe-point! "Report buffer mode, point, and line count")
 (bred/define-command! "theme-preset-amber" bred/theme-preset-amber! "Apply amber accent and cursor theme preset")
 (bred/define-command! "theme-preset-default" bred/theme-preset-default! "Restore default theme colors")
+(bred/define-command! "buffer-panel" bred/buffer-panel! "Open a side panel listing buffers; click or RET to visit one")
