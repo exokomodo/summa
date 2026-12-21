@@ -4,6 +4,7 @@
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_process.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
 #include <math.h>
@@ -617,6 +618,7 @@ void bred_editor_poll(BredEditor* ed) {
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
+    bred_process_poll(ed);
     bred_dbg_poll(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)

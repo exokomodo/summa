@@ -6,6 +6,7 @@
 
 #include <bred/bred_bagit.h>
 #include <bred/bred_project.h>
+#include <bred/bred_subprocess.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -29,15 +30,11 @@ enum {
 };
 
 struct BredBagitProc {
-    pid_t           pid;
-    int             fd;
-    int             stdin_fd;
-    BredBagitStrBuf stdin_buf;
-    size_t          stdin_off;
-    bool            running;
-    bool            refresh_on_done;
-    char            cmd_desc[256];
-    BredBagitStrBuf line_buf;
+    pid_t pid;
+    int   fd;
+    bool  running;
+    bool  refresh_on_done;
+    char  cmd_desc[256];
 };
 
 /* ── String Buffer Helpers ──────────────────────────────────────────────────── */
@@ -342,12 +339,16 @@ static void bred_bagit_log_cmd_result(
     bred_bagit_strbuf_free(&sb);
 }
 
-/* ── Safe Subprocess Execution (fork/execvp, zero shell interpolation) ─────── */
+/* ── Safe Subprocess Execution (argv only, zero shell interpolation) ───────── */
 
-static void bred_bagit_set_nonblock(int fd) {
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0)
-        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+static const char* const BRED_BAGIT_ENV[] = {"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", nullptr};
+
+/* A null-terminated copy of the pointers; the strings stay the caller's. */
+static const char** bred_bagit_argv_dup(const char* const* argv, size_t argc) {
+    const char** copy = calloc(argc + 1u, sizeof(char*));
+    if (copy)
+        memcpy(copy, argv, argc * sizeof(char*));
+    return copy;
 }
 
 static bool bred_bagit_run_sync_in_dir(BredEditor*        ed,
@@ -365,213 +366,33 @@ static bool bred_bagit_run_sync_in_dir(BredEditor*        ed,
     if (!argv || argc == 0u)
         return false;
 
-    int in_pipe[2]  = {-1, -1};
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
-        if (out_pipe[0] >= 0) {
-            close(out_pipe[0]);
-            close(out_pipe[1]);
-        }
+    const char** child_argv = bred_bagit_argv_dup(argv, argc);
+    if (!child_argv)
         return false;
-    }
-    if (stdin_data && stdin_len > 0u && pipe(in_pipe) != 0) {
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
-        return false;
-    }
-
-    char** child_argv = calloc(argc + 1u, sizeof(char*));
-    if (!child_argv) {
-        if (in_pipe[0] >= 0) {
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-        }
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
-        return false;
-    }
-    for (size_t i = 0u; i < argc; ++i) {
-        child_argv[i] = (char*)argv[i];
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        free(child_argv);
-        if (in_pipe[0] >= 0) {
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-        }
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
-        return false;
-    }
-
-    if (pid == 0) {
-        if (cwd && cwd[0]) {
-            if (chdir(cwd) != 0)
-                _exit(127);
-        }
-        if (in_pipe[0] >= 0) {
-            dup2(in_pipe[0], STDIN_FILENO);
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-        } else {
-            int devnull = open("/dev/null", O_RDONLY);
-            if (devnull >= 0) {
-                dup2(devnull, STDIN_FILENO);
-                close(devnull);
-            }
-        }
-        dup2(out_pipe[1], STDOUT_FILENO);
-        dup2(err_pipe[1], STDERR_FILENO);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
-        (void)setenv("GIT_TERMINAL_PROMPT", "0", 1);
-        (void)setenv("LC_ALL", "C", 1);
-        execvp(child_argv[0], child_argv);
-        _exit(127);
-    }
-
+    BredSubprocessBuf out       = {0};
+    BredSubprocessBuf errs      = {0};
+    int               code      = 127;
+    char              fail[256] = {0};
+    if (!bred_subprocess_run(&(BredSubprocessSpec){.argv = child_argv, .cwd = cwd, .env = BRED_BAGIT_ENV},
+                             stdin_data,
+                             stdin_len,
+                             (size_t)BRED_BAGIT_MAX_OUTPUT_BYTES,
+                             &out,
+                             &errs,
+                             &code,
+                             fail,
+                             sizeof(fail)))
+        (void)bred_subprocess_buf_append(&errs, fail, strlen(fail));
     free(child_argv);
-    if (in_pipe[0] >= 0)
-        close(in_pipe[0]);
-    close(out_pipe[1]);
-    close(err_pipe[1]);
-
-    if (in_pipe[1] >= 0)
-        bred_bagit_set_nonblock(in_pipe[1]);
-    bred_bagit_set_nonblock(out_pipe[0]);
-    bred_bagit_set_nonblock(err_pipe[0]);
 
     BredBagitStrBuf  local_err = {};
     BredBagitStrBuf* err_dst   = out_stderr ? out_stderr : &local_err;
-
-    size_t stdin_off = 0u;
-    int    fd_in     = in_pipe[1];
-    int    fd_out    = out_pipe[0];
-    int    fd_err    = err_pipe[0];
-    char   chunk[4096];
-
-    while (fd_in >= 0 || fd_out >= 0 || fd_err >= 0) {
-        struct pollfd pfds[3];
-        nfds_t        np   = 0u;
-        int           i_in = -1, i_out = -1, i_err = -1;
-        if (fd_in >= 0) {
-            i_in             = (int)np;
-            pfds[np].fd      = fd_in;
-            pfds[np].events  = POLLOUT;
-            pfds[np].revents = 0;
-            np++;
-        }
-        if (fd_out >= 0) {
-            i_out            = (int)np;
-            pfds[np].fd      = fd_out;
-            pfds[np].events  = POLLIN;
-            pfds[np].revents = 0;
-            np++;
-        }
-        if (fd_err >= 0) {
-            i_err            = (int)np;
-            pfds[np].fd      = fd_err;
-            pfds[np].events  = POLLIN;
-            pfds[np].revents = 0;
-            np++;
-        }
-        int pr = poll(pfds, np, 100);
-        if (pr < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        if (i_in >= 0 && (pfds[i_in].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))) {
-            if (pfds[i_in].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                close(fd_in);
-                fd_in = -1;
-            } else {
-                ssize_t w = write(fd_in, stdin_data + stdin_off, stdin_len - stdin_off);
-                if (w > 0) {
-                    stdin_off += (size_t)w;
-                    if (stdin_off >= stdin_len) {
-                        close(fd_in);
-                        fd_in = -1;
-                    }
-                } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                    close(fd_in);
-                    fd_in = -1;
-                }
-            }
-        }
-        if (i_out >= 0 && (pfds[i_out].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-            for (;;) {
-                ssize_t n = read(fd_out, chunk, sizeof(chunk));
-                if (n > 0) {
-                    if (out_stdout && out_stdout->len < (size_t)BRED_BAGIT_MAX_OUTPUT_BYTES) {
-                        size_t take = (size_t)n;
-                        if (out_stdout->len + take > (size_t)BRED_BAGIT_MAX_OUTPUT_BYTES)
-                            take = (size_t)BRED_BAGIT_MAX_OUTPUT_BYTES - out_stdout->len;
-                        bred_bagit_strbuf_append_n(out_stdout, chunk, take);
-                    }
-                } else if (n == 0) {
-                    close(fd_out);
-                    fd_out = -1;
-                    break;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else {
-                    close(fd_out);
-                    fd_out = -1;
-                    break;
-                }
-            }
-        }
-        if (i_err >= 0 && (pfds[i_err].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-            for (;;) {
-                ssize_t n = read(fd_err, chunk, sizeof(chunk));
-                if (n > 0) {
-                    if (err_dst->len < (size_t)BRED_BAGIT_MAX_OUTPUT_BYTES) {
-                        size_t take = (size_t)n;
-                        if (err_dst->len + take > (size_t)BRED_BAGIT_MAX_OUTPUT_BYTES)
-                            take = (size_t)BRED_BAGIT_MAX_OUTPUT_BYTES - err_dst->len;
-                        bred_bagit_strbuf_append_n(err_dst, chunk, take);
-                    }
-                } else if (n == 0) {
-                    close(fd_err);
-                    fd_err = -1;
-                    break;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else {
-                    close(fd_err);
-                    fd_err = -1;
-                    break;
-                }
-            }
-        }
-    }
-    if (fd_in >= 0)
-        close(fd_in);
-    if (fd_out >= 0)
-        close(fd_out);
-    if (fd_err >= 0)
-        close(fd_err);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? (128 + WTERMSIG(status)) : -1);
+    if (out_stdout && out.len > 0u)
+        bred_bagit_strbuf_append_n(out_stdout, out.data, out.len);
+    if (errs.len > 0u)
+        bred_bagit_strbuf_append_n(err_dst, errs.data, errs.len);
+    bred_subprocess_buf_free(&out);
+    bred_subprocess_buf_free(&errs);
     if (out_exit_code)
         *out_exit_code = code;
 
@@ -611,61 +432,30 @@ static bool bred_bagit_run_async(BredEditor* ed, const char* const* argv, size_t
         bg->proc = calloc(1u, sizeof(struct BredBagitProc));
         if (!bg->proc)
             return false;
-        bg->proc->pid      = -1;
-        bg->proc->fd       = -1;
-        bg->proc->stdin_fd = -1;
+        bg->proc->pid = -1;
+        bg->proc->fd  = -1;
     }
     struct BredBagitProc* pr = bg->proc;
 
-    int out_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) != 0)
+    const char** child_argv = bred_bagit_argv_dup(argv, argc);
+    if (!child_argv)
         return false;
-
-    char** child_argv = calloc(argc + 1u, sizeof(char*));
-    if (!child_argv) {
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        return false;
-    }
-    for (size_t i = 0u; i < argc; ++i) {
-        child_argv[i] = (char*)argv[i];
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        free(child_argv);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        return false;
-    }
-    if (pid == 0) {
-        (void)setpgid(0, 0);
-        if (bg->repo_root[0]) {
-            if (chdir(bg->repo_root) != 0)
-                _exit(127);
-        }
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            close(devnull);
-        }
-        dup2(out_pipe[1], STDOUT_FILENO);
-        dup2(out_pipe[1], STDERR_FILENO);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        (void)setenv("GIT_TERMINAL_PROMPT", "0", 1);
-        (void)setenv("LC_ALL", "C", 1);
-        execvp(child_argv[0], child_argv);
-        _exit(127);
-    }
-
+    BredSubprocess sub       = {0};
+    char           fail[256] = {0};
+    const bool     started   = bred_subprocess_spawn(
+        &(BredSubprocessSpec){.argv = child_argv, .cwd = bg->repo_root, .env = BRED_BAGIT_ENV, .merge_stderr = true},
+        &sub,
+        fail,
+        sizeof(fail));
     free(child_argv);
-    close(out_pipe[1]);
-    bred_bagit_set_nonblock(out_pipe[0]);
+    if (!started) {
+        snprintf(ed->echo, sizeof(ed->echo), "Bagit: %.200s", fail);
+        ed->bell_triggered = true;
+        return false;
+    }
 
-    pr->pid             = pid;
-    pr->fd              = out_pipe[0];
-    pr->stdin_fd        = -1;
+    pr->pid             = sub.pid;
+    pr->fd              = sub.stdout_fd;
     pr->running         = true;
     pr->refresh_on_done = refresh_on_done;
     bred_bagit_format_cmd(argv, argc, pr->cmd_desc, sizeof(pr->cmd_desc));
@@ -709,22 +499,10 @@ static bool bred_bagit_drain_async_fd(BredEditor* ed, struct BredBagitProc* pr) 
         return true;
     char buf[4096];
     for (int iter = 0; iter < 16; ++iter) {
-        ssize_t n = read(pr->fd, buf, sizeof(buf));
-        if (n > 0) {
-            bred_bagit_process_log_append(ed, buf, (size_t)n);
-        } else if (n == 0) {
-            close(pr->fd);
-            pr->fd = -1;
-            return true;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return false;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            close(pr->fd);
-            pr->fd = -1;
-            return true;
-        }
+        const ptrdiff_t n = bred_subprocess_read(&pr->fd, buf, sizeof(buf));
+        if (n <= 0)
+            return n < 0;
+        bred_bagit_process_log_append(ed, buf, (size_t)n);
     }
     return false;
 }
@@ -736,11 +514,8 @@ bool bred_bagit_poll(BredEditor* ed) {
     struct BredBagitProc* pr = bg->proc;
 
     (void)bred_bagit_drain_async_fd(ed, pr);
-    int   status = 0;
-    pid_t res    = waitpid(pr->pid, &status, WNOHANG);
-    if (res == 0)
-        return false;
-    if (res < 0 && errno != ECHILD)
+    int code = 0;
+    if (!bred_subprocess_reap(&pr->pid, &code))
         return false;
 
     /* Final drain after process exits. */
@@ -749,10 +524,6 @@ bool bred_bagit_poll(BredEditor* ed) {
             break;
     }
 
-    int code = 0;
-    if (res > 0)
-        code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? (128 + WTERMSIG(status)) : -1);
-    pr->pid            = -1;
     pr->running        = false;
     bg->last_exit_code = code;
     bg->last_cmd_ok    = (code == 0);
@@ -792,38 +563,9 @@ bool bred_bagit_kill_proc(BredEditor* ed) {
     if (!ed || !ed->bagit || !ed->bagit->proc)
         return false;
     struct BredBagitProc* pr = ed->bagit->proc;
-    if (pr->running && pr->pid > 0) {
-        (void)kill(-pr->pid, SIGTERM);
-        (void)kill(pr->pid, SIGTERM);
-        for (int i = 0; i < 20; ++i) {
-            int   st = 0;
-            pid_t r  = waitpid(pr->pid, &st, WNOHANG);
-            if (r > 0 || (r < 0 && errno == ECHILD)) {
-                pr->pid = -1;
-                break;
-            }
-            struct timespec ts = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000L};
-            nanosleep(&ts, nullptr);
-        }
-        if (pr->pid > 0) {
-            (void)kill(-pr->pid, SIGKILL);
-            (void)kill(pr->pid, SIGKILL);
-            int st = 0;
-            while (waitpid(pr->pid, &st, 0) < 0 && errno == EINTR) {
-            }
-            pr->pid = -1;
-        }
-    }
-    if (pr->fd >= 0) {
-        close(pr->fd);
-        pr->fd = -1;
-    }
-    if (pr->stdin_fd >= 0) {
-        close(pr->stdin_fd);
-        pr->stdin_fd = -1;
-    }
-    bred_bagit_strbuf_free(&pr->stdin_buf);
-    bred_bagit_strbuf_free(&pr->line_buf);
+    if (pr->running)
+        bred_subprocess_terminate(&pr->pid, nullptr);
+    bred_subprocess_close(&pr->fd);
     pr->running = false;
     return true;
 }

@@ -59,9 +59,10 @@ R7RS-large: `list`, `vector`, `sort`, `set`, `charset`, `hash-table`, `ilist`, `
 ## Commands and keys
 
 A command is a name, a procedure of no arguments, and optionally a doc string (up to 255 bytes), a category, and whether
-it prompts for input. An expression string evaluated in the global environment also works in place of the procedure.
+it prompts for input. An expression string, evaluated in the global environment on each call, also works in place of the
+procedure.
 
-`defcmd`, a macro from `commands.scm`, wraps a body in a closure and registers it for you, without a doc string:
+`defcmd`, a macro from `commands.scm`, wraps a body in a procedure and registers it for you, without a doc string:
 
 ```scheme
 (defcmd "insert-todo"
@@ -79,8 +80,8 @@ and `Cmd-`. Named keys are `SPC`, `TAB`, `RET`, `ESC`, `BACKSPACE`, `DELETE`, `L
 
 ## Hooks
 
-Three hooks exist, and all of them are global. Each takes a procedure of no arguments, or an
-expression string; read the state you need from the active buffer.
+Three hooks exist, and all of them are global. Each takes a procedure of no arguments, or an expression
+string; read the state you need from the active buffer.
 
 | Hook              | Runs after                                                       |
 | ----------------- | ---------------------------------------------------------------- |
@@ -95,8 +96,8 @@ expression string; read the state you need from the active buffer.
 (bred/add-hook! "mode-hook" my/greet-mode)
 ```
 
-Adding the same procedure or string twice keeps one copy. `reload-init` replaces the hooks that init files added earlier
-and keeps hooks added any other way.
+Adding the same procedure (`eq?`) or string twice keeps one copy. `reload-init` replaces the hooks that init files added
+earlier and keeps the others.
 An error in a hook goes to `*messages*` and the remaining hooks still run.
 
 ## Evaluate and reload
@@ -111,7 +112,7 @@ An error in a hook goes to `*messages*` and the remaining hooks still run.
 | `--eval EXPR`          | Evaluate at startup; combine with `--headless` for scripts |
 | MCP `bred/eval_scheme` | Evaluate `expr` in the running editor                      |
 
-- Reloading re-evaluates into the same environment. Removed definitions, commands, bindings, and hooks stay until
+- Reloading re-evaluates into the same environment. Removed definitions, commands, and bindings stay until
   restart.
 - An imported `.sld` library is cached. Editing the file and importing it again has no effect until Bred restarts, so
   develop in a `.scm` file and move it into a library once it settles.
@@ -243,6 +244,49 @@ Color slots:
 - `(bred/compile-command)` → the last compile command, or `""`.
 - `(bred/compile-dir)` → the last compile directory, or `""`.
 - `(bred/set-compile-save-all! on?)` → `#t`. Whether compiling first saves every modified file.
+
+### Processes
+
+`argv` is a list of strings: the program, looked up in `PATH`, and its arguments. No shell is involved, so nothing in it
+is expanded. A program that cannot be started raises an error that names it.
+
+- `(bred/process-run argv [option value]...)` → `((exit . int) (stdout . string) (stderr . string))`. Waits for the
+  program, so the editor is frozen until it ends. `exit` is 128 plus the signal number when a signal ended it.
+- `(bred/process-start argv [option value]...)` → a process handle. The program runs in the background.
+- `(bred/process-send! handle string)` → ok. `#f` when the process is gone or its input is closed.
+- `(bred/process-close-stdin! handle)` → ok. Closes its input once everything sent has been delivered.
+- `(bred/process-kill! handle)` → ok. Sends `SIGTERM`, then `SIGKILL` if it is still running two seconds later.
+- `(bred/process-alive? handle)` → `#t` until the exit is delivered.
+- `(bred/process-list)` → list of the handles that are still alive.
+
+Options for both:
+
+- `#:stdin string` is written to the program, then its input is closed. Without it, `bred/process-run` gives empty input
+  and `bred/process-start` leaves the input open for `bred/process-send!`.
+- `#:cwd dir` is the directory to run in.
+- `#:env alist` adds or replaces variables: `'(("LC_ALL" . "C"))`.
+- `#:binary #t` delivers output as bytevectors. In a string, each NUL byte appears as `U+FFFD`.
+
+Options for `bred/process-start` only:
+
+- `#:on-output proc` is called with each chunk of output. A chunk can stop mid-line, but not inside a character.
+- `#:on-stderr proc` receives error output separately. Without it, error output goes to `#:on-output`.
+- `#:on-exit proc` is called once with the exit code, after all output.
+
+Callbacks run on the UI thread during editor updates, never while your own code is running. `bred --mcp` has no update
+loop, so there they run at the start of each `bred/eval_scheme` call. Dropping a handle does not stop the process.
+Quitting Bred kills whatever is still running. That includes the end of a `--headless` run, so pass `--frames N` to allow
+time: while a process is running, each frame waits 16 ms.
+
+```scheme
+(define (my/git-status)
+  (cdr (assq 'stdout (bred/process-run '("git" "status" "--short") #:env '(("LC_ALL" . "C"))))))
+
+(define (my/run-in-background argv)
+  (bred/process-start argv
+    #:on-output (lambda (text) (bred/insert! text))
+    #:on-exit (lambda (code) (bred/message! (string-append "exit " (number->string code))))))
+```
 
 ### Make
 
@@ -427,7 +471,6 @@ These need C support that does not exist. Do not try to work around them; follow
 
 | Missing                                                                     | Ticket                                                |
 | --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Running a subprocess and reading its output (`bred/compile!` only shows it) | [#362](https://github.com/exokomodo/summa/issues/362) |
 | Timers, idle callbacks, and hooks for edits, commands, or exit              | [#363](https://github.com/exokomodo/summa/issues/363) |
 | Prompting for input or offering completions                                 | [#364](https://github.com/exokomodo/summa/issues/364) |
 | New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
