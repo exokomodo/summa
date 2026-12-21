@@ -35271,6 +35271,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                             fr   = &vm->frames[vm->fp];
                             base = vm->stack + fr->bp;
                         }
+                        /* Slots above the old frame may hold values a returned frame already released. */
+                        for (uint32_t i = old_max; i < new_max; i++) {
+                            base[i] = SUMMA_VM_UNSPEC;
+                        }
                         if (tp->has_rest) {
                             SummaSchemeValue rest_list = summa_make_scheme_null();
                             for (size_t i = argc; i > fixed; i--) {
@@ -35296,9 +35300,6 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                             const SummaVmVal ov = base[i];
                             base[i]             = SUMMA_VM_UNSPEC;
                             summa_vm_val_release(ov);
-                        }
-                        for (uint32_t i = old_max; i < new_max; i++) {
-                            base[i] = SUMMA_VM_UNSPEC;
                         }
                         const bool can_borrow =
                             (cs->owner == *io_cur_env || cs->owner->parent == nullptr) ||
@@ -35606,6 +35607,10 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                             fr   = &vm->frames[vm->fp];
                             base = vm->stack + fr->bp;
                         }
+                        /* Slots above the old frame may hold values a returned frame already released. */
+                        for (uint32_t i = old_max; i < new_max; i++) {
+                            base[i] = SUMMA_VM_UNSPEC;
+                        }
                         /* Steal owning ref to target directly from base[callee_reg] (0 retains). */
                         base[callee_reg] = SUMMA_VM_UNSPEC;
                         if (tp->has_rest) {
@@ -35633,9 +35638,6 @@ static SummaSchemeVmExit summa_scheme_vm_run(SummaSchemeVmState*       vm,
                             const SummaVmVal ov = base[i];
                             base[i]             = SUMMA_VM_UNSPEC;
                             summa_vm_val_release(ov);
-                        }
-                        for (uint32_t i = old_max; i < new_max; i++) {
-                            base[i] = SUMMA_VM_UNSPEC;
                         }
                         if (fr->flags & (SUMMA_VM_FR_OWNS_PROC | SUMMA_VM_FR_OWNS_PROTO)) {
                             if (fr->flags & SUMMA_VM_FR_OWNS_PROC) {
