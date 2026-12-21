@@ -45,12 +45,12 @@ working directory. It also accepts absolute, `./`, `../`, and `~/` paths, and th
 Init files, `*scratch*`, and the REPL see the primitives below without importing anything. Code inside a
 `define-library` must import what it uses:
 
-| Library                           | Contents                                                       |
-| --------------------------------- | -------------------------------------------------------------- |
-| `(bred core)`                     | Every `bred/*` primitive registered in C                       |
-| `(bred helpers)`, `(bred extras)` | See [Scheme helpers](#scheme-helpers)                          |
-| `(bred debug)`                    | Every `dbg/*` procedure; the C-registered ones are also global |
-| `(scheme ...)`                    | All of R7RS-small, and the R7RS-large libraries below          |
+| Library                                           | Contents                                                       |
+| ------------------------------------------------- | -------------------------------------------------------------- |
+| `(bred core)`                                     | Every `bred/*` primitive registered in C                       |
+| `(bred helpers)`, `(bred extras)`, `(bred panel)` | See [Scheme helpers](#scheme-helpers)                          |
+| `(bred debug)`                                    | Every `dbg/*` procedure; the C-registered ones are also global |
+| `(scheme ...)`                                    | All of R7RS-small, and the R7RS-large libraries below          |
 
 R7RS-large: `list`, `vector`, `sort`, `set`, `charset`, `hash-table`, `ilist`, `rlist`, `ideque`, `text`, `generator`,
 `lseq`, `stream`, `box`, `ephemeron`, `comparator`, `regex`, `mapping`, `division`, `bitwise`, `fixnum`, `flonum`,
@@ -105,6 +105,7 @@ An error in a hook goes to `*messages*` and the remaining hooks still run.
 | How                    | What it does                                               |
 | ---------------------- | ---------------------------------------------------------- |
 | `C-x C-e`              | Evaluate the expression before point                       |
+| `M-:`                  | Evaluate an expression typed in the minibuffer             |
 | `M-x eval-buffer`      | Evaluate the whole active buffer                           |
 | `M-x repl`             | Open `*repl*`; it also shows `display` output              |
 | `M-x load-file`        | Load one `.scm` file                                       |
@@ -173,6 +174,40 @@ An error in a hook goes to `*messages*` and the remaining hooks still run.
 - `(bred/save-buffer! [path])` → ok. `#f` when the buffer has no path and none is given.
 - `(bred/mark-clean!)` → ok. Marks the active buffer unmodified.
 - `(bred/split! direction)` → ok. `"right"` or `"below"`; any other string closes the other windows.
+
+### Windows
+
+A window handle is an integer from `(bred/window-list)`. `[window]` defaults to the selected window, and an unknown
+handle raises. Sizes count text columns and lines.
+
+- `(bred/window-list)` → list of windows in layout order, side windows included.
+- `(bred/selected-window)` → the selected window.
+- `(bred/select-window! window)` → ok.
+- `(bred/window-buffer [window])` → name of the buffer it shows.
+- `(bred/set-window-buffer! window name)` → ok. Creates the buffer if needed; does not select the window.
+- `(bred/delete-window! [window])` → ok. `#f` for the last ordinary window.
+- `(bred/delete-other-windows! [window])` → ok. Keeps side windows; `#f` when `window` is one.
+- `(bred/window-size [window])` → pair `(columns . lines)`.
+- `(bred/display-buffer name [#:side side] [#:size n])` → the side window, without selecting it. `side` is `'right`
+  (the default), `'left`, `'top`, or `'bottom`. Each side holds one window, and a second call reuses it.
+
+Side windows stay put when the main area is split, balanced, or collapsed. Switching buffers, opening a file, or
+splitting while one is selected acts on the last ordinary window instead. Killing its buffer, or `q` when that is
+read-only, closes it. A side window keeps its share of the frame when the frame is resized.
+
+### Popups, buttons, and status lines
+
+- `(bred/popup lines [#:at where] [#:on-select proc])` → `#t`, or `#f` when `lines` is empty, which only closes an
+  open popup. `lines` is a list of strings and `where` is `'point` (the default) or a window. With `proc`, the arrows,
+  `RET`, or a click choose a line and `proc` gets its index, from 0. Without it the popup is plain text. Any other key
+  closes it.
+- `(bred/add-button! line start end proc)` → ok. Clicking those columns of the active buffer calls `proc` with no
+  arguments, and so does `RET` if the buffer is read-only. An `end` of `#f` means the end of the line. Buttons follow
+  edits around them; an edit inside one removes it, and `bred/set-buffer-text!` removes them all.
+- `(bred/set-mode-line! text)` → `#t`. Replaces the active buffer's status line; `#f` restores it.
+- `(bred/set-header-line! text)` → `#t`. Shows a line above the active buffer's text; `#f` removes it.
+
+Bagit status and Bible reader buffers draw their own status lines and ignore the last two.
 
 ### Modes
 
@@ -400,6 +435,12 @@ From `(bred helpers)`:
 - `(bred/status! text)` → same as `bred/message!`.
 - `(bred/buffer-summary)` → string with buffer name, mode, line, and column.
 
+From `(bred panel)`:
+
+- `(bred/open-panel! name side size title entries)` → the side window. `entries` is a list of `(label . thunk)`; each
+  label becomes a clickable line. Opening the same name again replaces the panel.
+- `(bred/buffer-panel!)` → the text shown. Lists buffers in a side panel; this is `M-x buffer-panel`.
+
 From `(bred extras)`, pure functions behind the commands of the same names:
 
 - `(bred/sort-lines-text text)` → text with its lines sorted.
@@ -422,7 +463,7 @@ From `helpers.scm` and `commands.scm`: read state, then show it in the echo area
                    "/" (number->string (bred/line-count))
                    " C" (number->string (bred/point-col)))))
 
-(bred/define-command! "describe-point" "(bred/describe-point!)" "Report buffer mode, point, and line count")
+(bred/define-command! "describe-point" bred/describe-point! "Report buffer mode, point, and line count")
 ```
 
 ### Insert text that depends on the mode
@@ -435,7 +476,7 @@ From `modes.scm` and `commands.scm`: branch on the major mode, then edit at poin
     (bred/insert! (string-append pfx "=== Bred x summa/scheme ===\n"))
     (bred/message! "Inserted banner")))
 
-(bred/define-command! "insert-banner" "(bred/insert-banner!)" "Insert comment banner matching buffer mode")
+(bred/define-command! "insert-banner" bred/insert-banner! "Insert comment banner matching buffer mode")
 ```
 
 ### Package a command as a library
@@ -460,6 +501,20 @@ Condensed from `bred/extras.sld`: work on the region if there is one, otherwise 
 (bred/define-command! "my-sort-lines" my/sort-lines! "Sort the region or the whole buffer")
 ```
 
+### Open a side panel
+
+`bred/panel.sld` builds `M-x buffer-panel` this way: labels paired with procedures, shown in a docked window.
+
+```scheme
+(import (bred panel))
+
+(bred/define-command! "bookmarks"
+  (lambda ()
+    (bred/open-panel! "*bookmarks*" 'right 24 "Bookmarks"
+      (list (cons "Scratch" (lambda () (bred/switch-buffer! "*scratch*")))
+            (cons "Messages" (lambda () (bred/switch-buffer! "*messages*")))))))
+```
+
 ## Not possible yet
 
 These need C support that does not exist. Do not try to work around them; follow the ticket. All of them are part of
@@ -471,7 +526,6 @@ These need C support that does not exist. Do not try to work around them; follow
 | Prompting for input or offering completions                                 | [#364](https://github.com/exokomodo/summa/issues/364) |
 | New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
-| Listing or selecting windows, side panels, popups, clickable text           | [#367](https://github.com/exokomodo/summa/issues/367) |
 | `(summa ...)` libraries such as JSON, HTTP, and URL                         | [#368](https://github.com/exokomodo/summa/issues/368) |
 | Async HTTPS requests and streaming                                          | [#369](https://github.com/exokomodo/summa/issues/369) |
 | An extensions directory, unloading, reloading when a file changes           | [#370](https://github.com/exokomodo/summa/issues/370) |

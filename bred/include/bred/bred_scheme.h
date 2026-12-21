@@ -22,6 +22,14 @@ bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* 
 bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action_or_null);
 bool bred_scheme_run_action(BredEditor* ed, const KmHostValue* action, char* err_buf, size_t err_cap);
 
+/* Calls a procedure with zero or one argument. `out` may be null; otherwise the caller frees it. */
+bool bred_scheme_call(BredEditor*        ed,
+                      const KmHostValue* proc,
+                      const KmHostValue* arg_or_null,
+                      KmHostValue*       out,
+                      char*              err_buf,
+                      size_t             err_cap);
+
 bool bred_repl_open(BredEditor* ed);
 bool bred_scheme_repl_open(BredEditor* ed);
 bool bred_repl_handle_key(BredEditor* ed, const KmInputState* input);

@@ -106,7 +106,7 @@ loads `helpers.scm`, `theme.scm`, `modes.scm`, `commands.scm`, `keybindings.scm`
 `(bred/load-file ...)`. User configuration is loaded automatically from `~/.config/bred/init.scm` or
 `~/.bred.scm` unless `-q` is passed.
 
-### R7RS `.sld` Modules (`(bred core)`, `(bred helpers)`, `(bred extras)`)
+### R7RS `.sld` Modules (`(bred core)`, `(bred helpers)`, `(bred extras)`, `(bred panel)`)
 
 Both `init.scm`, `*scratch*`, `*repl*`, and user `.sld` packages under `~/.bred/lib/` can `(import ...)`
 R7RS libraries seamlessly:
@@ -119,6 +119,8 @@ R7RS libraries seamlessly:
 - `(bred extras)` (defined in `bred/lisp/bred/extras.sld`) — R7RS-large commands powered by
   `(scheme sort)`, `(scheme comparator)`, `(scheme set)`, and `(scheme regex)`: `sort-lines`,
   `delete-duplicate-lines`, `count-words`, and `regex-occur`.
+- `(bred panel)` (defined in `bred/lisp/bred/panel.sld`) — `bred/open-panel!` shows clickable entries in a
+  docked side window; `buffer-panel` is built on it.
 
 See [`lisp/EXTENDING.md`](lisp/EXTENDING.md) for how to write an extension: commands, key bindings, hooks,
 reloading, worked examples, and a reference for every `bred/*` and `dbg/*` primitive.

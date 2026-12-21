@@ -159,6 +159,66 @@ static void bred_order_positions(size_t* l0, size_t* c0, size_t* l1, size_t* c1)
     }
 }
 
+bool bred_buffer_add_button(BredBuffer* buf, size_t line, size_t start, size_t end, const KmHostValue* action) {
+    if (!buf || !action || line >= buf->line_count || start >= end || end > buf->lines[line].len)
+        return false;
+    if (buf->button_count == buf->button_cap) {
+        const size_t next  = buf->button_cap ? buf->button_cap * 2u : 8u;
+        BredButton*  grown = realloc(buf->buttons, next * sizeof(*grown));
+        if (!grown)
+            return false;
+        buf->buttons    = grown;
+        buf->button_cap = next;
+    }
+    const KmHostValue held = km_host_value_clone(action);
+    if (held.kind == KM_HOST_NIL)
+        return false;
+    buf->buttons[buf->button_count++] = (BredButton){.line = line, .start = start, .end = end, .action = held};
+    return true;
+}
+
+const BredButton* bred_buffer_button_at(const BredBuffer* buf, size_t line, size_t col) {
+    for (size_t i = buf ? buf->button_count : 0u; i > 0; --i) { /* the newest wins where two overlap */
+        const BredButton* b = &buf->buttons[i - 1u];
+        if (b->line == line && col >= b->start && col < b->end)
+            return b;
+    }
+    return nullptr;
+}
+
+void bred_buffer_clear_buttons(BredBuffer* buf) {
+    for (size_t i = 0; i < buf->button_count; ++i)
+        km_host_value_free(&buf->buttons[i].action);
+    free(buf->buttons);
+    buf->buttons      = nullptr;
+    buf->button_count = 0;
+    buf->button_cap   = 0;
+}
+
+static bool bred_pos_before(size_t l0, size_t c0, size_t l1, size_t c1) {
+    return l0 < l1 || (l0 == l1 && c0 < c1);
+}
+
+/* The text in (l0,c0)..(l1,c1) was replaced by text ending at (nl,nc). Moves or drops the buttons this affects. */
+static void bred_buttons_adjust(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, size_t nl, size_t nc) {
+    size_t kept = 0;
+    for (size_t i = 0; i < buf->button_count; ++i) {
+        BredButton b = buf->buttons[i];
+        if (!bred_pos_before(b.line, b.start, l1, c1)) {
+            if (b.line == l1) {
+                b.start = b.start - c1 + nc;
+                b.end   = b.end - c1 + nc;
+            }
+            b.line = b.line - l1 + nl;
+        } else if (bred_pos_before(l0, c0, b.line, b.end)) {
+            km_host_value_free(&b.action);
+            continue;
+        }
+        buf->buttons[kept++] = b;
+    }
+    buf->button_count = kept;
+}
+
 static bool bred_raw_insert(BredBuffer* buf,
                             size_t      line,
                             size_t      col,
@@ -191,6 +251,7 @@ static bool bred_raw_insert(BredBuffer* buf,
         memcpy(cur->text + col, text, len);
         cur->len += len;
         bred_syntax_cache_invalidate(buf, line, line, 0);
+        bred_buttons_adjust(buf, line, col, line, col, line, col + len);
         if (out_end_line)
             *out_end_line = line;
         if (out_end_col)
@@ -280,6 +341,7 @@ static bool bred_raw_insert(BredBuffer* buf,
 
     buf->line_count += nl_count;
     bred_syntax_cache_invalidate(buf, line, line, (ptrdiff_t)nl_count);
+    bred_buttons_adjust(buf, line, col, line, col, line + nl_count, last_seg);
     if (out_end_line)
         *out_end_line = line + nl_count;
     if (out_end_col)
@@ -313,6 +375,7 @@ bred_raw_delete(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, cha
         memmove(cur->text + c0, cur->text + c1, cur->len - c1 + 1u);
         cur->len -= (c1 - c0);
         bred_syntax_cache_invalidate(buf, l0, l0, 0);
+        bred_buttons_adjust(buf, l0, c0, l1, c1, l0, c0);
         return true;
     }
 
@@ -336,6 +399,7 @@ bred_raw_delete(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, cha
     }
     buf->line_count -= removed;
     bred_syntax_cache_invalidate(buf, l0, l1, -(ptrdiff_t)removed);
+    bred_buttons_adjust(buf, l0, c0, l1, c1, l0, c0);
     return true;
 }
 
@@ -478,6 +542,9 @@ void bred_buffer_free(BredBuffer* buf) {
     bred_syntax_cache_free(&buf->syntax_cache);
     terminal_kernel_destroy_embedded(buf->term);
     buf->term = nullptr;
+    bred_buffer_clear_buttons(buf);
+    free(buf->mode_line);
+    free(buf->header_line);
     memset(buf, 0, sizeof(*buf));
 }
 
@@ -489,6 +556,7 @@ bool bred_buffer_set_text(BredBuffer* buf, const char* text) {
         bred_line_free(&buf->lines[i]);
     }
     buf->line_count = 0;
+    bred_buffer_clear_buttons(buf);
     bred_clear_undo_ops(buf);
 
     const char* s = text ? text : "";

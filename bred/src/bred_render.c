@@ -5,6 +5,7 @@
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_make.h>
+#include <bred/bred_popup.h>
 #include <bred/bred_syntax.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -298,6 +299,60 @@ static float bred_col_x(
     return text_x + px;
 }
 
+float bred_pane_top_inset(const BredEditor* ed, const BredPane* pane, const BredBuffer* buf) {
+    const float bar = bred_bagit_top_bar_height(ed, buf);
+    if (!buf || !buf->header_line || buf->kind == BRED_BUF_BAGIT || buf->kind == BRED_BUF_BIBLE)
+        return bar;
+    const BredGutterMetrics gm = bred_editor_gutter_metrics(ed, buf);
+    return pane->rect.h > bar + 2.0f * gm.modeline_h + gm.line_h ? bar + gm.modeline_h : bar;
+}
+
+KmRect bred_pane_point_rect(const BredEditor* ed, const BredPane* pane) {
+    const BredBuffer*       buf  = &ed->buffers[pane->buffer_idx < ed->buffer_count ? pane->buffer_idx : 0];
+    const BredGutterMetrics gm   = bred_editor_gutter_metrics(ed, buf);
+    const size_t            line = pane->cursor_line < buf->line_count ? pane->cursor_line : 0u;
+    const float             tx   = pane->rect.x + gm.gutter_w + 8.0f;
+    const float             ty   = pane->rect.y + bred_pane_top_inset(ed, pane, buf) + 4.0f;
+    size_t                  row  = 0;
+    size_t                  left = pane->scroll_col;
+    if (ed->soft_wrap && pane->visible_cols > 0) {
+        for (size_t i = pane->scroll_line; i < line; ++i) {
+            const size_t len = buf->lines[i].len;
+            row += len == 0 ? 1u : (len + pane->visible_cols - 1u) / pane->visible_cols;
+        }
+        row += pane->cursor_col / pane->visible_cols;
+        left = pane->cursor_col - pane->cursor_col % pane->visible_cols;
+    } else if (line > pane->scroll_line) {
+        row = line - pane->scroll_line;
+    }
+    const float x = bred_col_x(ed, &buf->lines[line], left, pane->cursor_col, tx, gm.char_w);
+    return (KmRect){x, ty + (float)row * gm.line_h, gm.char_w, gm.line_h};
+}
+
+static void bred_draw_buttons(const BredEditor* ed,
+                              KmDrawList*       dl,
+                              const BredTheme*  th,
+                              const BredBuffer* buf,
+                              size_t            line_idx,
+                              size_t            col_start,
+                              size_t            col_end,
+                              float             text_x,
+                              float             ly,
+                              float             char_w,
+                              float             glyph_h) {
+    for (size_t i = 0; i < buf->button_count; ++i) {
+        const BredButton* b  = &buf->buttons[i];
+        const size_t      s  = b->start > col_start ? b->start : col_start;
+        const size_t      e  = b->end < col_end ? b->end : col_end;
+        const BredLine*   ln = &buf->lines[line_idx];
+        if (b->line != line_idx || s >= e)
+            continue;
+        const float x0 = bred_col_x(ed, ln, col_start, s, text_x, char_w);
+        const float x1 = bred_col_x(ed, ln, col_start, e, text_x, char_w);
+        km_draw_rect(dl, (KmRect){x0, ly + glyph_h + 1.0f, x1 - x0, 1.0f}, th->accent);
+    }
+}
+
 static void bred_draw_line_slice(const BredEditor*   ed,
                                  KmDrawList*         dl,
                                  const BredTheme*    th,
@@ -533,6 +588,15 @@ static void bred_render_pane(
             text_area.h -= top_h;
         }
     }
+    if (buf->header_line && bred_pane_top_inset(ed, pane, buf) > bred_bagit_top_bar_height(ed, buf)) {
+        const KmRect hl = {text_area.x, text_area.y, text_area.w, modeline_h};
+        km_draw_push_clip(dl, hl);
+        km_draw_rect(dl, hl, th->modeline_inactive_bg);
+        bred_draw_str(ed, dl, buf->header_line, hl.x + 8.0f, hl.y + 4.0f, 2.0f, th->modeline_fg);
+        km_draw_pop_clip(dl);
+        text_area.y += modeline_h;
+        text_area.h -= modeline_h;
+    }
 
     size_t visible_lines = (size_t)(text_area.h / line_h);
     if (visible_lines < 1)
@@ -750,6 +814,7 @@ static void bred_render_pane(
                                  dbg_col1,
                                  dbg_span_top,
                                  search_re);
+            bred_draw_buttons(ed, dl, th, buf, line_idx, col_start, col_end, text_x, ly, char_w, glyph_h);
             vis_row++;
         } else {
             size_t chunks = (line->len == 0) ? 1u : ((line->len + visible_cols - 1u) / visible_cols);
@@ -871,6 +936,7 @@ static void bred_render_pane(
                                      dbg_col1,
                                      dbg_span_top,
                                      search_re);
+                bred_draw_buttons(ed, dl, th, buf, line_idx, col_start, col_end, text_x, ly, char_w, glyph_h);
                 vis_row++;
             }
         }
@@ -919,7 +985,7 @@ draw_modeline:;
                                       : (buf->kind == BRED_BUF_BIBLE_SEARCH ? "Bible-Search"
                                                                             : bred_mode_name(buf->mode))))),
              ed->kmacro_recording ? " [Def]" : "");
-    bred_draw_str(ed, dl, status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
+    bred_draw_str(ed, dl, buf->mode_line ? buf->mode_line : status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
     km_draw_pop_clip(dl);
 
     km_draw_rect_lines(dl, rect, 1.0f, active ? th->accent : th->border);
@@ -1359,6 +1425,7 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
     if (bred_bagit_popup_active(ed)) {
         bred_bagit_render_popup(ed, dl, &th, bounds, echo_h);
     }
+    bred_popup_render(ed, dl, &th);
 
     KmRect echo_r = {x0, y0 + h - echo_h, w, echo_h};
     km_draw_rect(dl, echo_r, th.gutter_bg);
