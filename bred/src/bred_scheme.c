@@ -2809,11 +2809,14 @@ void bred_scheme_attach(BredEditor* ed) {
     (void)km_cartridge_keep_native_args(ed->scheme, "bred/buffer-local-ref", 1u);
     (void)km_cartridge_keep_native_args(ed->scheme, "bred/buffer-local-set!", 1u);
     bred_dbg_scheme_attach(ed);
+    bred_scheme_register_summa_libs(ed);
 }
 
 void bred_scheme_free(BredEditor* ed) {
     if (!ed)
         return;
+    if (ed->scheme)
+        bred_scheme_shutdown_summa_libs();
     for (size_t i = 0; i < ed->load_path_count; ++i)
         free(ed->load_paths[i]);
     free(ed->load_paths);

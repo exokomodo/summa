@@ -7,6 +7,9 @@
 #include <summa/dron/dron.h>
 #define SUMMA_SCHEME_IMPLEMENTATION
 #include <summa/scheme/scheme.h>
+/* hash_map instantiates hash_set, which scheme.h already does here, so no other TU can host it. */
+#define SUMMA_HASH_MAP_IMPLEMENTATION
+#include <summa/hash_map/hash_map.h>
 #include <summa/spirv/spirv.h>
 
 typedef struct KmHostNativeNode {
@@ -2481,6 +2484,14 @@ bool km_cartridge_add_library_path(KmCartridge* cart, const char* dir_path) {
     return true;
 }
 
+static SummaSchemeValue km_make_library_name(const char* const* parts, size_t part_count) {
+    SummaSchemeValue name = summa_make_scheme_null();
+    for (size_t i = part_count; i > 0; --i) {
+        name = summa_scheme_pair_make(summa_make_scheme_symbol(parts[i - 1u]), name);
+    }
+    return name;
+}
+
 bool km_cartridge_register_library(KmCartridge*             cart,
                                    const char* const*       lib_name_parts,
                                    size_t                   part_count,
@@ -2501,11 +2512,7 @@ bool km_cartridge_register_library(KmCartridge*             cart,
     if (!reg)
         return false;
 
-    SummaSchemeValue norm_name = summa_make_scheme_null();
-    for (size_t i = part_count; i > 0; --i) {
-        norm_name = summa_scheme_pair_make(summa_make_scheme_symbol(lib_name_parts[i - 1u]), norm_name);
-    }
-
+    SummaSchemeValue       norm_name   = km_make_library_name(lib_name_parts, part_count);
     SummaSchemeEnvironment exports_env = summa_scheme_environment_make_with_capacity(nullptr, entry_count);
     for (size_t i = 0; i < entry_count; ++i) {
         KmHostNativeNode* node = calloc(1, sizeof(*node));
@@ -2534,6 +2541,49 @@ bool km_cartridge_register_library(KmCartridge*             cart,
     summa_scheme_lib_registry_put(reg, &norm_name, exports_env, nullptr);
     summa_scheme_environment_release(exports_env);
     summa_scheme_value_free(&norm_name);
+    return true;
+}
+
+bool km_cartridge_register_binding(
+    KmCartridge* cart, const char* const* lib_name_parts, size_t part_count, KmSchemeRegisterFn fn, bool has_prelude) {
+    if (!cart || !cart->env || !lib_name_parts || part_count == 0 || !fn)
+        return false;
+    for (size_t i = 0; i < part_count; ++i) {
+        if (!lib_name_parts[i] || !*lib_name_parts[i])
+            return false;
+    }
+    const SummaSchemeLibRegistry reg = summa_scheme_env_get_registry(cart->env);
+    if (!reg)
+        return false;
+
+    const SummaSchemeEnvironment body =
+        has_prelude ? summa_scheme_environment_make_global() : summa_scheme_environment_make(nullptr);
+    const size_t base = body->bindings.length; /* everything after this came from `fn` */
+    if (!fn(body)) {
+        summa_scheme_environment_release(body);
+        return false;
+    }
+
+    SummaSchemeEnvironment exports = body;
+    if (has_prelude) {
+        exports = summa_scheme_environment_make_with_capacity(nullptr, body->bindings.length - base);
+        for (size_t i = base; i < body->bindings.length; ++i) {
+            const SummaSchemeBinding* b = &body->bindings.value[i];
+            if (b->name->value[0] == '%' || strncmp(b->name->value, "summa-", 6u) == 0)
+                continue;
+            SummaSchemeValue copy = {};
+            summa_scheme_value_copy(&copy, &b->value);
+            summa_scheme_environment_set(exports, summa_scheme_binding_make(b->name, copy));
+        }
+    }
+    exports->immutable = true;
+
+    SummaSchemeValue name = km_make_library_name(lib_name_parts, part_count);
+    summa_scheme_lib_registry_put(reg, &name, exports, has_prelude ? body : nullptr);
+    summa_scheme_value_free(&name);
+    if (has_prelude)
+        summa_scheme_environment_release(exports);
+    summa_scheme_environment_release(body);
     return true;
 }
 

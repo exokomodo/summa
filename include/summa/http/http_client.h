@@ -399,6 +399,8 @@ SummaHttpClientRequestHandle* summa_http_client_submit(SummaHttpClient*         
                                                        const SummaHttpClientCallbacks* cbs,
                                                        void*                           userdata);
 SummaHttpClientError summa_http_client_wait(SummaHttpClientRequestHandle* handle, SummaHttpClientResponse* out_resp);
+/* True once summa_http_client_wait would return without blocking. */
+bool                 summa_http_client_done(SummaHttpClientRequestHandle* handle);
 bool                 summa_http_client_cancel(SummaHttpClientRequestHandle* handle);
 void                 summa_http_client_handle_destroy(SummaHttpClientRequestHandle* handle);
 void                 summa_http_client_wait_all(SummaHttpClient* client);
@@ -4067,6 +4069,15 @@ SummaHttpClientError summa_http_client_wait(SummaHttpClientRequestHandle* handle
     }
     summa_http_cli__mu_unlock(&handle->mu);
     return err;
+}
+
+bool summa_http_client_done(SummaHttpClientRequestHandle* handle) {
+    if (!handle)
+        return false;
+    summa_http_cli__mu_lock(&handle->mu);
+    const bool done = handle->done;
+    summa_http_cli__mu_unlock(&handle->mu);
+    return done;
 }
 
 bool summa_http_client_cancel(SummaHttpClientRequestHandle* handle) {

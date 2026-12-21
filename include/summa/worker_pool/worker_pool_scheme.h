@@ -490,6 +490,12 @@ static bool summa_wp_scm_serialize_proc(const SummaWpScmNameSet* std_names,
                     continue;
                 if (summa_wp_scm_nameset_contains(std_names, b->name->value))
                     continue;
+                /* A native the host added has no counterpart in the worker, and defining it by
+                 * name there would fail the whole task even when the task never calls it. */
+                const SummaSchemeProcedure native = is_proc ? b->value.value.procedure : nullptr;
+                if (native && native->native && native->name &&
+                    !summa_wp_scm_nameset_contains(std_names, native->name->value))
+                    continue;
 
                 SummaWpScmStrBuf def = {0};
                 if (!summa_wp_sb_append(&def, "(define ") ||
@@ -973,7 +979,7 @@ static bool summa_wp_scm_reg_future(SummaWpScmFuture* f) {
     return true;
 }
 
-static void summa_wp_scm_fence_track_ipc(SummaWpScmFence* f, uint64_t job_id) {
+[[maybe_unused]] static void summa_wp_scm_fence_track_ipc(SummaWpScmFence* f, uint64_t job_id) {
     if (!f || job_id == 0u)
         return;
     summa_wp_scm_lock();

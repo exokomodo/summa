@@ -33,6 +33,7 @@ Zero external dependencies — only standard C23:
 | `hash_map/`    | Open-addressed hash maps                                                                                      |
 | `hash_set/`    | Open-addressed hash sets                                                                                      |
 | `hot_reload/`  | Dynamic shared-library hot reloading helpers                                                                  |
+| `html/`        | HTML escaping, void/raw-text element tables, tag shorthand, and Hiccup-style `(summa html)` Scheme bindings   |
 | `http/`        | HTTP/1.1 & HTTPS/TLS 1.3 server/client (routing, JWT/auth, sessions, rate-limit, SSE, WebSockets, Scheme)     |
 | `image/`       | Zero-dependency C23 multi-format image codec (PNG via `summa/png`, QOI, BMP, TGA, Netpbm P2/P3/P5/P6)         |
 | `ini/`         | INI & `.env` parser/writer (quotes, escapes, `${VAR}` interpolation, typed getters, merge), Scheme bindings   |
