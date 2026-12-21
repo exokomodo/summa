@@ -5,6 +5,7 @@
  * bred/bred_keymap.h — command registry, key chord parser/dispatcher, and help generator.
  */
 
+#include <komodo/km_cartridge.h>
 #include <komodo/km_types.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -19,8 +20,9 @@ typedef struct {
     char          doc[256];
     char          category[32];
     BredCommandFn fn;
-    char*         scheme_expr;
+    KmHostValue   action; /* Scheme commands: procedure, or legacy expression string */
     bool          is_scheme;
+    bool          prompts; /* may wait for user input before finishing */
 } BredCommand;
 
 enum {
@@ -48,15 +50,21 @@ void bred_key_format_stroke(BredKeyStroke st, char* out, size_t cap);
 void bred_key_format_chord(BredKeyChord chord, char* out, size_t cap);
 bool bred_key_stroke_matches(BredKeyStroke bound, int key, uint32_t mods);
 
-bool bred_cmd_register(BredCommand** cmds,
-                       size_t*       count,
-                       size_t*       cap,
-                       const char*   name,
-                       const char*   category,
-                       const char*   doc,
-                       BredCommandFn fn);
-bool bred_cmd_register_scheme(
-    BredCommand** cmds, size_t* count, size_t* cap, const char* name, const char* expr, const char* doc);
+bool               bred_cmd_register(BredCommand** cmds,
+                                     size_t*       count,
+                                     size_t*       cap,
+                                     const char*   name,
+                                     const char*   category,
+                                     const char*   doc,
+                                     BredCommandFn fn);
+bool               bred_cmd_register_scheme(BredCommand**      cmds,
+                                            size_t*            count,
+                                            size_t*            cap,
+                                            const char*        name,
+                                            const KmHostValue* action,
+                                            const char*        doc,
+                                            const char*        category,
+                                            bool               prompts);
 const BredCommand* bred_cmd_find(const BredCommand* cmds, size_t count, const char* name);
 void               bred_cmds_free(BredCommand* cmds, size_t count);
 

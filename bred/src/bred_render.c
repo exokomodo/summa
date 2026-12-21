@@ -37,6 +37,8 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Goto line: ";
     case BRED_MINI_LOAD_FILE:
         return "Load Scheme file: ";
+    case BRED_MINI_EVAL_EXPR:
+        return "Eval: ";
     case BRED_MINI_DIRED:
         return "Dired (directory): ";
     case BRED_MINI_DIRED_MKDIR:

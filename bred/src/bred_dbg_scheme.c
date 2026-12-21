@@ -350,46 +350,6 @@ void bred_dbg_scheme_free_host_val(void* ptr) {
     free(hv);
 }
 
-static KmHostValue dbg_scm_host_val_clone(const KmHostValue* src) {
-    if (!src)
-        return km_host_nil();
-    switch (src->kind) {
-    case KM_HOST_BOOL:
-        return km_host_bool(src->as.boolean);
-    case KM_HOST_INT:
-        return km_host_int(src->as.integer);
-    case KM_HOST_UINT64:
-        return km_host_uint64(src->as.uinteger);
-    case KM_HOST_FLOAT:
-        return km_host_float(src->as.floating);
-    case KM_HOST_STRING:
-        return km_host_string_dup(src->as.string ? src->as.string : "");
-    case KM_HOST_SYMBOL:
-        return km_host_symbol_dup(src->as.string ? src->as.string : "");
-    case KM_HOST_PAIR:
-        return km_host_pair_new(dbg_scm_host_val_clone(src->as.pair.car), dbg_scm_host_val_clone(src->as.pair.cdr));
-    case KM_HOST_LIST: {
-        KmHostValue lv = km_host_list_new(src->as.list.count);
-        for (size_t i = 0; i < src->as.list.count; ++i) {
-            km_host_list_push(&lv, dbg_scm_host_val_clone(&src->as.list.items[i]));
-        }
-        return lv;
-    }
-    case KM_HOST_VECTOR: {
-        KmHostValue vec = km_host_vector_new(src->as.list.count);
-        for (size_t i = 0; i < src->as.list.count; ++i) {
-            km_host_vector_push(&vec, dbg_scm_host_val_clone(&src->as.list.items[i]));
-        }
-        return vec;
-    }
-    case KM_HOST_BYTEVECTOR:
-        return km_host_bytevector_dup(src->as.bytes.data, src->as.bytes.len);
-    case KM_HOST_NIL:
-    default:
-        return km_host_nil();
-    }
-}
-
 static bool dbg_scm_is_alist(const KmHostValue* hv) {
     if (!hv || hv->kind != KM_HOST_LIST || hv->as.list.count == 0u)
         return false;
@@ -585,7 +545,7 @@ static void dbg_scm_populate_var_from_host_val(BredDbgVar*        out,
     if (out->has_children) {
         KmHostValue* copy = malloc(sizeof(KmHostValue));
         if (copy) {
-            *copy                = dbg_scm_host_val_clone(hv);
+            *copy                = km_host_value_clone(hv);
             out->is_host_scheme  = true;
             out->host_scheme_val = copy;
         }

@@ -1342,6 +1342,10 @@ static bool bred_cmd_redo(BredEditor* ed) {
 static bool bred_cmd_eval_buffer(BredEditor* ed) {
     return bred_editor_eval_buffer(ed);
 }
+static bool bred_cmd_eval_expression(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_EVAL_EXPR, "");
+    return true;
+}
 static bool bred_cmd_eval_last_sexp(BredEditor* ed) {
     return bred_editor_eval_before_point(ed);
 }
@@ -2371,6 +2375,10 @@ static void bred_register_builtins(BredEditor* ed) {
          bred_cmd_quit_editor},
         {"quit-window", "Buffers & Files", "Close read-only help or list buffer", bred_cmd_quit_window},
         {"eval-last-sexp", "Scheme", "Evaluate s-expression before point", bred_cmd_eval_last_sexp},
+        {"eval-expression",
+         "Scheme",
+         "Evaluate a Scheme expression read from the minibuffer",
+         bred_cmd_eval_expression},
         {"eval-buffer", "Scheme", "Evaluate entire active buffer as Scheme", bred_cmd_eval_buffer},
         {"execute-extended-command", "Scheme", "Run a named command via minibuffer", bred_cmd_mx},
         {"load-file", "Scheme", "Load and evaluate a Scheme file from disk", bred_cmd_load_file},
@@ -2478,6 +2486,75 @@ static void bred_register_builtins(BredEditor* ed) {
     for (size_t i = 0; i < sizeof(REGS) / sizeof(REGS[0]); ++i) {
         bred_cmd_register(&ed->cmds, &ed->cmd_count, &ed->cmd_cap, REGS[i].name, REGS[i].cat, REGS[i].doc, REGS[i].fn);
     }
+
+    /* Commands that may wait for user input; keep in sync with REGS. */
+    static const char* const PROMPTS[] = {
+        "string-rectangle",
+        "point-to-register",
+        "jump-to-register",
+        "copy-to-register",
+        "insert-register",
+        "find-file",
+        "dired",
+        "project-find-file",
+        "grep",
+        "project-grep-regexp",
+        "compile",
+        "recompile",
+        "make-run",
+        "make-run-phony",
+        "make-run-non-phony",
+        "make-set-compile",
+        "make-set-var",
+        "project-set-transient-dir",
+        "async-shell-command",
+        "xref-find-definitions",
+        "imenu",
+        "occur",
+        "switch-to-buffer",
+        "close-tab",
+        "kill-buffer",
+        "save-buffer",
+        "write-file",
+        "save-buffers-kill-terminal",
+        "execute-extended-command",
+        "eval-expression",
+        "load-file",
+        "isearch-forward",
+        "isearch-backward",
+        "isearch-forward-regexp",
+        "isearch-backward-regexp",
+        "query-replace",
+        "query-replace-regexp",
+        "goto-line",
+        "describe-key",
+        "describe-command",
+        "apropos-command",
+        "dbg-start",
+        "dbg-attach",
+        "dbg-continue",
+        "dbg-bp-condition",
+        "dbg-add-watch",
+        "dbg-add-scheme-watch",
+        "dbg-eval",
+        "dbg-mem-view",
+        "dbg-pair-array",
+        "dbg-set-page-size",
+        "bible",
+        "bible-goto",
+        "bible-translation",
+        "bible-add-translation",
+        "bible-link",
+        "bible-download",
+        "bible-search",
+        "bible-load-local",
+    };
+    for (size_t p = 0; p < sizeof(PROMPTS) / sizeof(PROMPTS[0]); ++p) {
+        for (size_t i = 0; i < ed->cmd_count; ++i) {
+            if (strcmp(ed->cmds[i].name, PROMPTS[p]) == 0)
+                ed->cmds[i].prompts = true;
+        }
+    }
 }
 
 static void bred_register_default_bindings(BredEditor* ed) {
@@ -2582,6 +2659,7 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"M-g g", "goto-line"},
         {"M-x", "execute-extended-command"},
         {"C-x C-e", "eval-last-sexp"},
+        {"M-:", "eval-expression"},
         {"C-x C-s", "save-buffer"},
         {"Cmd-s", "save-buffer"},
         {"C-x C-w", "write-file"},
@@ -2971,6 +3049,10 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     ed->last_cmd_was_dabbrev = false;
     if (strcmp(cmd_name, "dabbrev-expand") != 0)
         bred_dabbrev_reset(ed);
+    /* Decided up front: cmd_name may point into the binding table, which the command can rebind or grow. */
+    const bool keep_uarg = strcmp(cmd_name, "universal-argument") == 0 ||
+                           strcmp(cmd_name, "kmacro-end-and-call-macro") == 0 ||
+                           strcmp(cmd_name, "execute-extended-command") == 0;
     bred_sync_buf_from_active_pane(ed);
     const BredPane* prev_ap                    = bred_editor_active_pane(ed);
     size_t          prev_buf_idx               = prev_ap ? prev_ap->buffer_idx : 0u;
@@ -2986,9 +3068,8 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
     }
     bool ok = false;
     if (cmd->is_scheme) {
-        char out[512] = {0};
         char err[256] = {0};
-        if (!km_cartridge_eval(ed->scheme, cmd->scheme_expr, out, sizeof(out), err, sizeof(err))) {
+        if (!bred_scheme_run_action(ed, &cmd->action, err, sizeof(err))) {
             snprintf(ed->echo, sizeof(ed->echo), "Command error: %.200s", err);
             ed->bell_triggered = true;
             ok                 = false;
@@ -3007,10 +3088,8 @@ bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name) {
             bred_project_echo_diagnostic_at_point(ed);
         }
     }
-    if (strcmp(cmd_name, "universal-argument") != 0 && strcmp(cmd_name, "kmacro-end-and-call-macro") != 0 &&
-        strcmp(cmd_name, "execute-extended-command") != 0) {
+    if (!keep_uarg)
         bred_uarg_reset(ed);
-    }
     return ok;
 }
 

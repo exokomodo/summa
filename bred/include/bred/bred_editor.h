@@ -46,6 +46,7 @@ typedef enum {
     BRED_MINI_QREPL_ACT,
     BRED_MINI_GOTO_LINE,
     BRED_MINI_LOAD_FILE,
+    BRED_MINI_EVAL_EXPR,
     BRED_MINI_DIRED,
     BRED_MINI_DIRED_MKDIR,
     BRED_MINI_CONFIRM_DIRED_DELETE,
@@ -110,9 +111,14 @@ typedef enum {
 } BredHookKind;
 
 typedef struct {
-    char** items;
-    size_t count;
-    size_t cap;
+    KmHostValue action;   /* procedure, or legacy expression string */
+    uint32_t    init_gen; /* init load that added the hook; 0 when added outside init */
+} BredHook;
+
+typedef struct {
+    BredHook* items;
+    size_t    count;
+    size_t    cap;
 } BredHookList;
 
 typedef struct {
@@ -260,6 +266,8 @@ typedef struct BredEditor {
     bool                   has_custom_theme;
     BredHookList           hooks[BRED_HOOK_COUNT];
     int                    hook_depth;
+    uint32_t               init_gen;
+    bool                   loading_init;
     BredMiniHistory        repl_history;
     int                    repl_hist_pos;
     char                   repl_hist_draft[BRED_PATH_CAP];

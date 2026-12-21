@@ -662,6 +662,9 @@ static void bred_mb_submit(BredEditor* ed) {
         if (bred_scheme_load_file(ed, arg, err, sizeof(err))) {
             snprintf(ed->echo, sizeof(ed->echo), "Loaded %.200s", arg);
         }
+    } else if (mode == BRED_MINI_EVAL_EXPR && arg[0]) {
+        if (!bred_editor_eval_cstr(ed, arg, nullptr, 0u))
+            ed->bell_triggered = true;
     } else if (mode == BRED_MINI_WRITE_FILE && arg[0]) {
         if (!bred_editor_save_active_buffer(ed, arg)) {
             snprintf(ed->echo, sizeof(ed->echo), "Failed to write %.200s", arg);
