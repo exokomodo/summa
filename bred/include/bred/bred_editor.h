@@ -107,12 +107,22 @@ typedef enum {
     BRED_HOOK_AFTER_SAVE = 0,
     BRED_HOOK_FIND_FILE,
     BRED_HOOK_MODE,
+    BRED_HOOK_PRE_COMMAND,
+    BRED_HOOK_POST_COMMAND,
+    BRED_HOOK_AFTER_CHANGE,
+    BRED_HOOK_BEFORE_SAVE,
+    BRED_HOOK_BUFFER_SWITCH,
+    BRED_HOOK_KILL_BUFFER,
+    BRED_HOOK_WINDOW_CHANGE,
+    BRED_HOOK_EXIT,
     BRED_HOOK_COUNT,
 } BredHookKind;
 
 typedef struct {
-    KmHostValue action;   /* procedure, or legacy expression string */
-    uint32_t    init_gen; /* init load that added the hook; 0 when added outside init */
+    KmHostValue action;    /* procedure, or legacy expression string */
+    uint32_t    init_gen;  /* init load that added the hook; 0 when added outside init */
+    uint32_t    failures;  /* in a row */
+    uint64_t    buffer_id; /* 0 for a global hook */
 } BredHook;
 
 typedef struct {
@@ -279,6 +289,15 @@ typedef struct BredEditor {
     bool                   has_custom_theme;
     BredHookList           hooks[BRED_HOOK_COUNT];
     int                    hook_depth;
+    int                    command_depth;
+    char                   hook_report[BRED_ECHO_CAP]; /* callback error to show again once the step is over */
+    uint64_t               last_buffer_id;
+    uint64_t               seen_buffer_id; /* active buffer and window layout when their hooks last ran */
+    uint64_t               seen_windows;
+    struct BredTimer*      timers;
+    int64_t                last_timer_id;
+    double                 last_input_s;
+    double                 test_clock_s; /* when positive, timers read this instead of the system clock */
     uint32_t               init_gen;
     bool                   loading_init;
     BredMiniHistory        repl_history;
@@ -399,6 +418,8 @@ bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_pat
 size_t      bred_editor_open_file(BredEditor* ed, const char* path);
 size_t      bred_editor_find_or_create_buffer(BredEditor* ed, const char* name);
 size_t      bred_editor_find_buffer(const BredEditor* ed, const char* name);
+uint64_t    bred_editor_buffer_id(BredEditor* ed, size_t idx);
+size_t      bred_editor_find_buffer_id(const BredEditor* ed, uint64_t id);
 bool        bred_editor_kill_buffer(BredEditor* ed, size_t idx);
 bool        bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx);
 float       bred_tab_bar_height(const BredEditor* ed);
@@ -411,6 +432,7 @@ bool        bred_editor_next_tab(BredEditor* ed);
 bool        bred_editor_previous_tab(BredEditor* ed);
 bool        bred_editor_close_tab(BredEditor* ed, size_t idx);
 BredBuffer* bred_editor_active_buffer(BredEditor* ed);
+size_t      bred_editor_active_buffer_idx(BredEditor* ed);
 BredPane*   bred_editor_active_pane(BredEditor* ed);
 
 void        bred_editor_ensure_layout(BredEditor* ed);

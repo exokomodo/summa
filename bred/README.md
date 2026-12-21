@@ -149,8 +149,12 @@ replaces it in place.
 
 `(defcmd "name" body ...)` is shorthand for a command without a doc string. Both functions still
 accept an expression string in place of the procedure. An error raised by a command or hook is
-reported in the echo area and leaves everything registered. `reload-init` replaces the hooks that
-init files added earlier and keeps hooks added any other way.
+reported in the echo area; a hook or repeating timer that fails three times in a row is removed.
+`reload-init` replaces the hooks and timers that init files added earlier and keeps the others.
+
+There are hooks for commands, edits, saving, buffer switches, window changes, and exit, each global
+or local to one buffer. `bred/run-at-time` and `bred/run-with-idle-timer` run a procedure later. See
+[Hooks](lisp/EXTENDING.md#hooks) and [Timers](lisp/EXTENDING.md#timers).
 
 Two procedures describe the running editor as association lists:
 

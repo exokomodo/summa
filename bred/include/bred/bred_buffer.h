@@ -77,7 +77,17 @@ typedef struct {
     uint32_t mode;
 } BredDiredEntry;
 
+/* Edits since the change hooks last ran, merged: lines start..old_end became start..end. 0-based, inclusive. */
+typedef struct {
+    bool   pending;
+    size_t start;
+    size_t end;
+    size_t old_end;
+} BredChange;
+
 typedef struct BredBuffer {
+    uint64_t        id; /* set by bred_editor_buffer_id on first use; indices and names can change, this cannot */
+    BredChange      change;
     char            name[BRED_NAME_CAP];
     char            path[BRED_PATH_CAP];
     char            project_dir[BRED_PATH_CAP];

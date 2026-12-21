@@ -16,16 +16,33 @@ bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override);
 bool bred_scheme_load_file(BredEditor* ed, const char* path, char* err_buf, size_t err_cap);
 bool bred_scheme_reload_init(BredEditor* ed);
 
-int bred_scheme_run_hooks(BredEditor* ed, BredHookKind kind);
-/* Hook and command actions are a procedure (KM_HOST_PROC) or a legacy expression string (KM_HOST_STRING). */
-bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action);
-bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action_or_null);
+enum {
+    BRED_CALLBACK_MAX_FAILURES = 3, /* in a row, before a hook or timer is removed */
+    BRED_CALLBACK_MAX_ARGS     = 8,
+};
+
+/* Runs the global hooks and those local to the buffer, or to any buffer when buf_idx is BRED_INVALID_IDX. Hooks run
+ * arbitrary Scheme: buffer and pane pointers and indices are stale afterwards. */
+int bred_scheme_run_hooks(BredEditor* ed, BredHookKind kind, size_t buf_idx, size_t argc, const KmHostValue* argv);
+/* Runs the after-change, buffer-switch and window-change hooks for what happened since the last call. They wait for
+ * this because the code that edits text and moves windows holds pointers. Does nothing inside a command or hook. */
+void bred_scheme_run_pending_hooks(BredEditor* ed);
+/* Makes the current state the one that later changes are measured against. */
+void bred_scheme_reset_pending_hooks(BredEditor* ed);
+/* Hook and command actions are a procedure (KM_HOST_PROC) or a legacy expression string (KM_HOST_STRING).
+ * buffer_id is 0 for a global hook. */
+bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action, uint64_t buffer_id);
+bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action_or_null, uint64_t buffer_id);
+void bred_scheme_drop_buffer_hooks(BredEditor* ed, uint64_t buffer_id);
+/* Logs a hook or timer error and shows it, again at the end of the step in case the step wrote something else. */
+void bred_scheme_report(BredEditor* ed, const char* msg);
 bool bred_scheme_run_action(BredEditor* ed, const KmHostValue* action, char* err_buf, size_t err_cap);
 
-/* Calls a procedure with zero or one argument. `out` may be null; otherwise the caller frees it. */
+/* Calls a procedure with up to BRED_CALLBACK_MAX_ARGS arguments. `out` may be null; otherwise the caller frees it. */
 bool bred_scheme_call(BredEditor*        ed,
                       const KmHostValue* proc,
-                      const KmHostValue* arg_or_null,
+                      size_t             argc,
+                      const KmHostValue* argv,
                       KmHostValue*       out,
                       char*              err_buf,
                       size_t             err_cap);

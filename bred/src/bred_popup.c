@@ -122,7 +122,7 @@ static void bred_popup_select(BredEditor* ed, size_t index) {
     ed->popup.on_select    = km_host_nil();
     bred_popup_close(ed);
     char err[256] = {0};
-    if (!bred_scheme_call(ed, &proc, &arg, nullptr, err, sizeof(err))) {
+    if (!bred_scheme_call(ed, &proc, 1u, &arg, nullptr, err, sizeof(err))) {
         snprintf(ed->echo, sizeof(ed->echo), "Popup error: %.200s", err);
         bred_editor_log(ed, ed->echo);
         ed->bell_triggered = true;

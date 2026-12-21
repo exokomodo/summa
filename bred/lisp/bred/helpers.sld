@@ -19,8 +19,9 @@
                               (cdr entry))))
         pairs))
 
-    (define (bred/on-hook! hook-name proc)
-      (bred/add-hook! hook-name proc))
+    ; opts: [local?]
+    (define (bred/on-hook! hook-name proc . opts)
+      (apply bred/add-hook! hook-name proc opts))
 
     ; opts: [doc [category [prompts?]]]
     (define (bred/define-simple-command! name proc . opts)

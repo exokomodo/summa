@@ -8,6 +8,7 @@
 #include <bred/bred_process.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
+#include <bred/bred_timer.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -650,15 +651,14 @@ static void bred_dispatch_prefix_stroke(BredEditor*   ed,
     bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
 }
 
-void bred_editor_update(BredEditor* ed, const KmInputState* input) {
-    if (!ed || !input)
-        return;
+static void bred_update_step(BredEditor* ed, const KmInputState* input) {
     ed->update_tick++;
     bred_shell_poll(ed);
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
     bred_process_poll(ed);
+    bred_timer_poll(ed);
     bred_dbg_poll(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)
@@ -904,4 +904,12 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
         }
     }
+}
+
+void bred_editor_update(BredEditor* ed, const KmInputState* input) {
+    if (!ed || !input)
+        return;
+    bred_timer_note_input(ed, input);
+    bred_update_step(ed, input);
+    bred_scheme_run_pending_hooks(ed);
 }

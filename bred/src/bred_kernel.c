@@ -4,6 +4,7 @@
 #include <bred/bred_kernel.h>
 #include <bred/bred_process.h>
 #include <bred/bred_scheme.h>
+#include <bred/bred_timer.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -573,7 +574,9 @@ static bool bred_mcp_eval_scheme(const SummaJsonValue* args, char* out, size_t c
         return true;
     }
     (void)bred_process_poll(&st->editor); /* `bred --mcp` has no update loop, so callbacks run between calls */
+    bred_timer_poll(&st->editor);
     bool ok = bred_editor_eval_cstr(&st->editor, expr, out, cap);
+    bred_scheme_run_pending_hooks(&st->editor);
     *is_err = !ok;
     return true;
 }
