@@ -618,6 +618,7 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
+    bred_process_poll(ed);
     bred_dbg_poll(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)

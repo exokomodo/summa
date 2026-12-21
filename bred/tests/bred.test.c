@@ -11,6 +11,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <summa/scheme/scheme.h>
 #include <summa/test/test.h>
 #include <sys/stat.h>
 #include <terminal/terminal_kernel.h>
@@ -1580,6 +1581,188 @@ static void test_scheme_defcmd_describe_bindings_and_ttf(void) {
     SUMMA_TEST_ASSERT(km_png_encode(eng.fb.width, eng.fb.height, eng.fb.pixels, &png, &png_len));
     SUMMA_TEST_ASSERT(png_len > 1024u);
     free(png);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
+static bool eval_is(BredEditor* ed, const char* expr, const char* expected) {
+    char       out[512] = {0};
+    const bool ok       = bred_editor_eval_cstr(ed, expr, out, sizeof(out)) && strcmp(out, expected) == 0;
+    if (!ok)
+        fprintf(stderr, "eval_is: %s\n  expected %s\n  got      %s\n", expr, expected, out);
+    return ok;
+}
+
+static void test_scheme_procedure_commands(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor      ed   = {0};
+    BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+
+    /* A closure keeps its lexical environment, which nothing but the registry references, across a GC. */
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(let ((n 40) (self #f)) (set! self (lambda () (set! n (+ n 1)) self"
+                              " (bred/message! (number->string n))))"
+                              " (bred/define-command! \"counter\" self \"Count things up\" \"My Tools\" #t))",
+                              "#t"));
+    summa_scheme_collect_cycles();
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "counter"));
+    SUMMA_TEST_ASSERT_EQ_STR("41", ed.echo);
+    summa_scheme_collect_cycles();
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "counter"));
+    SUMMA_TEST_ASSERT_EQ_STR("42", ed.echo);
+
+    /* Help treats it like any C command. */
+    SCOPED_CSTR(menu, bred_help_build_menu(ed.cmds, ed.cmd_count, ed.binds, ed.bind_count)) {
+        SUMMA_TEST_ASSERT(strstr(menu, "## My Tools\n  counter") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(menu, "Count things up") != nullptr);
+    }
+    const BredCommand* counter = bred_cmd_find(ed.cmds, ed.cmd_count, "counter");
+    SCOPED_CSTR(desc, bred_help_build_command(counter, ed.binds, ed.bind_count)) {
+        SUMMA_TEST_ASSERT(strstr(desc, "Category : My Tools") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(desc, "Summary  : Count things up") != nullptr);
+    }
+    SCOPED_CSTR(apro, bred_help_build_apropos("things up", ed.cmds, ed.cmd_count, ed.binds, ed.bind_count)) {
+        SUMMA_TEST_ASSERT(strstr(apro, "counter") != nullptr);
+    }
+
+    /* More categories than help-menu used to hold. */
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(do ((i 0 (+ i 1))) ((= i 40) #t)"
+                              " (let ((s (number->string i)))"
+                              "  (bred/define-command! (string-append \"cat-cmd-\" s) (lambda () i) \"\""
+                              "   (string-append \"cat-\" s))))",
+                              "#t"));
+    SCOPED_CSTR(menu, bred_help_build_menu(ed.cmds, ed.cmd_count, ed.binds, ed.bind_count)) {
+        SUMMA_TEST_ASSERT(strstr(menu, "## cat-39\n  cat-cmd-39") != nullptr);
+    }
+
+    /* Redefinition replaces in place, including over a legacy string and from inside the running command. */
+    const size_t count = ed.cmd_count;
+    SUMMA_TEST_ASSERT(
+        eval_is(&ed,
+                "(bred/define-command! \"counter\""
+                " \"(begin (bred/define-command! \\\"counter\\\""
+                " (lambda () (bred/define-command! \\\"counter\\\" (lambda () (bred/message! \\\"third\\\")))"
+                " (bred/message! \\\"second\\\"))) (bred/message! \\\"first\\\"))\")",
+                "#t"));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "counter"));
+    SUMMA_TEST_ASSERT_EQ_STR("first", ed.echo);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "counter"));
+    SUMMA_TEST_ASSERT_EQ_STR("second", ed.echo);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "counter"));
+    SUMMA_TEST_ASSERT_EQ_STR("third", ed.echo);
+    SUMMA_TEST_ASSERT_EQ(count, ed.cmd_count);
+
+    /* Errors land in the echo area and leave the command registered. */
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/define-command! \"boom\" (lambda () (error \"kaboom\")))", "#t"));
+    for (int i = 0; i < 2; ++i) {
+        ed.echo[0] = '\0';
+        SUMMA_TEST_ASSERT(!bred_editor_exec_command(&ed, "boom"));
+        SUMMA_TEST_ASSERT(strstr(ed.echo, "Command error: ") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(ed.echo, "kaboom") != nullptr);
+    }
+    char out[256] = {0};
+    SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(&ed, "(bred/define-command! \"bad\" 42)", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(bred_cmd_find(ed.cmds, ed.cmd_count, "bad") == nullptr);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
+static void test_scheme_procedure_hooks(void) {
+    char init_path[128];
+    snprintf(init_path, sizeof(init_path), "/tmp/bred_hook_init_%d.scm", (int)getpid());
+    const char* init_src = "(define init-hits 0)\n"
+                           "(bred/add-hook! \"mode-hook\" (lambda () (set! init-hits (+ init-hits 1))))\n";
+    write_test_file(init_path, init_src, strlen(init_src));
+
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor      ed   = {0};
+    BredInitOptions opts = {.init_file = init_path};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+
+    /* eq? procedures register once; one hook failing reports and does not stop the others. */
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(begin (define hits 0) (define (bump) (set! hits (+ hits 1)))"
+                              " (bred/add-hook! \"mode-hook\" (lambda () (error \"hook-boom\")))"
+                              " (bred/add-hook! \"mode-hook\" bump) (bred/add-hook! \"mode-hook\" bump)"
+                              " (bred/add-hook! \"mode-hook\" (lambda () (bred/message! \"later\"))))",
+                              "#t"));
+    summa_scheme_collect_cycles();
+    for (int i = 0; i < 2; ++i) {
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "scheme-mode"));
+        SUMMA_TEST_ASSERT(strstr(ed.echo, "Hook error: ") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(ed.echo, "hook-boom") != nullptr);
+    }
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(list hits init-hits)", "(2 2)"));
+
+    /* reload-init replaces init's own lambdas and keeps hooks added elsewhere. */
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "reload-init"));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "reload-init"));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "scheme-mode"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(list hits init-hits)", "(3 1)"));
+
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/remove-hook! \"mode-hook\" (lambda () 1))", "#f"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/remove-hook! \"mode-hook\" bump)", "#t"));
+    /* A hook may clear its own list while it runs. */
+    SUMMA_TEST_ASSERT(
+        eval_is(&ed,
+                "(begin (bred/add-hook! \"mode-hook\" (lambda () (bred/remove-hook! \"mode-hook\")))"
+                " (bred/run-hooks! \"mode-hook\") (list (bred/run-hooks! \"mode-hook\") hits init-hits))",
+                "(0 3 2)"));
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+    remove(init_path);
+}
+
+static void test_scheme_list_commands_and_eval_expression(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor      ed   = {0};
+    BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(begin (define (find-cmd name) (let loop ((cs (bred/list-commands)))"
+                              "  (cond ((null? cs) #f) ((equal? (cdr (assq 'name (car cs))) name) (car cs))"
+                              "        (else (loop (cdr cs))))))"
+                              " (define (field name key) (cdr (assq key (find-cmd name)))) #t)",
+                              "#t"));
+    char total[32];
+    snprintf(total, sizeof(total), "%zu", ed.cmd_count);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(length (bred/list-commands))", total));
+    snprintf(total, sizeof(total), "%zu", ed.bind_count);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(length (bred/list-bindings))", total));
+    for (size_t i = 0; i < ed.cmd_count; ++i)
+        SUMMA_TEST_ASSERT(ed.cmds[i].doc[0] != '\0');
+
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(find-cmd \"goto-line\")",
+                              "((name . \"goto-line\") (doc . \"Jump cursor to 1-based line number\")"
+                              " (category . \"Search\") (keys \"M-g g\") (prompts . #t) (scheme . #f))"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"forward-char\" 'keys)", "(\"C-f\" \"Right\")"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"forward-char\" 'prompts)", "#f"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"sort-lines\" 'keys)", "()"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"sort-lines\" 'scheme)", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"regex-occur\" 'prompts)", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(car (bred/list-bindings))", "((key . \"C-f\") (command . \"forward-char\"))"));
+
+    /* M-: reads an expression and echoes its value, or the error. */
+    send_key_step(&eng, &ed, ';', KM_MOD_ALT | KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_EVAL_EXPR, ed.mini_mode);
+    send_text_step(&eng, &ed, "(* 6 7)");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ_STR("=> 42", ed.echo);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "eval-expression"));
+    send_text_step(&eng, &ed, "(car 5)");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(strstr(ed.echo, "Eval error: ") != nullptr);
 
     bred_editor_free(&ed);
     km_engine_free(&eng);
@@ -5290,6 +5473,127 @@ static void test_shift_tab_dedent(void) {
     }
 }
 
+/* Editing and motion step by whole codepoints; invalid bytes step one at a time. */
+static void test_multibyte_editing(void) {
+    const char* const chars[] = {"\xc3\xa9", "\xe2\x80\x99", "\xf0\x9f\x98\x80"}; /* 2, 3 and 4 bytes */
+
+    SCOPED_BRED_ENG(eng, 800u, 600u)
+    SCOPED_BRED_ED(ed, eng) {
+        SUMMA_TEST_ASSERT(eng != nullptr && ed != nullptr);
+        BredBuffer* const buf = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(buf != nullptr);
+
+        for (size_t i = 0; i < sizeof(chars) / sizeof(chars[0]); ++i) {
+            const size_t n = strlen(chars[i]);
+            char         text[16];
+            snprintf(text, sizeof(text), "I%sm", chars[i]);
+
+            /* Left and Right cross the whole character */
+            SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, text));
+            buf->cursor_col = 1u;
+            bred_buffer_move(buf, 0, 1);
+            SUMMA_TEST_ASSERT_EQ(1u + n, buf->cursor_col);
+            bred_buffer_move(buf, 0, -1);
+            SUMMA_TEST_ASSERT_EQ(1u, buf->cursor_col);
+
+            /* From a column inside the character they still land on a boundary */
+            for (size_t inside = 2u; inside < 1u + n; ++inside) {
+                buf->cursor_col = inside;
+                bred_buffer_move(buf, 0, 1);
+                SUMMA_TEST_ASSERT_EQ(1u + n, buf->cursor_col);
+                buf->cursor_col = inside;
+                bred_buffer_move(buf, 0, -1);
+                SUMMA_TEST_ASSERT(buf->cursor_col <= 1u);
+            }
+
+            /* Backspace, then a single undo and redo */
+            buf->cursor_col = 1u + n;
+            bred_editor_sync_pane_from_buf(ed);
+            send_key_step(eng, ed, KM_KEY_BACKSPACE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("Im", buf->lines[0].text);
+            SUMMA_TEST_ASSERT_EQ(1u, buf->cursor_col);
+            SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+            SUMMA_TEST_ASSERT_EQ_STR(text, buf->lines[0].text);
+            SUMMA_TEST_ASSERT_EQ(1u + n, buf->cursor_col);
+            SUMMA_TEST_ASSERT(bred_buffer_redo(buf));
+            SUMMA_TEST_ASSERT_EQ_STR("Im", buf->lines[0].text);
+
+            /* Delete, then a single undo */
+            SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, text));
+            buf->cursor_col = 1u;
+            bred_editor_sync_pane_from_buf(ed);
+            send_key_step(eng, ed, KM_KEY_DELETE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("Im", buf->lines[0].text);
+            SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+            SUMMA_TEST_ASSERT_EQ_STR(text, buf->lines[0].text);
+
+            /* Backspaces over ASCII and multi-byte characters coalesce into one undo step */
+            SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, text));
+            buf->cursor_col = 2u + n;
+            for (int k = 0; k < 3; ++k)
+                SUMMA_TEST_ASSERT(bred_buffer_backspace(buf, true));
+            SUMMA_TEST_ASSERT_EQ_STR("", buf->lines[0].text);
+            SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+            SUMMA_TEST_ASSERT_EQ_STR(text, buf->lines[0].text);
+
+            /* Vertical motion does not land inside a character */
+            char two_lines[32];
+            snprintf(two_lines, sizeof(two_lines), "ab\n%s", chars[i]);
+            SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, two_lines));
+            buf->cursor_line = 0;
+            buf->cursor_col  = 1u;
+            buf->goal_col    = 1u;
+            bred_buffer_move_vert(buf, 1);
+            SUMMA_TEST_ASSERT_EQ(1u, buf->cursor_line);
+            SUMMA_TEST_ASSERT_EQ(0u, buf->cursor_col);
+
+            /* Minibuffer: Backspace, Delete, Left, Right */
+            bred_minibuffer_open(ed, BRED_MINI_WRITE_FILE, text);
+            ed->mini_select_all = false;
+            ed->mini_cursor     = 1u;
+            send_key_step(eng, ed, KM_KEY_RIGHT, 0);
+            SUMMA_TEST_ASSERT_EQ(1u + n, ed->mini_cursor);
+            send_key_step(eng, ed, KM_KEY_LEFT, 0);
+            SUMMA_TEST_ASSERT_EQ(1u, ed->mini_cursor);
+            send_key_step(eng, ed, KM_KEY_DELETE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("Im", ed->mini_input);
+
+            bred_minibuffer_open(ed, BRED_MINI_WRITE_FILE, text);
+            ed->mini_select_all = false;
+            ed->mini_cursor     = 1u + n;
+            send_key_step(eng, ed, KM_KEY_BACKSPACE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("Im", ed->mini_input);
+            SUMMA_TEST_ASSERT_EQ(1u, ed->mini_cursor);
+
+            /* Incremental search has its own Backspace */
+            bred_minibuffer_open(ed, BRED_MINI_ISEARCH_FWD, "");
+            snprintf(ed->mini_input, sizeof(ed->mini_input), "I%s", chars[i]);
+            ed->mini_cursor     = 1u + n;
+            ed->mini_select_all = false;
+            send_key_step(eng, ed, KM_KEY_BACKSPACE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("I", ed->mini_input);
+            SUMMA_TEST_ASSERT_EQ(1u, ed->mini_cursor);
+            ed->mini_mode = BRED_MINI_NONE;
+        }
+
+        /* Invalid bytes (a truncated sequence, then a stray continuation) go one at a time */
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "a\xe2\x80|\x99"));
+        buf->cursor_col = 5u;
+        SUMMA_TEST_ASSERT(bred_buffer_backspace(buf, true));
+        SUMMA_TEST_ASSERT_EQ_STR("a\xe2\x80|", buf->lines[0].text);
+        buf->cursor_col = 3u;
+        SUMMA_TEST_ASSERT(bred_buffer_backspace(buf, true));
+        SUMMA_TEST_ASSERT_EQ_STR("a\xe2|", buf->lines[0].text);
+
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "a\xe2\x80|"));
+        buf->cursor_col = 1u;
+        SUMMA_TEST_ASSERT(bred_buffer_delete_char(buf, true));
+        SUMMA_TEST_ASSERT_EQ_STR("a\x80|", buf->lines[0].text);
+        SUMMA_TEST_ASSERT(bred_buffer_delete_char(buf, true));
+        SUMMA_TEST_ASSERT_EQ_STR("a|", buf->lines[0].text);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -5308,6 +5612,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_sexpr_scanner_edge_cases);
     SUMMA_TEST_RUN(test_disk_scheme_runtime_typed_api_and_hooks);
     SUMMA_TEST_RUN(test_scheme_defcmd_describe_bindings_and_ttf);
+    SUMMA_TEST_RUN(test_scheme_procedure_commands);
+    SUMMA_TEST_RUN(test_scheme_procedure_hooks);
+    SUMMA_TEST_RUN(test_scheme_list_commands_and_eval_expression);
     SUMMA_TEST_RUN(test_dired_and_fuzzy_project_find_file);
     SUMMA_TEST_RUN(test_grep_compile_and_jump_to_error);
     SUMMA_TEST_RUN(test_compile_recompile_history_async_and_scheme_api);
@@ -5331,5 +5638,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_multi_buffer_tab_bar_and_navigation);
     SUMMA_TEST_RUN(test_bred_fallback_font_preserved_across_zoom_and_scheme_api);
     SUMMA_TEST_RUN(test_shift_tab_dedent);
+    SUMMA_TEST_RUN(test_multibyte_editing);
     return summa_test_end();
 }
