@@ -38,6 +38,12 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Goto line: ";
     case BRED_MINI_LOAD_FILE:
         return "Load Scheme file: ";
+    case BRED_MINI_EXT_LOAD:
+        return "Load extension: ";
+    case BRED_MINI_EXT_RELOAD:
+        return "Reload extension: ";
+    case BRED_MINI_EXT_UNLOAD:
+        return "Unload extension: ";
     case BRED_MINI_EVAL_EXPR:
         return "Eval: ";
     case BRED_MINI_DIRED:

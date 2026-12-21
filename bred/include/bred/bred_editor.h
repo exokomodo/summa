@@ -100,6 +100,9 @@ typedef enum {
     BRED_MINI_BIBLE_CONFIRM_DOWNLOAD,
     BRED_MINI_BIBLE_SEARCH,
     BRED_MINI_BIBLE_LOAD_LOCAL,
+    BRED_MINI_EXT_LOAD,
+    BRED_MINI_EXT_RELOAD,
+    BRED_MINI_EXT_UNLOAD,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -113,6 +116,7 @@ typedef enum {
 typedef struct {
     KmHostValue action;   /* procedure, or legacy expression string */
     uint32_t    init_gen; /* init load that added the hook; 0 when added outside init */
+    uint32_t    owner;    /* extension that added the hook (bred_extension.h), or 0 */
 } BredHook;
 
 typedef struct {
@@ -288,6 +292,7 @@ typedef struct BredEditor {
     struct BredDbgState*   dbg;
     struct BredBagitState* bagit;
     struct BredBibleState* bible;
+    struct BredExtState*   ext;
     uint32_t               dbg_cond_bp_id;
     bool                   windmove_shift_arrows;
 

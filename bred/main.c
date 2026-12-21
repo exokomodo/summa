@@ -11,7 +11,7 @@
 static void print_usage(void) {
     printf("Usage: bred [options] [file ...]\n");
     printf("  -h, --help       Show this help message and exit\n");
-    printf("  -q, --no-init    Skip loading user init (~/.config/bred/init.scm or ~/.bred.scm)\n");
+    printf("  -q, --no-init    Skip user init (~/.config/bred/init.scm or ~/.bred.scm) and extensions\n");
     printf("  --init PATH      Load PATH as user init Scheme file\n");
     printf("  --lisp-dir DIR   Override runtime bred/lisp/ directory\n");
     printf("  --headless       Run without opening an SDL3 window\n");
