@@ -214,6 +214,21 @@ void test_vm_rest_params_and_arity_errors(void) {
     assert_vm_error("(define (g a b) (+ a b)) (define (c f) (f 1)) (c g)", "expects 2 argument");
 }
 
+void test_vm_tail_call_rest_does_not_release_stale_register(void) {
+    /* g has exactly two registers, so h's empty rest list lands one past g's frame, in a slot spill's
+     * return left holding an already released reference to keep. The tail call must not release it again. */
+    assert_vm_prints("(define keep (list 1 2 3))"
+                     "(define (h a b . rest) rest)"
+                     "(define (touch x) (pair? x))"
+                     "(define (spill a b c) (touch c) (touch c) a)"
+                     "(define (g) (h 1 2))"
+                     "(define (run) (spill 0 0 keep) (g) (list (list 'x 'y 'z) (list 'p 'q 'r)))"
+                     "(run)"
+                     "(define junk (list (list 'x 'y 'z) (list 'p 'q 'r)))"
+                     "keep",
+                     "(1 2 3)");
+}
+
 void test_vm_builtin_shadowing_mutation_and_self_rebind(void) {
     /* Lexical shadowing of VM fast-ops must bypass fast-ops cleanly. */
     assert_vm_prints("(let ((+ *)"
@@ -781,6 +796,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_vm_mutable_boxes_and_callcc);
     SUMMA_TEST_RUN(test_vm_letrec_internal_define_and_cycle_gc);
     SUMMA_TEST_RUN(test_vm_rest_params_and_arity_errors);
+    SUMMA_TEST_RUN(test_vm_tail_call_rest_does_not_release_stale_register);
     SUMMA_TEST_RUN(test_vm_builtin_shadowing_mutation_and_self_rebind);
     SUMMA_TEST_RUN(test_vm_numeric_overflow_float_rational_complex_nan);
     SUMMA_TEST_RUN(test_vm_multishot_callcc_dynamic_wind_parameterize);
