@@ -17,7 +17,8 @@
           (scheme file)
           (summa regex)
           (bred core)
-          (bred text))
+          (bred text)
+          (bred compile))
   (begin
     (define (bred/install-make!)
       (bred/define-command! "make-run" (lambda () (bred/make-pick! "all" #f))

@@ -994,9 +994,7 @@ static bool db_dbg_discover_daybreak_exe(const BredEditor* ed, const BredDbgDayb
     }
     char root[BRED_PATH_CAP] = {0};
     if (ed) {
-        if (ed->project_active_root[0])
-            snprintf(root, sizeof(root), "%s", ed->project_active_root);
-        else if (ed->project_root[0])
+        if (ed->project_root[0])
             snprintf(root, sizeof(root), "%s", ed->project_root);
         else
             (void)bred_project_detect_root(ed, root, sizeof(root));
@@ -1070,9 +1068,7 @@ static bool db_dbg_discover_include_root(
     }
     char root[BRED_PATH_CAP] = {0};
     if (ed) {
-        if (ed->project_active_root[0])
-            snprintf(root, sizeof(root), "%s", ed->project_active_root);
-        else if (ed->project_root[0])
+        if (ed->project_root[0])
             snprintf(root, sizeof(root), "%s", ed->project_root);
         else
             (void)bred_project_detect_root(ed, root, sizeof(root));

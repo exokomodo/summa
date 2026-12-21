@@ -537,7 +537,6 @@ bool bred_editor_shrink_window(BredEditor* ed) {
 void bred_editor_tick(BredEditor* ed) {
     if (!ed)
         return;
-    bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
     bred_process_poll(ed);
@@ -713,7 +712,6 @@ bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
         if (ed->panes[i - 1u].side != BRED_SIDE_NONE && ed->panes[i - 1u].buffer_idx == idx)
             bred_editor_delete_window_id(ed, ed->panes[i - 1u].id);
     }
-    bred_project_on_buffer_killed(ed, idx);
     bred_bagit_on_buffer_killed(ed, idx);
     bred_bible_on_buffer_killed(ed, idx);
     bred_buffer_free(&ed->buffers[idx]);
@@ -1489,8 +1487,8 @@ static bool bred_cmd_toggle_word_wrap(BredEditor* ed) {
 static bool bred_cmd_next_error_in_file(BredEditor* ed) {
     return bred_project_next_error_in_file(ed);
 }
-static bool bred_cmd_previous_error(BredEditor* ed) {
-    return bred_project_previous_error(ed);
+static bool bred_cmd_previous_error_in_file(BredEditor* ed) {
+    return bred_project_previous_error_in_file(ed);
 }
 static bool bred_cmd_undo(BredEditor* ed) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
@@ -1807,77 +1805,6 @@ static bool bred_cmd_mx(BredEditor* ed) {
     bred_minibuffer_open(ed, BRED_MINI_MX, "");
     return true;
 }
-static bool bred_cmd_dired(BredEditor* ed) {
-    char        initial[BRED_PATH_CAP] = {};
-    BredBuffer* buf                    = bred_editor_active_buffer(ed);
-    if (buf && buf->path[0]) {
-        if (buf->kind == BRED_BUF_DIRED) {
-            bred_project_normalize_path(buf->path, initial, sizeof(initial));
-        } else {
-            const char* slash = strrchr(buf->path, '/');
-            if (slash && slash > buf->path) {
-                size_t len = (size_t)(slash - buf->path);
-                if (len < sizeof(initial)) {
-                    memcpy(initial, buf->path, len);
-                    initial[len] = '\0';
-                }
-            } else {
-                bred_project_normalize_path(".", initial, sizeof(initial));
-            }
-        }
-    } else if (ed->project_root[0]) {
-        bred_project_normalize_path(ed->project_root, initial, sizeof(initial));
-    } else if (ed->transient_project_dir[0]) {
-        bred_project_normalize_path(ed->transient_project_dir, initial, sizeof(initial));
-    } else {
-        bred_project_normalize_path(".", initial, sizeof(initial));
-    }
-    size_t ilen = strlen(initial);
-    if (ilen > 1u && ilen + 1u < sizeof(initial) && initial[ilen - 1u] != '/') {
-        initial[ilen]      = '/';
-        initial[ilen + 1u] = '\0';
-    }
-    bred_minibuffer_open(ed, BRED_MINI_DIRED, initial);
-    return true;
-}
-static bool bred_cmd_project_find_file(BredEditor* ed) {
-    return bred_project_find_file_open(ed);
-}
-static bool bred_cmd_grep(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_GREP, ed->last_grep_query);
-    return true;
-}
-static bool bred_cmd_grep_regexp(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_GREP_REGEXP, ed->last_grep_query);
-    return true;
-}
-static bool bred_cmd_compile(BredEditor* ed) {
-    bool had_uarg = false;
-    (void)bred_uarg_take(ed, &had_uarg);
-    ed->compile_pending_dir[0] = '\0';
-    ed->compile_pending_cmd[0] = '\0';
-    if (had_uarg) {
-        char init_dir[BRED_PATH_CAP] = {};
-        if (ed->last_compile_dir[0]) {
-            snprintf(init_dir, sizeof(init_dir), "%.511s", ed->last_compile_dir);
-        } else if (!bred_project_detect_root(ed, init_dir, sizeof(init_dir))) {
-            snprintf(init_dir, sizeof(init_dir), ".");
-        }
-        bred_minibuffer_open(ed, BRED_MINI_COMPILE_DIR, init_dir);
-    } else {
-        bred_minibuffer_open(ed, BRED_MINI_COMPILE, ed->last_compile_cmd);
-    }
-    return true;
-}
-static bool bred_cmd_recompile(BredEditor* ed) {
-    return bred_project_recompile(ed);
-}
-static bool bred_cmd_compile_kill(BredEditor* ed) {
-    return bred_project_compile_kill(ed);
-}
-static bool bred_cmd_next_error(BredEditor* ed) {
-    return bred_project_next_error(ed);
-}
 static bool bred_cmd_universal_argument(BredEditor* ed) {
     return bred_uarg_command(ed);
 }
@@ -1960,7 +1887,6 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     ed->pending_len       = 0;
     memset(ed->pending_strokes, 0, sizeof(ed->pending_strokes));
     bred_uarg_reset(ed);
-    bred_project_find_file_clear(ed);
     bred_kmacro_abort_recording(ed);
     if (ed->kmacro_replaying)
         ed->bell_triggered = true;
@@ -2335,33 +2261,16 @@ static void bred_register_builtins(BredEditor* ed) {
          "Toggle Shift+Arrow directional pane focus",
          bred_cmd_windmove_default_keybindings},
         {"find-file", "Buffers & Files", "Open a file into a buffer", bred_cmd_find_file},
-        {"dired", "Buffers & Files", "Browse a directory in *dired* buffer", bred_cmd_dired},
-        {"project-find-file", "Project & Build", "Fuzzy find a file in workspace root", bred_cmd_project_find_file},
-        {"grep", "Project & Build", "Search project files into *grep* buffer", bred_cmd_grep},
-        {"project-grep-regexp",
-         "Project & Build",
-         "Regex search project files into *grep* buffer",
-         bred_cmd_grep_regexp},
-        {"compile",
-         "Project & Build",
-         "Run compile command async into *compilation* (C-u overrides dir)",
-         bred_cmd_compile},
-        {"recompile",
-         "Project & Build",
-         "Re-run last compile command in saved directory without prompting",
-         bred_cmd_recompile},
-        {"compile-kill",
-         "Project & Build",
-         "Interrupt and kill running *compilation* process group",
-         bred_cmd_compile_kill},
         {"term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
         {"ansi-term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
-        {"next-error", "Project & Build", "Jump to next *grep* or *compilation* match", bred_cmd_next_error},
         {"next-error-in-file",
          "Project & Build",
          "Jump to next diagnostic in active file",
          bred_cmd_next_error_in_file},
-        {"previous-error", "Project & Build", "Jump to previous diagnostic", bred_cmd_previous_error},
+        {"previous-error-in-file",
+         "Project & Build",
+         "Jump to previous diagnostic in active file",
+         bred_cmd_previous_error_in_file},
         {"universal-argument", "Macros", "Set numeric prefix count for next command", bred_cmd_universal_argument},
         {"kmacro-start-macro", "Macros", "Start recording keyboard macro events", bred_cmd_kmacro_start},
         {"kmacro-end-macro", "Macros", "Stop recording keyboard macro", bred_cmd_kmacro_end},
@@ -2484,12 +2393,6 @@ static void bred_register_builtins(BredEditor* ed) {
         const char* labels; /* BredCommand.prompt_labels */
     } PROMPTS[] = {
         {"find-file", "Find file"},
-        {"dired", "Directory"},
-        {"project-find-file", "Project file (fuzzy)"},
-        {"grep", "Search text"},
-        {"project-grep-regexp", "Search regexp"},
-        {"compile", "Directory (only with a prefix argument)|Shell command|Save modified buffers? (y/n, only if any)"},
-        {"recompile", "Shell command (only without a previous one)|Save modified buffers? (y/n, only if any)"},
         {"switch-to-buffer", "Buffer name"},
         {"close-tab", "Discard changes? (y/n, only if modified)"},
         {"kill-buffer", "Buffer name (empty for the current one)|Discard changes? (y/n, only if modified)"},
@@ -2597,7 +2500,7 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"RET", "newline"},
         {"C-o", "open-line"},
         {"M-n", "next-error-in-file"},
-        {"M-p", "previous-error"},
+        {"M-p", "previous-error-in-file"},
         {"C-/", "undo"},
         {"C-_", "undo"},
         {"Cmd-z", "undo"},
@@ -2613,9 +2516,6 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-M-r", "isearch-backward-regexp"},
         {"M-%", "query-replace"},
         {"C-M-%", "query-replace-regexp"},
-        {"C-c C-k", "compile-kill"},
-        {"C-c c", "recompile"},
-        {"C-c C", "compile"},
         {"C-c t", "term"},
         {"M-x", "execute-extended-command"},
         {"C-x C-e", "eval-last-sexp"},
@@ -2628,12 +2528,8 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"Cmd-q", "save-buffers-kill-terminal"},
         {"C-x C-f", "find-file"},
         {"Cmd-o", "find-file"},
-        {"C-x d", "dired"},
         {"C-x g", "bagit-status"},
-        {"C-x p f", "project-find-file"},
         {"C-x p g", "project-grep-regexp"},
-        {"Cmd-p", "project-find-file"},
-        {"C-x `", "next-error"},
         {"C-u", "universal-argument"},
         {"C-x (", "kmacro-start-macro"},
         {"C-x )", "kmacro-end-macro"},
@@ -2689,8 +2585,6 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"S-F5", "dbg-stop"},
         {"C-S-F5", "dbg-restart"},
         {"F6", "dbg-pause"},
-        {"F7", "recompile"},
-        {"S-F7", "compile"},
         {"F9", "dbg-toggle-breakpoint"},
         {"F10", "dbg-step-over"},
         {"F11", "dbg-step-into"},
@@ -2887,8 +2781,22 @@ size_t bred_editor_open_file(BredEditor* ed, const char* path) {
     if (!ed || !path || !*path)
         return BRED_INVALID_IDX;
     struct stat st = {};
-    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
-        return bred_dired_open(ed, path);
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        /* Directories open in dired, which bred/lisp/project.scm defines. */
+        char err[256]           = {0};
+        char dir[BRED_PATH_CAP] = {0};
+        if (!bred_project_normalize_path(path, dir, sizeof(dir)))
+            snprintf(dir, sizeof(dir), "%s", path);
+        KmHostValue arg = km_host_string_dup(dir);
+        const bool  ok  = bred_scheme_call_global(ed, "bred/dired", 1u, &arg, err, sizeof(err));
+        km_host_value_free(&arg);
+        if (!ok) {
+            snprintf(ed->echo, sizeof(ed->echo), "Dired: %.200s", err);
+            ed->bell_triggered = true;
+            return BRED_INVALID_IDX;
+        }
+        return bred_editor_active_buffer_idx(ed);
+    }
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (strcmp(ed->buffers[i].path, path) == 0) {
             if (ed->buffers[i].project_dir[0] == '\0') {

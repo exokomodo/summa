@@ -49,9 +49,6 @@ typedef struct {
 
 typedef enum {
     BRED_BUF_NORMAL = 0,
-    BRED_BUF_DIRED,
-    BRED_BUF_GREP,
-    BRED_BUF_COMPILE,
     BRED_BUF_TERM,
     BRED_BUF_DBG_CONSOLE,
     BRED_BUF_BAGIT,
@@ -71,13 +68,6 @@ typedef struct {
     KmHostValue action; /* owned Scheme procedure */
 } BredButton;
 
-typedef struct {
-    char     name[256];
-    bool     is_dir;
-    uint64_t size;
-    uint32_t mode;
-} BredDiredEntry;
-
 /* Edits since the change hooks last ran, merged: lines start..old_end became start..end. 0-based, inclusive. */
 typedef struct {
     bool   pending;
@@ -87,26 +77,23 @@ typedef struct {
 } BredChange;
 
 typedef struct BredBuffer {
-    BredChange      change;
-    char            name[BRED_NAME_CAP];
-    char            path[BRED_PATH_CAP];
-    char            project_dir[BRED_PATH_CAP];
-    BredMajorMode   mode; /* index in `modes` */
-    BredBufferKind  kind;
-    BredDiredEntry* dired_entries;
-    size_t          dired_entry_count;
-    size_t          dired_entry_cap;
-    BredLine*       lines;
-    size_t          line_count;
-    size_t          line_cap;
-    size_t          cursor_line;
-    size_t          cursor_col;
-    size_t          goal_col;
-    bool            dirty;
-    bool            read_only;
-    bool            is_repl;
-    size_t          repl_prompt_line;
-    size_t          repl_prompt_col;
+    BredChange     change;
+    char           name[BRED_NAME_CAP];
+    char           path[BRED_PATH_CAP];
+    char           project_dir[BRED_PATH_CAP];
+    BredMajorMode  mode; /* index in `modes` */
+    BredBufferKind kind;
+    BredLine*      lines;
+    size_t         line_count;
+    size_t         line_cap;
+    size_t         cursor_line;
+    size_t         cursor_col;
+    size_t         goal_col;
+    bool           dirty;
+    bool           read_only;
+    bool           is_repl;
+    size_t         repl_prompt_line;
+    size_t         repl_prompt_col;
 
     BredEditOp*                 undo_ops;
     size_t                      undo_len;

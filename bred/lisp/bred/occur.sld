@@ -7,33 +7,45 @@
           (scheme cxr)
           (summa regex)
           (bred core)
-          (bred text))
+          (bred text)
+          (bred results))
   (begin
-    ; Called by commands.scm on every init load, since a library body runs only once.
+    ; Called by commands.scm on every init load, since a library body runs only once. Occur lists locations
+    ; through (bred results), so RET, next-error, and previous-error work in *occur*.
     (define (bred/install-occur!)
-      (let ((keys (bred/make-keymap)))
-        (bred/keymap-set! keys "RET" "occur-mode-goto-occurrence")
-        (bred/keymap-set! keys "n" "next-line")
-        (bred/keymap-set! keys "p" "previous-line")
-        (bred/keymap-set! keys "q" "quit-window")
-        (bred/define-mode! "Occur" #:keymap keys))
+      (bred/define-mode! "Occur" #:parent "Results")
       (bred/define-command! "occur" bred/occur! "List matching lines from buffer into *occur*" "Search"
                             '("Search text"))
       (bred/define-command! "occur-mode-goto-occurrence" bred/occur-goto-occurrence!
                             "Visit the occurrence on the current line of *occur*" "Search"))
 
-    ; Shows header and body in *occur*. Body lines read "source-name:line: text", which RET follows.
+    (define (non-empty-lines text)
+      (let loop ((xs (vector->list (text-lines text))) (acc '()))
+        (cond ((null? xs) (reverse acc))
+              ((string=? (car xs) "") (loop (cdr xs) acc))
+              (else (loop (cdr xs) (cons (car xs) acc))))))
+
+    ; Shows header and body in *occur*. Body lines read "source-name:line: text", which RET follows into the
+    ; active buffer; other "file:line:" lines open that file.
     (define (bred/show-occur! header body . source)
-      (let ((name (if (and (pair? source) (string? (car source))) (car source) (bred/buffer-name)))
-            (path (bred/buffer-path))
-            (text (string-append
-                    (if (string=? header "") "" (if (string-suffix? "\n" header) header (string-append header "\n")))
-                    (if (string=? body "") "(No matches found)\n" body))))
-        (bred/create-special-buffer! "*occur*" "Occur" #:revert (lambda () (bred/set-buffer-text! text #t)))
-        (bred/switch-buffer! "*occur*")
-        (bred/buffer-local-set! 'occur-source (cons name path))
-        (bred/set-point! (if (string=? header "") 1 2) 0)
-        #t))
+      (let* ((name (if (and (pair? source) (string? (car source))) (car source) (bred/buffer-name)))
+             (path (bred/buffer-path))
+             (own (if (string=? path "") (list 'buffer name) path))
+             (prefix (string-append name ":"))
+             (item (lambda (line)
+                     (let ((m (and (string-prefix? prefix line)
+                                   (regex-find "^(\\d+):" (substring line (string-length prefix) (string-length line)))))
+                           (other (bred/parse-location line)))
+                       (cond (m (list line own (string->number (cadr m)) 0 #f))
+                             (other (list line (car other) (cadr other) (caddr other) #f))
+                             (else #f)))))
+             (items (let loop ((xs (non-empty-lines body)) (acc '()))
+                      (cond ((null? xs) (reverse acc))
+                            ((item (car xs)) => (lambda (it) (loop (cdr xs) (cons it acc))))
+                            (else (loop (cdr xs) acc))))))
+        (bred/results-show! "*occur*" "Occur" (lambda () (list (non-empty-lines header) items)))))
+
+    (define (bred/occur-goto-occurrence!) (bred/results-visit-at-point!))
 
     (define (quote-regex text)
       (regex-replace-all "[\\\\.^$|?*+()\\[\\]{}]" text "\\\\$0"))
@@ -64,30 +76,4 @@
                           name)
                         (bred/message! (string-append "Occur: " (number->string count) " match(es) for \""
                                                       query "\""))))))))
-        #:initial last-query))
-
-    (define (buffer-with-path path)
-      (let loop ((names (bred/buffer-list)))
-        (cond ((or (null? names) (string=? path "")) #f)
-              ((string=? (bred/buffer-path (car names)) path) (car names))
-              (else (loop (cdr names))))))
-
-    (define (bred/occur-goto-occurrence!)
-      (let* ((source (bred/buffer-local-ref 'occur-source '("" . "")))
-             (text (bred/current-line))
-             (own (regex-find (string-append "^" (quote-regex (car source)) ":(\\d+):") text))
-             (other (regex-find "^\\s*([^:\\s]*[^:\\s\\d][^:\\s]*):(\\d+):" text))
-             (target (cond (own (car source)) (other (cadr other)) (else #f)))
-             (line (cond (own (string->number (cadr own))) (other (string->number (caddr other))) (else 0))))
-        (if (or (not target) (= line 0))
-            (fail! "No occurrence on current line")
-            (let ((name (or (buffer-with-path (cdr source))
-                            (and (member target (bred/buffer-list)) target)
-                            (and (member (car source) (bred/buffer-list)) (car source)))))
-              (cond (name (bred/switch-buffer! name))
-                    ((not (string=? (cdr source) "")) (bred/find-file! (cdr source))))
-              (if (and (not name) (string=? (cdr source) ""))
-                  (fail! (string-append "Source buffer '" target "' not found"))
-                  (begin
-                    (bred/goto-line! line)
-                    (bred/message! (string-append "Jumped to " (bred/buffer-name) ":" (number->string line)))))))))))
+        #:initial last-query))))

@@ -600,10 +600,6 @@ void bred_buffer_free(BredBuffer* buf) {
         bred_line_free(&buf->lines[i]);
     }
     free(buf->lines);
-    free(buf->dired_entries);
-    buf->dired_entries     = nullptr;
-    buf->dired_entry_count = 0;
-    buf->dired_entry_cap   = 0;
     bred_clear_undo_ops(buf);
     bred_syntax_cache_free(&buf->syntax_cache);
     terminal_kernel_destroy_embedded(buf->term);

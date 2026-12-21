@@ -369,7 +369,7 @@ server does not load the directory at startup, so load what you need by name.
   primitive edits another buffer by name; switch to it first.
 - Entries marked "→ ok" return `#t` on success and `#f` when the action could not be done.
 - A wrong argument type raises an error, as does editing a read-only buffer. Catch either with `guard`.
-- Older `bred-foo` spellings exist for the `bred/foo` primitives under fonts, compile, make, project, bagit, and bible.
+- Older `bred-foo` spellings exist for the `bred/foo` primitives under fonts, make, project, bagit, and bible.
   Use the `bred/` names.
 - `[x]` is optional. For an optional directory, `#f` means the default.
 
@@ -422,7 +422,7 @@ server does not load the directory at startup, so load what you need by name.
 - `(bred/project-files [dir])` → paths of the project's files relative to `dir`, the project root by default. Skips
   version control, build output, and ignored directories.
 - `(bred/jump-to-location! text [dir])` → `#t` after opening the `file:line[:col]` location found in `text`. A
-  relative file is taken from `dir`, else the last compile directory or project root.
+  relative file is taken from `dir`, else the project root.
 - `(bred/buffer-list)` → list of all buffer names.
 - `(bred/switch-buffer! name)` → ok. Creates the buffer if it does not exist.
 - `(bred/create-buffer! name)` → ok. Creates it without switching.
@@ -431,7 +431,7 @@ server does not load the directory at startup, so load what you need by name.
   Index counts from 0.
 - `(bred/next-tab!)` → ok. Shows the next buffer tab.
 - `(bred/previous-tab!)` → ok. Shows the previous buffer tab.
-- `(bred/find-file! path)` → ok. Opens or switches to a file; a directory opens in dired.
+- `(bred/find-file! path)` → ok. Opens or switches to a file; a directory opens in dired (`bred/dired`).
 - `(bred/save-buffer! [path])` → ok. `#f` when the buffer has no path and none is given.
 - `(bred/mark-clean!)` → ok. Marks the active buffer unmodified.
 - `(bred/split! direction)` → ok. `"right"` or `"below"`; any other string closes the other windows.
@@ -620,6 +620,7 @@ of minor modes.
 - `(bred/message! text)` → the text shown. Goes to the echo area and `*messages*`; cut at 240 bytes.
 - `(bred/bell! [text])` → `#f`. Rings the bell, shows `text` if given, and makes the running command count as failed.
   Return it from a command that cannot do its job.
+- `(bred/prefix-arg)` → the count that `C-u` gave the running command, or `#f` without one.
 - `(bred/show-help! text)` → ok. Shows `text` in `*help*`.
 - `(bred/last-command)` → name of the command that ran before the current one, or `""` when text was typed in between.
 - `(bred/messages [count])` → alist with `echo`, the echo area's text, and `messages`, the last `count` lines of
@@ -686,22 +687,26 @@ Color slots:
 - Debugger: `dbg-bp-fg`, `dbg-bp-disabled-fg`, `dbg-bp-cond-fg`, `dbg-pc-bg`, `dbg-pc-fg`, `dbg-frame-bg`,
   `dbg-changed-fg`.
 
-### Project and compile
+### Project, files, and diagnostics
 
 - `(bred/project-root)` → root directory of the active buffer's project, or `""`.
 - `(bred/project-transient-dir)` → the temporary project directory, or `""`.
 - `(bred/project-set-transient-dir! dir)` → ok. `#f` as `dir` clears it.
 - `(bred/project-clear-transient-dir!)` → `#t`.
-- `(bred/compile! command [dir [remember?]])` → ok, once started. Runs a shell command in the background, with output in
-  `*compilation*`. `dir` defaults to the project root. `remember?` `#f` leaves the command `bred/recompile!` repeats
-  alone.
-- `(bred/recompile!)` → ok. Repeats the last compile, or prompts when there is none.
-- `(bred/compile-kill!)` → ok. `#f` when nothing is running.
-- `(bred/compile-running?)` → `#t` while a compile is running.
-- `(bred/set-compile-command! command [dir])` → ok. Sets what `bred/recompile!` runs, without running it.
-- `(bred/compile-command)` → the last compile command, or `""`.
-- `(bred/compile-dir)` → the last compile directory, or `""`.
-- `(bred/set-compile-save-all! on?)` → `#t`. Whether compiling first saves every modified file.
+- `(bred/file-attributes path)` → alist about the file itself, not what a link points to, or `#f` when it does not
+  exist. Keys: `directory?` (also true for a link to a directory), `symlink?`, `size` in bytes, `mode` (the
+  permission bits, such as `#o644`), and `mtime` in seconds since 1970.
+- `(bred/make-directory! dir)` → ok. Creates missing parents too.
+- `(bred/delete-file! path)` → ok. Removes a file, or a directory that is empty.
+- `(bred/modified-buffers)` → list of the names of file buffers with unsaved changes.
+- `(bred/save-some-buffers!)` → number of buffers saved. Saves every buffer `bred/modified-buffers` names.
+- `(bred/set-diagnostics! diagnostics [dir])` → number kept. Replaces the diagnostics that the gutter marks, the echo
+  area shows at point, and `M-n` and `M-p` step through. Each is a list `(file line [col [severity [message]]])`:
+  lines and columns count from 1, with column 0 for none, and `severity` is `"error"`, `"warning"`, or anything else
+  for information. Relative `file` names are taken from `dir`, which defaults to the project root.
+
+Dired, grep, compile, and occur are written in Scheme on top of these; see
+[Editor features in Scheme](#editor-features-in-scheme).
 
 ### Processes
 
@@ -933,10 +938,57 @@ From `(bred text)`, small string helpers. Columns in Bred count bytes, so use th
 From `(bred edit)`: `indent-for-tab-command` and `dedent-line-or-region` for C-like and Lisp-like languages,
 `dabbrev-expand`, the registers (`C-x r SPC`, `j`, `s`, `i`), and the rectangles (`C-x r k`, `y`, `t`).
 
-From `(bred occur)`:
+From `(bred results)`, the location lists that `RET`, `next-error` (`` C-x ` ``), and `previous-error` use in `*grep*`,
+`*compilation*`, and `*occur*`. A list belongs to a buffer; `next-error` steps through the one shown or visited last.
+An entry is a list `(buffer-line target line col message)`, where `target` is a file path or `(buffer name)`, `col`
+counts from 1 with 0 for none, and `message` is a string or `#f`. Its modes take `Results` as their parent, which binds
+`RET`, `n`, `p`, and `g`:
 
-- `(bred/show-occur! header body [source-name])` → ok. Shows `*occur*`. Each `body` line should look like
-  `buffer-name:line: text` so that `RET` can jump to it.
+- `(bred/results-show! name mode compute)` → ok. Shows a list in a special buffer of `mode` and moves to its first
+  entry. `compute` takes no arguments and returns `(header-lines items)`, each item `(text target line col message)`;
+  `g` calls it again.
+- `(bred/results-reset! name [start])` → the new, empty list for buffer `name`, whose header ends before line `start`.
+- `(bred/results-add! name entry)` → unspecified. Adds an entry at the end.
+- `(bred/results-count name)` → number of entries, 0 when there is no list.
+- `(bred/results-first-line name)` → the line of the first entry, or the first line after the header.
+- `(bred/results-forget! name)` → unspecified. Drops the list, as killing its buffer does.
+- `(bred/results-visit-at-point!)` → unspecified. Visits the entry on the line of point; this is `RET`.
+- `(bred/next-error!)` and `(bred/previous-error!)` → unspecified. Visit the next or previous entry, or ring the bell.
+- `(bred/parse-location text)` → `(file line col rest)` for text that starts `file:line:` or `file:line:col:`, with
+  `col` 0 when absent, or `#f`.
+
+From `(bred compile)`, behind `compile` (`C-c C`, `S-F7`), `recompile` (`C-c c`, `F7`), and `compile-kill`
+(`C-c C-k`). `(bred make)` runs its targets through it:
+
+- `(bred/compile! command [dir [remember?]])` → ok, once started. Runs a shell command in the background, with output
+  in `*compilation*` and its `file:line:` locations as diagnostics. `dir` defaults to the project root. `remember?`
+  `#f` runs it as a task and leaves the command `bred/recompile!` repeats alone. A new compile ends a running one.
+- `(bred/recompile!)` → ok. Repeats the last compile in its directory, or prompts when there is none.
+- `(bred/compile-kill!)` → ok. `#f` when nothing is running.
+- `(bred/compile-running?)` → `#t` while a compile is running.
+- `(bred/compile-status)` → the exit code of the last compile, 128 plus the signal number when one ended it, or `#f`.
+- `(bred/set-compile-command! command [dir])` → ok. Sets what `bred/recompile!` runs, without running it. `""` as `dir`
+  means the project root; without `dir` the last one stays.
+- `(bred/compile-command)` → the last compile command, or `""`.
+- `(bred/compile-dir)` → the last compile directory, or `""`.
+- `(bred/set-compile-save-all! on?)` → `#t`. Whether compiling first saves every modified file.
+- `(bred/set-compile-ask-save! on?)` → `#t`. Whether compiling first asks to save modified files.
+- `(bred/default-directory)` → where a prompt for a directory starts: the listed directory in dired, the directory of
+  the buffer's file, or the project root.
+- `(bred/absolute-directory dir)` → `dir` made absolute against the project root and cleaned.
+
+`project.scm` imports both libraries and defines, globally:
+
+- `(bred/dired dir)` → the text shown. Lists `dir` in a `Dired` buffer and makes it the transient project directory.
+  `bred/find-file!` on a directory calls it.
+- `(bred/grep! query [regexp? [root]])` → the text shown. Lists the lines of the files under `root` (default the
+  project root) that contain `query` in `*grep*`. A true `regexp?` reads `query` as an extended regexp. A query without
+  upper-case letters ignores case.
+
+From `(bred occur)`, behind `occur` (`M-s o`):
+
+- `(bred/show-occur! header body [source-name])` → ok. Shows `*occur*` as a results list. Each `body` line should look
+  like `buffer-name:line: text`, or `file:line: text` for another file, so that `RET` can jump to it.
 
 From `(bred extras)`:
 

@@ -44,15 +44,6 @@ typedef enum {
     BRED_MINI_QREPL_TO,
     BRED_MINI_QREPL_ACT,
     BRED_MINI_EVAL_EXPR,
-    BRED_MINI_DIRED,
-    BRED_MINI_DIRED_MKDIR,
-    BRED_MINI_CONFIRM_DIRED_DELETE,
-    BRED_MINI_PROJECT_FIND_FILE,
-    BRED_MINI_GREP,
-    BRED_MINI_GREP_REGEXP,
-    BRED_MINI_COMPILE,
-    BRED_MINI_COMPILE_DIR,
-    BRED_MINI_CONFIRM_COMPILE_SAVE,
     BRED_MINI_DBG_LAUNCH,
     BRED_MINI_DBG_ATTACH,
     BRED_MINI_DBG_BP_COND,
@@ -330,30 +321,14 @@ typedef struct BredEditor {
     uint32_t               dbg_cond_bp_id;
     bool                   windmove_shift_arrows;
 
-    char                    project_root[BRED_PATH_CAP];
-    char                    transient_project_dir[BRED_PATH_CAP];
-    char                    project_active_root[BRED_PATH_CAP];
-    char**                  project_files;
-    size_t                  project_file_count;
-    char                    dired_action_dir[BRED_PATH_CAP];
-    char                    dired_delete_path[BRED_PATH_CAP];
-    bool                    dired_delete_is_dir;
-    char                    last_grep_query[BRED_PATH_CAP];
-    char                    last_compile_cmd[BRED_PATH_CAP];
-    char                    last_compile_dir[BRED_PATH_CAP];
-    int                     last_compile_status;
-    char                    compile_pending_cmd[BRED_PATH_CAP];
-    char                    compile_pending_dir[BRED_PATH_CAP];
-    bool                    compile_save_all;
-    bool                    compile_prompt_save;
-    struct BredCompileProc* compile_proc;
-    struct BredProcess*     processes; /* started from Scheme, oldest first */
-    int64_t                 last_process_id;
-    BredErrorLoc*           error_locs;
-    size_t                  error_loc_count;
-    size_t                  error_loc_cap;
-    size_t                  error_loc_next;
-    char                    error_base_dir[BRED_PATH_CAP];
+    char                project_root[BRED_PATH_CAP];
+    char                transient_project_dir[BRED_PATH_CAP];
+    struct BredProcess* processes; /* started from Scheme, oldest first */
+    int64_t             last_process_id;
+    BredErrorLoc*       error_locs;
+    size_t              error_loc_count;
+    size_t              error_loc_cap;
+    size_t              error_loc_next;
 
     bool            kmacro_recording;
     bool            kmacro_replaying;

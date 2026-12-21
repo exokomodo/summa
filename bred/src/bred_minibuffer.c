@@ -293,7 +293,7 @@ bool bred_minibuffer_push_candidate(BredEditor* ed, const char* s) {
 }
 
 bool bred_minibuffer_is_fuzzy(const BredEditor* ed) {
-    return ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE || (ed->mini_mode == BRED_MINI_SCHEME && ed->prompt.fuzzy);
+    return ed->mini_mode == BRED_MINI_SCHEME && ed->prompt.fuzzy;
 }
 
 typedef struct {
@@ -342,9 +342,7 @@ static void bred_prompt_update_fuzzy(BredEditor* ed) {
 }
 
 static void bred_mb_on_input_edited(BredEditor* ed) {
-    if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE) {
-        bred_project_update_fuzzy_candidates(ed);
-    } else if (bred_minibuffer_is_fuzzy(ed)) {
+    if (bred_minibuffer_is_fuzzy(ed)) {
         bred_prompt_update_fuzzy(ed);
     } else {
         bred_minibuffer_clear_candidates(ed);
@@ -642,7 +640,6 @@ bool bred_minibuffer_complete(BredEditor* ed) {
             }
         }
     } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE ||
-               ed->mini_mode == BRED_MINI_DIRED || ed->mini_mode == BRED_MINI_COMPILE_DIR ||
                ed->mini_mode == BRED_MINI_DBG_LAUNCH || ed->mini_mode == BRED_MINI_BIBLE_LOAD_LOCAL) {
         bred_mb_complete_paths(ed, pfx);
     } else if (bred_bible_is_minibuffer_mode(ed->mini_mode)) {
@@ -723,62 +720,6 @@ static void bred_mb_submit(BredEditor* ed) {
         ed->kmacro_from_mx = true;
         bred_editor_exec_command(ed, arg);
         ed->kmacro_from_mx = false;
-    } else if (mode == BRED_MINI_DIRED) {
-        bred_dired_open(ed, arg);
-    } else if (mode == BRED_MINI_DIRED_MKDIR) {
-        bred_dired_create_dir(ed, arg);
-    } else if (mode == BRED_MINI_PROJECT_FIND_FILE) {
-        const char* pick                = chosen[0] ? chosen : (arg[0] ? arg : nullptr);
-        char        full[BRED_PATH_CAP] = {};
-        if (pick) {
-            if (pick[0] == '/' || !ed->project_active_root[0]) {
-                snprintf(full, sizeof(full), "%.511s", pick);
-            } else {
-                bred_project_path_join(ed->project_active_root, pick, full, sizeof(full));
-            }
-        }
-        bred_project_find_file_clear(ed);
-        if (full[0]) {
-            bred_editor_open_file(ed, full);
-        } else {
-            snprintf(ed->echo, sizeof(ed->echo), "No matching project file");
-            ed->bell_triggered = true;
-        }
-    } else if (mode == BRED_MINI_GREP) {
-        bred_project_grep(ed, arg, nullptr);
-    } else if (mode == BRED_MINI_GREP_REGEXP) {
-        bred_project_grep_regexp(ed, arg, nullptr);
-    } else if (mode == BRED_MINI_COMPILE_DIR) {
-        if (!arg[0]) {
-            ed->compile_pending_dir[0] = '\0';
-        } else {
-            char        norm[BRED_PATH_CAP] = {};
-            struct stat st                  = {};
-            if (!bred_project_normalize_path(arg, norm, sizeof(norm)) || stat(norm, &st) != 0 ||
-                !S_ISDIR(st.st_mode)) {
-                snprintf(ed->echo, sizeof(ed->echo), "Not a directory: %.180s", arg);
-                ed->bell_triggered = true;
-                return;
-            }
-            snprintf(ed->compile_pending_dir, sizeof(ed->compile_pending_dir), "%.511s", norm);
-        }
-        bred_minibuffer_open(ed, BRED_MINI_COMPILE, ed->last_compile_cmd);
-    } else if (mode == BRED_MINI_COMPILE) {
-        char dir[BRED_PATH_CAP] = {};
-        snprintf(dir, sizeof(dir), "%.511s", ed->compile_pending_dir);
-        ed->compile_pending_dir[0] = '\0';
-        if (!arg[0]) {
-            snprintf(ed->echo, sizeof(ed->echo), "Compile command is empty");
-            ed->bell_triggered = true;
-            return;
-        }
-        if (!ed->compile_save_all && ed->compile_prompt_save && bred_project_has_modified_buffers(ed)) {
-            snprintf(ed->compile_pending_cmd, sizeof(ed->compile_pending_cmd), "%.511s", arg);
-            snprintf(ed->compile_pending_dir, sizeof(ed->compile_pending_dir), "%.511s", dir);
-            bred_minibuffer_open(ed, BRED_MINI_CONFIRM_COMPILE_SAVE, "");
-            return;
-        }
-        bred_project_compile_start(ed, arg, dir[0] ? dir : nullptr);
     } else if (bred_bagit_is_minibuffer_mode(mode)) {
         bred_bagit_minibuffer_submit(ed, mode, arg);
     } else if (bred_bible_is_minibuffer_mode(mode)) {
@@ -1349,15 +1290,12 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
 }
 
 static void bred_mb_quit(BredEditor* ed) {
-    ed->mini_mode              = BRED_MINI_NONE;
-    ed->mini_input[0]          = '\0';
-    ed->mini_cursor            = 0;
-    ed->mini_select_all        = false;
-    ed->compile_pending_cmd[0] = '\0';
-    ed->compile_pending_dir[0] = '\0';
+    ed->mini_mode       = BRED_MINI_NONE;
+    ed->mini_input[0]   = '\0';
+    ed->mini_cursor     = 0;
+    ed->mini_select_all = false;
     bred_uarg_reset(ed);
     bred_minibuffer_clear_candidates(ed);
-    bred_project_find_file_clear(ed);
     if (ed->kmacro_replaying)
         ed->bell_triggered = true;
     snprintf(ed->echo, sizeof(ed->echo), "Quit");
@@ -1452,7 +1390,6 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     }
 
     if (ed->mini_mode == BRED_MINI_CONFIRM_QUIT || ed->mini_mode == BRED_MINI_CONFIRM_KILL ||
-        ed->mini_mode == BRED_MINI_CONFIRM_DIRED_DELETE || ed->mini_mode == BRED_MINI_CONFIRM_COMPILE_SAVE ||
         ed->mini_mode == BRED_MINI_BAGIT_CONFIRM_DISCARD || ed->mini_mode == BRED_MINI_BIBLE_CONFIRM_DOWNLOAD) {
         const char ans = bred_mb_yes_no(input);
         if (ans == 'y') {
@@ -1460,21 +1397,10 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
             ed->mini_mode           = BRED_MINI_NONE;
             if (mode == BRED_MINI_CONFIRM_QUIT) {
                 ed->quit_requested = true;
-            } else if (mode == BRED_MINI_CONFIRM_DIRED_DELETE) {
-                bred_dired_confirm_delete(ed);
             } else if (mode == BRED_MINI_BAGIT_CONFIRM_DISCARD) {
                 (void)bred_bagit_confirm_discard(ed);
             } else if (mode == BRED_MINI_BIBLE_CONFIRM_DOWNLOAD) {
                 (void)bred_bible_confirm_download(ed);
-            } else if (mode == BRED_MINI_CONFIRM_COMPILE_SAVE) {
-                char cmd[BRED_PATH_CAP] = {};
-                char dir[BRED_PATH_CAP] = {};
-                snprintf(cmd, sizeof(cmd), "%.511s", ed->compile_pending_cmd);
-                snprintf(dir, sizeof(dir), "%.511s", ed->compile_pending_dir);
-                ed->compile_pending_cmd[0] = '\0';
-                ed->compile_pending_dir[0] = '\0';
-                (void)bred_project_save_modified_buffers(ed);
-                bred_project_compile_start(ed, cmd, dir[0] ? dir : nullptr);
             } else if (ed->confirm_buf_idx < ed->buffer_count) {
                 char kname[BRED_NAME_CAP];
                 snprintf(kname, sizeof(kname), "%.63s", ed->buffers[ed->confirm_buf_idx].name);
@@ -1482,19 +1408,9 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
                 snprintf(ed->echo, sizeof(ed->echo), "Killed buffer %.200s", kname);
             }
         } else if (ans == 'n') {
-            BredMinibufferMode mode  = ed->mini_mode;
-            ed->mini_mode            = BRED_MINI_NONE;
-            ed->dired_delete_path[0] = '\0';
-            ed->dired_delete_is_dir  = false;
-            if (mode == BRED_MINI_CONFIRM_COMPILE_SAVE) {
-                char cmd[BRED_PATH_CAP] = {};
-                char dir[BRED_PATH_CAP] = {};
-                snprintf(cmd, sizeof(cmd), "%.511s", ed->compile_pending_cmd);
-                snprintf(dir, sizeof(dir), "%.511s", ed->compile_pending_dir);
-                ed->compile_pending_cmd[0] = '\0';
-                ed->compile_pending_dir[0] = '\0';
-                bred_project_compile_start(ed, cmd, dir[0] ? dir : nullptr);
-            } else if (mode == BRED_MINI_BIBLE_CONFIRM_DOWNLOAD) {
+            BredMinibufferMode mode = ed->mini_mode;
+            ed->mini_mode           = BRED_MINI_NONE;
+            if (mode == BRED_MINI_BIBLE_CONFIRM_DOWNLOAD) {
                 bred_bible_cancel_download(ed);
                 snprintf(ed->echo, sizeof(ed->echo), "Bible download cancelled");
             } else {
@@ -1667,8 +1583,6 @@ static bool bred_mini_is_single_key(const BredEditor* ed) {
     case BRED_MINI_QREPL_ACT:
     case BRED_MINI_CONFIRM_QUIT:
     case BRED_MINI_CONFIRM_KILL:
-    case BRED_MINI_CONFIRM_DIRED_DELETE:
-    case BRED_MINI_CONFIRM_COMPILE_SAVE:
     case BRED_MINI_BAGIT_CONFIRM_DISCARD:
     case BRED_MINI_BIBLE_CONFIRM_DOWNLOAD:
         return true;
@@ -1721,7 +1635,7 @@ bool bred_minibuffer_answer(BredEditor* ed, const char* text) {
     }
 
     bred_mb_on_input_edited(ed);
-    /* project-find-file reports a miss itself; the other pickers would just close. */
+    /* A fuzzy prompt with nothing left to pick would just close, so say why. */
     const bool no_match = bred_minibuffer_is_fuzzy(ed) && ed->mini_cand_count == 0;
     bred_mb_submit(ed);
     if (no_match && !bred_minibuffer_waiting(ed) && !ed->bell_triggered) {
