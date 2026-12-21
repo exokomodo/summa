@@ -17,7 +17,7 @@ Put this in `~/.config/bred/init.scm`, then run `M-x reload-init`. `C-c u` now u
   (bred/set-buffer-text! (string-upcase (bred/buffer-text)))
   (bred/message! "Upcased buffer"))
 
-(bred/define-command! "upcase-buffer" "(my/upcase-buffer!)" "Upcase the whole buffer")
+(bred/define-command! "upcase-buffer" my/upcase-buffer! "Upcase the whole buffer")
 (bred/bind-key! "C-c u" "upcase-buffer")
 ```
 
@@ -58,10 +58,11 @@ R7RS-large: `list`, `vector`, `sort`, `set`, `charset`, `hash-table`, `ilist`, `
 
 ## Commands and keys
 
-A command is a name, an expression **string**, and an optional doc string (up to 255 bytes). The string is evaluated in
-the global environment on each call, so it can only reach global names. Passing a procedure is an error.
+A command is a name, a procedure of no arguments, and optionally a doc string (up to 255 bytes), a category, and whether
+it prompts for input. An expression string, evaluated in the global environment on each call, also works in place of the
+procedure.
 
-`defcmd`, a macro from `commands.scm`, wraps a body in a closure and registers it for you, without a doc string:
+`defcmd`, a macro from `commands.scm`, wraps a body in a procedure and registers it for you, without a doc string:
 
 ```scheme
 (defcmd "insert-todo"
@@ -79,8 +80,8 @@ and `Cmd-`. Named keys are `SPC`, `TAB`, `RET`, `ESC`, `BACKSPACE`, `DELETE`, `L
 
 ## Hooks
 
-Three hooks exist, and all of them are global. Each takes an expression string, evaluated with no arguments; read the
-state you need from the active buffer.
+Three hooks exist, and all of them are global. Each takes a procedure of no arguments, or an expression
+string; read the state you need from the active buffer.
 
 | Hook              | Runs after                                                       |
 | ----------------- | ---------------------------------------------------------------- |
@@ -92,11 +93,11 @@ state you need from the active buffer.
 (define (my/greet-mode)
   (bred/message! (string-append "Mode: " (bred/buffer-mode))))
 
-(bred/add-hook! "mode-hook" "(my/greet-mode)")
+(bred/add-hook! "mode-hook" my/greet-mode)
 ```
 
-Adding the same string twice keeps one copy, so an init file can be reloaded safely. Register a call to a named
-procedure, as above, and redefining the procedure updates the hook. Changing the string adds a second hook instead.
+Adding the same procedure (`eq?`) or string twice keeps one copy. `reload-init` replaces the hooks that init files added
+earlier and keeps the others.
 An error in a hook goes to `*messages*` and the remaining hooks still run.
 
 ## Evaluate and reload
@@ -111,7 +112,7 @@ An error in a hook goes to `*messages*` and the remaining hooks still run.
 | `--eval EXPR`          | Evaluate at startup; combine with `--headless` for scripts |
 | MCP `bred/eval_scheme` | Evaluate `expr` in the running editor                      |
 
-- Reloading re-evaluates into the same environment. Removed definitions, commands, bindings, and hooks stay until
+- Reloading re-evaluates into the same environment. Removed definitions, commands, and bindings stay until
   restart.
 - An imported `.sld` library is cached. Editing the file and importing it again has no effect until Bred restarts, so
   develop in a `.scm` file and move it into a library once it settles.
@@ -183,7 +184,9 @@ The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `
 
 ### Commands, keys, and messages
 
-- `(bred/define-command! name expr [doc])` → ok. `expr` is a string.
+- `(bred/define-command! name proc [doc [category [prompts?]]])` → ok. `proc` can also be an expression string.
+- `(bred/list-commands)` → list of alists with `name`, `doc`, `category`, `keys`, `prompts`, and `scheme`.
+- `(bred/list-bindings)` → list of alists with `key` and `command`.
 - `(bred/exec-command! name)` → ok. Runs any command, as `M-x` would.
 - `(bred/bind-key! chord command)` → ok. `#f` when the chord does not parse.
 - `(bred/bind-cx! key command)` → ok. Same as binding `"C-x key"`.
@@ -191,8 +194,8 @@ The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `
 
 ### Hooks and loading
 
-- `(bred/add-hook! hook expr)` → ok. Raises for an unknown hook name.
-- `(bred/remove-hook! hook [expr])` → ok. Without `expr`, removes every entry on that hook.
+- `(bred/add-hook! hook proc)` → ok. Raises for an unknown hook name.
+- `(bred/remove-hook! hook [proc])` → ok. Without `proc`, removes every entry on that hook.
 - `(bred/run-hooks! hook)` → number of entries run, including any that failed.
 - `(bred/load-file path)` → `#t`. Raises when the file is missing or fails to load.
 - `(bred/load-path)` → list of directories searched.
@@ -270,8 +273,9 @@ Options for `bred/process-start` only:
 - `#:on-exit proc` is called once with the exit code, after all output.
 
 Callbacks run on the UI thread during editor updates, never while your own code is running. `bred --mcp` has no update
-loop, so there they run at the start of each `bred/eval_scheme` call. Dropping a handle does not stop the process; quitting
-Bred kills whatever is still running, including at the end of `--headless --eval` unless `--frames N` leaves it time.
+loop, so there they run at the start of each `bred/eval_scheme` call. Dropping a handle does not stop the process.
+Quitting Bred kills whatever is still running. That includes the end of a `--headless` run, so pass `--frames N` to allow
+time: while a process is running, each frame waits 16 ms.
 
 ```scheme
 (define (my/git-status)
@@ -386,15 +390,13 @@ These are written in Scheme, so their source doubles as sample code.
 
 From `bred/lisp/*.scm`, defined globally:
 
-- `(bred/run-command name)` → `#t` if a `defcmd` command of that name exists. Prefer `bred/exec-command!`.
-- `(bred/register-command-proc! name proc)` → the name. This is what `defcmd` expands to.
 - `(bred/mode-comment-prefix)` → comment opener for the active mode, such as `"// "`.
 
 From `(bred helpers)`:
 
 - `(bred/bind-keys! pairs)` → unspecified. Binds a list of `(chord command)` entries.
-- `(bred/define-simple-command! name expr [doc])` → same as `bred/define-command!`.
-- `(bred/on-hook! hook expr)` → same as `bred/add-hook!`.
+- `(bred/define-simple-command! name proc [doc [category [prompts?]]])` → same as `bred/define-command!`.
+- `(bred/on-hook! hook proc)` → same as `bred/add-hook!`.
 - `(bred/status! text)` → same as `bred/message!`.
 - `(bred/buffer-summary)` → string with buffer name, mode, line, and column.
 
@@ -455,7 +457,7 @@ Condensed from `bred/extras.sld`: work on the region if there is one, otherwise 
       (bred/message! "Sorted lines"))))
 
 (import (my lines))
-(bred/define-command! "my-sort-lines" "(my/sort-lines!)" "Sort the region or the whole buffer")
+(bred/define-command! "my-sort-lines" my/sort-lines! "Sort the region or the whole buffer")
 ```
 
 ## Not possible yet
@@ -465,7 +467,6 @@ These need C support that does not exist. Do not try to work around them; follow
 
 | Missing                                                                     | Ticket                                                |
 | --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Procedures as commands or hooks, listing commands, `M-:`                    | [#361](https://github.com/exokomodo/summa/issues/361) |
 | Timers, idle callbacks, and hooks for edits, commands, or exit              | [#363](https://github.com/exokomodo/summa/issues/363) |
 | Prompting for input or offering completions                                 | [#364](https://github.com/exokomodo/summa/issues/364) |
 | New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
