@@ -13,6 +13,7 @@ typedef struct KmHostNativeNode {
     KmCartridge*             cart;
     KmHostNativeFn           fn;
     void*                    userdata;
+    SummaSchemeSymbolName    name;
     struct KmHostNativeNode* next;
 } KmHostNativeNode;
 
@@ -2350,11 +2351,21 @@ bool km_cartridge_define_native(KmCartridge* cart, const char* name, KmHostNativ
     node->cart         = cart;
     node->fn           = fn;
     node->userdata     = userdata;
+    node->name         = summa_scheme_symbol_intern(name);
     node->next         = cart->host_natives;
     cart->host_natives = node;
     SummaSchemeError err =
         summa_scheme_environment_define_native(cart->env, name, km_ffi_host_native_trampoline, node);
     return !err.had;
+}
+
+const char* km_cartridge_native_name(const KmCartridge* cart, size_t index) {
+    const KmHostNativeNode* node = cart ? cart->host_natives : nullptr;
+    while (node && index > 0) {
+        node = node->next;
+        --index;
+    }
+    return (node && node->name) ? node->name->value : nullptr;
 }
 
 bool km_cartridge_add_library_path(KmCartridge* cart, const char* dir_path) {
@@ -2400,6 +2411,7 @@ bool km_cartridge_register_library(KmCartridge*             cart,
         node->cart         = cart;
         node->fn           = entries[i].fn;
         node->userdata     = entries[i].userdata;
+        node->name         = summa_scheme_symbol_intern(entries[i].name);
         node->next         = cart->host_natives;
         cart->host_natives = node;
 
