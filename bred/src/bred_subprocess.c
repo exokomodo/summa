@@ -1,5 +1,7 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE /* glibc: posix_spawn_file_actions_addchdir_np */
 #endif
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
@@ -10,9 +12,11 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,13 +28,14 @@ enum {
     BRED_SUBPROCESS_POLL_MS    = 100,
 };
 
-/* What the child reports back when it fails before exec. */
-typedef struct {
-    bool at_chdir;
-    int  error;
-} BredSubprocessFailure;
+/* The _np spelling is deprecated from macOS 26, which adds the POSIX 2024 name. */
+#if defined(__APPLE__) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+#define BRED_SPAWN_ADDCHDIR posix_spawn_file_actions_addchdir
+#else
+#define BRED_SPAWN_ADDCHDIR posix_spawn_file_actions_addchdir_np
+#endif
 
-/* Held from pipe creation to fork, so a child started on another thread cannot inherit a pipe end that is not
+/* Held from pipe creation to spawn, so a child started on another thread cannot inherit a pipe end that is not
  * close-on-exec yet and keep it open. */
 static pthread_mutex_t bred_subprocess_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -107,30 +112,92 @@ static const char** bred_subprocess_build_env(const char* const* extra) {
     return env;
 }
 
-[[noreturn]] static void bred_subprocess_exec_child(
-    const BredSubprocessSpec* spec, const char** env, bool own_group, int in, int out, int err, int status_fd) {
-    if (own_group)
-        (void)setpgid(0, 0);
-    (void)signal(SIGPIPE, SIG_DFL);
-    /* Ignored and blocked signals survive exec: a Bred started in the background (`bred &`) ignores these, and a
-       runner may block them, so the child would never see an interrupt. */
-    (void)signal(SIGINT, SIG_DFL);
-    (void)signal(SIGQUIT, SIG_DFL);
-    sigset_t none;
-    (void)sigemptyset(&none);
-    (void)pthread_sigmask(SIG_SETMASK, &none, nullptr);
-    (void)dup2(in, STDIN_FILENO);
-    (void)dup2(out, STDOUT_FILENO);
-    (void)dup2(err, STDERR_FILENO);
-    BredSubprocessFailure failure = {.at_chdir = true};
-    if (!spec->cwd || !spec->cwd[0] || chdir(spec->cwd) == 0) {
-        environ = (char**)env;
-        execvp(spec->argv[0], (char* const*)spec->argv);
-        failure.at_chdir = false;
+/* `name` relative to `cwd`, which the child starts in. */
+static bool bred_subprocess_join(const char* cwd, const char* name, size_t name_len, char* out, size_t cap) {
+    const bool relative = name[0] != '/' && cwd && cwd[0];
+    const int  n        = relative ? snprintf(out, cap, "%s/%.*s", cwd, (int)name_len, name)
+                                   : snprintf(out, cap, "%.*s", (int)name_len, name);
+    return n >= 0 && (size_t)n < cap;
+}
+
+/*
+ * What execvp in the child would run: `name` itself when it contains a slash, else the first executable file of that
+ * name in the child's PATH. Relative paths are taken from the child's directory. Returns 0 or an errno value.
+ */
+static int bred_subprocess_resolve(const char* name, const char* cwd, const char** env, char* out, size_t cap) {
+    if (strchr(name, '/'))
+        return bred_subprocess_join(cwd, name, strlen(name), out, cap) ? 0 : ENAMETOOLONG;
+    const char* path = "/usr/bin:/bin";
+    for (size_t i = 0u; env[i]; ++i) {
+        if (strncmp(env[i], "PATH=", 5u) == 0)
+            path = env[i] + 5;
     }
-    failure.error = errno;
-    (void)!write(status_fd, &failure, sizeof(failure));
-    _exit(127);
+    int failure = ENOENT;
+    for (const char* dir = path;; dir += strcspn(dir, ":") + 1u) {
+        const size_t len = strcspn(dir, ":");
+        char         candidate[4096];
+        struct stat  st;
+        /* An empty entry means the current directory. */
+        const int n = snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)len, len ? dir : ".", name);
+        if (n >= 0 && (size_t)n < sizeof(candidate) && bred_subprocess_join(cwd, candidate, (size_t)n, out, cap) &&
+            stat(out, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (access(out, X_OK) == 0)
+                return 0;
+            failure = EACCES;
+        }
+        if (dir[len] == '\0')
+            return failure;
+    }
+}
+
+/*
+ * posix_spawn rather than fork: on macOS the fork child runs atfork handlers that allocate, and deadlock or abort when
+ * another thread held an allocator lock at the moment of the fork. Bred has such threads (HTTP, downloads, workers).
+ */
+static int bred_subprocess_start(const BredSubprocessSpec* spec,
+                                 const char**              env,
+                                 const char*               program,
+                                 bool                      own_group,
+                                 const int                 fds[3],
+                                 pid_t*                    pid) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t          attr;
+    int                        rc = posix_spawn_file_actions_init(&actions);
+    if (rc != 0)
+        return rc;
+    rc = posix_spawnattr_init(&attr);
+    if (rc != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return rc;
+    }
+    /* Ignored and blocked signals survive exec: a Bred started in the background (`bred &`) ignores some, and a
+       runner may block them, so the child would never see an interrupt. */
+    sigset_t defaults;
+    sigset_t none;
+    (void)sigemptyset(&defaults);
+    (void)sigaddset(&defaults, SIGPIPE);
+    (void)sigaddset(&defaults, SIGINT);
+    (void)sigaddset(&defaults, SIGQUIT);
+    (void)sigemptyset(&none);
+    const short flags =
+        (short)(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | (own_group ? POSIX_SPAWN_SETPGROUP : 0));
+    for (int i = 0; rc == 0 && i < 3; ++i)
+        rc = posix_spawn_file_actions_adddup2(&actions, fds[i], i);
+    if (rc == 0 && spec->cwd && spec->cwd[0])
+        rc = BRED_SPAWN_ADDCHDIR(&actions, spec->cwd);
+    if (rc == 0)
+        rc = posix_spawnattr_setflags(&attr, flags);
+    if (rc == 0)
+        rc = posix_spawnattr_setsigdefault(&attr, &defaults);
+    if (rc == 0)
+        rc = posix_spawnattr_setsigmask(&attr, &none);
+    if (rc == 0 && own_group)
+        rc = posix_spawnattr_setpgroup(&attr, 0);
+    if (rc == 0)
+        rc = posix_spawn(pid, program, &actions, &attr, (char* const*)spec->argv, (char* const*)env);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    return rc;
 }
 
 static bool bred_subprocess_spawn_ex(
@@ -146,64 +213,48 @@ static bool bred_subprocess_spawn_ex(
         return false;
     }
 
-    int   in_pipe[2]     = {-1, -1};
-    int   out_pipe[2]    = {-1, -1};
-    int   err_pipe[2]    = {-1, -1};
-    int   status_pipe[2] = {-1, -1};
-    pid_t pid            = -1;
-
-    pthread_mutex_lock(&bred_subprocess_lock);
-    bool ok = bred_subprocess_pipe(out_pipe) && bred_subprocess_pipe(status_pipe) &&
-              (spec->merge_stderr || bred_subprocess_pipe(err_pipe));
-    if (ok && spec->pipe_stdin) {
-        ok = bred_subprocess_pipe(in_pipe);
-    } else if (ok) {
-        in_pipe[0] = bred_subprocess_private_fd(open("/dev/null", O_RDONLY | O_CLOEXEC));
-        ok         = in_pipe[0] >= 0;
-    }
-    if (ok) {
-        pid = fork();
-        if (pid == 0) {
-            bred_subprocess_exec_child(spec,
-                                       env,
-                                       own_group,
-                                       in_pipe[0],
-                                       out_pipe[1],
-                                       spec->merge_stderr ? out_pipe[1] : err_pipe[1],
-                                       status_pipe[1]);
+    int   in_pipe[2]  = {-1, -1};
+    int   out_pipe[2] = {-1, -1};
+    int   err_pipe[2] = {-1, -1};
+    pid_t pid         = -1;
+    char  program[4096];
+    int   failure  = bred_subprocess_resolve(spec->argv[0], spec->cwd, env, program, sizeof(program));
+    bool  at_chdir = false;
+    if (failure == 0 && spec->cwd && spec->cwd[0]) {
+        struct stat st;
+        errno = 0;
+        if (stat(spec->cwd, &st) != 0 || !S_ISDIR(st.st_mode) || access(spec->cwd, X_OK) != 0) {
+            failure  = errno ? errno : ENOTDIR;
+            at_chdir = true;
         }
     }
-    const int start_errno = errno;
-    pthread_mutex_unlock(&bred_subprocess_lock);
+
+    if (failure == 0) {
+        pthread_mutex_lock(&bred_subprocess_lock);
+        bool ok = bred_subprocess_pipe(out_pipe) && (spec->merge_stderr || bred_subprocess_pipe(err_pipe));
+        if (ok && spec->pipe_stdin) {
+            ok = bred_subprocess_pipe(in_pipe);
+        } else if (ok) {
+            in_pipe[0] = bred_subprocess_private_fd(open("/dev/null", O_RDONLY | O_CLOEXEC));
+            ok         = in_pipe[0] >= 0;
+        }
+        const int fds[3] = {in_pipe[0], out_pipe[1], spec->merge_stderr ? out_pipe[1] : err_pipe[1]};
+        failure = ok ? bred_subprocess_start(spec, env, program, own_group, fds, &pid) : (errno ? errno : EMFILE);
+        pthread_mutex_unlock(&bred_subprocess_lock);
+    }
     free(env);
 
     bred_subprocess_close(&in_pipe[0]);
     bred_subprocess_close(&out_pipe[1]);
     bred_subprocess_close(&err_pipe[1]);
-    bred_subprocess_close(&status_pipe[1]);
-
-    BredSubprocessFailure failure = {.error = start_errno};
-    if (pid > 0) {
-        /* A successful exec closes the other end, so this returns 0 as soon as the program is running. */
-        ssize_t n = -1;
-        do {
-            n = read(status_pipe[0], &failure, sizeof(failure));
-        } while (n < 0 && errno == EINTR);
-        if (n == (ssize_t)sizeof(failure)) {
-            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
-            }
-            pid = -1;
-        }
-    }
-    bred_subprocess_close(&status_pipe[0]);
-    if (pid <= 0) {
+    if (failure != 0 || pid <= 0) {
         bred_subprocess_close_pair(in_pipe);
         bred_subprocess_close_pair(out_pipe);
         bred_subprocess_close_pair(err_pipe);
-        if (failure.at_chdir)
-            snprintf(err, err_cap, "cannot enter directory \"%.120s\": %s", spec->cwd, strerror(failure.error));
+        if (at_chdir)
+            snprintf(err, err_cap, "cannot enter directory \"%.120s\": %s", spec->cwd, strerror(failure));
         else
-            snprintf(err, err_cap, "cannot run \"%.120s\": %s", spec->argv[0], strerror(failure.error));
+            snprintf(err, err_cap, "cannot run \"%.120s\": %s", spec->argv[0], strerror(failure ? failure : ECHILD));
         return false;
     }
 
