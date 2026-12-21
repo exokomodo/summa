@@ -9,6 +9,7 @@
 #include <string.h>
 #include <summa/json/json.h>
 #include <summa/test/test.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -438,7 +439,7 @@ static void test_background_work_advances(void) {
             SCOPED_CALL(r, env, "bred/get_text", "{\"buffer\":\"*compilation*\"}")
             done = r.text && strstr(r.text, "built-42") != nullptr;
             if (!done)
-                usleep(50000);
+                nanosleep(&(struct timespec){.tv_nsec = 50000000}, nullptr);
         }
         SUMMA_TEST_ASSERT(done);
     }
