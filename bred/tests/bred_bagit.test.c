@@ -836,7 +836,7 @@ static void test_bagit_reload_changes_behavior(void) {
             fputs("(define (bagit/header-lines) (list \"Head:     RELOADED\"))\n", f);
             fclose(f);
         }
-        snprintf(cmd, sizeof(cmd), "(bred/load-file \"%s\")", patch);
+        snprintf(cmd, sizeof(cmd), "(bred/load-file \"%.500s\")", patch);
         SUMMA_TEST_ASSERT(eval_ok(ed, cmd));
         send_char(ed, 'g');
         SUMMA_TEST_ASSERT(active_contains(ed, "RELOADED"));
