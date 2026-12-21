@@ -292,6 +292,49 @@ Color slots:
 - `(bred/compile-dir)` → the last compile directory, or `""`.
 - `(bred/set-compile-save-all! on?)` → `#t`. Whether compiling first saves every modified file.
 
+### Processes
+
+`argv` is a list of strings: the program, looked up in `PATH`, and its arguments. No shell is involved, so nothing in it
+is expanded. A program that cannot be started raises an error that names it.
+
+- `(bred/process-run argv [option value]...)` → `((exit . int) (stdout . string) (stderr . string))`. Waits for the
+  program, so the editor is frozen until it ends. `exit` is 128 plus the signal number when a signal ended it.
+- `(bred/process-start argv [option value]...)` → a process handle. The program runs in the background.
+- `(bred/process-send! handle string)` → ok. `#f` when the process is gone or its input is closed.
+- `(bred/process-close-stdin! handle)` → ok. Closes its input once everything sent has been delivered.
+- `(bred/process-kill! handle)` → ok. Sends `SIGTERM`, then `SIGKILL` if it is still running two seconds later.
+- `(bred/process-alive? handle)` → `#t` until the exit is delivered.
+- `(bred/process-list)` → list of the handles that are still alive.
+
+Options for both:
+
+- `#:stdin string` is written to the program, then its input is closed. Without it, `bred/process-run` gives empty input
+  and `bred/process-start` leaves the input open for `bred/process-send!`.
+- `#:cwd dir` is the directory to run in.
+- `#:env alist` adds or replaces variables: `'(("LC_ALL" . "C"))`.
+- `#:binary #t` delivers output as bytevectors. In a string, each NUL byte appears as `U+FFFD`.
+
+Options for `bred/process-start` only:
+
+- `#:on-output proc` is called with each chunk of output. A chunk can stop mid-line, but not inside a character.
+- `#:on-stderr proc` receives error output separately. Without it, error output goes to `#:on-output`.
+- `#:on-exit proc` is called once with the exit code, after all output.
+
+Callbacks run on the UI thread during editor updates, never while your own code is running. `bred --mcp` has no update
+loop, so there they run at the start of each `bred/eval_scheme` call. Dropping a handle does not stop the process.
+Quitting Bred kills whatever is still running. That includes the end of a `--headless` run, so pass `--frames N` to allow
+time: while a process is running, each frame waits 16 ms.
+
+```scheme
+(define (my/git-status)
+  (cdr (assq 'stdout (bred/process-run '("git" "status" "--short") #:env '(("LC_ALL" . "C"))))))
+
+(define (my/run-in-background argv)
+  (bred/process-start argv
+    #:on-output (lambda (text) (bred/insert! text))
+    #:on-exit (lambda (code) (bred/message! (string-append "exit " (number->string code))))))
+```
+
 ### Make
 
 - `(bred/make-targets [filter [dir]])` → list of alists with `name`, `phony`, and `line`; empty without a Makefile.
@@ -474,7 +517,6 @@ These need C support that does not exist. Do not try to work around them; follow
 
 | Missing                                                                     | Ticket                                                |
 | --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Running a subprocess and reading its output (`bred/compile!` only shows it) | [#362](https://github.com/exokomodo/summa/issues/362) |
 | Timers, idle callbacks, and hooks for edits, commands, or exit              | [#363](https://github.com/exokomodo/summa/issues/363) |
 | New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |

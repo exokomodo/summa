@@ -2,6 +2,7 @@
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_kernel.h>
+#include <bred/bred_process.h>
 #include <bred/bred_scheme.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -571,6 +572,7 @@ static bool bred_mcp_eval_scheme(const SummaJsonValue* args, char* out, size_t c
         snprintf(out, cap, "requires 'expr'");
         return true;
     }
+    (void)bred_process_poll(&st->editor); /* `bred --mcp` has no update loop, so callbacks run between calls */
     bool ok = bred_editor_eval_cstr(&st->editor, expr, out, cap);
     *is_err = !ok;
     return true;

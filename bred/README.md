@@ -163,6 +163,12 @@ Two procedures describe the running editor as association lists:
 `prompts` is true when a command may wait for input before it finishes, or the list of prompts it
 declared. The guide covers [prompting for input](lisp/EXTENDING.md#prompts).
 
+### Running Programs
+
+`bred/process-run` runs a program and waits for its result; `bred/process-start` runs one in the
+background and hands its output to Scheme callbacks. Both take a list of strings and use no shell. See
+"Processes" in [`lisp/EXTENDING.md`](lisp/EXTENDING.md).
+
 ## Visual Debugger (GDB & LLDB)
 
 Bred includes a zero-dependency, cross-platform visual debugger inspired by
