@@ -405,6 +405,58 @@ static void send_long_text_step(KmEngine* eng, BredEditor* ed, const char* s) {
     }
 }
 
+/* Whether evaluating `expr` prints text that contains `want`. */
+static bool scm_has(BredEditor* ed, const char* expr, const char* want) {
+    char out[1024] = {};
+    return bred_editor_eval_cstr(ed, expr, out, sizeof(out)) && strstr(out, want) != nullptr;
+}
+
+/* Whether the active buffer is in major mode `mode`. */
+static bool in_mode(BredEditor* ed, const char* mode) {
+    char want[80];
+    snprintf(want, sizeof(want), "\"%s\"", mode);
+    return scm_has(ed, "(bred/buffer-mode)", want);
+}
+
+/* Ticks the editor until the Scheme compile is done, or `ms` milliseconds pass. */
+static bool wait_compile(BredEditor* ed, unsigned ms) {
+    for (unsigned waited = 0; waited <= ms; waited += 5u) {
+        bred_editor_tick(ed);
+        char out[32] = {};
+        if (bred_editor_eval_cstr(ed, "(bred/compile-running?)", out, sizeof(out)) && strcmp(out, "#f") == 0)
+            return true;
+        const struct timespec ts = {0, 5000000L};
+        nanosleep(&ts, nullptr);
+    }
+    return false;
+}
+
+/* The exit code of the last compile, or -1 while one runs. */
+static int compile_status(BredEditor* ed) {
+    char out[32] = {};
+    if (!bred_editor_eval_cstr(ed, "(bred/compile-status)", out, sizeof(out)) || strcmp(out, "#f") == 0)
+        return -1;
+    return atoi(out);
+}
+
+/* The 0-based line of the active buffer that ends with `suffix`, or BRED_INVALID_IDX. */
+static size_t line_ending_with(BredEditor* ed, const char* suffix) {
+    const BredBuffer* buf = bred_editor_active_buffer(ed);
+    const size_t      sl  = strlen(suffix);
+    for (size_t i = 0; i < buf->line_count; ++i) {
+        const size_t n = strlen(buf->lines[i].text);
+        if (n >= sl && strcmp(buf->lines[i].text + n - sl, suffix) == 0)
+            return i;
+    }
+    return BRED_INVALID_IDX;
+}
+
+static void move_point_to(BredEditor* ed, size_t line) {
+    ed->panes[0].cursor_line = line;
+    ed->panes[0].cursor_col  = 0;
+    bred_editor_load_pane_cursor(ed);
+}
+
 static void test_help_system_and_command_registry(void) {
     KmEngine eng = {0};
     SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
@@ -2255,117 +2307,105 @@ static void test_dired_and_fuzzy_project_find_file(void) {
     BredEditor ed = {};
     SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
 
-    /* C-x d opens dired minibuffer prompt */
+    /* C-x d prompts for a directory */
     send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'd', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_DIRED, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     ed.mini_input[0] = '\0';
     ed.mini_cursor   = 0;
     send_text_step(&eng, &ed, root);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
 
     BredBuffer* dired = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_DIRED, dired->kind);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Dired"));
     SUMMA_TEST_ASSERT(dired->read_only);
     SUMMA_TEST_ASSERT(strstr(dired->name, "*dired:") != nullptr);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/project-transient-dir)", root));
     SCOPED_CSTR(dtxt, bred_buffer_to_string(dired, nullptr)) {
         SUMMA_TEST_ASSERT(strstr(dtxt, "[dir]") != nullptr);
         SUMMA_TEST_ASSERT(strstr(dtxt, "[file]") != nullptr);
         SUMMA_TEST_ASSERT(strstr(dtxt, "src/") != nullptr);
         SUMMA_TEST_ASSERT(strstr(dtxt, "top_file.txt") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(dtxt, "-rw-r--r--") != nullptr);
     }
+    /* Directories come first, and point starts on the first entry */
+    SUMMA_TEST_ASSERT(line_ending_with(&ed, "  docs/") < line_ending_with(&ed, "  top_file.txt"));
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
 
-    /* Navigate with n/p to 'src/' and descend with RET */
-    size_t src_idx = BRED_INVALID_IDX;
-    for (size_t i = 0; i < dired->dired_entry_count; ++i) {
-        if (strcmp(dired->dired_entries[i].name, "src") == 0) {
-            src_idx = i;
-            break;
-        }
-    }
-    SUMMA_TEST_ASSERT(src_idx != BRED_INVALID_IDX);
-    while (ed.panes[0].cursor_line < 2u + src_idx) {
+    /* n/p move between entries; RET on src/ descends */
+    const size_t src_line = line_ending_with(&ed, "  src/");
+    SUMMA_TEST_ASSERT(src_line != BRED_INVALID_IDX);
+    while (ed.panes[0].cursor_line < src_line) {
         send_key_step(&eng, &ed, 'n', 0);
     }
-    SUMMA_TEST_ASSERT_EQ(2u + src_idx, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT_EQ(src_line, ed.panes[0].cursor_line);
+    send_key_step(&eng, &ed, 'p', 0);
+    SUMMA_TEST_ASSERT_EQ(src_line - 1u, ed.panes[0].cursor_line);
+    send_key_step(&eng, &ed, 'n', 0);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Dired"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/buffer-local-ref 'dired-dir)", src_dir));
 
-    dired = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_DIRED, dired->kind);
-    SUMMA_TEST_ASSERT(strcmp(dired->path, src_dir) == 0);
-
-    /* Descend open main.c via RET */
-    size_t main_idx = BRED_INVALID_IDX;
-    for (size_t i = 0; i < dired->dired_entry_count; ++i) {
-        if (strcmp(dired->dired_entries[i].name, "main.c") == 0) {
-            main_idx = i;
-            break;
-        }
-    }
-    SUMMA_TEST_ASSERT(main_idx != BRED_INVALID_IDX);
-    while (ed.panes[0].cursor_line < 2u + main_idx) {
-        send_key_step(&eng, &ed, 'n', 0);
-    }
+    /* RET on main.c opens it */
+    move_point_to(&ed, line_ending_with(&ed, "  main.c"));
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, f_main) == 0);
 
-    /* C-x d from main.c, then ^ climbs to parent root */
+    /* C-x d from main.c defaults to its directory, then ^ climbs to the parent */
     send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'd', 0);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, src_dir) == 0);
-    send_key_step(&eng, &ed, '^', 0);
-    dired = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT(strcmp(dired->path, root) == 0);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/buffer-local-ref 'dired-dir)", src_dir));
+    send_key_step(&eng, &ed, '6', KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Dired"));
+    char want_root[160];
+    snprintf(want_root, sizeof(want_root), "\"%s\"", root);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/buffer-local-ref 'dired-dir)", want_root));
 
-    /* + creates subdirectory and refreshes */
-    send_key_step(&eng, &ed, '+', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_DIRED_MKDIR, ed.mini_mode);
+    /* find-file on a directory opens dired too */
+    SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, docs_dir) != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Dired"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/buffer-local-ref 'dired-dir)", docs_dir));
+    send_key_step(&eng, &ed, '6', KM_MOD_SHIFT);
+
+    /* + creates a subdirectory and refreshes */
+    send_key_step(&eng, &ed, '=', KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "newdir");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     struct stat st = {};
     SUMMA_TEST_ASSERT(stat(f_newdir, &st) == 0 && S_ISDIR(st.st_mode));
+    SUMMA_TEST_ASSERT(line_ending_with(&ed, "  newdir/") != BRED_INVALID_IDX);
     send_key_step(&eng, &ed, 'g', 0);
-    dired = bred_editor_active_buffer(&ed);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Dired"));
 
-    /* D deletes newdir with n cancel then y confirm */
-    size_t newdir_idx = BRED_INVALID_IDX;
-    for (size_t i = 0; i < dired->dired_entry_count; ++i) {
-        if (strcmp(dired->dired_entries[i].name, "newdir") == 0) {
-            newdir_idx = i;
-            break;
-        }
-    }
-    SUMMA_TEST_ASSERT(newdir_idx != BRED_INVALID_IDX);
-    ed.panes[0].cursor_line = 2u + newdir_idx;
-    bred_editor_load_pane_cursor(&ed);
+    /* D deletes newdir: n keeps it, y removes it */
+    move_point_to(&ed, line_ending_with(&ed, "  newdir/"));
     send_key_step(&eng, &ed, 'd', KM_MOD_SHIFT);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_CONFIRM_DIRED_DELETE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_key_step(&eng, &ed, 'n', 0);
     SUMMA_TEST_ASSERT(stat(f_newdir, &st) == 0);
     send_key_step(&eng, &ed, 'd', KM_MOD_SHIFT);
     send_key_step(&eng, &ed, 'y', 0);
     SUMMA_TEST_ASSERT(stat(f_newdir, &st) != 0);
+    SUMMA_TEST_ASSERT_EQ(BRED_INVALID_IDX, line_ending_with(&ed, "  newdir/"));
 
     /* Delete top_file.txt via D + y */
-    dired          = bred_editor_active_buffer(&ed);
-    size_t top_idx = BRED_INVALID_IDX;
-    for (size_t i = 0; i < dired->dired_entry_count; ++i) {
-        if (strcmp(dired->dired_entries[i].name, "top_file.txt") == 0) {
-            top_idx = i;
-            break;
-        }
-    }
-    SUMMA_TEST_ASSERT(top_idx != BRED_INVALID_IDX);
-    ed.panes[0].cursor_line = 2u + top_idx;
-    bred_editor_load_pane_cursor(&ed);
+    move_point_to(&ed, line_ending_with(&ed, "  top_file.txt"));
     send_key_step(&eng, &ed, 'd', KM_MOD_SHIFT);
     send_key_step(&eng, &ed, 'y', 0);
     SUMMA_TEST_ASSERT(stat(f_top, &st) != 0);
 
-    /* q exits dired buffer */
+    /* D on the header line has nothing to delete */
+    move_point_to(&ed, 0);
+    ed.bell_triggered = false;
+    send_key_step(&eng, &ed, 'd', KM_MOD_SHIFT);
+    SUMMA_TEST_ASSERT(ed.bell_triggered);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+
+    /* q leaves the dired buffer */
     send_key_step(&eng, &ed, 'q', 0);
-    SUMMA_TEST_ASSERT(bred_editor_active_buffer(&ed)->kind == BRED_BUF_NORMAL);
+    SUMMA_TEST_ASSERT(!in_mode(&ed, "Dired"));
 
     /* Verify workspace walker skips .git, hidden dirs, and bazel-* */
     SCOPED_FILES(collected, root) {
@@ -2391,7 +2431,8 @@ static void test_dired_and_fuzzy_project_find_file(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'p', 0);
     send_key_step(&eng, &ed, 'f', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_PROJECT_FIND_FILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
+    SUMMA_TEST_ASSERT(bred_minibuffer_is_fuzzy(&ed));
     SUMMA_TEST_ASSERT(ed.mini_cand_count >= 4u);
 
     send_text_step(&eng, &ed, "ab");
@@ -2406,6 +2447,16 @@ static void test_dired_and_fuzzy_project_find_file(void) {
 
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, f_alpha) == 0);
+
+    /* A name that matches no project file is refused */
+    send_key_step(&eng, &ed, 'p', KM_MOD_GUI);
+    SUMMA_TEST_ASSERT(bred_minibuffer_is_fuzzy(&ed));
+    send_text_step(&eng, &ed, "zzzz");
+    SUMMA_TEST_ASSERT_EQ(0u, ed.mini_cand_count);
+    ed.bell_triggered = false;
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(ed.bell_triggered);
     SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, f_alpha) == 0);
 
     remove(f_main);
@@ -2479,18 +2530,31 @@ static void test_grep_compile_and_jump_to_error(void) {
     SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
     bred_editor_set_project_root(&ed, root);
 
+    /* The Scheme parser agrees with the C one */
+    SUMMA_TEST_ASSERT(scm_has(&ed,
+                              "(equal? (bred/parse-location \"src/foo.c:12:5: error: boom\") "
+                              "        '(\"src/foo.c\" 12 5 \" error: boom\"))",
+                              "#t"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(cadr (bred/parse-location \"bar.c:7: warning: x\"))", "7"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(caddr (bred/parse-location \"bar.c:7: warning: x\"))", "0"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/parse-location \"12:34:56 timestamp\")", "#f"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/parse-location \"https://example.com:443:1\")", "#f"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/parse-location \"; a.c:1: header\")", "#f"));
+
     /* M-x grep */
     send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
     send_text_step(&eng, &ed, "grep");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_GREP, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "TARGET_TOKEN");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
 
     BredBuffer* gbuf = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_GREP, gbuf->kind);
+    SUMMA_TEST_ASSERT(strcmp(gbuf->name, "*grep*") == 0);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Grep"));
     SUMMA_TEST_ASSERT(gbuf->read_only);
-    SUMMA_TEST_ASSERT_EQ(2u, ed.error_loc_count);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/results-count \"*grep*\")", "2"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/messages 10)", "Grep: 2 match(es)"));
     SCOPED_CSTR(gtxt, bred_buffer_to_string(gbuf, nullptr)) {
         SUMMA_TEST_ASSERT(strstr(gtxt, "sub/alpha.c:2:") != nullptr);
         SUMMA_TEST_ASSERT(strstr(gtxt, "sub/beta.c:1:") != nullptr);
@@ -2499,7 +2563,8 @@ static void test_grep_compile_and_jump_to_error(void) {
         SUMMA_TEST_ASSERT(strstr(gtxt, "bin.dat") == nullptr);
     }
 
-    /* RET jumps to first match (sub/alpha.c line 2 -> 0-based line 1) */
+    /* Point starts on the first match; RET jumps to it (sub/alpha.c line 2 -> 0-based line 1) */
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, alpha_c) == 0);
     SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
@@ -2523,15 +2588,17 @@ static void test_grep_compile_and_jump_to_error(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
     send_text_step(&eng, &ed, "compile");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_long_text_step(&eng, &ed, compile_cmd);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
 
     BredBuffer* cbuf = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_COMPILE, cbuf->kind);
+    SUMMA_TEST_ASSERT(strcmp(cbuf->name, "*compilation*") == 0);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Compilation"));
     SUMMA_TEST_ASSERT(cbuf->read_only);
-    SUMMA_TEST_ASSERT_EQ(2, ed.last_compile_status);
+    SUMMA_TEST_ASSERT_EQ(2, compile_status(&ed));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/messages 10)", "Compile exited 2 (2 diagnostic(s))"));
     SUMMA_TEST_ASSERT_EQ(2u, ed.error_loc_count);
     SCOPED_CSTR(ctxt, bred_buffer_to_string(cbuf, nullptr)) {
         SUMMA_TEST_ASSERT(strstr(ctxt, "sub/alpha.c:3:5: warning: test") != nullptr);
@@ -2555,7 +2622,7 @@ static void test_grep_compile_and_jump_to_error(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
     send_text_step(&eng, &ed, "compile");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     SUMMA_TEST_ASSERT(strcmp(ed.mini_input, compile_cmd) == 0);
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
 
@@ -2571,6 +2638,95 @@ static void test_grep_compile_and_jump_to_error(void) {
 
     bred_editor_free(&ed);
     km_engine_free(&eng);
+}
+
+/* next-error and previous-error step through whichever of grep, compile, and occur listed locations last. */
+static void test_next_error_steps_the_latest_results(void) {
+    char root[128]   = {};
+    char file_a[160] = {};
+    char file_b[160] = {};
+    snprintf(root, sizeof(root), "/tmp/bred_nexterr_%ld", (long)getpid());
+    snprintf(file_a, sizeof(file_a), "%s/a.txt", root);
+    snprintf(file_b, sizeof(file_b), "%s/b.txt", root);
+    mkdir(root, 0755);
+    write_test_file(file_a, "zero\nneedle one\ntwo\n", 20u);
+    write_test_file(file_b, "needle b\n", 9u);
+
+    KmEngine eng = {};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor      ed   = {};
+    BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+    bred_editor_set_project_root(&ed, root);
+
+    /* Nothing listed yet */
+    ed.bell_triggered = false;
+    SUMMA_TEST_ASSERT(!bred_editor_exec_command(&ed, "next-error"));
+    SUMMA_TEST_ASSERT(ed.bell_triggered);
+
+    /* grep, through declared prompts: next-error visits the first match, then the second */
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/exec-command! \"grep\" '(\"needle\"))", "#t"));
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Grep"));
+    send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, '`', 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, file_a) == 0);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "next-error"));
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, file_b) == 0);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "previous-error"));
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, file_a) == 0);
+    ed.bell_triggered = false;
+    SUMMA_TEST_ASSERT(!bred_editor_exec_command(&ed, "previous-error"));
+    SUMMA_TEST_ASSERT(ed.bell_triggered);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, file_a) == 0);
+
+    /* A compile takes over */
+    SUMMA_TEST_ASSERT(
+        scm_has(&ed, "(bred/compile! \"printf 'b.txt:1:3: error: x\\\\na.txt:3: warning: y\\\\n'\")", "#t"));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/results-count \"*compilation*\")", "2"));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "next-error"));
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, file_b) == 0);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_col);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "next-error"));
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, file_a) == 0);
+    SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
+    ed.bell_triggered = false;
+    SUMMA_TEST_ASSERT(!bred_editor_exec_command(&ed, "next-error"));
+    SUMMA_TEST_ASSERT(ed.bell_triggered);
+
+    /* Then occur in a buffer without a file: locations name the buffer */
+    const size_t notes = bred_editor_find_or_create_buffer(&ed, "notes");
+    SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(&ed, notes));
+    SUMMA_TEST_ASSERT(bred_buffer_set_text(bred_editor_active_buffer(&ed), "x\nhit 1\ny\nhit 2\n"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/exec-command! \"occur\" '(\"hit\"))", "#t"));
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Occur"));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "next-error"));
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->name, "notes") == 0);
+    SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "next-error"));
+    SUMMA_TEST_ASSERT_EQ(3u, ed.panes[0].cursor_line);
+
+    /* RET in *grep* again makes it the list that next-error steps through */
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/switch-buffer! \"*grep*\")", "#t"));
+    move_point_to(&ed, 3);
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, file_b) == 0);
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "previous-error"));
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, file_a) == 0);
+
+    /* Killing a results buffer forgets its locations */
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/kill-buffer! \"*grep*\")", "#t"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/results-count \"*grep*\")", "0"));
+    ed.bell_triggered = false;
+    SUMMA_TEST_ASSERT(!bred_editor_exec_command(&ed, "next-error"));
+    SUMMA_TEST_ASSERT(ed.bell_triggered);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+    remove(file_a);
+    remove(file_b);
+    rmdir(root);
 }
 
 static void test_compile_recompile_history_async_and_scheme_api(void) {
@@ -2596,30 +2752,30 @@ static void test_compile_recompile_history_async_and_scheme_api(void) {
     SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
     bred_editor_set_project_root(&ed, root);
 
-    /* 1. M-x recompile falls back to BRED_MINI_COMPILE when no command is set yet */
+    /* 1. M-x recompile falls back to BRED_MINI_SCHEME when no command is set yet */
     send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
     send_text_step(&eng, &ed, "recompile");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
 
-    /* 2. S-F7 and C-c C open BRED_MINI_COMPILE; run first command and jump to error */
+    /* 2. S-F7 and C-c C open BRED_MINI_SCHEME; run first command and jump to error */
     send_key_step(&eng, &ed, KM_KEY_F7, KM_MOD_SHIFT);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
 
     const char* cmd1 = "printf 'foo.c:2:9: error: bad1\\n'; exit 1";
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'c', KM_MOD_SHIFT);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_long_text_step(&eng, &ed, cmd1);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
 
-    BredBuffer* cbuf = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_COMPILE, cbuf->kind);
-    SUMMA_TEST_ASSERT_EQ(1, ed.last_compile_status);
+    SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->name, "*compilation*") == 0);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Compilation"));
+    SUMMA_TEST_ASSERT_EQ(1, compile_status(&ed));
     SUMMA_TEST_ASSERT_EQ(1u, ed.error_loc_count);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, foo_c) == 0);
@@ -2631,15 +2787,15 @@ static void test_compile_recompile_history_async_and_scheme_api(void) {
     send_text_step(&eng, &ed, "recompile");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_COMPILE, bred_editor_active_buffer(&ed)->kind);
-    SUMMA_TEST_ASSERT_EQ(1, ed.last_compile_status);
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Compilation"));
+    SUMMA_TEST_ASSERT_EQ(1, compile_status(&ed));
 
     SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, foo_c) != BRED_INVALID_IDX);
     send_key_step(&eng, &ed, KM_KEY_F7, 0);
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_COMPILE, bred_editor_active_buffer(&ed)->kind);
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Compilation"));
 
     size_t scratch_idx = bred_editor_find_buffer(&ed, "*scratch*");
     SUMMA_TEST_ASSERT(scratch_idx != BRED_INVALID_IDX);
@@ -2647,23 +2803,23 @@ static void test_compile_recompile_history_async_and_scheme_api(void) {
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'c', 0);
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_COMPILE, bred_editor_active_buffer(&ed)->kind);
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Compilation"));
 
     /* 4. History cycling (M-p / M-n) across two compile commands */
     const char* cmd2 = "echo SECOND_CMD_OK";
     send_key_step(&eng, &ed, KM_KEY_F7, KM_MOD_SHIFT);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     SUMMA_TEST_ASSERT(strcmp(ed.mini_input, cmd1) == 0);
     send_key_step(&eng, &ed, 'a', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'k', KM_MOD_CTRL);
     send_long_text_step(&eng, &ed, cmd2);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
-    SUMMA_TEST_ASSERT_EQ(0, ed.last_compile_status);
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SUMMA_TEST_ASSERT_EQ(0, compile_status(&ed));
 
     send_key_step(&eng, &ed, KM_KEY_F7, KM_MOD_SHIFT);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     SUMMA_TEST_ASSERT(strcmp(ed.mini_input, cmd2) == 0);
     send_key_step(&eng, &ed, 'p', KM_MOD_ALT);
     SUMMA_TEST_ASSERT(strcmp(ed.mini_input, cmd1) == 0);
@@ -2677,112 +2833,139 @@ static void test_compile_recompile_history_async_and_scheme_api(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
     send_text_step(&eng, &ed, "compile");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE_DIR, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_key_step(&eng, &ed, 'a', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'k', KM_MOD_CTRL);
     send_long_text_step(&eng, &ed, sub_dir);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_COMPILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_key_step(&eng, &ed, 'a', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'k', KM_MOD_CTRL);
     send_long_text_step(&eng, &ed, sub_cmd);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_dir, sub_dir) == 0);
-    SUMMA_TEST_ASSERT_EQ(3, ed.last_compile_status);
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-dir)", sub_dir));
+    SUMMA_TEST_ASSERT_EQ(3, compile_status(&ed));
     SUMMA_TEST_ASSERT_EQ(1u, ed.error_loc_count);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->path, beta_c) == 0);
     SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
     SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_col);
 
+    char scm_out_pre[64] = {};
+
     /* 6. compile_save_all auto-saves modified file-backed buffers */
     BredBuffer* fbuf = &ed.buffers[bred_editor_open_file(&ed, foo_c)];
     SUMMA_TEST_ASSERT(bred_buffer_insert_text(fbuf, "/* saved */ ", 12u, true));
     SUMMA_TEST_ASSERT(fbuf->dirty);
-    ed.compile_save_all = true;
-    SUMMA_TEST_ASSERT(bred_project_compile(&ed, "cat foo.c", root));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/set-compile-save-all! #t)", "#t"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile! \"cat foo.c\")", "#t"));
     SUMMA_TEST_ASSERT(!fbuf->dirty);
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
     SCOPED_CSTR(stxt, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(stxt, "/* saved */ ") != nullptr);
     }
-    ed.compile_save_all = false;
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/set-compile-save-all! #f)", "#t"));
 
     /* 6b. compile_prompt_save asks confirmation before compiling */
     fbuf = &ed.buffers[bred_editor_open_file(&ed, foo_c)];
     SUMMA_TEST_ASSERT(bred_buffer_insert_text(fbuf, "/* prompted */ ", 15u, true));
     SUMMA_TEST_ASSERT(fbuf->dirty);
-    ed.compile_prompt_save = true;
-    SUMMA_TEST_ASSERT(bred_project_recompile(&ed));
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_CONFIRM_COMPILE_SAVE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/set-compile-ask-save! #t)", "#t"));
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred/recompile!)", scm_out_pre, sizeof(scm_out_pre)));
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_key_step(&eng, &ed, 'y', 0);
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
     SUMMA_TEST_ASSERT(!fbuf->dirty);
     SCOPED_CSTR(ptxt, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(ptxt, "/* prompted */ ") != nullptr);
     }
-    ed.compile_prompt_save = false;
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/set-compile-ask-save! #f)", "#t"));
 
-    /* 7. Programmatic C & Scheme API */
-    SUMMA_TEST_ASSERT(bred_project_set_compile_command(&ed, "echo C_SETTER_OK", root));
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_cmd, "echo C_SETTER_OK") == 0);
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_dir, root) == 0);
-
+    /* 7. Scheme API */
     char scm_out[256] = {};
     char scm_expr[BRED_PATH_CAP + 96u];
-    snprintf(scm_expr, sizeof(scm_expr), "(bred-set-compile-command! \"echo SCM_SET_OK\" \"%s\")", sub_dir);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/set-compile-command! \"echo SET_OK\" \"\")", "#t"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-command)", "echo SET_OK"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-dir)", "\"\""));
+    snprintf(scm_expr, sizeof(scm_expr), "(bred/set-compile-command! \"echo SCM_SET_OK\" \"%s\")", sub_dir);
     SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, scm_expr, scm_out, sizeof(scm_out)));
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-compile-command)", scm_out, sizeof(scm_out)));
-    SUMMA_TEST_ASSERT(strstr(scm_out, "echo SCM_SET_OK") != nullptr);
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-compile-dir)", scm_out, sizeof(scm_out)));
-    SUMMA_TEST_ASSERT(strstr(scm_out, sub_dir) != nullptr);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-command)", "echo SCM_SET_OK"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-dir)", sub_dir));
 
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-recompile!)", scm_out, sizeof(scm_out)));
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred/recompile!)", scm_out, sizeof(scm_out)));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
     SCOPED_CSTR(rtxt, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(rtxt, "SCM_SET_OK") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(rtxt, "; Directory: ") != nullptr && strstr(rtxt, "/sub\n") != nullptr);
     }
 
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-compile! \"echo SCM_RUN_OK\")", scm_out, sizeof(scm_out)));
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
+    /* A task (record? #f) runs without becoming the compile command */
+    SUMMA_TEST_ASSERT(
+        bred_editor_eval_cstr(&ed, "(bred/compile! \"echo SCM_RUN_OK\" #f #f)", scm_out, sizeof(scm_out)));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
     SCOPED_CSTR(srtxt, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(srtxt, "SCM_RUN_OK") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(srtxt, "Compilation finished (exit code 0)") != nullptr);
     }
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-command)", "echo SCM_SET_OK"));
+
+    /* An empty command is refused */
+    ed.bell_triggered = false;
+    SUMMA_TEST_ASSERT(
+        scm_has(&ed, "(begin (bred/compile! \"\") (cdr (assq 'echo (bred/messages 1))))", "Compile command is empty"));
+    SUMMA_TEST_ASSERT(ed.bell_triggered);
 
     /* 8. Async streaming with incremental diagnostic parsing via bred_editor_tick */
     const char* stream_cmd = "printf 'foo.c:2:1: warning: first_line\\n'; sleep 0.15; "
                              "printf 'foo.c:3:1: error: second_line\\n'; exit 4";
-    SUMMA_TEST_ASSERT(bred_project_compile_start(&ed, stream_cmd, root));
-    SUMMA_TEST_ASSERT(bred_project_compile_is_running(&ed));
+    snprintf(scm_expr, sizeof(scm_expr), "(bred/compile! \"%s\")", stream_cmd);
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, scm_expr, scm_out, sizeof(scm_out)));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-running?)", "#t"));
 
     bool saw_first_mid_flight = false;
-    for (int i = 0; i < 60 && bred_project_compile_is_running(&ed); ++i) {
+    for (int i = 0; i < 100 && scm_has(&ed, "(bred/compile-running?)", "#t"); ++i) {
         bred_editor_tick(&ed);
-        if (ed.error_loc_count == 1u && bred_project_compile_is_running(&ed))
+        if (ed.error_loc_count == 1u && scm_has(&ed, "(bred/compile-running?)", "#t"))
             saw_first_mid_flight = true;
         struct timespec ts = {0, 10000000L};
         nanosleep(&ts, nullptr);
     }
-    bred_editor_tick(&ed);
-    SUMMA_TEST_ASSERT(!bred_project_compile_is_running(&ed));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
     SUMMA_TEST_ASSERT(saw_first_mid_flight);
-    SUMMA_TEST_ASSERT_EQ(4, ed.last_compile_status);
+    SUMMA_TEST_ASSERT_EQ(4, compile_status(&ed));
     SUMMA_TEST_ASSERT_EQ(2u, ed.error_loc_count);
 
     /* 9. Interrupt/kill running compile via C-c C-k */
-    SUMMA_TEST_ASSERT(bred_project_compile_start(&ed, "sleep 10", root));
-    SUMMA_TEST_ASSERT(bred_project_compile_is_running(&ed));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile! \"sleep 10\")", "#t"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-running?)", "#t"));
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'k', KM_MOD_CTRL);
-    SUMMA_TEST_ASSERT(!bred_project_compile_is_running(&ed));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-running?)", "#f"));
     SCOPED_CSTR(ktxt, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(ktxt, "Compilation killed") != nullptr);
     }
 
-    /* 10. bred_editor_free cleanly tears down an active compile process */
-    SUMMA_TEST_ASSERT(bred_project_compile_start(&ed, "sleep 10", root));
-    SUMMA_TEST_ASSERT(bred_project_compile_is_running(&ed));
+    ed.bell_triggered = false;
+    send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
+    send_key_step(&eng, &ed, 'k', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT(ed.bell_triggered);
+
+    /* 10. Killing *compilation* stops its process; a new compile replaces a running one */
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile! \"sleep 10\")", "#t"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/kill-buffer! \"*compilation*\")", "#t"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-running?)", "#f"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile! \"sleep 10\")", "#t"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile! \"echo REPLACED\")", "#t"));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SCOPED_CSTR(reptxt, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
+        SUMMA_TEST_ASSERT(strstr(reptxt, "REPLACED") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(reptxt, "sleep 10") == nullptr);
+    }
+
+    /* 11. bred_editor_free cleanly tears down an active compile process */
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile! \"sleep 10\")", "#t"));
 
     bred_editor_free(&ed);
     km_engine_free(&eng);
@@ -3236,7 +3419,10 @@ static void test_inline_diagnostics_overlays_and_navigation(void) {
     const char* cmd = "printf 'a.c:2:10: error: undeclared bad1\\n"
                       "a.c:4:10: warning: unused warn3\\n"
                       "b.c:2:10: error: undeclared err_b\\n'; exit 1";
-    SUMMA_TEST_ASSERT(bred_project_compile(&ed, cmd, root));
+    char        expr[512];
+    snprintf(expr, sizeof(expr), "(bred/compile! \"%s\")", cmd);
+    SUMMA_TEST_ASSERT(scm_has(&ed, expr, "#t"));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
     SUMMA_TEST_ASSERT_EQ(3u, ed.error_loc_count);
 
     SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, file_a) != BRED_INVALID_IDX);
@@ -3350,7 +3536,9 @@ static void test_dabbrev_occur_registers_and_smart_tab(void) {
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
 
     BredBuffer* obuf = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT_EQ_STR("*occur*", obuf->name);
+    SUMMA_TEST_ASSERT(strcmp(obuf->name, "*occur*") == 0);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Occur"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/messages 10)", "Occur: 2 match(es)"));
     SUMMA_TEST_ASSERT(obuf->read_only);
     SCOPED_CSTR(otxt, bred_buffer_to_string(obuf, nullptr)) {
         SUMMA_TEST_ASSERT(strstr(otxt, "main.c:2: alpha target") != nullptr);
@@ -3498,7 +3686,7 @@ static void test_r7rs_large_bred_extras_commands(void) {
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
 
     BredBuffer* obuf = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT_EQ_STR("*occur*", obuf->name);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Occur"));
     SCOPED_CSTR(roccur, bred_buffer_to_string(obuf, nullptr)) {
         SUMMA_TEST_ASSERT(strstr(roccur, "extras.txt:2: TODO: fix") != nullptr);
         SUMMA_TEST_ASSERT(strstr(roccur, "extras.txt:4: FIXME: check") != nullptr);
@@ -3637,7 +3825,8 @@ static void test_os_shortcuts_selection_and_minibuffer_clipboard(void) {
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
 
     send_key_step(&eng, &ed, 'p', KM_MOD_GUI);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_PROJECT_FIND_FILE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
+    SUMMA_TEST_ASSERT(bred_minibuffer_is_fuzzy(&ed));
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
 
     /* Cmd-w closes active buffer without quitting app (clean, dirty confirm, last buffer, *terminal*) */
@@ -4087,9 +4276,12 @@ static void test_regex_isearch_query_replace_and_project_grep(void) {
     SUMMA_TEST_ASSERT(bad);
 
     /* Project regex grep */
-    SUMMA_TEST_ASSERT(bred_project_grep_regexp(&ed, "fn_[a-z]+_[0-9]+", tmp_dir));
+    char out_grep[256] = {};
+    char grep_expr[BRED_PATH_CAP + 64u];
+    snprintf(grep_expr, sizeof(grep_expr), "(bred/grep! \"fn_[a-z]+_[0-9]+\" #t \"%s\")", tmp_dir);
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, grep_expr, out_grep, sizeof(out_grep)));
     BredBuffer* grep = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT(grep != nullptr && grep->kind == BRED_BUF_GREP);
+    SUMMA_TEST_ASSERT(grep != nullptr && in_mode(&ed, "Grep"));
     SCOPED_CSTR(gtxt, bred_buffer_to_string(grep, nullptr)) {
         SUMMA_TEST_ASSERT(strstr(gtxt, "fn_alpha_1") != nullptr);
         SUMMA_TEST_ASSERT(strstr(gtxt, "fn_beta_22") != nullptr);
@@ -4806,8 +4998,10 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
         SUMMA_TEST_ASSERT(strstr(help_txt, "CFLAGS=-O2 -g") != nullptr);
     }
 
-    /* 3. Task run via picker preserves ed.last_compile_cmd and ed.last_compile_dir */
-    SUMMA_TEST_ASSERT(bred_project_set_compile_command(&ed, "echo ORIG_COMPILE", root));
+    /* 3. Task run via picker keeps the compile command and directory */
+    char set_expr[BRED_PATH_CAP + 64u];
+    snprintf(set_expr, sizeof(set_expr), "(bred/set-compile-command! \"echo ORIG_COMPILE\" \"%s\")", root);
+    SUMMA_TEST_ASSERT(scm_has(&ed, set_expr, "#t"));
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'm', 0);
     send_key_step(&eng, &ed, 'r', 0);
@@ -4815,28 +5009,28 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
     send_key_step(&eng, &ed, 'n', KM_MOD_CTRL);
     SUMMA_TEST_ASSERT(strstr(ed.mini_candidates[ed.mini_cand_index], "test [phony]") != nullptr);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
-    SUMMA_TEST_ASSERT_EQ(0, ed.last_compile_status);
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_cmd, "echo ORIG_COMPILE") == 0);
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_dir, root) == 0);
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SUMMA_TEST_ASSERT_EQ(0, compile_status(&ed));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-command)", "echo ORIG_COMPILE"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-dir)", root));
     SCOPED_CSTR(comp_txt1, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(comp_txt1, "MK_TEST CONFIG=release CFLAGS=-O2 -g") != nullptr);
     }
     SUMMA_TEST_ASSERT_EQ(1u, ed.error_loc_count);
 
-    /* 4. M-RET in picker sets last_compile_cmd without running; F7 / C-c c runs it */
+    /* 4. M-RET in picker sets the compile command without running; F7 / C-c c runs it */
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'm', 0);
     send_key_step(&eng, &ed, 'r', 0);
     send_text_step(&eng, &ed, "bout");
     send_key_step(&eng, &ed, KM_KEY_ENTER, KM_MOD_ALT);
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_cmd, "make CONFIG=release 'CFLAGS=-O2 -g' build/out.txt") == 0);
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_dir, root) == 0);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-command)", "make CONFIG=release 'CFLAGS=-O2 -g' build/out.txt"));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-dir)", root));
 
     send_key_step(&eng, &ed, KM_KEY_F7, 0);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
-    SUMMA_TEST_ASSERT_EQ(0, ed.last_compile_status);
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SUMMA_TEST_ASSERT_EQ(0, compile_status(&ed));
     SCOPED_CSTR(comp_txt2, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(comp_txt2, "MK_FILE_OUT CONFIG=release") != nullptr);
     }
@@ -4848,10 +5042,10 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     SUMMA_TEST_ASSERT(strstr(ed.prompt.text, "Make set-compile [All]") != nullptr);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0); /* selects "all" */
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_cmd, "make CONFIG=release 'CFLAGS=-O2 -g' all") == 0);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-command)", "make CONFIG=release 'CFLAGS=-O2 -g' all"));
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'c', 0);
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
     SCOPED_CSTR(comp_txt3, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(comp_txt3, "MK_ALL CONFIG=release CFLAGS=-O2 -g") != nullptr);
     }
@@ -4870,11 +5064,11 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
     SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-toggle-var! \"CFLAGS\" #f)", "#t"));
 
     SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-set-compile! \"clean\")", "#t"));
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_cmd, "make CONFIG=scm clean") == 0);
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-command)", "make CONFIG=scm clean"));
 
     SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-run! \"all\")", "#t"));
-    SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
-    SUMMA_TEST_ASSERT(strcmp(ed.last_compile_cmd, "make CONFIG=scm clean") == 0);
+    SUMMA_TEST_ASSERT(wait_compile(&ed, 5000u));
+    SUMMA_TEST_ASSERT(scm_has(&ed, "(bred/compile-command)", "make CONFIG=scm clean"));
     SCOPED_CSTR(comp_txt4, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(comp_txt4, "MK_ALL CONFIG=scm CFLAGS=-O0") != nullptr);
     }
@@ -4943,7 +5137,8 @@ static void test_transient_project_dir_soft_association(void) {
     char want[BRED_PATH_CAP + 4] = {};
 
     /* 1. Dired sets transient project dir; plain buffers softly inherit it, projB resolves to itself */
-    SUMMA_TEST_ASSERT(bred_dired_open(&ed, plain) != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, plain) != BRED_INVALID_IDX);
+    SUMMA_TEST_ASSERT(in_mode(&ed, "Dired"));
     SUMMA_TEST_ASSERT(strcmp(ed.transient_project_dir, plain) == 0);
 
     size_t scratch_idx = bred_editor_find_buffer(&ed, "*scratch*");
@@ -7569,6 +7764,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_ranges_bell_and_picker_prompts);
     SUMMA_TEST_RUN(test_dired_and_fuzzy_project_find_file);
     SUMMA_TEST_RUN(test_grep_compile_and_jump_to_error);
+    SUMMA_TEST_RUN(test_next_error_steps_the_latest_results);
     SUMMA_TEST_RUN(test_compile_recompile_history_async_and_scheme_api);
     SUMMA_TEST_RUN(test_makefile_parser_discovery_and_vars);
     SUMMA_TEST_RUN(test_make_picker_compile_integration_and_scheme_api);

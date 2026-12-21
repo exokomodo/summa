@@ -37,22 +37,6 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Buffer modified; kill anyway? (y/n) ";
     case BRED_MINI_EVAL_EXPR:
         return "Eval: ";
-    case BRED_MINI_DIRED:
-        return "Dired (directory): ";
-    case BRED_MINI_DIRED_MKDIR:
-        return "Create directory: ";
-    case BRED_MINI_PROJECT_FIND_FILE:
-        return "Find project file: ";
-    case BRED_MINI_GREP:
-        return "Grep (project): ";
-    case BRED_MINI_GREP_REGEXP:
-        return "Grep regexp (project): ";
-    case BRED_MINI_COMPILE:
-        return "Compile command: ";
-    case BRED_MINI_COMPILE_DIR:
-        return "Compile directory: ";
-    case BRED_MINI_CONFIRM_COMPILE_SAVE:
-        return "Save modified buffers before compiling? (y/n) ";
     case BRED_MINI_QREPL_FROM:
         return ed->qrepl_regex ? "Query replace regexp: " : "Query replace: ";
     case BRED_MINI_DBG_LAUNCH:
@@ -127,21 +111,6 @@ void bred_minibuffer_prompt(const BredEditor* ed, char* out, size_t cap, bool* o
                  ed->isearch_match_idx,
                  ed->isearch_match_total);
         break;
-    case BRED_MINI_CONFIRM_DIRED_DELETE:
-        if (out_show_cursor)
-            *out_show_cursor = false;
-        snprintf(out, cap, "Delete %.96s? (y/n) ", ed->dired_delete_path);
-        break;
-    case BRED_MINI_COMPILE:
-        if (ed->compile_pending_dir[0])
-            snprintf(out, cap, "Compile (in %.48s): ", ed->compile_pending_dir);
-        else
-            snprintf(out, cap, "Compile command: ");
-        break;
-    case BRED_MINI_CONFIRM_COMPILE_SAVE:
-        if (out_show_cursor)
-            *out_show_cursor = false;
-        snprintf(out, cap, "Save modified buffers before compiling? (y/n) ");
         break;
     default:
         snprintf(out, cap, "%.127s", bred_mini_prompt(ed));
@@ -1057,13 +1026,11 @@ draw_modeline:;
              pane->cursor_col,
              buf->kind == BRED_BUF_TERM
                  ? "Term"
-                 : (buf->kind == BRED_BUF_COMPILE
-                        ? (bred_project_compile_is_running(ed) ? "Compilation:run" : "Compilation")
-                        : (buf->kind == BRED_BUF_BAGIT_COMMIT
-                               ? "Bagit-Commit"
-                               : (buf->kind == BRED_BUF_BAGIT_VIEW
-                                      ? "Bagit-View"
-                                      : (buf->kind == BRED_BUF_BIBLE_SEARCH ? "Bible-Search" : mode_name)))),
+                 : (buf->kind == BRED_BUF_BAGIT_COMMIT
+                        ? "Bagit-Commit"
+                        : (buf->kind == BRED_BUF_BAGIT_VIEW
+                               ? "Bagit-View"
+                               : (buf->kind == BRED_BUF_BIBLE_SEARCH ? "Bible-Search" : mode_name))),
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, buf->mode_line ? buf->mode_line : status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
     km_draw_pop_clip(dl);

@@ -57,6 +57,10 @@ bool bred_scheme_call(BredEditor*        ed,
                       char*              err_buf,
                       size_t             err_cap);
 
+/* Calls the procedure bound to a global name, such as one defined in bred/lisp/, and drops its result. */
+bool bred_scheme_call_global(
+    BredEditor* ed, const char* name, size_t argc, const KmHostValue* argv, char* err_buf, size_t err_cap);
+
 typedef struct {
     const char*        name;
     const KmHostValue* value; /* null when the call left it out */

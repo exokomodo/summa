@@ -4,6 +4,7 @@
 (bred/load-file "helpers.scm")
 (bred/load-file "theme.scm")
 (bred/load-file "modes.scm")
+(bred/load-file "project.scm")
 (bred/load-file "commands.scm")
 (bred/load-file "keybindings.scm")
 (bred/load-file "scratch.scm")

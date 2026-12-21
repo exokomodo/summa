@@ -670,7 +670,6 @@ static bool bred_minor_mode_claims(BredEditor* ed, const KmInputState* input) {
 void bred_editor_poll(BredEditor* ed) {
     if (!ed)
         return;
-    bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
     bred_process_poll(ed);

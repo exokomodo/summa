@@ -161,10 +161,7 @@ bool bred_dbg_sourcemap_to_local(
 
     char root[BRED_PATH_CAP] = {0};
     if (ed) {
-        if (ed->project_active_root[0])
-            snprintf(root, sizeof(root), "%s", ed->project_active_root);
-        else
-            (void)bred_project_detect_root(ed, root, sizeof(root));
+        (void)bred_project_detect_root(ed, root, sizeof(root));
     }
 
     /* 1. Ordered explicit prefix-rewrite rules (from -> to). */

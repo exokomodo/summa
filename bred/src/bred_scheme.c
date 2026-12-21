@@ -554,6 +554,29 @@ bool bred_scheme_call(BredEditor*        ed,
     return ok;
 }
 
+bool bred_scheme_call_global(
+    BredEditor* ed, const char* name, size_t argc, const KmHostValue* argv, char* err_buf, size_t err_cap) {
+    if (!ed || !name || argc > BRED_CALLBACK_MAX_ARGS) {
+        snprintf(err_buf, err_cap, "too many arguments");
+        return false;
+    }
+    char          names[BRED_CALLBACK_MAX_ARGS][16]      = {0};
+    char          expr[BRED_CALLBACK_MAX_ARGS * 16 + 96] = {0};
+    KmHostBinding binds[BRED_CALLBACK_MAX_ARGS]          = {0};
+    size_t        len                                    = (size_t)snprintf(expr, sizeof(expr), "(%.63s", name);
+    for (size_t i = 0; i < argc; ++i) {
+        snprintf(names[i], sizeof(names[i]), "__bred_%zu__", i);
+        binds[i] = (KmHostBinding){.name = names[i], .value = argv[i]};
+        len += (size_t)snprintf(expr + len, sizeof(expr) - len, " %s", names[i]);
+    }
+    snprintf(expr + len, sizeof(expr) - len, ")");
+    KmHostValue result = km_host_nil();
+    const bool  ok =
+        km_cartridge_eval_with_bindings_value(ed->scheme, binds, argc, expr, &result, nullptr, 0u, err_buf, err_cap);
+    km_host_value_free(&result);
+    return ok;
+}
+
 static BredHook* bred_hook_find(BredHookList* list, const KmHostValue* action, uint64_t buffer_id, uint32_t owner) {
     for (size_t i = 0; i < list->count; ++i) {
         const BredHook* h = &list->items[i];
@@ -2452,112 +2475,6 @@ bred_scm_run_hooks(size_t argc, const KmHostValue* argv, KmHostValue* out, char*
     return true;
 }
 
-static bool bred_scm_set_compile_command(
-    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed  = ud;
-    const char* cmd = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
-    if (!cmd || !*cmd) {
-        snprintf(err, err_cap, "bred-set-compile-command! expects non-empty command string");
-        return false;
-    }
-    const char* dir = nullptr;
-    if (argc >= 2) {
-        if (argv[1].kind == KM_HOST_STRING) {
-            dir = bred_hv_cstr(&argv[1]);
-        } else if (!(argv[1].kind == KM_HOST_BOOL && !argv[1].as.boolean) && argv[1].kind != KM_HOST_NIL) {
-            snprintf(err, err_cap, "bred-set-compile-command! expects optional dir string or #f");
-            return false;
-        }
-    }
-    *out = km_host_bool(bred_project_set_compile_command(ed, cmd, dir));
-    return true;
-}
-
-static bool
-bred_scm_compile(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed  = ud;
-    const char* cmd = (argc >= 1) ? bred_hv_cstr(&argv[0]) : nullptr;
-    if (!cmd || !*cmd) {
-        snprintf(err, err_cap, "bred-compile! expects non-empty command string");
-        return false;
-    }
-    const char* dir = nullptr;
-    if (argc >= 2) {
-        if (argv[1].kind == KM_HOST_STRING) {
-            dir = bred_hv_cstr(&argv[1]);
-        } else if (!(argv[1].kind == KM_HOST_BOOL && !argv[1].as.boolean) && argv[1].kind != KM_HOST_NIL) {
-            snprintf(err, err_cap, "bred-compile! expects optional dir string or #f");
-            return false;
-        }
-    }
-    *out = km_host_bool(bred_project_compile_start_ex(ed, cmd, dir, argc < 3u || bred_hv_truthy(&argv[2])));
-    return true;
-}
-
-static bool
-bred_scm_recompile(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)argc;
-    (void)argv;
-    (void)err;
-    (void)err_cap;
-    *out = km_host_bool(bred_project_recompile(ud));
-    return true;
-}
-
-static bool
-bred_scm_compile_kill(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)argc;
-    (void)argv;
-    (void)err;
-    (void)err_cap;
-    *out = km_host_bool(bred_project_compile_kill(ud));
-    return true;
-}
-
-static bool
-bred_scm_compile_command(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)argc;
-    (void)argv;
-    (void)err;
-    (void)err_cap;
-    const BredEditor* ed = ud;
-    *out                 = km_host_string_dup(ed ? ed->last_compile_cmd : "");
-    return true;
-}
-
-static bool
-bred_scm_compile_dir(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)argc;
-    (void)argv;
-    (void)err;
-    (void)err_cap;
-    const BredEditor* ed = ud;
-    *out                 = km_host_string_dup(ed ? ed->last_compile_dir : "");
-    return true;
-}
-
-static bool
-bred_scm_compile_running(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)argc;
-    (void)argv;
-    (void)err;
-    (void)err_cap;
-    *out = km_host_bool(bred_project_compile_is_running(ud));
-    return true;
-}
-
-static bool bred_scm_set_compile_save_all(
-    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed = ud;
-    if (argc < 1) {
-        snprintf(err, err_cap, "bred-set-compile-save-all! expects boolean flag");
-        return false;
-    }
-    ed->compile_save_all = bred_hv_truthy(&argv[0]);
-    *out                 = km_host_bool(true);
-    return true;
-}
-
 static bool
 bred_scm_load_font(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     BredEditor* ed = ud;
@@ -3200,22 +3117,6 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/run-at-time", bred_scm_run_at_time},
         {"bred/run-with-idle-timer", bred_scm_run_with_idle_timer},
         {"bred/cancel-timer!", bred_scm_cancel_timer},
-        {"bred-set-compile-command!", bred_scm_set_compile_command},
-        {"bred/set-compile-command!", bred_scm_set_compile_command},
-        {"bred-compile!", bred_scm_compile},
-        {"bred/compile!", bred_scm_compile},
-        {"bred-recompile!", bred_scm_recompile},
-        {"bred/recompile!", bred_scm_recompile},
-        {"bred-compile-kill!", bred_scm_compile_kill},
-        {"bred/compile-kill!", bred_scm_compile_kill},
-        {"bred-compile-command", bred_scm_compile_command},
-        {"bred/compile-command", bred_scm_compile_command},
-        {"bred-compile-dir", bred_scm_compile_dir},
-        {"bred/compile-dir", bred_scm_compile_dir},
-        {"bred-compile-running?", bred_scm_compile_running},
-        {"bred/compile-running?", bred_scm_compile_running},
-        {"bred-set-compile-save-all!", bred_scm_set_compile_save_all},
-        {"bred/set-compile-save-all!", bred_scm_set_compile_save_all},
         {"bred-load-font!", bred_scm_load_font},
         {"bred/load-font!", bred_scm_load_font},
         {"bred-add-fallback-font!", bred_scm_add_fallback_font},
@@ -3275,6 +3176,13 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/process-interrupt!", bred_scm_process_interrupt},
         {"bred/process-alive?", bred_scm_process_alive},
         {"bred/process-list", bred_scm_process_list},
+        {"bred/file-attributes", bred_scm_file_attributes},
+        {"bred/make-directory!", bred_scm_make_directory},
+        {"bred/delete-file!", bred_scm_delete_file},
+        {"bred/set-diagnostics!", bred_scm_set_diagnostics},
+        {"bred/modified-buffers", bred_scm_modified_buffers},
+        {"bred/save-some-buffers!", bred_scm_save_some_buffers},
+        {"bred/prefix-arg", bred_scm_prefix_arg},
     };
     KmHostNativeEntry lib_entries[sizeof(NATIVES) / sizeof(NATIVES[0])] = {};
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
