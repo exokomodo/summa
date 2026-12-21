@@ -50,6 +50,7 @@ Init files, `*scratch*`, and the REPL see the primitives below without importing
 | ------------------------------------------------- | -------------------------------------------------------------- |
 | `(bred core)`                                     | Every `bred/*` primitive registered in C                       |
 | `(bred helpers)`, `(bred extras)`, `(bred panel)` | See [Scheme helpers](#scheme-helpers)                          |
+| `(bred http)`                                     | See [HTTP requests](#http-requests)                            |
 | `(bred debug)`                                    | Every `dbg/*` procedure; the C-registered ones are also global |
 | `(scheme ...)`                                    | All of R7RS-small, and the R7RS-large libraries below          |
 
@@ -135,28 +136,10 @@ Scheme runs on the UI thread, so these freeze the editor until they return:
 
 HTTP requests and `dns-resolve` take a `timeout-ms` option to bound the wait.
 
-To keep the editor responsive, submit the request to a client. It runs on a background thread, and
-`http-client-ready?` tells you when `http-client-wait!` will return at once:
+To keep the editor responsive, use [`(bred http)`](#http-requests) instead. It also reaches `https://` hosts that
+`(summa http client)` cannot: that one only accepts Ed25519 certificates, which rules out most public hosts.
 
-```scheme
-(import (summa http client))
-(define status-client #f)
-(define status-request #f)
-
-(defcmd "fetch-status"
-  (set! status-client (or status-client (make-http-client)))
-  (set! status-request (http-client-submit! status-client "http://localhost:8080/status")))
-
-(defcmd "show-status"
-  (cond ((not status-request) (bred/message! "run fetch-status first"))
-        ((http-client-ready? status-request)
-         (bred/message! (http-response-body (http-client-wait! status-request)))
-         (set! status-request #f))
-        (else (bred/message! "still loading"))))
-```
-
-`https://` URLs only work against servers with Ed25519 certificates, which rules out most public
-hosts. Worker-pool tasks run in a separate interpreter that has the standard libraries and
+Worker-pool tasks run in a separate interpreter that has the standard libraries and
 `(summa worker-pool)`, but no `bred/*` primitives and no other `(summa ...)` library.
 
 ## Commands and keys
@@ -656,6 +639,57 @@ time: while a process is running, each frame waits 16 ms.
     #:on-exit (lambda (code) (bred/message! (string-append "exit " (number->string code))))))
 ```
 
+### HTTP requests
+
+`(import (bred http))` provides requests that run in the background and report to callbacks.
+
+- `(http-request method url [option value]...)` → a handle. Collects the whole response.
+- `(http-stream method url [option value]...)` → a handle. Reads Server-Sent Events and delivers each one as it arrives.
+- `(http-cancel! handle)` → ok. No callback runs after it. `#f` when the request is already over.
+
+Options for both:
+
+- `#:headers alist` of strings: `'(("Accept" . "application/json"))`.
+- `#:body string` is sent as it is. Set a `Content-Type` header to go with it.
+- `#:timeout seconds` limits the whole request, streaming included. The default is 60 for `http-request` and `#f`, no
+  limit, for `http-stream`. Connecting is always limited to 15 seconds.
+- `#:on-error proc` receives `((kind . symbol) (message . string))` when no complete response arrived. `kind` is
+  `timeout` or `network`. Without it, the message is shown in the echo area.
+
+`http-request` takes `#:on-response proc`, which receives `((status . int) (headers . alist) (body . string))`. Header
+names are in lower case. Any status counts as a response, including 404 and 500. Redirects are not followed, so
+credentials never reach another host; the `location` header says where to go.
+
+`http-stream` takes `#:on-event proc`, which receives `((event . string) (data . string) (id . string))`, where `event`
+is `"message"` unless the server names it. `#:on-done proc` receives the response once the stream ends. When the status
+is not 2xx there are no events, and the response `body` holds what the server said instead.
+
+`https://` needs the `curl` program in `PATH`; without it, the call raises an error that says how to install it. The URL,
+headers, and body go to curl through its standard input, so secrets do not show up in `ps`. `~/.curlrc` is not read.
+Bodies are text: use `bred/process-start` with `curl -o` to download binary files.
+
+Callbacks run at the same times as [process](#processes) callbacks, and an error in one goes to `*messages*` without
+stopping the request.
+
+```scheme
+(import (bred http) (summa json))
+
+(define (my/ask url key question)
+  (http-stream "POST" url
+    #:headers (list '("Content-Type" . "application/json")
+                    (cons "Authorization" (string-append "Bearer " key)))
+    #:body (json->string (list (cons "question" question) (cons "stream" #t)))
+    #:on-event (lambda (event) (bred/insert! (cdr (assq 'data event))))
+    #:on-done (lambda (response)
+                (bred/message! (string-append "HTTP " (number->string (cdr (assq 'status response))))))
+    #:on-error (lambda (err) (bred/message! (cdr (assq 'message err))))))
+```
+
+`(bred http)` is built on this primitive for `http://` URLs. Prefer the library:
+
+- `(bred/http-start method url headers body timeout-ms on-output on-stderr on-exit)` → a process handle. Runs the request
+  on a background thread and delivers what `curl --include` would print. The exit code is 28 after a timeout.
+
 ### Make
 
 - `(bred/make-targets [filter [dir]])` → list of alists with `name`, `phony`, and `line`; empty without a Makefile.
@@ -917,4 +951,3 @@ These need C support that does not exist. Do not try to work around them; follow
 | Missing                                                                     | Ticket                                                |
 | --------------------------------------------------------------------------- | ----------------------------------------------------- |
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
-| Async HTTPS requests and streaming                                          | [#369](https://github.com/exokomodo/summa/issues/369) |

@@ -1384,6 +1384,8 @@ SummaHttpClientError summa_http_transport_dial_tcp(const SummaHttpUrl* url,
         if (fd < 0)
             continue;
 
+        /* A child process that inherits the socket would keep the connection open after we close it. */
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
         int fl = fcntl(fd, F_GETFL, 0);
         if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
             close(fd);

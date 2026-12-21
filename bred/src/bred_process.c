@@ -4,6 +4,7 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_http.h>
 #include <bred/bred_process.h>
 #include <bred/bred_subprocess.h>
 #include <signal.h>
@@ -28,7 +29,8 @@ typedef struct {
 /* The table owns the child, not the Scheme handle (an integer id): a dropped handle is still polled and reaped. */
 struct BredProcess {
     int64_t             id;
-    BredSubprocess      sub; /* stdout_fd and stderr_fd are moved into the streams */
+    BredSubprocess      sub;  /* stdout_fd and stderr_fd are moved into the streams */
+    BredHttpTask*       http; /* set instead of a child for bred/http-start, until the request ends */
     BredProcessStream   out;
     BredProcessStream   err;
     KmHostValue         on_exit;
@@ -216,6 +218,7 @@ static void bred_process_destroy(struct BredProcess* p) {
     bred_subprocess_close(&p->out.fd);
     bred_subprocess_close(&p->err.fd);
     bred_subprocess_terminate(&p->sub.pid, nullptr);
+    bred_http_stop(&p->http);
     bred_subprocess_buf_free(&p->to_send);
     km_host_value_free(&p->out.callback);
     km_host_value_free(&p->err.callback);
@@ -271,7 +274,7 @@ bool bred_process_poll(BredEditor* ed) {
             (void)kill(-p->sub.pid, SIGKILL);
         /* Reap first: everything the child wrote is then already in the pipes. Not waiting for end of file means a
          * grandchild that keeps them open cannot hold back the exit. */
-        const bool gone     = bred_subprocess_reap(&p->sub.pid, &p->exit_code);
+        const bool gone = bred_http_reap(&p->http, &p->exit_code) && bred_subprocess_reap(&p->sub.pid, &p->exit_code);
         const bool more_out = bred_process_pump_stream(ed, &p->out, p->binary, gone);
         const bool more_err = bred_process_pump_stream(ed, &p->err, p->binary, gone);
         updated             = updated || gone || more_out || more_err;
@@ -292,12 +295,23 @@ void bred_process_free(BredEditor* ed) {
     for (const struct BredProcess* p = ed->processes; p; p = p->next) {
         if (p->sub.pid > 0)
             (void)kill(-p->sub.pid, SIGTERM); /* all at once, so they share one grace period */
+        bred_http_cancel(p->http);
     }
     while (ed->processes) {
         struct BredProcess* p = ed->processes;
         ed->processes         = p->next;
         bred_process_destroy(p);
     }
+}
+
+/* Takes ownership and returns the handle for Scheme. */
+static KmHostValue bred_process_add(BredEditor* ed, struct BredProcess* p) {
+    struct BredProcess** tail = &ed->processes;
+    while (*tail)
+        tail = &(*tail)->next;
+    *tail = p;
+    p->id = ++ed->last_process_id;
+    return km_host_int(p->id);
 }
 
 static bool bred_process_find(const char*          who,
@@ -373,7 +387,6 @@ bool bred_scm_process_start(
         snprintf(err, err_cap, "%s: %s", WHO, why);
         goto fail;
     }
-    p->id      = ++ed->last_process_id;
     p->binary  = args.binary;
     p->out     = (BredProcessStream){.fd = p->sub.stdout_fd, .callback = km_host_value_clone(args.on_output)};
     p->err     = (BredProcessStream){.fd = p->sub.stderr_fd, .callback = km_host_value_clone(args.on_stderr)};
@@ -383,18 +396,49 @@ bool bred_scm_process_start(
         p->close_stdin = true;
         bred_process_flush_stdin(p);
     }
-    struct BredProcess** tail = &ed->processes;
-    while (*tail)
-        tail = &(*tail)->next;
-    *tail = p;
     bred_process_args_free(&args);
-    *out = km_host_int(p->id);
+    *out = bred_process_add(ed, p);
     return true;
 
 fail:
     free(p);
     bred_process_args_free(&args);
     return false;
+}
+
+/* (method url headers body timeout-ms on-output on-stderr on-exit). (bred http) checks the values and is the only
+ * intended caller. */
+bool bred_scm_http_start(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    if (argc != 8u || !bred_process_str(&argv[0]) || !bred_process_str(&argv[1]) || argv[4].kind != KM_HOST_INT) {
+        snprintf(err,
+                 err_cap,
+                 "bred/http-start expects (method url headers body timeout-ms on-output on-stderr on-exit); use "
+                 "http-request or http-stream from (bred http) instead");
+        return false;
+    }
+    int                 out_fd = -1;
+    int                 err_fd = -1;
+    struct BredProcess* p      = calloc(1u, sizeof(*p));
+    BredHttpTask*       http   = p ? bred_http_start(argv[0].as.string,
+                                                     argv[1].as.string,
+                                                     &argv[2],
+                                                     bred_process_str(&argv[3]),
+                                                     argv[4].as.integer,
+                                                     &out_fd,
+                                                     &err_fd)
+                                   : nullptr;
+    if (!http) {
+        free(p);
+        snprintf(err, err_cap, "bred/http-start: cannot start a request thread");
+        return false;
+    }
+    p->sub     = (BredSubprocess){.pid = -1, .stdin_fd = -1, .stdout_fd = -1, .stderr_fd = -1};
+    p->http    = http;
+    p->out     = (BredProcessStream){.fd = out_fd, .callback = km_host_value_clone(&argv[5])};
+    p->err     = (BredProcessStream){.fd = err_fd, .callback = km_host_value_clone(&argv[6])};
+    p->on_exit = km_host_value_clone(&argv[7]);
+    *out       = bred_process_add(ud, p);
+    return true;
 }
 
 bool bred_scm_process_send(
@@ -433,12 +477,14 @@ bool bred_scm_process_kill(
     struct BredProcess* p = nullptr;
     if (!bred_process_find("bred/process-kill!", argc, argv, ud, &p, err, err_cap))
         return false;
-    const bool ok = p && p->sub.pid > 0 && kill(-p->sub.pid, SIGTERM) == 0;
-    if (ok && !p->kill_sent) {
+    if (p)
+        bred_http_cancel(p->http);
+    const bool killed = p && p->sub.pid > 0 && kill(-p->sub.pid, SIGTERM) == 0;
+    if (killed && !p->kill_sent) {
         p->kill_sent        = true;
         p->kill_deadline_ms = bred_process_now_ms() + BRED_PROCESS_KILL_GRACE_MS;
     }
-    *out = km_host_bool(ok);
+    *out = km_host_bool(killed || (p && p->http));
     return true;
 }
 

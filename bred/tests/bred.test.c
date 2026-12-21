@@ -6330,7 +6330,7 @@ static void test_extension_guide_matches_registered_primitives(void) {
         /* Documented but no longer defined. */
         char out[256] = {0};
         SUMMA_TEST_ASSERT(bred_editor_eval_cstr(
-            &ed, "(import (bred helpers) (bred extras) (bred panel) (bred debug))", out, sizeof(out)));
+            &ed, "(import (bred helpers) (bred extras) (bred panel) (bred debug) (bred http))", out, sizeof(out)));
         for (size_t i = 0; i < guide->line_count; ++i) {
             char entry[128] = {0};
             if (!guide_entry_name(guide->lines[i].text, entry, sizeof(entry)))

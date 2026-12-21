@@ -45,6 +45,9 @@ bool bred_subprocess_run(const BredSubprocessSpec* spec,
                          char*                     err,
                          size_t                    err_cap);
 
+/* A pipe with no child: both ends non-blocking and never inherited by one. fds[0] is the read end. */
+bool bred_subprocess_open_pipe(int fds[2]);
+
 bool bred_subprocess_buf_append(BredSubprocessBuf* buf, const char* data, size_t len);
 void bred_subprocess_buf_free(BredSubprocessBuf* buf);
 
