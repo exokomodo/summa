@@ -208,7 +208,7 @@ The C core is buffer storage and undo, rendering, input decoding, the window tre
 and timer plumbing, and the highlighter rule engine. Everything else belongs in Scheme under `bred/lisp/`. Moving
 make, shell, xref and imenu, occur, dabbrev, registers, rectangles, smart indentation, `goto-line`, `load-file`,
 the extension commands, the transient project directory, and the 19 mode commands to Scheme took `bred/src/*.c` from
-52879 lines to 47583.
+52879 lines to 47587.
 
 Every command still registered in C (`REGS[]` in `src/bred_editor.c`), and why:
 

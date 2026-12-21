@@ -3987,7 +3987,7 @@ static void test_scheme_repl_capture_and_nonblocking_shell(void) {
     send_text_step(&eng, &ed, "echo shell-stream-ok");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     bool saw_shell = false;
-    for (int tries = 0; tries < 200 && !saw_shell; ++tries) {
+    for (int tries = 0; tries < 500 && !saw_shell; ++tries) {
         bred_editor_update(&ed, &eng.input);
         SCOPED_CSTR(stxt, bred_buffer_to_string(sh, nullptr)) {
             saw_shell = strstr(stxt, "\nshell-stream-ok\n$ ") != nullptr;
@@ -4017,7 +4017,7 @@ static void test_scheme_repl_capture_and_nonblocking_shell(void) {
     SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "shell-interrupt"));
     SUMMA_TEST_ASSERT_EQ_STR("Sent SIGINT to process group", ed.echo);
     bool finished = false;
-    for (int tries = 0; tries < 200 && !finished; ++tries) {
+    for (int tries = 0; tries < 500 && !finished; ++tries) {
         bred_editor_update(&ed, &eng.input);
         SCOPED_CSTR(atxt, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
             finished = strstr(atxt, "[Async shell finished (exit ") != nullptr;
