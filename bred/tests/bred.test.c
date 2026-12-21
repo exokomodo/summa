@@ -5417,6 +5417,127 @@ static void test_extension_guide_examples_evaluate(void) {
     km_engine_free(&eng);
 }
 
+/* Editing and motion step by whole codepoints; invalid bytes step one at a time. */
+static void test_multibyte_editing(void) {
+    const char* const chars[] = {"\xc3\xa9", "\xe2\x80\x99", "\xf0\x9f\x98\x80"}; /* 2, 3 and 4 bytes */
+
+    SCOPED_BRED_ENG(eng, 800u, 600u)
+    SCOPED_BRED_ED(ed, eng) {
+        SUMMA_TEST_ASSERT(eng != nullptr && ed != nullptr);
+        BredBuffer* const buf = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(buf != nullptr);
+
+        for (size_t i = 0; i < sizeof(chars) / sizeof(chars[0]); ++i) {
+            const size_t n = strlen(chars[i]);
+            char         text[16];
+            snprintf(text, sizeof(text), "I%sm", chars[i]);
+
+            /* Left and Right cross the whole character */
+            SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, text));
+            buf->cursor_col = 1u;
+            bred_buffer_move(buf, 0, 1);
+            SUMMA_TEST_ASSERT_EQ(1u + n, buf->cursor_col);
+            bred_buffer_move(buf, 0, -1);
+            SUMMA_TEST_ASSERT_EQ(1u, buf->cursor_col);
+
+            /* From a column inside the character they still land on a boundary */
+            for (size_t inside = 2u; inside < 1u + n; ++inside) {
+                buf->cursor_col = inside;
+                bred_buffer_move(buf, 0, 1);
+                SUMMA_TEST_ASSERT_EQ(1u + n, buf->cursor_col);
+                buf->cursor_col = inside;
+                bred_buffer_move(buf, 0, -1);
+                SUMMA_TEST_ASSERT(buf->cursor_col <= 1u);
+            }
+
+            /* Backspace, then a single undo and redo */
+            buf->cursor_col = 1u + n;
+            bred_editor_sync_pane_from_buf(ed);
+            send_key_step(eng, ed, KM_KEY_BACKSPACE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("Im", buf->lines[0].text);
+            SUMMA_TEST_ASSERT_EQ(1u, buf->cursor_col);
+            SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+            SUMMA_TEST_ASSERT_EQ_STR(text, buf->lines[0].text);
+            SUMMA_TEST_ASSERT_EQ(1u + n, buf->cursor_col);
+            SUMMA_TEST_ASSERT(bred_buffer_redo(buf));
+            SUMMA_TEST_ASSERT_EQ_STR("Im", buf->lines[0].text);
+
+            /* Delete, then a single undo */
+            SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, text));
+            buf->cursor_col = 1u;
+            bred_editor_sync_pane_from_buf(ed);
+            send_key_step(eng, ed, KM_KEY_DELETE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("Im", buf->lines[0].text);
+            SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+            SUMMA_TEST_ASSERT_EQ_STR(text, buf->lines[0].text);
+
+            /* Backspaces over ASCII and multi-byte characters coalesce into one undo step */
+            SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, text));
+            buf->cursor_col = 2u + n;
+            for (int k = 0; k < 3; ++k)
+                SUMMA_TEST_ASSERT(bred_buffer_backspace(buf, true));
+            SUMMA_TEST_ASSERT_EQ_STR("", buf->lines[0].text);
+            SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+            SUMMA_TEST_ASSERT_EQ_STR(text, buf->lines[0].text);
+
+            /* Vertical motion does not land inside a character */
+            char two_lines[32];
+            snprintf(two_lines, sizeof(two_lines), "ab\n%s", chars[i]);
+            SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, two_lines));
+            buf->cursor_line = 0;
+            buf->cursor_col  = 1u;
+            buf->goal_col    = 1u;
+            bred_buffer_move_vert(buf, 1);
+            SUMMA_TEST_ASSERT_EQ(1u, buf->cursor_line);
+            SUMMA_TEST_ASSERT_EQ(0u, buf->cursor_col);
+
+            /* Minibuffer: Backspace, Delete, Left, Right */
+            bred_minibuffer_open(ed, BRED_MINI_WRITE_FILE, text);
+            ed->mini_select_all = false;
+            ed->mini_cursor     = 1u;
+            send_key_step(eng, ed, KM_KEY_RIGHT, 0);
+            SUMMA_TEST_ASSERT_EQ(1u + n, ed->mini_cursor);
+            send_key_step(eng, ed, KM_KEY_LEFT, 0);
+            SUMMA_TEST_ASSERT_EQ(1u, ed->mini_cursor);
+            send_key_step(eng, ed, KM_KEY_DELETE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("Im", ed->mini_input);
+
+            bred_minibuffer_open(ed, BRED_MINI_WRITE_FILE, text);
+            ed->mini_select_all = false;
+            ed->mini_cursor     = 1u + n;
+            send_key_step(eng, ed, KM_KEY_BACKSPACE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("Im", ed->mini_input);
+            SUMMA_TEST_ASSERT_EQ(1u, ed->mini_cursor);
+
+            /* Incremental search has its own Backspace */
+            bred_minibuffer_open(ed, BRED_MINI_ISEARCH_FWD, "");
+            snprintf(ed->mini_input, sizeof(ed->mini_input), "I%s", chars[i]);
+            ed->mini_cursor     = 1u + n;
+            ed->mini_select_all = false;
+            send_key_step(eng, ed, KM_KEY_BACKSPACE, 0);
+            SUMMA_TEST_ASSERT_EQ_STR("I", ed->mini_input);
+            SUMMA_TEST_ASSERT_EQ(1u, ed->mini_cursor);
+            ed->mini_mode = BRED_MINI_NONE;
+        }
+
+        /* Invalid bytes (a truncated sequence, then a stray continuation) go one at a time */
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "a\xe2\x80|\x99"));
+        buf->cursor_col = 5u;
+        SUMMA_TEST_ASSERT(bred_buffer_backspace(buf, true));
+        SUMMA_TEST_ASSERT_EQ_STR("a\xe2\x80|", buf->lines[0].text);
+        buf->cursor_col = 3u;
+        SUMMA_TEST_ASSERT(bred_buffer_backspace(buf, true));
+        SUMMA_TEST_ASSERT_EQ_STR("a\xe2|", buf->lines[0].text);
+
+        SUMMA_TEST_ASSERT(bred_buffer_set_text(buf, "a\xe2\x80|"));
+        buf->cursor_col = 1u;
+        SUMMA_TEST_ASSERT(bred_buffer_delete_char(buf, true));
+        SUMMA_TEST_ASSERT_EQ_STR("a\x80|", buf->lines[0].text);
+        SUMMA_TEST_ASSERT(bred_buffer_delete_char(buf, true));
+        SUMMA_TEST_ASSERT_EQ_STR("a|", buf->lines[0].text);
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -5460,5 +5581,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_shift_tab_dedent);
     SUMMA_TEST_RUN(test_extension_guide_matches_registered_primitives);
     SUMMA_TEST_RUN(test_extension_guide_examples_evaluate);
+    SUMMA_TEST_RUN(test_multibyte_editing);
     return summa_test_end();
 }

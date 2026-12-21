@@ -52,6 +52,7 @@ Zero external dependencies — only standard C23:
 | `qrcode/`      | ISO/IEC 18004 QR Code encoder (V1–V40, ECC L/M/Q/H, RS/BCH, SVG/UTF-8/PBM/ASCII), and Scheme bindings         |
 | `ref_count/`   | Intrusive atomic/non-atomic reference counting                                                                |
 | `regex/`       | Guaranteed linear-time Thompson NFA / PikeVM regular expression engine                                        |
+| `rhema/`       | Stratified Datalog fact store (recursion, negation, comparisons), nested rollback, DRON, and Scheme bindings  |
 | `scheme/`      | R7RS-small + R7RS-large Scheme interpreter, NaN-boxed bytecode VM, optional ARM64/x86-64 JIT, and native FFI  |
 | `semver/`      | Strict SemVer 2.0.0 parser, precedence comparator, bump/sort, npm-style ranges, and Scheme bindings           |
 | `sfx/`         | Procedural SFX synthesizer (FM/subtractive/noise, ADSR, SVF, delay), `^SfxPatch` DRON & WAV                   |
