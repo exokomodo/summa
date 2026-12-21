@@ -161,9 +161,9 @@ hosts. Worker-pool tasks run in a separate interpreter that has the standard lib
 
 ## Commands and keys
 
-A command is a name, a procedure of no arguments, and optionally a doc string (up to 255 bytes), a category, and whether
-it prompts for input. An expression string, evaluated in the global environment on each call, also works in place of the
-procedure.
+A command is a name, a procedure of no arguments, and an optional doc string (up to 255 bytes), category, and list of
+prompts. An expression string still works in place of the procedure; it is evaluated in the global environment on each
+call.
 
 `defcmd`, a macro from `commands.scm`, wraps a body in a procedure and registers it for you, without a doc string:
 
@@ -180,6 +180,39 @@ A chord is one to four strokes separated by spaces, such as `"C-c u"` or `"C-x r
 and `Cmd-`. Named keys are `SPC`, `TAB`, `RET`, `ESC`, `BACKSPACE`, `DELETE`, `LEFT`, `RIGHT`, `UP`, `DOWN`, `HOME`,
 `END`, `PGUP`, `PGDN`, and `F1` to `F12`. An uppercase letter implies `S-`. Bindings are global and the last one wins;
 `bred/bind-key!` does not check that the command exists. `C-h b` lists what is already bound.
+
+## Prompts
+
+A prompt returns at once. The answer goes to a procedure later, when the user presses `RET`, so the rest of the command
+belongs in that procedure. It can open the next prompt.
+
+```scheme
+(define (my/greet)
+  (bred/read-string "Name: "
+    (lambda (name)
+      (bred/completing-read "Greeting: " '("hello" "hi" "good evening")
+        (lambda (greeting) (bred/message "~a, ~a" greeting name))))
+    #:history 'my/names
+    #:on-cancel (lambda () (bred/message "Never mind"))))
+
+(bred/define-command! "my-greet" my/greet "Greet someone" "My Tools" '("Name: " "Greeting: "))
+```
+
+Options go after the other arguments, each a `#:keyword` and a value. `#f` as a value means the default.
+
+| Option               | Meaning                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------- |
+| `#:initial string`   | Text to start with                                                                    |
+| `#:history symbol`   | History that `Up` and `Down` recall; prompts that name the same one share it          |
+| `#:on-cancel proc`   | Called with no arguments on `C-g`, `ESC`, or when another prompt replaces this one    |
+
+`TAB` completes. A list of candidates is filtered by prefix. A procedure is called with the current input on `TAB` and
+returns the candidates to offer, in order, with no further filtering. The user can still enter something that is not a
+candidate. An error in any of these procedures is reported in the echo area.
+
+The last argument of `my-greet` declares its prompts, so that a caller who cannot wait for a user knows what to supply:
+`(bred/exec-command! "my-greet" '("Ada" "hello"))`. Answers go to the prompts in order.
+MCP `bred/run_command` does the same with its `inputs`. A declared prompt cannot contain `|`.
 
 ## Hooks
 
@@ -411,10 +444,14 @@ The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `
 
 ### Commands, keys, and messages
 
-- `(bred/define-command! name proc [doc [category [prompts?]]])` → ok. `proc` can also be an expression string.
-- `(bred/list-commands)` → list of alists with `name`, `doc`, `category`, `keys`, `prompts`, and `scheme`.
+- `(bred/define-command! name proc [doc [category [prompts]]])` → ok. `prompts` is a list of prompt strings, or `#t` when
+  the command prompts but does not declare how.
+- `(bred/exec-command! name [answers])` → ok. Runs any command, as `M-x` would. With a list of `answers`, never waits:
+  each prompt takes the next one (a string, or a boolean for yes or no), and a prompt left without a usable answer is
+  canceled and raises an error that names it.
+- `(bred/list-commands)` → list of alists with `name`, `doc`, `category`, `keys`, `prompts`, and `scheme`. `prompts` is
+  the declared list or a boolean.
 - `(bred/list-bindings)` → list of alists with `key` and `command`.
-- `(bred/exec-command! name)` → ok. Runs any command, as `M-x` would.
 - `(bred/bind-key! chord command)` → ok. `#f` when the chord does not parse.
 - `(bred/bind-cx! key command)` → ok. Same as binding `"C-x key"`.
 - `(bred/message! text)` → the text shown. Goes to the echo area and `*messages*`; cut at 240 bytes.
@@ -424,6 +461,17 @@ The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `
 - `(bred/run-at-time seconds repeat proc)` → a timer. `repeat` is the seconds between further calls, or `#f` for one call.
 - `(bred/run-with-idle-timer seconds repeat? proc)` → a timer. A true `repeat?` keeps it for later idle periods.
 - `(bred/cancel-timer! timer)` → ok. `#f` when it already ran for the last time or was canceled.
+
+### Prompting
+
+See [Prompts](#prompts) for the options. All of these return `#t` as soon as the prompt is open.
+
+- `(bred/read-string prompt proc [option value ...])` → `#t`. Calls `proc` with the text, which may be empty.
+- `(bred/completing-read prompt candidates proc [option value ...])` → `#t`. `candidates` is a list of strings, or a
+  procedure from the input to such a list.
+- `(bred/read-file-name prompt proc [option value ...])` → `#t`. Completes file names and calls `proc` with an absolute
+  path, or `""` when nothing was entered.
+- `(bred/y-or-n? prompt proc [#:on-cancel proc])` → `#t`. Calls `proc` with a boolean.
 
 ### Hooks and loading
 
@@ -632,12 +680,14 @@ These are written in Scheme, so their source doubles as sample code.
 
 From `bred/lisp/*.scm`, defined globally:
 
+- `(bred/message format arg ...)` → the text shown. Like `bred/message!`, with `~a` to display an argument, `~s` to write
+  it, and `~~` for a tilde. Libraries import it from `(bred helpers)`.
 - `(bred/mode-comment-prefix)` → comment opener for the active mode, such as `"// "`.
 
 From `(bred helpers)`:
 
 - `(bred/bind-keys! pairs)` → unspecified. Binds a list of `(chord command)` entries.
-- `(bred/define-simple-command! name proc [doc [category [prompts?]]])` → same as `bred/define-command!`.
+- `(bred/define-simple-command! name proc [doc [category [prompts]]])` → same as `bred/define-command!`.
 - `(bred/on-hook! hook proc [local?])` → same as `bred/add-hook!`.
 - `(bred/status! text)` → same as `bred/message!`.
 - `(bred/buffer-summary)` → string with buffer name, mode, line, and column.
@@ -729,7 +779,6 @@ These need C support that does not exist. Do not try to work around them; follow
 
 | Missing                                                                     | Ticket                                                |
 | --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Prompting for input or offering completions                                 | [#364](https://github.com/exokomodo/summa/issues/364) |
 | New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
 | Async HTTPS requests and streaming                                          | [#369](https://github.com/exokomodo/summa/issues/369) |

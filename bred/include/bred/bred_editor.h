@@ -100,6 +100,7 @@ typedef enum {
     BRED_MINI_BIBLE_CONFIRM_DOWNLOAD,
     BRED_MINI_BIBLE_SEARCH,
     BRED_MINI_BIBLE_LOAD_LOCAL,
+    BRED_MINI_SCHEME, /* any prompt opened from Scheme; see BredPrompt */
     BRED_MINI_EXT_LOAD,
     BRED_MINI_EXT_RELOAD,
     BRED_MINI_EXT_UNLOAD,
@@ -155,6 +156,28 @@ typedef struct {
     size_t      pane_id;
     bool        at_point; /* below the pane's cursor, rather than centered over the pane */
 } BredPopup;
+
+typedef struct {
+    char            name[64];
+    BredMiniHistory entries;
+} BredNamedHistory;
+
+typedef enum {
+    BRED_PROMPT_TEXT = 0,
+    BRED_PROMPT_FILE,
+    BRED_PROMPT_YES_NO,
+} BredPromptStyle;
+
+/* A prompt driven from Scheme. The procedures are owned references; on_accept is set while the prompt is open. */
+typedef struct {
+    BredPromptStyle style;
+    char            text[128];
+    char            history[64];
+    KmHostValue     candidates; /* list of strings, procedure from the input to such a list, or nil */
+    KmHostValue     on_accept;
+    KmHostValue     on_cancel; /* procedure or nil */
+    uint64_t        serial;
+} BredPrompt;
 
 typedef struct {
     size_t buf_idx;
@@ -225,6 +248,10 @@ typedef struct BredEditor {
     size_t             mini_cand_index;
     bool               mini_cand_cycled;
     size_t             confirm_buf_idx;
+    BredPrompt         prompt;
+    uint64_t           prompt_serial;
+    BredNamedHistory*  prompt_histories;
+    size_t             prompt_history_count;
 
     BredPopup popup;
 
@@ -489,6 +516,10 @@ bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size
 bool bred_editor_eval_before_point(BredEditor* ed);
 bool bred_editor_eval_buffer(BredEditor* ed);
 bool bred_editor_exec_command(BredEditor* ed, const char* cmd_name);
+/* Runs a command without waiting for the user: each prompt it opens takes the next of `answers` (strings, or
+ * booleans for yes/no). A prompt left without a usable answer is canceled and reported in err_buf. */
+bool bred_editor_exec_command_with_answers(
+    BredEditor* ed, const char* cmd_name, const KmHostValue* answers, size_t count, char* err_buf, size_t err_cap);
 bool bred_editor_open_term(BredEditor* ed);
 /* Horizontal space in a pane, beside the gutter, that text never uses: left pad, scrollbar, right pad. */
 static const float BRED_PANE_TEXT_PAD = 18.0f;
@@ -520,6 +551,8 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
 void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* initial);
 void bred_minibuffer_history_push(BredEditor* ed, BredMinibufferMode mode, const char* entry);
 bool bred_minibuffer_push_candidate(BredEditor* ed, const char* s);
+/* Opens a prompt that calls back into Scheme, taking ownership of the procedures in `prompt`. */
+void bred_prompt_open(BredEditor* ed, BredPrompt prompt, const char* initial);
 bool bred_minibuffer_complete(BredEditor* ed);
 void bred_minibuffer_clear_candidates(BredEditor* ed);
 void bred_minibuffer_free(BredEditor* ed);
@@ -530,7 +563,7 @@ bool bred_minibuffer_waiting(const BredEditor* ed);
 /* Answers the open prompt as if `text` replaced its contents and RET was pressed. Single-key prompts take the first
  * character, describe-key takes a chord. False when nothing waits or `text` is too long for the minibuffer. */
 bool bred_minibuffer_answer(BredEditor* ed, const char* text);
-/* Leaves the open prompt as Escape would. */
+/* Leaves the open prompt as Escape would, and never leaves another one open. */
 void bred_minibuffer_cancel(BredEditor* ed);
 bool bred_search_find_on_line(const char* text, size_t len, const char* query, size_t start_col, size_t* out_col);
 

@@ -315,6 +315,27 @@ static void test_run_command_missing_input_cancels(void) {
     }
 }
 
+static void test_run_command_answers_scheme_prompts(void) {
+    SCOPED_MCP(env) {
+        SCOPED_CALL(r,
+                    env,
+                    "bred/eval_scheme",
+                    "{\"expr\":\"(bred/define-command! \\\"pour\\\" (lambda () (bred/read-string \\\"Drink: \\\""
+                    " (lambda (d) (bred/y-or-n? \\\"Milk?\\\" (lambda (m) (bred/message \\\"~a ~a\\\" d m))))))"
+                    " \\\"Pour\\\" \\\"Cafe\\\" '(\\\"Drink\\\" \\\"Milk? (y/n)\\\"))\"}")
+        SUMMA_TEST_ASSERT(!r.is_error);
+        SCOPED_CALL(r, env, "bred/list_commands", "{\"filter\":\"cafe\"}")
+        SUMMA_TEST_ASSERT(strstr(r.text, "[\"Drink\",\"Milk? (y/n)\"]") != nullptr);
+        SCOPED_CALL(r, env, "bred/run_command", "{\"name\":\"pour\",\"inputs\":[\"tea\",\"y\"]}") {
+            SUMMA_TEST_ASSERT(!r.is_error);
+            SUMMA_TEST_ASSERT_EQ_STR("tea #t", reply_str(&r, "message"));
+        }
+        SCOPED_CALL(r, env, "bred/run_command", "{\"name\":\"pour\",\"inputs\":[\"tea\"]}")
+        SUMMA_TEST_ASSERT_EQ_STR("Milk? (y or n)", reply_str(&r, "unanswered_prompt"));
+        SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, env->ed->mini_mode);
+    }
+}
+
 static void test_run_command_drives_every_prompt_kind(void) {
     SCOPED_MCP(env) {
         set_text(env, "foo foo\\nbar foo\\nbaz");
@@ -619,6 +640,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_describe_command);
     SUMMA_TEST_RUN(test_run_command_find_file);
     SUMMA_TEST_RUN(test_run_command_missing_input_cancels);
+    SUMMA_TEST_RUN(test_run_command_answers_scheme_prompts);
     SUMMA_TEST_RUN(test_run_command_drives_every_prompt_kind);
     SUMMA_TEST_RUN(test_run_command_keeps_point_between_calls);
     SUMMA_TEST_RUN(test_run_command_errors);

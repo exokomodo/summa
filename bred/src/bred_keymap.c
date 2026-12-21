@@ -327,6 +327,19 @@ bool bred_key_stroke_matches(BredKeyStroke bound, int key, uint32_t mods) {
     return bred_stroke_matches_exact(bound, key, mods) || bred_stroke_matches_shifted(bound, key, mods);
 }
 
+void bred_cmd_release(BredCommand* cmd) {
+    km_host_value_free(&cmd->action);
+    free(cmd->prompt_labels);
+    cmd->prompt_labels = nullptr;
+}
+
+BredCommand bred_cmd_clone(const BredCommand* cmd) {
+    BredCommand copy   = *cmd;
+    copy.action        = km_host_value_clone(&cmd->action);
+    copy.prompt_labels = cmd->prompt_labels ? bred_km_strdup(cmd->prompt_labels) : nullptr;
+    return copy;
+}
+
 /* Returns the slot for `name`, reset in place when it already exists. */
 static BredCommand* bred_cmd_slot(
     BredCommand** cmds, size_t* count, size_t* cap, const char* name, const char* category, const char* doc) {
@@ -336,7 +349,7 @@ static BredCommand* bred_cmd_slot(
             slot = &(*cmds)[i];
     }
     if (slot) {
-        km_host_value_free(&slot->action);
+        bred_cmd_release(slot);
     } else {
         if (*count == *cap) {
             size_t       next  = *cap ? (*cap * 2u) : 32u;
@@ -371,6 +384,12 @@ bool bred_cmd_register(BredCommand** cmds,
     return true;
 }
 
+void bred_cmd_set_prompts(BredCommand* cmd, bool prompts, const char* labels) {
+    free(cmd->prompt_labels);
+    cmd->prompts       = prompts;
+    cmd->prompt_labels = (prompts && labels) ? bred_km_strdup(labels) : nullptr;
+}
+
 bool bred_cmd_register_scheme(BredCommand**      cmds,
                               size_t*            count,
                               size_t*            cap,
@@ -378,7 +397,8 @@ bool bred_cmd_register_scheme(BredCommand**      cmds,
                               const KmHostValue* action,
                               const char*        doc,
                               const char*        category,
-                              bool               prompts) {
+                              bool               prompts,
+                              const char*        prompt_labels) {
     if (!cmds || !count || !cap || !name || !*name || !action ||
         (action->kind != KM_HOST_STRING && action->kind != KM_HOST_PROC))
         return false;
@@ -394,7 +414,7 @@ bool bred_cmd_register_scheme(BredCommand**      cmds,
     }
     slot->action    = held;
     slot->is_scheme = true;
-    slot->prompts   = prompts;
+    bred_cmd_set_prompts(slot, prompts, prompt_labels);
     return true;
 }
 
@@ -482,7 +502,7 @@ void bred_cmds_free(BredCommand* cmds, size_t count) {
     if (!cmds)
         return;
     for (size_t i = 0; i < count; ++i) {
-        km_host_value_free(&cmds[i].action);
+        bred_cmd_release(&cmds[i]);
     }
     free(cmds);
 }
