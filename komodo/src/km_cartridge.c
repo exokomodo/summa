@@ -7,6 +7,9 @@
 #include <summa/dron/dron.h>
 #define SUMMA_SCHEME_IMPLEMENTATION
 #include <summa/scheme/scheme.h>
+/* hash_map instantiates hash_set, which scheme.h already does here, so no other TU can host it. */
+#define SUMMA_HASH_MAP_IMPLEMENTATION
+#include <summa/hash_map/hash_map.h>
 #include <summa/spirv/spirv.h>
 
 typedef struct KmHostNativeNode {
@@ -2464,6 +2467,14 @@ bool km_cartridge_add_library_path(KmCartridge* cart, const char* dir_path) {
     return true;
 }
 
+static SummaSchemeValue km_make_library_name(const char* const* parts, size_t part_count) {
+    SummaSchemeValue name = summa_make_scheme_null();
+    for (size_t i = part_count; i > 0; --i) {
+        name = summa_scheme_pair_make(summa_make_scheme_symbol(parts[i - 1u]), name);
+    }
+    return name;
+}
+
 bool km_cartridge_register_library(KmCartridge*             cart,
                                    const char* const*       lib_name_parts,
                                    size_t                   part_count,
@@ -2484,11 +2495,7 @@ bool km_cartridge_register_library(KmCartridge*             cart,
     if (!reg)
         return false;
 
-    SummaSchemeValue norm_name = summa_make_scheme_null();
-    for (size_t i = part_count; i > 0; --i) {
-        norm_name = summa_scheme_pair_make(summa_make_scheme_symbol(lib_name_parts[i - 1u]), norm_name);
-    }
-
+    SummaSchemeValue       norm_name   = km_make_library_name(lib_name_parts, part_count);
     SummaSchemeEnvironment exports_env = summa_scheme_environment_make_with_capacity(nullptr, entry_count);
     for (size_t i = 0; i < entry_count; ++i) {
         KmHostNativeNode* node = calloc(1, sizeof(*node));
@@ -2517,6 +2524,49 @@ bool km_cartridge_register_library(KmCartridge*             cart,
     summa_scheme_lib_registry_put(reg, &norm_name, exports_env, nullptr);
     summa_scheme_environment_release(exports_env);
     summa_scheme_value_free(&norm_name);
+    return true;
+}
+
+bool km_cartridge_register_binding(
+    KmCartridge* cart, const char* const* lib_name_parts, size_t part_count, KmSchemeRegisterFn fn, bool has_prelude) {
+    if (!cart || !cart->env || !lib_name_parts || part_count == 0 || !fn)
+        return false;
+    for (size_t i = 0; i < part_count; ++i) {
+        if (!lib_name_parts[i] || !*lib_name_parts[i])
+            return false;
+    }
+    const SummaSchemeLibRegistry reg = summa_scheme_env_get_registry(cart->env);
+    if (!reg)
+        return false;
+
+    const SummaSchemeEnvironment body =
+        has_prelude ? summa_scheme_environment_make_global() : summa_scheme_environment_make(nullptr);
+    const size_t base = body->bindings.length; /* everything after this came from `fn` */
+    if (!fn(body)) {
+        summa_scheme_environment_release(body);
+        return false;
+    }
+
+    SummaSchemeEnvironment exports = body;
+    if (has_prelude) {
+        exports = summa_scheme_environment_make_with_capacity(nullptr, body->bindings.length - base);
+        for (size_t i = base; i < body->bindings.length; ++i) {
+            const SummaSchemeBinding* b = &body->bindings.value[i];
+            if (b->name->value[0] == '%' || strncmp(b->name->value, "summa-", 6u) == 0)
+                continue;
+            SummaSchemeValue copy = {};
+            summa_scheme_value_copy(&copy, &b->value);
+            summa_scheme_environment_set(exports, summa_scheme_binding_make(b->name, copy));
+        }
+    }
+    exports->immutable = true;
+
+    SummaSchemeValue name = km_make_library_name(lib_name_parts, part_count);
+    summa_scheme_lib_registry_put(reg, &name, exports, has_prelude ? body : nullptr);
+    summa_scheme_value_free(&name);
+    if (has_prelude)
+        summa_scheme_environment_release(exports);
+    summa_scheme_environment_release(body);
     return true;
 }
 
@@ -2561,38 +2611,154 @@ bool km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf
     return km_call_optional_proc(cart, cart->sym_init, false, 0.0, err_buf, err_cap);
 }
 
-bool km_cartridge_load_file(KmCartridge* cart, const char* path, char* err_buf, size_t err_cap) {
-    if (!cart || !path) {
-        km_set_err(err_buf, err_cap, "invalid cartridge path");
-        return false;
-    }
+static char* km_read_source(const char* path, char* err_buf, size_t err_cap) {
     FILE* f = fopen(path, "rb");
     if (!f) {
         km_set_err(err_buf, err_cap, "failed to open cartridge file");
-        return false;
+        return nullptr;
     }
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
         km_set_err(err_buf, err_cap, "failed to seek cartridge file");
-        return false;
+        return nullptr;
     }
     long sz = ftell(f);
     if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
         km_set_err(err_buf, err_cap, "failed to measure cartridge file");
-        return false;
+        return nullptr;
     }
     char* src = malloc((size_t)sz + 1u);
     if (!src) {
         fclose(f);
         km_set_err(err_buf, err_cap, "out of memory reading cartridge");
-        return false;
+        return nullptr;
     }
     size_t n = fread(src, 1, (size_t)sz, f);
     fclose(f);
-    src[n]  = '\0';
+    src[n] = '\0';
+    return src;
+}
+
+bool km_cartridge_load_file(KmCartridge* cart, const char* path, char* err_buf, size_t err_cap) {
+    if (!cart || !path) {
+        km_set_err(err_buf, err_cap, "invalid cartridge path");
+        return false;
+    }
+    char* src = km_read_source(path, err_buf, err_cap);
+    if (!src)
+        return false;
     bool ok = km_cartridge_load_cstr(cart, src, err_buf, err_cap);
     free(src);
+    return ok;
+}
+
+typedef struct {
+    SummaSchemeValue form;
+    size_t           line;
+} KmSourceForm;
+
+/* ponytail: each form is read on its own, so #!fold-case only covers the first; share reader state if that matters. */
+static bool km_read_forms(KmCartridge*   cart,
+                          const char*    src,
+                          KmSourceForm** out_forms,
+                          size_t*        out_count,
+                          size_t*        out_line,
+                          char*          err_buf,
+                          size_t         err_cap) {
+    size_t      cap     = 0;
+    size_t      line    = 1;
+    const char* counted = src;
+    const char* cursor  = src;
+    while (*cursor) {
+        for (; counted < cursor; ++counted)
+            line += *counted == '\n';
+        *out_line = line;
+        if (*out_count == cap) {
+            const size_t  next  = cap ? cap * 2u : 32u;
+            KmSourceForm* grown = realloc(*out_forms, next * sizeof(*grown));
+            if (!grown) {
+                km_set_err(err_buf, err_cap, "out of memory reading cartridge");
+                return false;
+            }
+            *out_forms = grown;
+            cap        = next;
+        }
+        SummaSchemeValue       form = {};
+        const SummaSchemeError err  = summa_scheme_read(cart->env, cursor, &cursor, &form);
+        if (err.had) {
+            km_set_err(err_buf, err_cap, err.message);
+            return false;
+        }
+        (*out_forms)[(*out_count)++] = (KmSourceForm){.form = form, .line = line};
+    }
+    return true;
+}
+
+bool km_cartridge_load_file_atomic(
+    KmCartridge* cart, const char* path, size_t* out_line, char* err_buf, size_t err_cap) {
+    size_t line = 0;
+    if (out_line)
+        *out_line = 0;
+    if (!cart || !path) {
+        km_set_err(err_buf, err_cap, "invalid cartridge path");
+        return false;
+    }
+    char* text = km_read_source(path, err_buf, err_cap);
+    if (!text)
+        return false;
+    /* The reader skips blanks and comments after a datum but rejects input that has only those, so start with one. */
+    const size_t cap = strlen(text) + 4u;
+    char*        src = malloc(cap);
+    if (src)
+        snprintf(src, cap, "#t %s", text);
+    free(text);
+    if (!src) {
+        km_set_err(err_buf, err_cap, "out of memory reading cartridge");
+        return false;
+    }
+
+    KmSourceForm* forms = nullptr;
+    size_t        count = 0;
+    bool          ok    = km_read_forms(cart, src, &forms, &count, &line, err_buf, err_cap);
+    free(src);
+
+    /* Bindings are only ever appended, so the first `nsaved` keep their position. */
+    const size_t        nsaved = cart->env->bindings.length;
+    SummaSchemeBinding* saved  = ok ? calloc(nsaved ? nsaved : 1u, sizeof(*saved)) : nullptr;
+    if (ok && !saved) {
+        km_set_err(err_buf, err_cap, "out of memory loading cartridge");
+        ok = false;
+    }
+    for (size_t i = 0; saved && i < nsaved; ++i) {
+        saved[i] = cart->env->bindings.value[i];
+        summa_scheme_value_copy(&saved[i].value, &cart->env->bindings.value[i].value);
+    }
+    for (size_t i = 0; ok && i < count && !summa_scheme_did_exit(nullptr); ++i) {
+        line                       = forms[i].line;
+        SummaSchemeValue       res = {};
+        const SummaSchemeError err = summa_scheme_evaluate(cart->env, forms[i].form, &res);
+        if (err.had) {
+            km_set_err(err_buf, err_cap, err.message);
+            ok = false;
+        } else {
+            summa_scheme_value_free(&res);
+        }
+    }
+    for (size_t i = 0; saved && i < nsaved; ++i) {
+        const SummaSchemeValue* now = &cart->env->bindings.value[i].value;
+        if (!ok &&
+            (now->type != saved[i].value.type || memcmp(&now->value, &saved[i].value.value, sizeof(now->value)) != 0))
+            (void)summa_scheme_environment_set(cart->env, saved[i]);
+        else
+            summa_scheme_value_free(&saved[i].value);
+    }
+    free(saved);
+    for (size_t i = 0; i < count; ++i)
+        summa_scheme_value_free(&forms[i].form);
+    free(forms);
+    if (!ok && out_line)
+        *out_line = line;
     return ok;
 }
 

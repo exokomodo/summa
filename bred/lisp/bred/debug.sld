@@ -1,6 +1,7 @@
 (define-library (bred debug)
   (export dbg/state
           dbg/launch!
+          dbg/last-error
           dbg/stop!
           dbg/continue!
           dbg/pause!
@@ -10,8 +11,10 @@
           dbg/select-frame!
           dbg/select-thread!
           dbg/locals
+          dbg/describe-locals
           dbg/var
           dbg/eval
+          dbg/eval-scheme
           dbg/mem
           dbg/reg
           dbg/stack

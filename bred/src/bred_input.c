@@ -4,6 +4,7 @@
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_extension.h>
 #include <bred/bred_popup.h>
 #include <bred/bred_process.h>
 #include <bred/bred_scheme.h>
@@ -651,8 +652,9 @@ static void bred_dispatch_prefix_stroke(BredEditor*   ed,
     bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
 }
 
-static void bred_update_step(BredEditor* ed, const KmInputState* input) {
-    ed->update_tick++;
+void bred_editor_poll(BredEditor* ed) {
+    if (!ed)
+        return;
     bred_shell_poll(ed);
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
@@ -660,10 +662,16 @@ static void bred_update_step(BredEditor* ed, const KmInputState* input) {
     bred_process_poll(ed);
     bred_timer_poll(ed);
     bred_dbg_poll(ed);
+    bred_ext_poll(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)
             terminal_kernel_pump(ed->buffers[i].term);
     }
+}
+
+static void bred_update_step(BredEditor* ed, const KmInputState* input) {
+    ed->update_tick++;
+    bred_editor_poll(ed);
     bred_editor_ensure_layout(ed);
     bred_kmacro_record_input(ed, input);
 

@@ -2,6 +2,7 @@
 
 #include <bred/bred_bagit.h>
 #include <bred/bred_bible.h>
+#include <bred/bred_extension.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_editor.h>
@@ -477,6 +478,9 @@ bool bred_minibuffer_complete(BredEditor* ed) {
         bred_mb_complete_paths(ed, pfx);
     } else if (bred_bible_is_minibuffer_mode(ed->mini_mode)) {
         bred_bible_minibuffer_complete(ed);
+    } else if (ed->mini_mode == BRED_MINI_EXT_LOAD || ed->mini_mode == BRED_MINI_EXT_RELOAD ||
+               ed->mini_mode == BRED_MINI_EXT_UNLOAD) {
+        bred_ext_complete(ed, pfx);
     }
 
     if (ed->mini_cand_count == 0)
@@ -661,6 +665,23 @@ static void bred_mb_submit(BredEditor* ed) {
         char err[256] = {0};
         if (bred_scheme_load_file(ed, arg, err, sizeof(err))) {
             snprintf(ed->echo, sizeof(ed->echo), "Loaded %.200s", arg);
+        } else {
+            ed->bell_triggered = true;
+        }
+    } else if ((mode == BRED_MINI_EXT_LOAD || mode == BRED_MINI_EXT_RELOAD || mode == BRED_MINI_EXT_UNLOAD) &&
+               arg[0]) {
+        char        err[256] = {0};
+        const bool  ok       = mode == BRED_MINI_EXT_LOAD     ? bred_ext_load(ed, arg, err, sizeof(err))
+                               : mode == BRED_MINI_EXT_RELOAD ? bred_ext_reload(ed, arg, err, sizeof(err))
+                                                              : bred_ext_unload(ed, arg, err, sizeof(err));
+        const char* verb     = mode == BRED_MINI_EXT_LOAD     ? "Loaded"
+                               : mode == BRED_MINI_EXT_RELOAD ? "Reloaded"
+                                                              : "Unloaded";
+        if (ok) {
+            snprintf(ed->echo, sizeof(ed->echo), "%s extension %.200s", verb, arg);
+        } else {
+            snprintf(ed->echo, sizeof(ed->echo), "Extension error: %.200s", err);
+            ed->bell_triggered = true;
         }
     } else if (mode == BRED_MINI_EVAL_EXPR && arg[0]) {
         if (!bred_editor_eval_cstr(ed, arg, nullptr, 0u))
@@ -668,6 +689,7 @@ static void bred_mb_submit(BredEditor* ed) {
     } else if (mode == BRED_MINI_WRITE_FILE && arg[0]) {
         if (!bred_editor_save_active_buffer(ed, arg)) {
             snprintf(ed->echo, sizeof(ed->echo), "Failed to write %.200s", arg);
+            ed->bell_triggered = true;
         }
     } else if (mode == BRED_MINI_KILL_BUFFER) {
         size_t target = BRED_INVALID_IDX;
@@ -679,6 +701,7 @@ static void bred_mb_submit(BredEditor* ed) {
         }
         if (target == BRED_INVALID_IDX || target >= ed->buffer_count) {
             snprintf(ed->echo, sizeof(ed->echo), "No buffer matching %.200s", arg);
+            ed->bell_triggered = true;
             return;
         }
         if (ed->buffers[target].path[0] != '\0' && ed->buffers[target].dirty) {
@@ -766,12 +789,14 @@ static void bred_mb_submit(BredEditor* ed) {
                 snprintf(cfg.program, sizeof(cfg.program), "%.511s", arg);
             }
         }
-        (void)bred_dbg_launch(ed, &cfg);
+        if (!bred_dbg_launch(ed, &cfg))
+            ed->bell_triggered = true;
     } else if (mode == BRED_MINI_DBG_ATTACH && arg[0]) {
         int64_t pid = strtoll(arg, nullptr, 10);
         if (pid > 0) {
             BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO, .attach_pid = pid};
-            (void)bred_dbg_attach(ed, &cfg);
+            if (!bred_dbg_attach(ed, &cfg))
+                ed->bell_triggered = true;
         } else {
             snprintf(ed->echo, sizeof(ed->echo), "Invalid PID: %.120s", arg);
             ed->bell_triggered = true;
@@ -1521,5 +1546,93 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
 
     if (input->keys_pressed[KM_KEY_ENTER]) {
         bred_mb_submit(ed);
+    }
+}
+
+bool bred_minibuffer_waiting(const BredEditor* ed) {
+    return ed && (ed->mini_mode != BRED_MINI_NONE || ed->describe_key_mode);
+}
+
+static bool bred_mini_is_single_key(BredMinibufferMode mode) {
+    switch (mode) {
+    case BRED_MINI_QREPL_ACT:
+    case BRED_MINI_REG_POINT:
+    case BRED_MINI_REG_JUMP:
+    case BRED_MINI_REG_COPY:
+    case BRED_MINI_REG_INSERT:
+    case BRED_MINI_CONFIRM_QUIT:
+    case BRED_MINI_CONFIRM_KILL:
+    case BRED_MINI_CONFIRM_DIRED_DELETE:
+    case BRED_MINI_CONFIRM_COMPILE_SAVE:
+    case BRED_MINI_BAGIT_CONFIRM_DISCARD:
+    case BRED_MINI_BIBLE_CONFIRM_DOWNLOAD:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool bred_minibuffer_answer(BredEditor* ed, const char* text) {
+    if (!bred_minibuffer_waiting(ed) || !text || strlen(text) >= sizeof(ed->mini_input))
+        return false;
+
+    if (ed->describe_key_mode) {
+        BredKeyChord chord = {};
+        if (!bred_key_parse_chord(text, &chord)) {
+            ed->describe_key_mode = false;
+            snprintf(ed->echo, sizeof(ed->echo), "Invalid key chord: %.200s", text);
+            ed->bell_triggered = true;
+            return true;
+        }
+        for (uint8_t i = 0; i < chord.len && ed->describe_key_mode; ++i) {
+            KmInputState in = {.mods = chord.strokes[i].mods};
+            if (chord.strokes[i].key >= 0 && chord.strokes[i].key < KM_KEY_COUNT)
+                in.keys_pressed[chord.strokes[i].key] = true;
+            bred_editor_update(ed, &in);
+        }
+        return true;
+    }
+
+    if (bred_mini_is_single_key(ed->mini_mode)) {
+        const KmInputState in = {.text_input = {text[0]}, .text_len = text[0] ? 1u : 0u};
+        bred_minibuffer_handle(ed, &in);
+        return true;
+    }
+
+    snprintf(ed->mini_input, sizeof(ed->mini_input), "%s", text);
+    ed->mini_cursor     = strlen(ed->mini_input);
+    ed->mini_select_all = false;
+
+    if (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD) {
+        const bool fwd = ed->mini_mode == BRED_MINI_ISEARCH_FWD;
+        if (!bred_search_run(ed, text, ed->isearch_orig_line, ed->isearch_orig_col, fwd, true, true, fwd)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Search failed: %.200s", text);
+            ed->bell_triggered = true;
+        }
+        KmInputState in               = {};
+        in.keys_pressed[KM_KEY_ENTER] = true;
+        bred_minibuffer_handle(ed, &in);
+        return true;
+    }
+
+    bred_mb_on_input_edited(ed);
+    /* project-find-file reports a miss itself; the other pickers would just close. */
+    const bool no_match = bred_mini_is_fuzzy_popup(ed->mini_mode) && ed->mini_cand_count == 0;
+    bred_mb_submit(ed);
+    if (no_match && !bred_minibuffer_waiting(ed) && !ed->bell_triggered) {
+        snprintf(ed->echo, sizeof(ed->echo), "No match for %.200s", text);
+        ed->bell_triggered = true;
+    }
+    return true;
+}
+
+void bred_minibuffer_cancel(BredEditor* ed) {
+    if (!ed)
+        return;
+    ed->describe_key_mode = false;
+    if (ed->mini_mode != BRED_MINI_NONE) {
+        KmInputState in                = {};
+        in.keys_pressed[KM_KEY_ESCAPE] = true;
+        bred_minibuffer_handle(ed, &in);
     }
 }

@@ -1,5 +1,6 @@
 #include <bred/bred_bagit.h>
 #include <bred/bred_bible.h>
+#include <bred/bred_extension.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
@@ -206,7 +207,10 @@ bool bred_editor_save_active_buffer(BredEditor* ed, const char* path_override) {
     if (idx == BRED_INVALID_IDX || !bred_buffer_save_file(&ed->buffers[idx], path_override))
         return false;
     snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", ed->buffers[idx].path);
+    char path[BRED_PATH_CAP]; /* a hook can move or kill the buffer */
+    memcpy(path, ed->buffers[idx].path, sizeof(path));
     bred_scheme_run_hooks(ed, BRED_HOOK_AFTER_SAVE, idx, 0u, nullptr);
+    bred_ext_file_saved(ed, path);
     return true;
 }
 
@@ -529,6 +533,7 @@ void bred_editor_tick(BredEditor* ed) {
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
     bred_process_poll(ed);
+    bred_ext_poll(ed);
 }
 
 static void bred_pane_show_buffer(const BredEditor* ed, BredPane* p, size_t idx) {
@@ -1495,6 +1500,21 @@ static bool bred_cmd_load_file(BredEditor* ed) {
 static bool bred_cmd_reload_init(BredEditor* ed) {
     return bred_scheme_reload_init(ed);
 }
+static bool bred_cmd_list_extensions(BredEditor* ed) {
+    return bred_ext_show_list(ed);
+}
+static bool bred_cmd_load_extension(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_EXT_LOAD, "");
+    return true;
+}
+static bool bred_cmd_reload_extension(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_EXT_RELOAD, "");
+    return true;
+}
+static bool bred_cmd_unload_extension(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_EXT_UNLOAD, "");
+    return true;
+}
 static bool bred_cmd_repl(BredEditor* ed) {
     return bred_repl_open(ed);
 }
@@ -2033,9 +2053,10 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
         ed->bagit->popup                = BRED_BAGIT_POPUP_NONE;
         ed->bagit->popup_waiting_switch = false;
     }
-    ed->has_prefix  = false;
-    ed->prefix_cx   = false;
-    ed->pending_len = 0;
+    ed->describe_key_mode = false;
+    ed->has_prefix        = false;
+    ed->prefix_cx         = false;
+    ed->pending_len       = 0;
     memset(ed->pending_strokes, 0, sizeof(ed->pending_strokes));
     bred_uarg_reset(ed);
     bred_project_find_file_clear(ed);
@@ -2528,6 +2549,10 @@ static void bred_register_builtins(BredEditor* ed) {
         {"execute-extended-command", "Scheme", "Run a named command via minibuffer", bred_cmd_mx},
         {"load-file", "Scheme", "Load and evaluate a Scheme file from disk", bred_cmd_load_file},
         {"reload-init", "Scheme", "Reload Bred Scheme runtime and user init", bred_cmd_reload_init},
+        {"list-extensions", "Scheme", "List extensions and what each one registered", bred_cmd_list_extensions},
+        {"load-extension", "Scheme", "Load an extension by name or path", bred_cmd_load_extension},
+        {"reload-extension", "Scheme", "Reload an extension from disk", bred_cmd_reload_extension},
+        {"unload-extension", "Scheme", "Remove everything an extension registered", bred_cmd_unload_extension},
         {"repl", "Scheme", "Open interactive *repl* Scheme buffer", bred_cmd_repl},
         {"scheme-repl", "Scheme", "Open interactive *scheme-repl* Scheme buffer", bred_cmd_scheme_repl},
         {"isearch-forward", "Search", "Incremental search forward from point", bred_cmd_isearch_forward},
@@ -2633,71 +2658,79 @@ static void bred_register_builtins(BredEditor* ed) {
     }
 
     /* Commands that may wait for user input; keep in sync with REGS. */
-    static const char* const PROMPTS[] = {
-        "string-rectangle",
-        "point-to-register",
-        "jump-to-register",
-        "copy-to-register",
-        "insert-register",
-        "find-file",
-        "dired",
-        "project-find-file",
-        "grep",
-        "project-grep-regexp",
-        "compile",
-        "recompile",
-        "make-run",
-        "make-run-phony",
-        "make-run-non-phony",
-        "make-set-compile",
-        "make-set-var",
-        "project-set-transient-dir",
-        "async-shell-command",
-        "xref-find-definitions",
-        "imenu",
-        "occur",
-        "switch-to-buffer",
-        "close-tab",
-        "kill-buffer",
-        "save-buffer",
-        "write-file",
-        "save-buffers-kill-terminal",
-        "execute-extended-command",
-        "eval-expression",
-        "load-file",
-        "isearch-forward",
-        "isearch-backward",
-        "isearch-forward-regexp",
-        "isearch-backward-regexp",
-        "query-replace",
-        "query-replace-regexp",
-        "goto-line",
-        "describe-key",
-        "describe-command",
-        "apropos-command",
-        "dbg-start",
-        "dbg-attach",
-        "dbg-continue",
-        "dbg-bp-condition",
-        "dbg-add-watch",
-        "dbg-add-scheme-watch",
-        "dbg-eval",
-        "dbg-mem-view",
-        "dbg-pair-array",
-        "dbg-set-page-size",
-        "bible",
-        "bible-goto",
-        "bible-translation",
-        "bible-add-translation",
-        "bible-link",
-        "bible-download",
-        "bible-search",
-        "bible-load-local",
+    static const struct {
+        const char* name;
+        const char* labels; /* BredCommand.prompt_labels */
+    } PROMPTS[] = {
+        {"string-rectangle", "Text"},
+        {"point-to-register", "Register (one character)"},
+        {"jump-to-register", "Register (one character)"},
+        {"copy-to-register", "Register (one character)"},
+        {"insert-register", "Register (one character)"},
+        {"find-file", "Find file"},
+        {"dired", "Directory"},
+        {"project-find-file", "Project file (fuzzy)"},
+        {"grep", "Search text"},
+        {"project-grep-regexp", "Search regexp"},
+        {"compile", "Directory (only with a prefix argument)|Shell command|Save modified buffers? (y/n, only if any)"},
+        {"recompile", "Shell command (only without a previous one)|Save modified buffers? (y/n, only if any)"},
+        {"make-run", "Make target (fuzzy)"},
+        {"make-run-phony", "Make target (fuzzy)"},
+        {"make-run-non-phony", "Make target (fuzzy)"},
+        {"make-set-compile", "Make target (fuzzy)"},
+        {"make-set-var", "VAR=value"},
+        {"project-set-transient-dir", "Directory"},
+        {"async-shell-command", "Shell command"},
+        {"xref-find-definitions", "Definition (fuzzy, only if several match)"},
+        {"imenu", "Symbol (fuzzy)"},
+        {"occur", "Search text"},
+        {"switch-to-buffer", "Buffer name"},
+        {"close-tab", "Discard changes? (y/n, only if modified)"},
+        {"kill-buffer", "Buffer name (empty for the current one)|Discard changes? (y/n, only if modified)"},
+        {"save-buffer", "File path (only if the buffer has none)"},
+        {"write-file", "File path"},
+        {"save-buffers-kill-terminal", "Exit anyway? (y/n, only with modified buffers)"},
+        {"execute-extended-command", "Command name"},
+        {"eval-expression", "Scheme expression"},
+        {"load-file", "Scheme file path"},
+        {"load-extension", "Extension name, .scm file, or directory"},
+        {"reload-extension", "Extension name"},
+        {"unload-extension", "Extension name"},
+        {"isearch-forward", "Search text"},
+        {"isearch-backward", "Search text"},
+        {"isearch-forward-regexp", "Search regexp"},
+        {"isearch-backward-regexp", "Search regexp"},
+        {"query-replace", "Search text|Replacement|Action per match (y/n/!/q)"},
+        {"query-replace-regexp", "Search regexp|Replacement|Action per match (y/n/!/q)"},
+        {"goto-line", "Line number"},
+        {"describe-key", "Key chord, such as C-x C-f"},
+        {"describe-command", "Command name"},
+        {"apropos-command", "Search text"},
+        {"dbg-start", "Program with arguments, or a saved target"},
+        {"dbg-attach", "Process id"},
+        {"dbg-continue", "Program with arguments, or a saved target (only without a session)"},
+        {"dbg-bp-condition", "Condition (prefix scm: for Scheme)"},
+        {"dbg-add-watch", "Native expression"},
+        {"dbg-add-scheme-watch", "Scheme expression"},
+        {"dbg-eval", "Expression (prefix scm: for Scheme)"},
+        {"dbg-mem-view", "Address expression"},
+        {"dbg-pair-array", "Pointer and length expressions"},
+        {"dbg-set-page-size", "Array page size (4-256)"},
+        {"bible", "Download the translation? (y/n, only if missing)"},
+        {"bible-goto", "Reference"},
+        {"bible-translation", "Translation"},
+        {"bible-add-translation", "Translation"},
+        {"bible-link", "Pane link"},
+        {"bible-download", "Translation|Download it? (y/n)"},
+        {"bible-search", "Search text"},
+        {"bible-load-local", "File or directory path"},
     };
     for (size_t p = 0; p < sizeof(PROMPTS) / sizeof(PROMPTS[0]); ++p) {
         for (size_t i = 0; i < ed->cmd_count; ++i) {
-            if (strcmp(ed->cmds[i].name, PROMPTS[p]) == 0)
-                ed->cmds[i].prompts = true;
+            if (strcmp(ed->cmds[i].name, PROMPTS[p].name) == 0) {
+                ed->cmds[i].prompts       = true;
+                ed->cmds[i].prompt_labels = PROMPTS[p].labels;
+            }
         }
     }
 }
@@ -3019,13 +3052,15 @@ void bred_editor_free(BredEditor* ed) {
     bred_scheme_run_hooks(ed, BRED_HOOK_EXIT, BRED_INVALID_IDX, 0u, nullptr);
     if (ed->hook_report[0]) /* the echo area will not be drawn again */
         fprintf(stderr, "bred: %s\n", ed->hook_report);
-    bred_timer_free(ed);
+    bred_timer_list_free(ed->timers);
+    ed->timers = nullptr;
     bred_popup_close(ed);
     bred_process_free(ed);
     bred_shell_free(ed);
     bred_dbg_free(ed);
     bred_bagit_free(ed);
     bred_bible_free(ed);
+    bred_ext_free(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         bred_buffer_free(&ed->buffers[i]);
     }
@@ -3156,9 +3191,11 @@ void bred_editor_log(BredEditor* ed, const char* msg) {
 bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap) {
     if (!ed || !ed->scheme || !expr)
         return false;
-    char err[256] = {0};
-    char res[512] = {0};
-    if (!km_cartridge_eval(ed->scheme, expr, res, sizeof(res), err, sizeof(err))) {
+    char       err[256]   = {0};
+    char       local[512] = {0};
+    const bool direct     = out_buf && out_cap > sizeof(local); /* print straight into a roomier caller buffer */
+    char*      res        = direct ? out_buf : local;
+    if (!km_cartridge_eval(ed->scheme, expr, res, direct ? out_cap : sizeof(local), err, sizeof(err))) {
         snprintf(ed->echo, sizeof(ed->echo), "Eval error: %.200s", err);
         bred_editor_log(ed, ed->echo);
         if (out_buf && out_cap > 0)
@@ -3169,7 +3206,7 @@ bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size
     char log_line[640];
     snprintf(log_line, sizeof(log_line), "%.200s => %.240s", expr, res);
     bred_editor_log(ed, log_line);
-    if (out_buf && out_cap > 0)
+    if (out_buf && out_cap > 0 && !direct)
         snprintf(out_buf, out_cap, "%s", res);
     return true;
 }

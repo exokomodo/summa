@@ -1,3 +1,6 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_buffer.h>
@@ -6474,6 +6477,287 @@ static void test_multibyte_editing(void) {
     }
 }
 
+/* ── Extensions ─── */
+
+typedef struct {
+    char       home[96];
+    char       ext_dir[160];
+    char       old_home[BRED_PATH_CAP];
+    KmEngine   eng;
+    BredEditor ed;
+} ExtEnv;
+
+typedef ExtEnv* ExtEnvPtr;
+
+static void ext_write(const ExtEnv* env, const char* rel, const char* text) {
+    char path[320];
+    snprintf(path, sizeof(path), "%s/%s", env->ext_dir, rel);
+    write_test_file(path, text, strlen(text));
+}
+
+static void ext_start(ExtEnv* env, bool no_init) {
+    const BredInitOptions opts = {.no_init = no_init};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&env->ed, &env->eng, &opts));
+}
+
+/* A private $HOME with an empty extension directory; the test writes files, then calls ext_start. */
+static ExtEnvPtr ext_env_make(void) {
+    ExtEnvPtr env = calloc(1u, sizeof(*env));
+    snprintf(env->home, sizeof(env->home), "/tmp/bred_ext_XXXXXX");
+    SUMMA_TEST_ASSERT(mkdtemp(env->home) != nullptr);
+    const char* home = getenv("HOME");
+    snprintf(env->old_home, sizeof(env->old_home), "%s", home ? home : "");
+    setenv("HOME", env->home, 1);
+    snprintf(env->ext_dir, sizeof(env->ext_dir), "%s/.config/bred/extensions", env->home);
+    char cmd[320];
+    snprintf(cmd, sizeof(cmd), "mkdir -p '%s/tool'", env->ext_dir);
+    SUMMA_TEST_ASSERT_EQ(0, system(cmd));
+    SUMMA_TEST_ASSERT(km_engine_init(&env->eng, 640, 400, 1));
+    return env;
+}
+
+static void ext_env_free(ExtEnvPtr env) {
+    bred_editor_free(&env->ed);
+    km_engine_free(&env->eng);
+    if (env->old_home[0])
+        setenv("HOME", env->old_home, 1);
+    else
+        unsetenv("HOME");
+    char cmd[320];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", env->home);
+    SUMMA_TEST_ASSERT_EQ(0, system(cmd));
+    free(env);
+}
+
+#define SCOPED_EXT_ENV(var) SUMMA_TEST_SCOPED_VALUE(ExtEnvPtr, var, ext_env_make(), ext_env_free)
+
+static void ext_ticks(ExtEnv* env) {
+    for (int i = 0; i < 120; ++i)
+        bred_editor_tick(&env->ed);
+}
+
+static bool ext_log_has(ExtEnv* env, const char* needle) {
+    char*      log = bred_buffer_to_string(&env->ed.buffers[1], nullptr);
+    const bool hit = log && strstr(log, needle) != nullptr;
+    free(log);
+    return hit;
+}
+
+static bool ext_echo_after(ExtEnv* env, const char* cmd, const char* expected) {
+    env->ed.echo[0] = '\0';
+    const bool ok   = bred_editor_exec_command(&env->ed, cmd) && strcmp(env->ed.echo, expected) == 0;
+    if (!ok)
+        fprintf(stderr, "%s: expected echo '%s', got '%s'\n", cmd, expected, env->ed.echo);
+    return ok;
+}
+
+static void test_extension_hot_reload(void) {
+    SCOPED_EXT_ENV(env) {
+        BredEditor* ed = &env->ed;
+        ext_write(env,
+                  "greet.scm",
+                  "(define hits 0)\n"
+                  "(define (greet) (bred/message! \"v1\"))\n"
+                  "(bred/define-command! \"greet\" (lambda () (greet)))\n"
+                  "(bred/define-command! \"only-v1\" greet)\n"
+                  "(bred/bind-key! \"C-c 1\" \"greet\")\n"
+                  "(bred/add-hook! \"mode-hook\" (lambda () (set! hits (+ hits 1))))\n");
+        ext_write(env, "tool/main.scm", "(bred/load-file \"part.scm\")\n");
+        ext_write(env, "tool/part.scm", "(bred/define-command! \"tool\" (lambda () (bred/message! \"tool\")))\n");
+        ext_write(env, "blank.scm", "; nothing yet\n");
+        ext_write(env, ".#greet.scm", "(error \"editor lock file\")\n");
+        ext_start(env, false);
+
+        SUMMA_TEST_ASSERT(eval_is(
+            ed, "(map (lambda (e) (cdr (assq 'name e))) (bred/list-extensions))", "(\"blank\" \"greet\" \"tool\")"));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(map (lambda (k) (cdr (assq k (cadr (bred/list-extensions)))))"
+                                  " '(loaded error commands keys hooks))",
+                                  "(#t \"\" (\"greet\" \"only-v1\") (\"C-c 1\") (\"mode-hook\"))"));
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "greet", "v1"));
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "tool", "tool"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/run-hooks! \"mode-hook\")", "1"));
+
+        ext_write(env,
+                  "greet.scm",
+                  "(define hits 100)\n"
+                  "(bred/define-command! \"greet\" (lambda () (bred/message! \"v2\")))\n"
+                  "(bred/bind-key! \"C-c 2\" \"greet\")\n"
+                  "(bred/add-hook! \"mode-hook\" (lambda () (set! hits (+ hits 10))))\n");
+        ext_ticks(env);
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "greet", "v2"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(list (bred/run-hooks! \"mode-hook\") hits)", "(1 110)"));
+        SUMMA_TEST_ASSERT(bred_cmd_find(ed->cmds, ed->cmd_count, "only-v1") == nullptr);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(cdr (assq 'keys (cadr (bred/list-extensions))))", "(\"C-c 2\")"));
+
+        /* Reloading again, by hand or through reload-init, changes nothing. */
+        const size_t cmds  = ed->cmd_count;
+        const size_t binds = ed->bind_count;
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/reload-extension! \"greet\")", "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "reload-init"));
+        SUMMA_TEST_ASSERT_EQ(cmds, ed->cmd_count);
+        SUMMA_TEST_ASSERT_EQ(binds, ed->bind_count);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/run-hooks! \"mode-hook\")", "1"));
+        summa_scheme_collect_cycles();
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "greet", "v2"));
+    }
+}
+
+static void test_extension_load_errors_keep_previous_version(void) {
+    SCOPED_EXT_ENV(env) {
+        BredEditor* ed = &env->ed;
+        ext_write(env,
+                  "greet.scm",
+                  "(define (text) \"good\")\n"
+                  "(bred/define-command! \"greet\" (lambda () (bred/message! (text))))\n"
+                  "(bred/add-hook! \"mode-hook\" (lambda () #t))\n");
+        ext_write(env, "late.scm", "\n(car 5)\n");
+        ext_start(env, false);
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "greet", "good"));
+        SUMMA_TEST_ASSERT(ext_log_has(env, "/extensions/late.scm:2: "));
+
+        /* A syntax error is found before anything in the file runs. */
+        ext_write(env, "greet.scm", "(define (text) \"bad\")\n\n(bred/define-command! \"greet\"\n");
+        ext_ticks(env);
+        SUMMA_TEST_ASSERT(ext_log_has(env, "/extensions/greet.scm:3: "));
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "greet", "good"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/run-hooks! \"mode-hook\")", "1"));
+
+        /* A run-time error undoes what the file already registered and redefined. */
+        ext_write(env,
+                  "greet.scm",
+                  "(define (text) \"bad\")\n"
+                  "(bred/define-command! \"greet\" (lambda () (bred/message! \"half\")))\n"
+                  "(bred/define-command! \"half\" (lambda () #t))\n"
+                  "(bred/remove-hook! \"mode-hook\")\n"
+                  "\n(error \"boom\")\n");
+        SUMMA_TEST_ASSERT(eval_is(ed, "(guard (e (#t 'raised)) (bred/reload-extension! \"greet\"))", "raised"));
+        SUMMA_TEST_ASSERT(ext_log_has(env, "/extensions/greet.scm:6: "));
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "greet", "good"));
+        SUMMA_TEST_ASSERT(bred_cmd_find(ed->cmds, ed->cmd_count, "half") == nullptr);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/run-hooks! \"mode-hook\")", "1"));
+
+        /* Fixing a file recovers it, including one that never loaded. */
+        ext_write(env, "greet.scm", "(bred/define-command! \"greet\" (lambda () (bred/message! \"fixed\")))\n");
+        ext_write(env, "late.scm", "(bred/define-command! \"late\" (lambda () (bred/message! \"late\")))\n");
+        ext_ticks(env);
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "greet", "fixed"));
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "late", "late"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/run-hooks! \"mode-hook\")", "0"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(cdr (assq 'error (car (bred/list-extensions))))", "\"\""));
+    }
+}
+
+static void test_extension_commands_unload_and_save(void) {
+    SCOPED_EXT_ENV(env) {
+        BredEditor* ed = &env->ed;
+        ext_write(env,
+                  "over.scm",
+                  "(bred/define-command! \"word-count\" (lambda () (bred/message! \"over\")))\n"
+                  "(bred/bind-key! \"C-x w\" \"over-only\")\n"
+                  "(bred/add-hook! \"mode-hook\" \"(shared)\")\n");
+        ext_write(env,
+                  "over2.scm",
+                  "(define (shared) #t)\n"
+                  "(bred/define-command! \"word-count\" (lambda () (bred/message! \"over2\")))\n"
+                  "(bred/add-hook! \"mode-hook\" \"(shared)\")\n"
+                  "(bred/load-extension! \"over\")\n");
+
+        /* -q skips the directory, but an extension can still be loaded by name. */
+        ext_start(env, true);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/list-extensions)", "()"));
+        const size_t cmds  = ed->cmd_count;
+        const size_t binds = ed->bind_count;
+
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "load-extension"));
+        send_text_step(&env->eng, ed, "over");
+        send_key_step(&env->eng, ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("Loaded extension over", ed->echo);
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "word-count", "over"));
+
+        /* Extensions cannot load each other: a rollback could not undo the inner one. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(guard (e (#t 'no)) (bred/load-extension! \"over2\"))", "no"));
+        ext_write(env,
+                  "over2.scm",
+                  "(define (shared) #t)\n"
+                  "(bred/define-command! \"word-count\" (lambda () (bred/message! \"over2\")))\n"
+                  "(bred/add-hook! \"mode-hook\" \"(shared)\")\n");
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/reload-extension! \"over2\")", "#t"));
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "word-count", "over2"));
+
+        /* Unloading from under another extension, then the top one, gets back to the built-in. */
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "unload-extension"));
+        send_text_step(&env->eng, ed, "over");
+        send_key_step(&env->eng, ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT_EQ_STR("Unloaded extension over", ed->echo);
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "word-count", "over2"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/run-hooks! \"mode-hook\")", "1"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/unload-extension! \"over2\")", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/run-hooks! \"mode-hook\")", "0"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "word-count"));
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "Words: ") != nullptr);
+        SUMMA_TEST_ASSERT_EQ(cmds, ed->cmd_count);
+        SUMMA_TEST_ASSERT_EQ(binds, ed->bind_count);
+        BredKeyChord chord = {0};
+        SUMMA_TEST_ASSERT(bred_key_parse_chord("C-x w", &chord));
+        SUMMA_TEST_ASSERT_EQ_STR("word-count",
+                                 bred_keymap_lookup_seq(ed->binds, ed->bind_count, chord.strokes, chord.len));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(guard (e (#t 'gone)) (bred/unload-extension! \"over\"))", "gone"));
+
+        /* Saving a visited extension reloads it even when polling is off. */
+        ext_write(env, "saved.scm", "(bred/define-command! \"saved\" (lambda () (bred/message! \"one\")))\n");
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/load-extension! \"~/.config/bred/extensions/saved.scm\")", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/set-extension-auto-reload! #f)", "#t"));
+        ext_write(env, "saved.scm", "(bred/define-command! \"saved\" (lambda () (bred/message! \"two!\")))\n");
+        ext_ticks(env);
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "saved", "one"));
+        char path[320];
+        snprintf(path, sizeof(path), "%s/saved.scm", env->ext_dir);
+        SUMMA_TEST_ASSERT(bred_editor_open_file(ed, path) != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(bred_editor_save_active_buffer(ed, nullptr));
+        SUMMA_TEST_ASSERT(ext_echo_after(env, "saved", "two!"));
+
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "list-extensions"));
+        SCOPED_CSTR(txt, bred_buffer_to_string(bred_editor_active_buffer(ed), nullptr)) {
+            SUMMA_TEST_ASSERT(strstr(txt, "saved") != nullptr && strstr(txt, "/extensions/saved.scm") != nullptr);
+        }
+    }
+}
+
+/* Timers and buffer-local hooks follow their extension through a reload, a failed reload, and an unload. */
+static void test_extension_timers_and_local_hooks(void) {
+    SCOPED_EXT_ENV(env) {
+        BredEditor* ed      = &env->ed;
+        const char* version = "(bred/run-at-time 1 1 (lambda () (set! ticks (+ ticks 1))))\n"
+                              "(bred/add-hook! \"mode-hook\" (lambda () (set! modes (+ modes 1))) #t)\n";
+        const char* counts  = "(begin (bred/run-hooks! \"mode-hook\") (list ticks modes user))";
+        char        broken[512];
+        snprintf(broken, sizeof(broken), "%s(bred/cancel-timer! user-timer)\n(error \"boom\")\n", version);
+        ext_write(env, "tick.scm", version);
+        ext_start(env, true);
+        ed->test_clock_s = 100.0;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define ticks 0) (define modes 0) (define user 0)"
+                                  " (define user-timer (bred/run-at-time 1 1 (lambda () (set! user (+ user 1)))))"
+                                  " (bred/load-extension! \"tick\") (bred/reload-extension! \"tick\"))",
+                                  "#t"));
+        ed->test_clock_s = 101.0;
+        bred_editor_poll(ed);
+        SUMMA_TEST_ASSERT(eval_is(ed, counts, "(1 1 1)"));
+
+        ext_write(env, "tick.scm", broken);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(guard (e (#t 'raised)) (bred/reload-extension! \"tick\"))", "raised"));
+        ed->test_clock_s = 102.0;
+        bred_editor_poll(ed);
+        SUMMA_TEST_ASSERT(eval_is(ed, counts, "(2 2 2)"));
+
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/unload-extension! \"tick\")", "#t"));
+        ed->test_clock_s = 103.0;
+        bred_editor_poll(ed);
+        SUMMA_TEST_ASSERT(eval_is(ed, counts, "(2 2 3)"));
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -6535,5 +6819,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_popup);
     SUMMA_TEST_RUN(test_scheme_buttons_and_status_lines);
     SUMMA_TEST_RUN(test_scheme_side_panel_example);
+    SUMMA_TEST_RUN(test_extension_hot_reload);
+    SUMMA_TEST_RUN(test_extension_load_errors_keep_previous_version);
+    SUMMA_TEST_RUN(test_extension_commands_unload_and_save);
+    SUMMA_TEST_RUN(test_extension_timers_and_local_hooks);
     return summa_test_end();
 }

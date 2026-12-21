@@ -38,6 +38,12 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Goto line: ";
     case BRED_MINI_LOAD_FILE:
         return "Load Scheme file: ";
+    case BRED_MINI_EXT_LOAD:
+        return "Load extension: ";
+    case BRED_MINI_EXT_RELOAD:
+        return "Reload extension: ";
+    case BRED_MINI_EXT_UNLOAD:
+        return "Unload extension: ";
     case BRED_MINI_EVAL_EXPR:
         return "Eval: ";
     case BRED_MINI_DIRED:
@@ -99,7 +105,7 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
     }
 }
 
-static void bred_format_mini_prompt(const BredEditor* ed, char* out, size_t cap, bool* out_show_cursor) {
+void bred_minibuffer_prompt(const BredEditor* ed, char* out, size_t cap, bool* out_show_cursor) {
     if (out_show_cursor)
         *out_show_cursor = true;
     if (bred_bagit_is_minibuffer_mode(ed->mini_mode)) {
@@ -1432,7 +1438,7 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
     if (ed->mini_mode != BRED_MINI_NONE) {
         char prompt[128];
         bool show_cursor = true;
-        bred_format_mini_prompt(ed, prompt, sizeof(prompt), &show_cursor);
+        bred_minibuffer_prompt(ed, prompt, sizeof(prompt), &show_cursor);
         float p_px =
             (ed->font_id != 0) ? bred_measure_n(ed, prompt, strlen(prompt), 12.0f) : (float)strlen(prompt) * 12.0f;
         float glyph_h = (ttf && ttf->pixel_height > 4.0f) ? ttf->pixel_height : 16.0f;

@@ -4,6 +4,7 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_extension.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_timer.h>
 #include <math.h>
@@ -22,6 +23,7 @@ struct BredTimer {
     bool              fired;    /* in this idle period */
     uint32_t          failures; /* in a row */
     uint32_t          init_gen; /* as in BredHook */
+    uint32_t          owner;
     struct BredTimer* next;
 };
 
@@ -133,9 +135,38 @@ void bred_timer_drop_stale_init(BredEditor* ed) {
     }
 }
 
-void bred_timer_free(BredEditor* ed) {
-    while (ed->timers)
-        (void)bred_timer_remove(ed, ed->timers->id);
+void bred_timer_drop_owner(BredEditor* ed, uint32_t owner) {
+    for (const struct BredTimer *t = ed->timers, *next = nullptr; t; t = next) {
+        next = t->next;
+        if (t->owner == owner)
+            (void)bred_timer_remove(ed, t->id);
+    }
+}
+
+struct BredTimer* bred_timer_list_copy(const struct BredTimer* list, bool* ok) {
+    struct BredTimer*  copy = nullptr;
+    struct BredTimer** tail = &copy;
+    for (; list; list = list->next) {
+        *tail = malloc(sizeof(**tail));
+        if (!*tail) {
+            *ok = false;
+            break;
+        }
+        **tail        = *list;
+        (*tail)->proc = km_host_value_clone(&list->proc);
+        (*tail)->next = nullptr;
+        tail          = &(*tail)->next;
+    }
+    return copy;
+}
+
+void bred_timer_list_free(struct BredTimer* list) {
+    while (list) {
+        struct BredTimer* next = list->next;
+        km_host_value_free(&list->proc);
+        free(list);
+        list = next;
+    }
 }
 
 /* ── Scheme primitives ──────────────────────────────────────────────────────── */
@@ -158,6 +189,7 @@ static bool bred_timer_add(
     t->id                   = ++ed->last_timer_id;
     t->proc                 = km_host_value_clone(proc);
     t->init_gen             = ed->loading_init ? ed->init_gen : 0u;
+    t->owner                = bred_ext_current(ed);
     struct BredTimer** tail = &ed->timers; /* at the end, so timers due at the same moment keep their order */
     while (*tail)
         tail = &(*tail)->next;

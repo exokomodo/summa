@@ -12,9 +12,17 @@
 void bred_scheme_attach(BredEditor* ed);
 void bred_scheme_free(BredEditor* ed);
 
+/* Makes every summa Scheme binding importable as (summa ...) in the editor's interpreter. */
+void bred_scheme_register_summa_libs(BredEditor* ed);
+/* Stops the servers, clients, pools, and stores Scheme code left open. They are process-wide, so
+ * this also closes those of any other live editor. Call it while the interpreter is still alive. */
+void bred_scheme_shutdown_summa_libs(void);
+
 bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override);
 bool bred_scheme_load_file(BredEditor* ed, const char* path, char* err_buf, size_t err_cap);
 bool bred_scheme_reload_init(BredEditor* ed);
+/* Finds a file the way bred/load-file does: ~, the .scm suffix, and the load path. */
+bool bred_scheme_resolve_path(const BredEditor* ed, const char* req, char* out, size_t cap);
 
 enum {
     BRED_CALLBACK_MAX_FAILURES = 3, /* in a row, before a hook or timer is removed */
@@ -34,6 +42,8 @@ void bred_scheme_reset_pending_hooks(BredEditor* ed);
 bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action, uint64_t buffer_id);
 bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action_or_null, uint64_t buffer_id);
 void bred_scheme_drop_buffer_hooks(BredEditor* ed, uint64_t buffer_id);
+void bred_scheme_drop_owner_hooks(BredEditor* ed, uint32_t owner);
+const char* bred_scheme_hook_name(BredHookKind kind);
 /* Logs a hook or timer error and shows it, again at the end of the step in case the step wrote something else. */
 void bred_scheme_report(BredEditor* ed, const char* msg);
 bool bred_scheme_run_action(BredEditor* ed, const KmHostValue* action, char* err_buf, size_t err_cap);

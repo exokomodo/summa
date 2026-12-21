@@ -1,10 +1,7 @@
 #include <bred/bred_dbg.h>
-#include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_kernel.h>
-#include <bred/bred_process.h>
 #include <bred/bred_scheme.h>
-#include <bred/bred_timer.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -476,8 +473,17 @@ static bool bred_k_register_scheme(KmCartridge* cart, void* state_or_null, char*
 
 /* ── MCP Tools: bred namespace ────────────────────────────────────────────── */
 
+/* No frame loop runs under `bred --mcp`, so each call first advances compiles, shells and debuggers. */
+static BredEditor* bred_mcp_editor(void* ud) {
+    BredKernelState* st = ud;
+    bred_editor_poll(&st->editor);
+    bred_scheme_run_pending_hooks(&st->editor);
+    return &st->editor;
+}
+
 static bool bred_mcp_list_buffers(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
     (void)args;
+    (void)bred_mcp_editor(ud);
     BredKernelState* st  = ud;
     size_t           pos = 0u;
     out[0]               = '\0';
@@ -507,25 +513,51 @@ static bool bred_mcp_open_file(const SummaJsonValue* args, char* out, size_t cap
     return true;
 }
 
+/* False when `key` is present but is not an integer >= `min`; leaves `out` alone when it is absent. */
+static bool bred_mcp_arg_count(const SummaJsonValue* args, const char* key, int64_t min, size_t* out) {
+    if (!summa_json_object_has(args, key))
+        return true;
+    int64_t v = 0;
+    if (!km_mcp_arg_i64(args, key, &v) || v < min)
+        return false;
+    *out = (size_t)v;
+    return true;
+}
+
 static bool bred_mcp_get_text(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    BredKernelState* st   = ud;
-    const char*      name = km_mcp_arg_str(args, "buffer");
-    BredBuffer*      buf  = nullptr;
+    BredEditor*       ed   = bred_mcp_editor(ud);
+    const char*       name = km_mcp_arg_str(args, "buffer");
+    const BredBuffer* buf  = nullptr;
     if (name && *name) {
-        size_t idx = bred_editor_find_buffer(&st->editor, name);
+        size_t idx = bred_editor_find_buffer(ed, name);
         if (idx != BRED_INVALID_IDX)
-            buf = &st->editor.buffers[idx];
+            buf = &ed->buffers[idx];
     } else {
-        buf = bred_editor_active_buffer(&st->editor);
+        buf = bred_editor_active_buffer(ed);
     }
+    *is_err = true;
     if (!buf) {
-        *is_err = true;
         snprintf(out, cap, "buffer not found");
         return true;
     }
-    size_t len = 0u;
-    char*  txt = bred_buffer_to_string(buf, &len);
-    *is_err    = false;
+    size_t start = 1u;
+    size_t count = SIZE_MAX;
+    if (!bred_mcp_arg_count(args, "start_line", 1, &start) || !bred_mcp_arg_count(args, "line_count", 0, &count)) {
+        snprintf(out, cap, "'start_line' must be an integer >= 1 and 'line_count' an integer >= 0");
+        return true;
+    }
+    if (start > buf->line_count) {
+        snprintf(out, cap, "'start_line' %zu is past the end; %.64s has %zu lines", start, buf->name, buf->line_count);
+        return true;
+    }
+    *is_err            = false;
+    out[0]             = '\0';
+    const size_t avail = buf->line_count - (start - 1u);
+    const size_t want  = count < avail ? count : avail;
+    if (want == 0u)
+        return true;
+    const size_t last = start - 1u + want - 1u;
+    char*        txt  = bred_buffer_get_range(buf, start - 1u, 0u, last, buf->lines[last].len, nullptr);
     snprintf(out, cap, "%s", txt ? txt : "");
     free(txt);
     return true;
@@ -566,194 +598,217 @@ static bool bred_mcp_save(const SummaJsonValue* args, char* out, size_t cap, boo
 }
 
 static bool bred_mcp_eval_scheme(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    BredKernelState* st   = ud;
-    const char*      expr = km_mcp_arg_str(args, "expr");
+    BredEditor* ed   = bred_mcp_editor(ud);
+    const char* expr = km_mcp_arg_str(args, "expr");
     if (!expr) {
         *is_err = true;
         snprintf(out, cap, "requires 'expr'");
         return true;
     }
-    (void)bred_process_poll(&st->editor); /* `bred --mcp` has no update loop, so callbacks run between calls */
-    bred_timer_poll(&st->editor);
-    bool ok = bred_editor_eval_cstr(&st->editor, expr, out, cap);
-    bred_scheme_run_pending_hooks(&st->editor);
+    bool ok = bred_editor_eval_cstr(ed, expr, out, cap);
+    bred_scheme_run_pending_hooks(ed);
     *is_err = !ok;
     return true;
 }
 
 static bool bred_mcp_diagnostics(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
     (void)args;
-    BredKernelState*  st  = ud;
-    const BredBuffer* buf = bred_editor_active_buffer(&st->editor);
+    BredEditor*       ed  = bred_mcp_editor(ud);
+    const BredBuffer* buf = bred_editor_active_buffer(ed);
     *is_err               = false;
-    snprintf(out, cap, "diagnostics=%zu buffer=%s", st->editor.error_loc_count, buf ? buf->name : "(none)");
+    snprintf(out, cap, "diagnostics=%zu buffer=%s", ed->error_loc_count, buf ? buf->name : "(none)");
     return true;
 }
 
-static bool bred_mcp_open_term(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    (void)args;
-    BredKernelState* st = ud;
-    bool             ok = bred_editor_open_term(&st->editor);
-    *is_err             = !ok;
-    snprintf(out, cap, ok ? "opened *terminal*" : "failed to open terminal");
+/* Prints `val` as the tool result and frees it. */
+static void bred_mcp_reply_json(SummaJsonValue val, char* out, size_t cap) {
+    SummaJsonStringResult sr = summa_json_stringify(&val, false);
+    snprintf(out, cap, "%s", sr.ok && sr.data ? sr.data : "out of memory");
+    summa_json_free_string(&sr);
+    summa_json_free(&val);
+}
+
+static const BredCommand*
+bred_mcp_find_command(const BredEditor* ed, const SummaJsonValue* args, char* out, size_t cap, bool* is_err) {
+    const char* name = km_mcp_arg_str(args, "name");
+    *is_err          = true;
+    if (!name || !*name) {
+        snprintf(out, cap, "requires 'name'");
+        return nullptr;
+    }
+    const BredCommand* cmd = bred_cmd_find(ed->cmds, ed->cmd_count, name);
+    if (!cmd) {
+        char near[400];
+        bred_cmd_suggest(ed->cmds, ed->cmd_count, name, near, sizeof(near));
+        snprintf(out,
+                 cap,
+                 "unknown command: %.64s; %s%s",
+                 name,
+                 near[0] ? "close matches: " : "list_commands shows what exists",
+                 near);
+        return nullptr;
+    }
+    *is_err = false;
+    return cmd;
+}
+
+static SummaJsonValue bred_mcp_command_record(const BredEditor* ed, const BredCommand* cmd) {
+    SummaJsonValue keys = summa_json_array();
+    for (size_t i = 0; i < ed->bind_count; ++i) {
+        if (strcmp(ed->binds[i].cmd_name, cmd->name) != 0)
+            continue;
+        char chord[96];
+        bred_key_format_chord(ed->binds[i].chord, chord, sizeof(chord));
+        summa_json_array_push(&keys, summa_json_string(chord));
+    }
+    SummaJsonValue prompts = summa_json_array();
+    const char*    label   = cmd->prompt_labels ? cmd->prompt_labels : "(unspecified)";
+    while (cmd->prompts && label) {
+        const char* bar = strchr(label, '|');
+        summa_json_array_push(&prompts,
+                              bar ? summa_json_string_n(label, (size_t)(bar - label)) : summa_json_string(label));
+        label = bar ? bar + 1 : nullptr;
+    }
+    SummaJsonValue rec = summa_json_object();
+    summa_json_object_set(&rec, "name", summa_json_string(cmd->name));
+    summa_json_object_set(&rec, "doc", summa_json_string(cmd->doc));
+    summa_json_object_set(&rec, "category", summa_json_string(cmd->category));
+    summa_json_object_set(&rec, "keys", keys);
+    summa_json_object_set(&rec, "prompts", prompts);
+    return rec;
+}
+
+static bool bred_mcp_list_commands(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    const BredEditor* ed       = bred_mcp_editor(ud);
+    const char*       filter   = km_mcp_arg_str(args, "filter");
+    SummaJsonValue    list     = summa_json_array();
+    size_t            used     = 256u; /* room for the envelope */
+    size_t            matched  = 0u;
+    size_t            returned = 0u;
+    for (size_t i = 0; i < ed->cmd_count; ++i) {
+        const BredCommand* cmd = &ed->cmds[i];
+        if (!bred_strstr_ci(cmd->name, filter) && !bred_strstr_ci(cmd->category, filter))
+            continue;
+        matched++;
+        if (returned + 1u < matched)
+            continue; /* already full: only count the rest */
+        SummaJsonValue        rec = bred_mcp_command_record(ed, cmd);
+        SummaJsonStringResult sr  = summa_json_stringify(&rec, false);
+        const size_t          len = sr.ok ? sr.len + 1u : cap;
+        summa_json_free_string(&sr);
+        if (used + len > cap) {
+            summa_json_free(&rec);
+            continue;
+        }
+        used += len;
+        returned++;
+        summa_json_array_push(&list, rec);
+    }
+    SummaJsonValue root = summa_json_object();
+    summa_json_object_set(&root, "matched", summa_json_number((double)matched));
+    if (returned < matched) {
+        summa_json_object_set(&root, "omitted", summa_json_number((double)(matched - returned)));
+        summa_json_object_set(&root, "hint", summa_json_string("response full; narrow 'filter' to see the rest"));
+    }
+    summa_json_object_set(&root, "commands", list);
+    *is_err = false;
+    bred_mcp_reply_json(root, out, cap);
     return true;
 }
 
-static bool bred_mcp_dbg_launch(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    BredKernelState* st   = ud;
-    const char*      prog = km_mcp_arg_str(args, "program");
-    if (!prog || !prog[0]) {
+static bool bred_mcp_describe_command(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    const BredEditor*  ed  = bred_mcp_editor(ud);
+    const BredCommand* cmd = bred_mcp_find_command(ed, args, out, cap, is_err);
+    if (!cmd)
+        return true;
+    char* text = bred_help_build_command(cmd, ed->binds, ed->bind_count);
+    snprintf(out, cap, "%s", text ? text : "");
+    free(text);
+    return true;
+}
+
+static void bred_mcp_open_prompt(const BredEditor* ed, char* out, size_t cap) {
+    if (ed->describe_key_mode)
+        snprintf(out, cap, "Describe key:");
+    else
+        bred_minibuffer_prompt(ed, out, cap, nullptr);
+    size_t len = strlen(out);
+    while (len > 0 && out[len - 1u] == ' ')
+        out[--len] = '\0';
+}
+
+static bool bred_mcp_run_command(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
+    BredEditor* ed = bred_mcp_editor(ud);
+    if (!bred_mcp_find_command(ed, args, out, cap, is_err))
+        return true;
+    const char*           name        = km_mcp_arg_str(args, "name");
+    const SummaJsonValue* inputs      = summa_json_object_get(args, "inputs");
+    const size_t          input_count = inputs ? summa_json_array_len(inputs) : 0u;
+    bool                  inputs_ok   = !inputs || inputs->type == SUMMA_JSON_ARRAY;
+    for (size_t i = 0; i < input_count; ++i)
+        inputs_ok = inputs_ok && summa_json_array_get(inputs, i)->type == SUMMA_JSON_STRING;
+    char prompt[256] = {0};
+    if (!inputs_ok) {
         *is_err = true;
-        snprintf(out, cap, "requires 'program'");
+        snprintf(out, cap, "'inputs' must be an array of strings");
         return true;
     }
-    BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
-    snprintf(cfg.program, sizeof(cfg.program), "%.511s", prog);
-    const char* a = km_mcp_arg_str(args, "args");
-    if (a)
-        snprintf(cfg.args, sizeof(cfg.args), "%.511s", a);
-    const char* cwd = km_mcp_arg_str(args, "cwd");
-    if (cwd)
-        snprintf(cfg.cwd, sizeof(cfg.cwd), "%.511s", cwd);
-    const char* be = km_mcp_arg_str(args, "backend");
-    if (be && be[0])
-        (void)bred_dbg_backend_from_name(be, &cfg.backend);
-    bool soe = false;
-    if (km_mcp_arg_bool(args, "stop_on_entry", &soe))
-        cfg.stop_on_entry = soe;
-    if (cfg.backend == BRED_DBG_BACKEND_MOCK)
-        bred_dbg_use_mock_backend(&st->editor);
-    bool ok = bred_dbg_launch(&st->editor, &cfg);
-    *is_err = !ok;
-    snprintf(out,
-             cap,
-             ok ? "launched %s (%s)" : "launch failed: %s",
-             ok ? prog : (st->editor.dbg ? st->editor.dbg->last_error : "error"),
-             ok && st->editor.dbg ? bred_dbg_state_name(st->editor.dbg->state) : "");
-    return true;
-}
-
-static bool bred_mcp_dbg_stop(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    (void)args;
-    BredKernelState* st = ud;
-    bool             ok = bred_dbg_stop(&st->editor);
-    *is_err             = !ok;
-    snprintf(out, cap, ok ? "stopped" : "no active debug session");
-    return true;
-}
-
-static bool bred_mcp_dbg_step(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    BredKernelState* st   = ud;
-    const char*      mode = km_mcp_arg_str(args, "mode");
-    bool             ok   = false;
-    if (!mode || strcmp(mode, "over") == 0)
-        ok = bred_dbg_step_over(&st->editor);
-    else if (strcmp(mode, "into") == 0)
-        ok = bred_dbg_step_into(&st->editor);
-    else if (strcmp(mode, "out") == 0)
-        ok = bred_dbg_step_out(&st->editor);
-    *is_err = !ok;
-    if (ok && st->editor.dbg && st->editor.dbg->frame_count > 0) {
-        const BredDbgFrame* f = &st->editor.dbg->frames[st->editor.dbg->active_frame_idx];
-        snprintf(
-            out, cap, "stepped to %s:%zu (%s)", f->mapped_file[0] ? f->mapped_file : f->raw_file, f->line, f->func);
-    } else {
-        snprintf(out, cap, ok ? "stepped" : "step failed");
-    }
-    return true;
-}
-
-static bool bred_mcp_dbg_continue(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    (void)args;
-    BredKernelState* st = ud;
-    bool             ok = bred_dbg_continue(&st->editor);
-    *is_err             = !ok;
-    snprintf(out,
-             cap,
-             ok ? "state=%s" : "continue failed",
-             st->editor.dbg ? bred_dbg_state_name(st->editor.dbg->state) : "idle");
-    return true;
-}
-
-static bool bred_mcp_dbg_toggle_bp(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    BredKernelState* st   = ud;
-    const char*      file = km_mcp_arg_str(args, "file");
-    int64_t          line = 0;
-    if (!file || !file[0] || !km_mcp_arg_i64(args, "line", &line) || line <= 0) {
+    if (bred_minibuffer_waiting(ed) && strcmp(name, "keyboard-quit") != 0) {
+        bred_mcp_open_prompt(ed, prompt, sizeof(prompt));
         *is_err = true;
-        snprintf(out, cap, "requires 'file' and positive 'line'");
+        snprintf(out, cap, "the minibuffer is already open at \"%s\"; run keyboard-quit to close it", prompt);
         return true;
     }
-    bool ok = bred_dbg_toggle_breakpoint(&st->editor, file, (size_t)line);
-    *is_err = !ok;
-    snprintf(out, cap, ok ? "toggled bp %s:%lld" : "toggle failed", file, (long long)line);
-    return true;
-}
 
-static bool bred_mcp_dbg_locals(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    (void)args;
-    BredKernelState* st  = ud;
-    size_t           pos = 0u;
-    out[0]               = '\0';
-    *is_err              = false;
-    if (!st->editor.dbg || st->editor.dbg->local_count == 0u) {
-        snprintf(out, cap, "(no locals)");
-        return true;
-    }
-    for (size_t i = 0; i < st->editor.dbg->local_count && pos + 80u < cap; ++i) {
-        const BredDbgVar* v = &st->editor.dbg->locals[i];
-        int               n =
-            snprintf(out + pos, cap - pos, "%s%s: %s (%s)", i > 0 ? "\n" : "", v->name, v->display_val, v->type_name);
-        if (n > 0)
-            pos += (size_t)n;
-    }
-    return true;
-}
+    bred_editor_sync_buf_from_pane(ed);
+    const BredPane*   pane     = bred_editor_active_pane(ed);
+    const BredBuffer* buf      = bred_editor_active_buffer(ed);
+    const size_t      pane_id  = pane ? pane->id : 0u;
+    const size_t      buf_idx  = pane ? pane->buffer_idx : BRED_INVALID_IDX;
+    const size_t      lines    = buf ? buf->line_count : 0u;
+    const size_t      line     = buf ? buf->cursor_line : 0u;
+    const size_t      col      = buf ? buf->cursor_col : 0u;
+    const size_t      line_len = buf && line < buf->line_count ? buf->lines[line].len : 0u;
 
-static bool bred_mcp_dbg_stack(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    (void)args;
-    BredKernelState* st  = ud;
-    size_t           pos = 0u;
-    out[0]               = '\0';
-    *is_err              = false;
-    if (!st->editor.dbg || st->editor.dbg->frame_count == 0u) {
-        snprintf(out, cap, "(no frames)");
-        return true;
-    }
-    for (size_t i = 0; i < st->editor.dbg->frame_count && pos + 80u < cap; ++i) {
-        const BredDbgFrame* f = &st->editor.dbg->frames[i];
-        int                 n = snprintf(out + pos,
-                                         cap - pos,
-                                         "%s#%zu %s %s:%zu",
-                                         i > 0 ? "\n" : "",
-                                         f->index,
-                                         f->func,
-                                         f->mapped_file[0] ? f->mapped_file : f->raw_file,
-                                         f->line);
-        if (n > 0)
-            pos += (size_t)n;
-    }
-    return true;
-}
+    ed->echo[0]        = '\0';
+    ed->bell_triggered = false;
+    bool   ok          = bred_editor_exec_command(ed, name);
+    bool   too_long    = false;
+    size_t used        = 0u;
+    while (!too_long && used < input_count && bred_minibuffer_waiting(ed))
+        too_long = !bred_minibuffer_answer(ed, summa_json_array_get(inputs, used++)->as.string.data);
+    ok = ok && !ed->bell_triggered;
 
-static bool bred_mcp_dbg_watch_eval(const SummaJsonValue* args, char* out, size_t cap, bool* is_err, void* ud) {
-    BredKernelState* st   = ud;
-    const char*      expr = km_mcp_arg_str(args, "expr");
-    if (!expr || !expr[0]) {
-        *is_err = true;
-        snprintf(out, cap, "requires 'expr'");
-        return true;
+    char error[640] = {0};
+    if (bred_minibuffer_waiting(ed)) {
+        bred_mcp_open_prompt(ed, prompt, sizeof(prompt));
+        bred_minibuffer_cancel(ed);
+        snprintf(error,
+                 sizeof(error),
+                 too_long ? "canceled: input too long for prompt \"%s\"" : "canceled: no input for prompt \"%s\"",
+                 prompt);
+    } else if (!ok) {
+        snprintf(error, sizeof(error), "%s", ed->echo[0] ? ed->echo : "command failed");
     }
-    bool is_scheme = false;
-    (void)km_mcp_arg_bool(args, "scheme", &is_scheme);
-    char val[BRED_DBG_VALUE_CAP]  = {0};
-    char type[BRED_DBG_SHORT_CAP] = {0};
-    char err[BRED_DBG_MSG_CAP]    = {0};
-    bool ok = is_scheme
-                  ? bred_dbg_eval_scheme_expr(&st->editor, expr, val, sizeof(val), err, sizeof(err))
-                  : bred_dbg_eval_native(&st->editor, expr, val, sizeof(val), type, sizeof(type), err, sizeof(err));
-    *is_err = !ok;
-    snprintf(out, cap, ok ? "%s" : "error: %s", ok ? val : (err[0] ? err : "eval failed"));
+    bred_editor_finish_edit_step(ed, pane_id, buf_idx, lines, line, col, line_len);
+
+    SummaJsonValue root = summa_json_object();
+    summa_json_object_set(&root, "message", summa_json_string(ed->echo));
+    if (error[0])
+        summa_json_object_set(&root, "error", summa_json_string(error));
+    if (prompt[0])
+        summa_json_object_set(&root, "unanswered_prompt", summa_json_string(prompt));
+    if (used < input_count)
+        summa_json_object_set(&root, "unused_inputs", summa_json_number((double)(input_count - used)));
+    pane = bred_editor_active_pane(ed);
+    buf  = bred_editor_active_buffer(ed);
+    if (pane && buf) {
+        summa_json_object_set(&root, "buffer", summa_json_string(buf->name));
+        summa_json_object_set(&root, "line", summa_json_number((double)pane->cursor_line + 1.0));
+        summa_json_object_set(&root, "column", summa_json_number((double)pane->cursor_col));
+    }
+    *is_err = error[0] != '\0';
+    bred_mcp_reply_json(root, out, cap);
     return true;
 }
 
@@ -767,14 +822,28 @@ void bred_kernel_register_mcp(KmMcpServer* srv, void* state, const char* prefix)
         const char* schema;
         KmMcpToolFn fn;
     } const TOOLS[] = {
+        {"list_commands",
+         "List editor commands: name, doc, category, keys, prompts. 'filter' matches name or category.",
+         "{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"}}}",
+         bred_mcp_list_commands},
+        {"run_command",
+         "Run a command as M-x would. 'inputs' answer its prompts in order; a missing one cancels it.",
+         "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},"
+         "\"inputs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"name\"]}",
+         bred_mcp_run_command},
+        {"describe_command",
+         "Show one command's full doc, keys and prompts.",
+         "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+         bred_mcp_describe_command},
         {"list_buffers", "List all open Bred buffers.", "{\"type\":\"object\"}", bred_mcp_list_buffers},
         {"open_file",
          "Open a file into Bred.",
          "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
          bred_mcp_open_file},
         {"get_text",
-         "Read full text of a named or active buffer.",
-         "{\"type\":\"object\",\"properties\":{\"buffer\":{\"type\":\"string\"}}}",
+         "Read a named or active buffer, whole or 'line_count' lines from 1-based 'start_line'.",
+         "{\"type\":\"object\",\"properties\":{\"buffer\":{\"type\":\"string\"},"
+         "\"start_line\":{\"type\":\"integer\"},\"line_count\":{\"type\":\"integer\"}}}",
          bred_mcp_get_text},
         {"set_text",
          "Write/replace full text of a named or active buffer.",
@@ -792,28 +861,6 @@ void bred_kernel_register_mcp(KmMcpServer* srv, void* state, const char* prefix)
          "Inspect inline diagnostics count for active buffer.",
          "{\"type\":\"object\"}",
          bred_mcp_diagnostics},
-        {"open_term", "Open embedded GPU *terminal* buffer inside Bred.", "{\"type\":\"object\"}", bred_mcp_open_term},
-        {"dbg_launch",
-         "Launch a debugger target inside Bred.",
-         "{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"},"
-         "\"backend\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"stop_on_entry\":{\"type\":\"boolean\"}}}",
-         bred_mcp_dbg_launch},
-        {"dbg_stop", "Stop the active debugger session.", "{\"type\":\"object\"}", bred_mcp_dbg_stop},
-        {"dbg_step",
-         "Step the active debugger target (over/into/out).",
-         "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"}}}",
-         bred_mcp_dbg_step},
-        {"dbg_continue", "Continue the paused debugger target.", "{\"type\":\"object\"}", bred_mcp_dbg_continue},
-        {"dbg_toggle_breakpoint",
-         "Toggle breakpoint at file:line.",
-         "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"}}}",
-         bred_mcp_dbg_toggle_bp},
-        {"dbg_locals", "List locals in the active debug frame.", "{\"type\":\"object\"}", bred_mcp_dbg_locals},
-        {"dbg_stack", "List call stack frames.", "{\"type\":\"object\"}", bred_mcp_dbg_stack},
-        {"dbg_watch_eval",
-         "Evaluate native or Scheme watch expression against current frame.",
-         "{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"},\"scheme\":{\"type\":\"boolean\"}}}",
-         bred_mcp_dbg_watch_eval},
     };
     for (size_t i = 0; i < sizeof(TOOLS) / sizeof(TOOLS[0]); ++i) {
         char name[64];

@@ -11,7 +11,7 @@
 static void print_usage(void) {
     printf("Usage: bred [options] [file ...]\n");
     printf("  -h, --help       Show this help message and exit\n");
-    printf("  -q, --no-init    Skip loading user init (~/.config/bred/init.scm or ~/.bred.scm)\n");
+    printf("  -q, --no-init    Skip user init (~/.config/bred/init.scm or ~/.bred.scm) and extensions\n");
     printf("  --init PATH      Load PATH as user init Scheme file\n");
     printf("  --lisp-dir DIR   Override runtime bred/lisp/ directory\n");
     printf("  --headless       Run without opening an SDL3 window\n");
@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         KmMcpServer mcp = {0};
-        km_mcp_init(&mcp, &engine, nullptr);
+        km_mcp_init(&mcp, nullptr, nullptr); /* no engine: that would add the komodo_* tools */
         km_mcp_set_server_name(&mcp, "bred");
         bred_kernel_register_mcp(&mcp, bst, "bred");
         int rc = km_mcp_run_stdio(&mcp);

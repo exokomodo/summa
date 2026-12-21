@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 typedef struct KmCartridge KmCartridge;
+struct SummaSchemeEnvironment_t;
 
 typedef bool (*KmHostDispatchFn)(const char* cmd, const char* arg, char* out, size_t out_cap, void* userdata);
 typedef bool (*KmHostDispatchAllocFn)(
@@ -105,10 +106,22 @@ bool        km_cartridge_register_library(KmCartridge*             cart,
                                           const KmHostNativeEntry* entries,
                                           size_t                   entry_count);
 
+/* The signature shared by every summa_*_scheme_register function. */
+typedef bool (*KmSchemeRegisterFn)(struct SummaSchemeEnvironment_t* env);
+/* Makes what `fn` defines importable as the library `lib_name_parts`, without adding it to the
+ * global environment. Set `has_prelude` when `fn` also evaluates Scheme source, which needs the
+ * standard bindings in scope; its helpers named '%...' or 'summa-...' are not exported. */
+bool km_cartridge_register_binding(
+    KmCartridge* cart, const char* const* lib_name_parts, size_t part_count, KmSchemeRegisterFn fn, bool has_prelude);
+
 KmEngine* km_cartridge_engine(KmCartridge* cart);
 bool      km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf, size_t err_cap);
 bool      km_cartridge_load_file(KmCartridge* cart, const char* path, char* err_buf, size_t err_cap);
-bool      km_cartridge_eval(
+/* Reads the whole file before evaluating any of it, and does not call km-init. On an error, puts back the top-level
+ * definitions the file had changed and sets `out_line` to where the failing top-level form starts. */
+bool km_cartridge_load_file_atomic(
+    KmCartridge* cart, const char* path, size_t* out_line, char* err_buf, size_t err_cap);
+bool km_cartridge_eval(
     KmCartridge* cart, const char* expr, char* out_buf, size_t out_cap, char* err_buf, size_t err_cap);
 bool km_cartridge_eval_with_bindings(KmCartridge*         cart,
                                      const KmHostBinding* bindings,
