@@ -53,6 +53,7 @@ Init files, `*scratch*`, and the REPL see the primitives below without importing
 | `(bred http)`                                     | See [HTTP requests](#http-requests)                            |
 | `(bred text)`, `(bred edit)`, `(bred occur)`      | See [Editor features in Scheme](#editor-features-in-scheme)    |
 | `(bred xref)`, `(bred make)`, `(bred shell)`      | See [Editor features in Scheme](#editor-features-in-scheme)    |
+| `(agent provider)`, `(agent window)`              | See [AI agent](#ai-agent)                                      |
 | `(bred debug)`                                    | Every `dbg/*` procedure; the C-registered ones are also global |
 | `(bible reader)`                                  | See [Bible reader](#bible-reader)                              |
 | `(scheme ...)`                                    | All of R7RS-small, and the R7RS-large libraries below          |
@@ -914,6 +915,40 @@ Source maps and Daybreak:
 - `(dbg/daybreak-active?)` → `#t` when the session has a Daybreak map.
 - `(dbg/daybreak-step-filter! on?)` → ok. `on?` must be a boolean.
 - `(dbg/daybreak-enum-name enum value)` → variant name, or `#f`.
+
+### AI agent
+
+`M-x agent` opens `*agent*`, a chat with an AI model in a side window, written in Scheme in `bred/lisp/agent/`. The
+transcript sits above a separator line and the next message is typed below it. `RET` or `C-c C-c` sends, `C-c C-k`
+stops a reply while it streams in, and `C-c C-a` (or a click on a ` ``` ` line) inserts the code block at point into
+the other window or evaluates it, after asking. Other commands: `agent-select-provider`, `agent-select-model`,
+`agent-register-provider`, `agent-new-conversation`, `agent-switch-conversation`, `agent-save-conversation`, and
+`agent-load-conversation`.
+
+From `(agent provider)`, which `commands.scm` imports:
+
+- `(agent-register-provider! name #:style style #:model id [option value]...)` → the name. `style` is `'anthropic`
+  for the Messages API or `'openai` for chat completions, which local servers such as Ollama also speak.
+  `#:endpoint url` defaults to the vendor's own. `#:api-key-env "VAR"` names the variable that holds the key, and
+  `#:models list` offers models to `agent-select-model`. Registering a name again replaces it.
+- `(agent-providers)` → list of provider names, oldest first.
+- `(agent-select-provider! name)` → `#t`. Raises for an unknown name.
+
+Without `#:api-key-env`, the key can come from `#:api-key "..."` on the provider's entry in `~/.config/bred/agent.scm`.
+That file holds `agent-register-provider!` forms; `M-x agent-register-provider` adds one and creates the file readable
+by you only. It is read as data, never evaluated. A provider with neither sends no key. Keys go to curl through its
+standard input and are never written to a buffer, a message, or a saved conversation.
+
+From `(agent window)`:
+
+- `(agent-install! [env])` → `#t`. Defines the mode, keys, faces, and commands, and reads `agent.scm`. `env` is where
+  code blocks are evaluated; `commands.scm` passes `(interaction-environment)`.
+- `(agent-open!)` → `#t`. Same as `M-x agent`.
+- `(agent-busy?)` → `#t` while a reply streams.
+- `(agent-text)` → the text of `*agent*`.
+- `(agent-input)` → the text below the separator.
+- `(agent-messages)` → the current conversation, a list of `(role . text)` with role `"user"` or `"assistant"`.
+- `(agent-conversations)` → list of conversation names.
 
 ### Scheme helpers
 
