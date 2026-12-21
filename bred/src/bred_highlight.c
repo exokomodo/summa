@@ -611,7 +611,7 @@ static bool bred_rule_read(
     char why[200] = {0};
     rule->inner   = bred_highlighter_make(ed, inner, false, why, sizeof(why));
     if (!rule->inner)
-        snprintf(err, err_cap, "#:inner: %s", why);
+        snprintf(err, err_cap, "#:inner: %.150s", why);
     return rule->inner != nullptr;
 }
 
