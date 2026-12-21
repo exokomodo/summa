@@ -4,6 +4,7 @@
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_make.h>
+#include <bred/bred_popup.h>
 #include <bred/bred_process.h>
 #include <terminal/terminal_kernel.h>
 #include <bred/bred_scheme.h>
@@ -244,6 +245,32 @@ void bred_editor_ensure_layout(BredEditor* ed) {
         ed->tab_bar_rect = (KmRect){0};
     }
     bred_split_layout(ed->split_root, work, ed->panes, ed->pane_count);
+    const BredPane* ap = bred_editor_active_pane(ed);
+    if (ap && ap->side == BRED_SIDE_NONE)
+        ed->last_main_pane_id = ap->id;
+}
+
+bool bred_editor_select_window(BredEditor* ed, size_t pane_idx) {
+    if (!ed || pane_idx >= ed->pane_count)
+        return false;
+    bred_sync_buf_from_active_pane(ed);
+    ed->active_pane = pane_idx;
+    bred_load_pane_into_buf(ed);
+    return true;
+}
+
+/* Moves from a side window to the ordinary window used last, so opening things from a panel leaves the panel alone. */
+static void bred_leave_side_window(BredEditor* ed) {
+    const BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap || ap->side == BRED_SIDE_NONE)
+        return;
+    size_t target = bred_editor_pane_index_by_id(ed, ed->last_main_pane_id);
+    if (ed->panes[target].id != ed->last_main_pane_id || ed->panes[target].side != BRED_SIDE_NONE) {
+        size_t first = 0;
+        bred_split_collect_order(*bred_split_main(&ed->split_root), &first, 1u);
+        target = bred_editor_pane_index_by_id(ed, first);
+    }
+    bred_editor_select_window(ed, target);
 }
 
 bool bred_editor_split_window(BredEditor* ed, BredSplitDir dir) {
@@ -251,6 +278,7 @@ bool bred_editor_split_window(BredEditor* ed, BredSplitDir dir) {
         return false;
     ed->mouse_drag_divider  = nullptr;
     ed->mouse_dragging_text = false;
+    bred_leave_side_window(ed);
     bred_sync_buf_from_active_pane(ed);
     if (!bred_panes_ensure_cap(ed, ed->pane_count + 1u))
         return false;
@@ -267,25 +295,32 @@ bool bred_editor_split_window(BredEditor* ed, BredSplitDir dir) {
 }
 
 bool bred_editor_delete_window(BredEditor* ed) {
-    if (!ed || ed->pane_count <= 1u) {
-        if (ed)
-            snprintf(ed->echo, sizeof(ed->echo), "Attempt to delete sole ordinary window");
+    const BredPane* ap = bred_editor_active_pane(ed);
+    return ap && bred_editor_delete_window_id(ed, ap->id);
+}
+
+bool bred_editor_delete_window_id(BredEditor* ed, size_t target_id) {
+    if (!ed || ed->pane_count == 0)
+        return false;
+    const size_t target = bred_editor_pane_index_by_id(ed, target_id);
+    if (ed->panes[target].id != target_id)
+        return false;
+    if (ed->panes[target].side == BRED_SIDE_NONE && bred_split_count_leaves(*bred_split_main(&ed->split_root)) <= 1u) {
+        snprintf(ed->echo, sizeof(ed->echo), "Attempt to delete sole ordinary window");
         return false;
     }
     ed->mouse_drag_divider  = nullptr;
     ed->mouse_dragging_text = false;
     bred_sync_buf_from_active_pane(ed);
-    size_t target_id   = ed->panes[ed->active_pane].id;
-    size_t fallback_id = 0;
+    if (ed->active_pane == target)
+        bred_leave_side_window(ed);
+    const size_t active_id   = ed->panes[ed->active_pane].id;
+    size_t       fallback_id = 0;
     if (!bred_split_delete_leaf(&ed->split_root, target_id, &fallback_id))
         return false;
-    if (ed->active_pane + 1u < ed->pane_count) {
-        memmove(&ed->panes[ed->active_pane],
-                &ed->panes[ed->active_pane + 1u],
-                (ed->pane_count - ed->active_pane - 1u) * sizeof(BredPane));
-    }
+    memmove(&ed->panes[target], &ed->panes[target + 1u], (ed->pane_count - target - 1u) * sizeof(BredPane));
     ed->pane_count--;
-    ed->active_pane = bred_editor_pane_index_by_id(ed, fallback_id);
+    ed->active_pane = bred_editor_pane_index_by_id(ed, active_id == target_id ? fallback_id : active_id);
     bred_load_pane_into_buf(ed);
     bred_editor_ensure_layout(ed);
     return true;
@@ -297,15 +332,65 @@ bool bred_editor_delete_other_windows(BredEditor* ed) {
     ed->mouse_drag_divider  = nullptr;
     ed->mouse_dragging_text = false;
     bred_sync_buf_from_active_pane(ed);
-    BredPane keep = ed->panes[ed->active_pane];
-    if (!bred_split_keep_only(&ed->split_root, keep.id))
+    const BredPane keep = ed->panes[ed->active_pane];
+    if (keep.side != BRED_SIDE_NONE) {
+        snprintf(ed->echo, sizeof(ed->echo), "A side window cannot fill the frame");
         return false;
-    ed->panes[0]    = keep;
-    ed->pane_count  = 1;
-    ed->active_pane = 0;
+    }
+    if (!bred_split_keep_only(bred_split_main(&ed->split_root), keep.id))
+        return false;
+    size_t kept = 0;
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        if (ed->panes[i].id == keep.id || ed->panes[i].side != BRED_SIDE_NONE)
+            ed->panes[kept++] = ed->panes[i];
+    }
+    ed->pane_count  = kept;
+    ed->active_pane = bred_editor_pane_index_by_id(ed, keep.id);
     bred_load_pane_into_buf(ed);
     bred_editor_ensure_layout(ed);
     return true;
+}
+
+size_t bred_editor_display_side_buffer(BredEditor* ed, size_t buf_idx, BredSide side, size_t size) {
+    if (!ed || buf_idx >= ed->buffer_count || side == BRED_SIDE_NONE)
+        return 0;
+    size_t idx = 0;
+    while (idx < ed->pane_count && ed->panes[idx].side != side)
+        idx++;
+    if (idx == ed->pane_count) {
+        ed->mouse_drag_divider = nullptr;
+        if (!bred_panes_ensure_cap(ed, ed->pane_count + 1u) ||
+            !bred_split_dock(&ed->split_root, side, ed->next_pane_id))
+            return 0;
+        ed->panes[ed->pane_count++] = (BredPane){.id = ed->next_pane_id++, .side = side};
+    }
+    bred_editor_set_window_buffer(ed, idx, buf_idx);
+    bred_editor_ensure_layout(ed);
+    BredSplitNode* node = bred_split_dock_node(ed->split_root, side);
+    if (size > 0 && node) {
+        /* ponytail: stored as a share of the frame, so the panel scales when the frame is resized. */
+        const BredBuffer*       buf   = &ed->buffers[buf_idx];
+        const BredGutterMetrics gm    = bred_editor_gutter_metrics(ed, buf);
+        const bool              wide  = node->dir == BRED_SPLIT_RIGHT;
+        const float             total = wide ? node->rect.w : node->rect.h;
+        const float want  = wide ? gm.gutter_w + BRED_PANE_TEXT_PAD + (float)size * gm.char_w
+                                 : gm.modeline_h * (buf->header_line ? 2.0f : 1.0f) + (float)size * gm.line_h;
+        const float share = total > 0.0f ? (want + 1.0f) / total : 0.3f;
+        node->ratio       = (side == BRED_SIDE_LEFT || side == BRED_SIDE_TOP) ? share : 1.0f - share;
+        bred_editor_ensure_layout(ed);
+    }
+    return ed->panes[idx].id;
+}
+
+void bred_editor_window_size(BredEditor* ed, size_t pane_idx, size_t* out_cols, size_t* out_lines) {
+    bred_editor_ensure_layout(ed);
+    const BredPane*         p   = &ed->panes[pane_idx];
+    const BredBuffer*       buf = &ed->buffers[p->buffer_idx < ed->buffer_count ? p->buffer_idx : 0];
+    const BredGutterMetrics gm  = bred_editor_gutter_metrics(ed, buf);
+    const float             w   = p->rect.w - gm.gutter_w - BRED_PANE_TEXT_PAD;
+    const float             h   = p->rect.h - gm.modeline_h - bred_pane_top_inset(ed, p, buf);
+    *out_cols                   = w > gm.char_w ? (size_t)(w / gm.char_w) : 1u;
+    *out_lines                  = h > gm.line_h ? (size_t)(h / gm.line_h) : 1u;
 }
 
 bool bred_editor_other_window(BredEditor* ed) {
@@ -348,7 +433,9 @@ bool bred_editor_windmove(BredEditor* ed, int dx, int dy) {
 }
 
 bool bred_editor_swap_window(BredEditor* ed) {
-    if (!ed || !ed->split_root || ed->pane_count < 2u) {
+    const BredPane* ap = bred_editor_active_pane(ed);
+    if (!ap || !ed->split_root || ap->side != BRED_SIDE_NONE ||
+        bred_split_count_leaves(*bred_split_main(&ed->split_root)) < 2u) {
         if (ed)
             snprintf(ed->echo, sizeof(ed->echo), "Need at least 2 windows to swap");
         return false;
@@ -356,7 +443,7 @@ bool bred_editor_swap_window(BredEditor* ed) {
     size_t* order = malloc(ed->pane_count * sizeof(size_t));
     if (!order)
         return false;
-    size_t n      = bred_split_collect_order(ed->split_root, order, ed->pane_count);
+    size_t n      = bred_split_collect_order(*bred_split_main(&ed->split_root), order, ed->pane_count);
     size_t cur_id = ed->panes[ed->active_pane].id;
     size_t other  = cur_id;
     for (size_t i = 0; i < n; ++i) {
@@ -376,7 +463,7 @@ bool bred_editor_swap_window(BredEditor* ed) {
 bool bred_editor_rotate_window(BredEditor* ed) {
     if (!ed || !ed->split_root || ed->pane_count < 2u)
         return false;
-    if (!bred_split_rotate_panes(ed->split_root, false))
+    if (!bred_split_rotate_panes(*bred_split_main(&ed->split_root), false))
         return false;
     bred_editor_ensure_layout(ed);
     snprintf(ed->echo, sizeof(ed->echo), "Rotated windows");
@@ -387,7 +474,7 @@ bool bred_editor_transpose_frame(BredEditor* ed) {
     if (!ed || !ed->split_root || ed->pane_count < 2u)
         return false;
     BredPane* ap = bred_editor_active_pane(ed);
-    if (!ap || !bred_split_transpose_parent(ed->split_root, ap->id))
+    if (!ap || !bred_split_transpose_parent(*bred_split_main(&ed->split_root), ap->id))
         return false;
     bred_editor_ensure_layout(ed);
     snprintf(ed->echo, sizeof(ed->echo), "Transposed split orientation");
@@ -415,22 +502,39 @@ void bred_editor_tick(BredEditor* ed) {
     bred_process_poll(ed);
 }
 
+static void bred_pane_show_buffer(const BredEditor* ed, BredPane* p, size_t idx) {
+    p->buffer_idx            = idx;
+    p->cursor_line           = ed->buffers[idx].cursor_line;
+    p->cursor_col            = ed->buffers[idx].cursor_col;
+    p->goal_col              = ed->buffers[idx].goal_col;
+    p->scroll_line           = 0;
+    p->scroll_col            = 0;
+    p->mark_active           = false;
+    p->ensure_cursor_visible = true;
+}
+
+void bred_editor_set_window_buffer(BredEditor* ed, size_t pane_idx, size_t buf_idx) {
+    if (!ed || pane_idx >= ed->pane_count || buf_idx >= ed->buffer_count)
+        return;
+    bred_sync_buf_from_active_pane(ed);
+    bred_pane_show_buffer(ed, &ed->panes[pane_idx], buf_idx);
+    if (pane_idx == ed->active_pane)
+        bred_load_pane_into_buf(ed);
+}
+
 bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {
     if (!ed || idx >= ed->buffer_count)
         return false;
     BredPane* ap = bred_editor_active_pane(ed);
     if (!ap)
         return false;
+    if (ap->buffer_idx != idx) {
+        bred_leave_side_window(ed);
+        ap = bred_editor_active_pane(ed);
+    }
     if (ap->buffer_idx != idx && ap->buffer_idx < ed->buffer_count)
         bred_sync_buf_from_active_pane(ed);
-    ap->buffer_idx            = idx;
-    ap->cursor_line           = ed->buffers[idx].cursor_line;
-    ap->cursor_col            = ed->buffers[idx].cursor_col;
-    ap->goal_col              = ed->buffers[idx].goal_col;
-    ap->scroll_line           = 0;
-    ap->scroll_col            = 0;
-    ap->mark_active           = false;
-    ap->ensure_cursor_visible = true;
+    bred_pane_show_buffer(ed, ap, idx);
     bred_load_pane_into_buf(ed);
     bred_tab_bar_ensure_active_visible(ed);
     return true;
@@ -485,6 +589,10 @@ bool bred_editor_close_tab(BredEditor* ed, size_t idx) {
 bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
     if (!ed || idx >= ed->buffer_count)
         return false;
+    for (size_t i = ed->pane_count; i > 0; --i) {
+        if (ed->panes[i - 1u].side != BRED_SIDE_NONE && ed->panes[i - 1u].buffer_idx == idx)
+            bred_editor_delete_window_id(ed, ed->panes[i - 1u].id);
+    }
     bred_shell_on_buffer_killed(ed, idx);
     bred_project_on_buffer_killed(ed, idx);
     bred_bagit_on_buffer_killed(ed, idx);
@@ -503,14 +611,7 @@ bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
     for (size_t i = 0; i < ed->pane_count; ++i) {
         BredPane* p = &ed->panes[i];
         if (p->buffer_idx == idx) {
-            p->buffer_idx            = fallback;
-            p->cursor_line           = ed->buffers[fallback].cursor_line;
-            p->cursor_col            = ed->buffers[fallback].cursor_col;
-            p->goal_col              = ed->buffers[fallback].goal_col;
-            p->scroll_line           = 0;
-            p->scroll_col            = 0;
-            p->mark_active           = false;
-            p->ensure_cursor_visible = true;
+            bred_pane_show_buffer(ed, p, fallback);
         } else if (p->buffer_idx > idx) {
             p->buffer_idx--;
         }
@@ -1164,7 +1265,9 @@ static size_t bred_effective_visible_lines(BredEditor* ed, BredPane* ap) {
     const KmFont* ttf    = (ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
     float         line_h = ttf ? (ttf->line_height > 4.0f ? ttf->line_height + 2.0f : 18.0f) : (9.0f * scale);
     float         modeline_h = line_h > 20.0f ? line_h + 4.0f : 22.0f;
-    float         h          = ap ? (ap->rect.h - modeline_h) : 550.0f;
+    float         h          = 550.0f;
+    if (ap)
+        h = ap->rect.h - modeline_h - bred_pane_top_inset(ed, ap, bred_editor_active_buffer(ed));
     if (h < line_h)
         h = line_h;
     size_t v = (size_t)(h / line_h);
@@ -1487,7 +1590,7 @@ static bool bred_cmd_windmove_default_keybindings(BredEditor* ed) {
     return true;
 }
 static bool bred_cmd_balance_windows(BredEditor* ed) {
-    bred_split_balance(ed->split_root);
+    bred_split_balance(*bred_split_main(&ed->split_root));
     bred_editor_ensure_layout(ed);
     snprintf(ed->echo, sizeof(ed->echo), "Balanced windows");
     return true;
@@ -1896,12 +1999,19 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
         ed->bagit->popup                = BRED_BAGIT_POPUP_NONE;
         ed->bagit->popup_waiting_switch = false;
     }
-    ed->has_prefix  = false;
-    ed->prefix_cx   = false;
-    ed->pending_len = 0;
+    ed->describe_key_mode = false;
+    ed->has_prefix        = false;
+    ed->prefix_cx         = false;
+    ed->pending_len       = 0;
     memset(ed->pending_strokes, 0, sizeof(ed->pending_strokes));
+    bred_uarg_reset(ed);
+    bred_project_find_file_clear(ed);
+    bred_make_picker_clear(ed);
+    bred_xref_clear_selection(ed);
     bred_dabbrev_reset(ed);
     bred_kmacro_abort_recording(ed);
+    if (ed->kmacro_replaying)
+        ed->bell_triggered = true;
     ed->mouse_dragging_text = false;
     ed->mouse_drag_divider  = nullptr;
     BredPane* ap            = bred_editor_active_pane(ed);
@@ -1909,6 +2019,7 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
         ap->mark_active     = false;
         ap->mark_from_shift = false;
     }
+    snprintf(ed->echo, sizeof(ed->echo), "Quit");
     bred_minibuffer_cancel(ed);
     return true;
 }
@@ -1917,9 +2028,15 @@ static bool bred_cmd_quit_window(BredEditor* ed) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (!ap || !buf || !buf->read_only)
         return false;
+    if (ap->side != BRED_SIDE_NONE)
+        return bred_editor_delete_window(ed);
     size_t target = ed->help_prev_buffer_idx < ed->buffer_count ? ed->help_prev_buffer_idx : 0;
     if (&ed->buffers[target] == buf)
         target = 0;
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        if (ed->panes[i].side != BRED_SIDE_NONE && ed->panes[i].buffer_idx == target)
+            target = 0; /* help was opened from a panel */
+    }
     bred_editor_switch_to_buffer_idx(ed, target);
     snprintf(ed->echo, sizeof(ed->echo), "Buffer: %.200s", ed->buffers[target].name);
     return true;
@@ -2477,71 +2594,74 @@ static void bred_register_builtins(BredEditor* ed) {
     }
 
     /* Commands that may wait for user input; keep in sync with REGS. */
-    static const char* const PROMPTS[] = {
-        "string-rectangle",
-        "point-to-register",
-        "jump-to-register",
-        "copy-to-register",
-        "insert-register",
-        "find-file",
-        "dired",
-        "project-find-file",
-        "grep",
-        "project-grep-regexp",
-        "compile",
-        "recompile",
-        "make-run",
-        "make-run-phony",
-        "make-run-non-phony",
-        "make-set-compile",
-        "make-set-var",
-        "project-set-transient-dir",
-        "async-shell-command",
-        "xref-find-definitions",
-        "imenu",
-        "occur",
-        "switch-to-buffer",
-        "close-tab",
-        "kill-buffer",
-        "save-buffer",
-        "write-file",
-        "save-buffers-kill-terminal",
-        "execute-extended-command",
-        "eval-expression",
-        "load-file",
-        "isearch-forward",
-        "isearch-backward",
-        "isearch-forward-regexp",
-        "isearch-backward-regexp",
-        "query-replace",
-        "query-replace-regexp",
-        "goto-line",
-        "describe-key",
-        "describe-command",
-        "apropos-command",
-        "dbg-start",
-        "dbg-attach",
-        "dbg-continue",
-        "dbg-bp-condition",
-        "dbg-add-watch",
-        "dbg-add-scheme-watch",
-        "dbg-eval",
-        "dbg-mem-view",
-        "dbg-pair-array",
-        "dbg-set-page-size",
-        "bible",
-        "bible-goto",
-        "bible-translation",
-        "bible-add-translation",
-        "bible-link",
-        "bible-download",
-        "bible-search",
-        "bible-load-local",
+    static const struct {
+        const char* name;
+        const char* labels; /* BredCommand.prompt_labels */
+    } PROMPTS[] = {
+        {"string-rectangle", "Text"},
+        {"point-to-register", "Register (one character)"},
+        {"jump-to-register", "Register (one character)"},
+        {"copy-to-register", "Register (one character)"},
+        {"insert-register", "Register (one character)"},
+        {"find-file", "Find file"},
+        {"dired", "Directory"},
+        {"project-find-file", "Project file (fuzzy)"},
+        {"grep", "Search text"},
+        {"project-grep-regexp", "Search regexp"},
+        {"compile", "Directory (only with a prefix argument)|Shell command|Save modified buffers? (y/n, only if any)"},
+        {"recompile", "Shell command (only without a previous one)|Save modified buffers? (y/n, only if any)"},
+        {"make-run", "Make target (fuzzy)"},
+        {"make-run-phony", "Make target (fuzzy)"},
+        {"make-run-non-phony", "Make target (fuzzy)"},
+        {"make-set-compile", "Make target (fuzzy)"},
+        {"make-set-var", "VAR=value"},
+        {"project-set-transient-dir", "Directory"},
+        {"async-shell-command", "Shell command"},
+        {"xref-find-definitions", "Definition (fuzzy, only if several match)"},
+        {"imenu", "Symbol (fuzzy)"},
+        {"occur", "Search text"},
+        {"switch-to-buffer", "Buffer name"},
+        {"close-tab", "Discard changes? (y/n, only if modified)"},
+        {"kill-buffer", "Buffer name (empty for the current one)|Discard changes? (y/n, only if modified)"},
+        {"save-buffer", "File path (only if the buffer has none)"},
+        {"write-file", "File path"},
+        {"save-buffers-kill-terminal", "Exit anyway? (y/n, only with modified buffers)"},
+        {"execute-extended-command", "Command name"},
+        {"eval-expression", "Scheme expression"},
+        {"load-file", "Scheme file path"},
+        {"isearch-forward", "Search text"},
+        {"isearch-backward", "Search text"},
+        {"isearch-forward-regexp", "Search regexp"},
+        {"isearch-backward-regexp", "Search regexp"},
+        {"query-replace", "Search text|Replacement|Action per match (y/n/!/q)"},
+        {"query-replace-regexp", "Search regexp|Replacement|Action per match (y/n/!/q)"},
+        {"goto-line", "Line number"},
+        {"describe-key", "Key chord, such as C-x C-f"},
+        {"describe-command", "Command name"},
+        {"apropos-command", "Search text"},
+        {"dbg-start", "Program with arguments, or a saved target"},
+        {"dbg-attach", "Process id"},
+        {"dbg-continue", "Program with arguments, or a saved target (only without a session)"},
+        {"dbg-bp-condition", "Condition (prefix scm: for Scheme)"},
+        {"dbg-add-watch", "Native expression"},
+        {"dbg-add-scheme-watch", "Scheme expression"},
+        {"dbg-eval", "Expression (prefix scm: for Scheme)"},
+        {"dbg-mem-view", "Address expression"},
+        {"dbg-pair-array", "Pointer and length expressions"},
+        {"dbg-set-page-size", "Array page size (4-256)"},
+        {"bible", "Download the translation? (y/n, only if missing)"},
+        {"bible-goto", "Reference"},
+        {"bible-translation", "Translation"},
+        {"bible-add-translation", "Translation"},
+        {"bible-link", "Pane link"},
+        {"bible-download", "Translation|Download it? (y/n)"},
+        {"bible-search", "Search text"},
+        {"bible-load-local", "File or directory path"},
     };
     for (size_t p = 0; p < sizeof(PROMPTS) / sizeof(PROMPTS[0]); ++p) {
         for (size_t i = 0; i < ed->cmd_count; ++i) {
-            if (strcmp(ed->cmds[i].name, PROMPTS[p]) == 0)
-                ed->cmds[i].prompts = true;
+            if (strcmp(ed->cmds[i].name, PROMPTS[p].name) == 0)
+                bred_cmd_set_prompts(&ed->cmds[i], true, PROMPTS[p].labels);
         }
     }
 }
@@ -2857,6 +2977,7 @@ bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_pat
 void bred_editor_free(BredEditor* ed) {
     if (!ed)
         return;
+    bred_popup_close(ed);
     bred_process_free(ed);
     bred_shell_free(ed);
     bred_dbg_free(ed);
@@ -2979,9 +3100,11 @@ void bred_editor_log(BredEditor* ed, const char* msg) {
 bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap) {
     if (!ed || !ed->scheme || !expr)
         return false;
-    char err[256] = {0};
-    char res[512] = {0};
-    if (!km_cartridge_eval(ed->scheme, expr, res, sizeof(res), err, sizeof(err))) {
+    char       err[256]   = {0};
+    char       local[512] = {0};
+    const bool direct     = out_buf && out_cap > sizeof(local); /* print straight into a roomier caller buffer */
+    char*      res        = direct ? out_buf : local;
+    if (!km_cartridge_eval(ed->scheme, expr, res, direct ? out_cap : sizeof(local), err, sizeof(err))) {
         snprintf(ed->echo, sizeof(ed->echo), "Eval error: %.200s", err);
         bred_editor_log(ed, ed->echo);
         if (out_buf && out_cap > 0)
@@ -2992,7 +3115,7 @@ bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size
     char log_line[640];
     snprintf(log_line, sizeof(log_line), "%.200s => %.240s", expr, res);
     bred_editor_log(ed, log_line);
-    if (out_buf && out_cap > 0)
+    if (out_buf && out_cap > 0 && !direct)
         snprintf(out_buf, out_cap, "%s", res);
     return true;
 }

@@ -8,6 +8,7 @@
 #include <bred/bred_bible.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_make.h>
+#include <bred/bred_popup.h>
 #include <bred/bred_process.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
@@ -1267,6 +1268,268 @@ bred_scm_split(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err
     return true;
 }
 
+/* Window handles are pane ids. An absent or #f argument means the selected window. */
+static bool bred_scm_window_arg(
+    BredEditor* ed, const KmHostValue* arg_or_null, const char* who, size_t* out_idx, char* err, size_t err_cap) {
+    if (!arg_or_null || (arg_or_null->kind == KM_HOST_BOOL && !arg_or_null->as.boolean)) {
+        *out_idx = ed->active_pane;
+        return bred_editor_active_pane(ed) != nullptr;
+    }
+    if (arg_or_null->kind != KM_HOST_INT) {
+        snprintf(err, err_cap, "%s expects a window from (bred/window-list)", who);
+        return false;
+    }
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        if ((int64_t)ed->panes[i].id == arg_or_null->as.integer) {
+            *out_idx = i;
+            return true;
+        }
+    }
+    snprintf(err, err_cap, "%s: no such window: %lld", who, (long long)arg_or_null->as.integer);
+    return false;
+}
+
+typedef struct {
+    const char*        name;
+    const KmHostValue* value; /* null when the call left it out */
+} BredScmOption;
+
+/* Reads the #:name value pairs from argv[first] on. Keywords arrive as strings. */
+static bool bred_scm_options(const char*        who,
+                             size_t             first,
+                             size_t             argc,
+                             const KmHostValue* argv,
+                             BredScmOption*     opts,
+                             size_t             opt_count,
+                             char*              err,
+                             size_t             err_cap) {
+    for (size_t i = first; i < argc; i += 2u) {
+        const char* key = bred_hv_cstr(&argv[i]);
+        size_t      o   = 0;
+        while (o < opt_count && !(key && strcmp(opts[o].name, key) == 0))
+            o++;
+        if (o == opt_count) {
+            snprintf(err, err_cap, "%s: unknown option %.40s", who, key ? key : "(not a #:keyword)");
+            return false;
+        }
+        if (i + 1u >= argc) {
+            snprintf(err, err_cap, "%s: %s needs a value", who, key);
+            return false;
+        }
+        opts[o].value = &argv[i + 1u];
+    }
+    return true;
+}
+
+static bool
+bred_scm_window_list(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    const BredEditor* ed  = ud;
+    size_t*           ids = malloc(ed->pane_count * sizeof(*ids));
+    if (!ids) {
+        snprintf(err, err_cap, "out of memory");
+        return false;
+    }
+    const size_t n = bred_split_collect_order(ed->split_root, ids, ed->pane_count);
+    *out           = km_host_list_new(n);
+    for (size_t i = 0; i < n; ++i)
+        km_host_list_push(out, km_host_int((int64_t)ids[i]));
+    free(ids);
+    return true;
+}
+
+static bool
+bred_scm_selected_window(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredPane* ap = bred_editor_active_pane(ud);
+    *out               = ap ? km_host_int((int64_t)ap->id) : km_host_bool(false);
+    return true;
+}
+
+static bool
+bred_scm_select_window(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    size_t idx = 0;
+    if (!bred_scm_window_arg(ud, argc >= 1 ? &argv[0] : nullptr, "bred/select-window!", &idx, err, err_cap))
+        return false;
+    *out = km_host_bool(bred_editor_select_window(ud, idx));
+    return true;
+}
+
+static bool
+bred_scm_window_buffer(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    const BredEditor* ed  = ud;
+    size_t            idx = 0;
+    if (!bred_scm_window_arg(ud, argc >= 1 ? &argv[0] : nullptr, "bred/window-buffer", &idx, err, err_cap))
+        return false;
+    const size_t buf = ed->panes[idx].buffer_idx;
+    *out             = km_host_string_dup(buf < ed->buffer_count ? ed->buffers[buf].name : "");
+    return true;
+}
+
+static bool bred_scm_set_window_buffer(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed   = ud;
+    const char* name = argc >= 2 ? bred_hv_cstr(&argv[1]) : nullptr;
+    size_t      idx  = 0;
+    if (!name || !*name) {
+        snprintf(err, err_cap, "bred/set-window-buffer! expects (window buffer-name)");
+        return false;
+    }
+    if (!bred_scm_window_arg(ed, &argv[0], "bred/set-window-buffer!", &idx, err, err_cap))
+        return false;
+    const size_t buf = bred_editor_find_or_create_buffer(ed, name);
+    if (buf != BRED_INVALID_IDX)
+        bred_editor_set_window_buffer(ed, idx, buf);
+    *out = km_host_bool(buf != BRED_INVALID_IDX);
+    return true;
+}
+
+static bool
+bred_scm_delete_window(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed  = ud;
+    size_t      idx = 0;
+    if (!bred_scm_window_arg(ed, argc >= 1 ? &argv[0] : nullptr, "bred/delete-window!", &idx, err, err_cap))
+        return false;
+    *out = km_host_bool(bred_editor_delete_window_id(ed, ed->panes[idx].id));
+    return true;
+}
+
+static bool bred_scm_delete_other_windows(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed  = ud;
+    size_t      idx = 0;
+    if (!bred_scm_window_arg(ed, argc >= 1 ? &argv[0] : nullptr, "bred/delete-other-windows!", &idx, err, err_cap))
+        return false;
+    const bool ok = ed->panes[idx].side == BRED_SIDE_NONE && bred_editor_select_window(ed, idx) &&
+                    bred_editor_delete_other_windows(ed);
+    *out          = km_host_bool(ok);
+    return true;
+}
+
+static bool
+bred_scm_window_size(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    size_t idx = 0, cols = 0, lines = 0;
+    if (!bred_scm_window_arg(ud, argc >= 1 ? &argv[0] : nullptr, "bred/window-size", &idx, err, err_cap))
+        return false;
+    bred_editor_window_size(ud, idx, &cols, &lines);
+    *out = km_host_pair_new(km_host_int((int64_t)cols), km_host_int((int64_t)lines));
+    return true;
+}
+
+static bool
+bred_scm_display_buffer(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    static const char* const WHO     = "bred/display-buffer";
+    static const char* const SIDES[] = {[BRED_SIDE_LEFT]   = "left",
+                                        [BRED_SIDE_RIGHT]  = "right",
+                                        [BRED_SIDE_TOP]    = "top",
+                                        [BRED_SIDE_BOTTOM] = "bottom"};
+    BredEditor*              ed      = ud;
+    const char*              name    = argc >= 1 ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!name || !*name) {
+        snprintf(err, err_cap, "%s expects (buffer-name [#:side side] [#:size n])", WHO);
+        return false;
+    }
+    BredScmOption opts[] = {{.name = "#:side"}, {.name = "#:size"}};
+    if (!bred_scm_options(WHO, 1u, argc, argv, opts, 2u, err, err_cap))
+        return false;
+    BredSide side = BRED_SIDE_RIGHT;
+    if (opts[0].value) {
+        const char* want = bred_hv_cstr(opts[0].value);
+        side             = BRED_SIDE_NONE;
+        for (size_t s = BRED_SIDE_LEFT; s <= BRED_SIDE_BOTTOM; ++s) {
+            if (want && strcmp(want, SIDES[s]) == 0)
+                side = (BredSide)s;
+        }
+    }
+    int64_t size = 0;
+    if (side == BRED_SIDE_NONE || (opts[1].value && (!bred_hv_int(opts[1].value, &size) || size < 1))) {
+        snprintf(err, err_cap, "%s: #:side is 'left, 'right, 'top or 'bottom and #:size a positive integer", WHO);
+        return false;
+    }
+    const size_t buf = bred_editor_find_or_create_buffer(ed, name);
+    const size_t id  = bred_editor_display_side_buffer(ed, buf, side, (size_t)size);
+    *out             = id ? km_host_int((int64_t)id) : km_host_bool(false);
+    return true;
+}
+
+static bool
+bred_scm_popup(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    static const char* const WHO = "bred/popup";
+    BredEditor*              ed  = ud;
+    bool                     ok  = argc >= 1 && argv[0].kind == KM_HOST_LIST;
+    for (size_t i = 0; ok && i < argv[0].as.list.count; ++i)
+        ok = argv[0].as.list.items[i].kind == KM_HOST_STRING;
+    if (!ok) {
+        snprintf(err, err_cap, "%s expects (list-of-strings [#:at window-or-'point] [#:on-select procedure])", WHO);
+        return false;
+    }
+    BredScmOption opts[] = {{.name = "#:at"}, {.name = "#:on-select"}};
+    if (!bred_scm_options(WHO, 1u, argc, argv, opts, 2u, err, err_cap))
+        return false;
+    const char* at       = bred_hv_cstr(opts[0].value);
+    const bool  at_point = !opts[0].value || (at && strcmp(at, "point") == 0);
+    size_t      idx      = 0;
+    if (!bred_scm_window_arg(ed, at_point ? nullptr : opts[0].value, WHO, &idx, err, err_cap))
+        return false;
+    if (opts[1].value && opts[1].value->kind != KM_HOST_PROC) {
+        snprintf(err, err_cap, "%s: #:on-select must be a procedure of the chosen index", WHO);
+        return false;
+    }
+    bred_editor_sync_buf_from_pane(ed); /* point may have moved through the buffer only */
+    *out = km_host_bool(bred_popup_open(ed, &argv[0], opts[1].value, ed->panes[idx].id, at_point));
+    return true;
+}
+
+static bool bred_scm_set_status_line(
+    const char* who, char** slot, size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap) {
+    const char* text  = argc >= 1 ? bred_hv_cstr(&argv[0]) : nullptr;
+    const bool  reset = argc >= 1 && argv[0].kind == KM_HOST_BOOL && !argv[0].as.boolean;
+    if (!text && !reset) {
+        snprintf(err, err_cap, "%s expects a string, or #f for the default", who);
+        return false;
+    }
+    free(*slot);
+    *slot = bred_scm_strdup(text);
+    *out  = km_host_bool(true);
+    return true;
+}
+
+static bool
+bred_scm_set_mode_line(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredBuffer* buf = bred_editor_active_buffer(ud);
+    return buf && bred_scm_set_status_line("bred/set-mode-line!", &buf->mode_line, argc, argv, out, err, err_cap);
+}
+
+static bool
+bred_scm_set_header_line(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredBuffer* buf = bred_editor_active_buffer(ud);
+    return buf && bred_scm_set_status_line("bred/set-header-line!", &buf->header_line, argc, argv, out, err, err_cap);
+}
+
+static bool
+bred_scm_add_button(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredBuffer* buf  = bred_editor_active_buffer(ud);
+    int64_t     line = 0, start = 0, end = 0;
+    const bool  to_eol = argc >= 3 && argv[2].kind == KM_HOST_BOOL && !argv[2].as.boolean;
+    if (argc < 4 || !bred_hv_int(&argv[0], &line) || !bred_hv_int(&argv[1], &start) ||
+        !(to_eol || bred_hv_int(&argv[2], &end)) || argv[3].kind != KM_HOST_PROC) {
+        snprintf(err, err_cap, "bred/add-button! expects (line start-col end-col-or-#f procedure)");
+        return false;
+    }
+    if (!buf || line < 1 || (size_t)line > buf->line_count || start < 0 || end < 0) {
+        snprintf(err, err_cap, "bred/add-button!: no such position in the buffer");
+        return false;
+    }
+    const size_t len  = buf->lines[line - 1].len;
+    const size_t stop = to_eol || (size_t)end > len ? len : (size_t)end;
+    *out              = km_host_bool(bred_buffer_add_button(buf, (size_t)line - 1u, (size_t)start, stop, &argv[3]));
+    return true;
+}
+
 static bool
 bred_scm_theme_toggle(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     (void)argc;
@@ -1335,16 +1598,44 @@ bred_scm_define_command(size_t argc, const KmHostValue* argv, KmHostValue* out, 
         snprintf(err, err_cap, "bred/define-command!: prompts must be a boolean or a list of strings");
         return false;
     }
-    const KmHostValue prompts =
-        (argc >= 5 && argv[4].kind == KM_HOST_LIST) ? argv[4] : km_host_bool(argc >= 5 && bred_hv_truthy(&argv[4]));
-    const bool ok =
-        bred_cmd_register_scheme(&ed->cmds, &ed->cmd_count, &ed->cmd_cap, name, &argv[1], doc, cat, &prompts);
+    bool prompts                    = argc >= 5 && bred_hv_truthy(&argv[4]);
+    char labels[BRED_PATH_CAP * 2u] = {};
+    if (argc >= 5 && argv[4].kind == KM_HOST_LIST) {
+        prompts    = argv[4].as.list.count > 0;
+        size_t len = 0;
+        for (size_t i = 0; i < argv[4].as.list.count; ++i) {
+            const char* label = argv[4].as.list.items[i].as.string;
+            if (strchr(label, '|') || len + strlen(label) + 2u > sizeof(labels)) {
+                snprintf(err, err_cap, "bred/define-command!: prompts must be short and cannot contain '|'");
+                return false;
+            }
+            len += (size_t)snprintf(labels + len, sizeof(labels) - len, "%s%s", i ? "|" : "", label);
+        }
+    }
+    const bool ok = bred_cmd_register_scheme(
+        &ed->cmds, &ed->cmd_count, &ed->cmd_cap, name, &argv[1], doc, cat, prompts, labels[0] ? labels : nullptr);
     *out = km_host_bool(ok);
     return true;
 }
 
 static void bred_record_push(KmHostValue* rec, const char* field, KmHostValue val) {
     km_host_list_push(rec, km_host_pair_new(km_host_symbol_dup(field), val));
+}
+
+/* The declared prompts as a list, or a boolean when there are none or they are not known. */
+static KmHostValue bred_prompt_label_list(const BredCommand* cmd) {
+    if (!cmd->prompt_labels)
+        return km_host_bool(cmd->prompts);
+    KmHostValue list = km_host_list_new(1u);
+    for (const char* p = cmd->prompt_labels; p;) {
+        const char* bar  = strchr(p, '|');
+        KmHostValue item = km_host_string_dup(p);
+        if (bar && item.as.string)
+            item.as.string[bar - p] = '\0';
+        km_host_list_push(&list, item);
+        p = bar ? bar + 1 : nullptr;
+    }
+    return list;
 }
 
 /* Alist records: ((name . str) (doc . str) (category . str) (keys str ...) (prompts . bool-or-list) (scheme . bool))
@@ -1372,10 +1663,7 @@ bred_scm_list_commands(size_t argc, const KmHostValue* argv, KmHostValue* out, c
         bred_record_push(&rec, "doc", km_host_string_dup(cmd->doc));
         bred_record_push(&rec, "category", km_host_string_dup(cmd->category));
         bred_record_push(&rec, "keys", keys);
-        bred_record_push(&rec,
-                         "prompts",
-                         cmd->prompt_labels.kind == KM_HOST_LIST ? km_host_value_clone(&cmd->prompt_labels)
-                                                                 : km_host_bool(cmd->prompts));
+        bred_record_push(&rec, "prompts", bred_prompt_label_list(cmd));
         bred_record_push(&rec, "scheme", km_host_bool(cmd->is_scheme));
         km_host_list_push(&list, rec);
     }
@@ -2383,7 +2671,7 @@ static bool bred_host_alloc_dispatch(
         if (doc && action.as.string)
             action.as.string[doc - rest] = '\0';
         bred_cmd_register_scheme(
-            &ed->cmds, &ed->cmd_count, &ed->cmd_cap, cname, &action, doc ? doc + 1 : nullptr, nullptr, nullptr);
+            &ed->cmds, &ed->cmd_count, &ed->cmd_cap, cname, &action, doc ? doc + 1 : nullptr, nullptr, false, nullptr);
         km_host_value_free(&action);
         *out_owned = bred_scm_strdup("ok");
         return true;
@@ -2445,6 +2733,19 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/find-file!", bred_scm_find_file},
         {"bred/save-buffer!", bred_scm_save_buffer},
         {"bred/split!", bred_scm_split},
+        {"bred/window-list", bred_scm_window_list},
+        {"bred/selected-window", bred_scm_selected_window},
+        {"bred/select-window!", bred_scm_select_window},
+        {"bred/window-buffer", bred_scm_window_buffer},
+        {"bred/set-window-buffer!", bred_scm_set_window_buffer},
+        {"bred/delete-window!", bred_scm_delete_window},
+        {"bred/delete-other-windows!", bred_scm_delete_other_windows},
+        {"bred/window-size", bred_scm_window_size},
+        {"bred/display-buffer", bred_scm_display_buffer},
+        {"bred/popup", bred_scm_popup},
+        {"bred/set-mode-line!", bred_scm_set_mode_line},
+        {"bred/set-header-line!", bred_scm_set_header_line},
+        {"bred/add-button!", bred_scm_add_button},
         {"bred/theme-toggle!", bred_scm_theme_toggle},
         {"bred/set-theme-color!", bred_scm_set_theme_color},
         {"bred/reset-theme-colors!", bred_scm_reset_theme_colors},

@@ -4,6 +4,7 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_make.h>
+#include <bred/bred_popup.h>
 #include <bred/bred_project.h>
 #include <bred/bred_shell.h>
 #include <bred/bred_xref.h>
@@ -1744,7 +1745,7 @@ static void test_scheme_list_commands_and_eval_expression(void) {
     SUMMA_TEST_ASSERT(eval_is(&ed,
                               "(find-cmd \"goto-line\")",
                               "((name . \"goto-line\") (doc . \"Jump cursor to 1-based line number\")"
-                              " (category . \"Search\") (keys \"M-g g\") (prompts . #t) (scheme . #f))"));
+                              " (category . \"Search\") (keys \"M-g g\") (prompts \"Line number\") (scheme . #f))"));
     SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"forward-char\" 'keys)", "(\"C-f\" \"Right\")"));
     SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"forward-char\" 'prompts)", "#f"));
     SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"sort-lines\" 'keys)", "()"));
@@ -5473,6 +5474,327 @@ static void test_shift_tab_dedent(void) {
     }
 }
 
+/* Leaf ids of the ordinary (non-docked) area, in layout order. */
+static size_t main_leaves(BredSplitNode** root, size_t* ids, size_t cap) {
+    return bred_split_collect_order(*bred_split_main(root), ids, cap);
+}
+
+static void test_split_tree_docking(void) {
+    BredSplitNode* root = bred_split_make_leaf(1u);
+    SUMMA_TEST_ASSERT(bred_split_dock(&root, BRED_SIDE_RIGHT, 2u));
+    SUMMA_TEST_ASSERT(bred_split_dock(&root, BRED_SIDE_TOP, 3u));
+    SUMMA_TEST_ASSERT(!bred_split_dock(&root, BRED_SIDE_NONE, 4u));
+
+    size_t ids[8] = {0};
+    SUMMA_TEST_ASSERT_EQ(3u, bred_split_collect_order(root, ids, 8u));
+    SUMMA_TEST_ASSERT_EQ(3u, ids[0]);
+    SUMMA_TEST_ASSERT_EQ(1u, ids[1]);
+    SUMMA_TEST_ASSERT_EQ(2u, ids[2]);
+    SUMMA_TEST_ASSERT_EQ(1u, main_leaves(&root, ids, 8u));
+
+    /* Splitting, balancing and collapsing the main area leaves the docked leaves where they are. */
+    SUMMA_TEST_ASSERT(bred_split_leaf(root, 1u, BRED_SPLIT_BELOW, 5u));
+    SUMMA_TEST_ASSERT_EQ(2u, main_leaves(&root, ids, 8u));
+    SUMMA_TEST_ASSERT_EQ(5u, ids[1]);
+    BredPane panes[]                                   = {{.id = 1u}, {.id = 2u}, {.id = 3u}, {.id = 5u}};
+    bred_split_dock_node(root, BRED_SIDE_RIGHT)->ratio = 0.95f; /* narrower than an ordinary split allows */
+    bred_split_balance(*bred_split_main(&root));
+    bred_split_layout(root, (KmRect){0.0f, 0.0f, 1000.0f, 600.0f}, panes, 4u);
+    SUMMA_TEST_ASSERT(fabsf(1000.0f - panes[2].rect.w) < 0.5f);
+    SUMMA_TEST_ASSERT(fabsf(50.0f - panes[1].rect.w) < 1.5f);
+    SUMMA_TEST_ASSERT(fabsf(950.0f - panes[1].rect.x) < 1.5f);
+    SUMMA_TEST_ASSERT(fabsf(panes[0].rect.h - panes[3].rect.h) < 1.5f);
+
+    SUMMA_TEST_ASSERT(bred_split_keep_only(bred_split_main(&root), 5u));
+    SUMMA_TEST_ASSERT_EQ(3u, bred_split_collect_order(root, ids, 8u));
+
+    /* Deleting a docked leaf removes its dock and nothing else. */
+    size_t fallback = 0;
+    SUMMA_TEST_ASSERT(bred_split_delete_leaf(&root, 2u, &fallback));
+    SUMMA_TEST_ASSERT(bred_split_dock_node(root, BRED_SIDE_RIGHT) == nullptr);
+    SUMMA_TEST_ASSERT(bred_split_dock_node(root, BRED_SIDE_TOP) != nullptr);
+    SUMMA_TEST_ASSERT_EQ(2u, bred_split_collect_order(root, ids, 8u));
+    bred_split_free(root);
+}
+
+static void test_scheme_window_api(void) {
+    SCOPED_BRED_TAB_ENV(env, 1000u, 700u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+
+        SUMMA_TEST_ASSERT(eval_is(ed, "(equal? (bred/window-list) (list (bred/selected-window)))", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (define w1 (bred/selected-window)) (bred/split! \"right\"))", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (define w2 (cadr (bred/window-list))) #t)", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(equal? (bred/window-list) (list w1 w2))", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(= w1 (bred/selected-window))", "#t"));
+
+        /* Another window's buffer can change without selecting it. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/set-window-buffer! w2 \"notes\")", "#t"));
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(list (bred/window-buffer) (bred/window-buffer w2))", "(\"*scratch*\" \"notes\")"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/select-window! w2)", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/buffer-name)", "\"notes\""));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(let ((a (bred/window-size w1)) (b (bred/window-size)))"
+                                  " (and (> (car a) 10) (> (cdr a) 10) (<= (abs (- (car a) (car b))) 1)))",
+                                  "#t"));
+
+        /* Side windows open without taking focus, at the size asked for. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define side (bred/display-buffer \"panel\" #:side 'right #:size 24))"
+                                  " (list (= w2 (bred/selected-window)) (bred/window-buffer side)"
+                                  "  (car (bred/window-size side))))",
+                                  "(#t \"panel\" 24)"));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define low (bred/display-buffer \"log\" #:side 'bottom #:size 6))"
+                                  " (cdr (bred/window-size low)))",
+                                  "6"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(equal? (bred/window-list) (list w1 w2 side low))", "#t"));
+        /* One window per side: the next buffer replaces the first. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(= low (bred/display-buffer \"log2\" #:side 'bottom))", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/window-buffer low)", "\"log2\""));
+
+        /* They survive splits, rotation, balancing and delete-other-windows in the main area. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/split! \"below\")", "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "balance-windows"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "rotate-window"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "swap-window"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "transpose-frame"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(car (bred/window-size side))", "24"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/delete-other-windows!)", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(equal? (bred/window-list) (list w2 side low))", "#t"));
+
+        /* The last ordinary window cannot go, and a side window cannot fill the frame. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(list (bred/delete-window! w2) (bred/delete-other-windows! side))", "(#f #f)"));
+
+        /* Buffers opened, and splits made, from a side window go to the main area. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/select-window! side) (bred/switch-buffer! \"main.txt\"))", "#t"));
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(list (= w2 (bred/selected-window)) (bred/window-buffer side))", "(#t \"panel\")"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/select-window! side) (bred/split! \"right\"))", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(= w2 (bred/selected-window))", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/delete-other-windows!)", "#t"));
+
+        /* Killing the buffer, or deleting the window from anywhere, closes a side window. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/kill-buffer! \"panel\") (length (bred/window-list)))", "2"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/select-window! low) (bred/delete-window!))", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(equal? (bred/window-list) (list (bred/selected-window) ))", "#t"));
+
+        char out[256] = {0};
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/select-window! 9999)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(strstr(out, "no such window") != nullptr);
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/display-buffer \"x\" #:side 'middle)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/display-buffer \"x\" #:size 0)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/display-buffer \"x\" #:nope 1)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(strstr(out, "#:nope") != nullptr);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->pane_count);
+    }
+}
+
+static void test_scheme_popup(void) {
+    SCOPED_BRED_TAB_ENV(env, 800u, 600u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed   = &env->ed;
+        KmRect      item = {0};
+
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define picked '())"
+                                  " (define (menu) (bred/popup '(\"alpha\" \"beta\" \"gamma\")"
+                                  "  #:on-select (lambda (i) (set! picked (cons i picked)))))"
+                                  " (menu))",
+                                  "#t"));
+        SCOPED_BRED_DRAW_LIST(dl) {
+            bred_editor_render_to_list(ed, &env->eng, dl, (KmRect){0.0f, 0.0f, 800.0f, 600.0f});
+            SUMMA_TEST_ASSERT(tab_test_draw_list_has_text(dl, "beta"));
+        }
+
+        /* Arrows wrap; RET picks and closes. */
+        tab_test_send_key(ed, KM_KEY_UP, 0);
+        SUMMA_TEST_ASSERT(bred_popup_active(ed));
+        tab_test_send_key(ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT(!bred_popup_active(ed));
+        SUMMA_TEST_ASSERT(eval_is(ed, "picked", "(2)"));
+
+        /* A click picks the row under it. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(menu)", "#t"));
+        SUMMA_TEST_ASSERT(bred_popup_item_rect(ed, 1u, &item));
+        tab_test_click(ed, item.x + 4.0f, item.y + 4.0f, KM_MOUSE_LEFT);
+        SUMMA_TEST_ASSERT(!bred_popup_active(ed));
+        SUMMA_TEST_ASSERT(eval_is(ed, "picked", "(1 2)"));
+
+        /* C-g cancels. Any other key closes it and still reaches the editor. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(menu)", "#t"));
+        tab_test_send_key(ed, 'g', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(!bred_popup_active(ed));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (menu) (bred/set-buffer-text! \"abc\") (bred/set-point! 1 0))", "#t"));
+        tab_test_send_key(ed, 'e', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(!bred_popup_active(ed));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(list (bred/point-col) picked)", "(3 (1 2))"));
+
+        /* It stays inside the frame at the bottom, and an item past the visible rows has no rectangle. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/set-buffer-text! (make-string 200 #\\newline)) (bred/goto-line! 200)"
+                                  " (bred/popup (map number->string (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))))",
+                                  "#t"));
+        SCOPED_BRED_DRAW_LIST(dl) {
+            bred_editor_render_to_list(ed, &env->eng, dl, (KmRect){0.0f, 0.0f, 800.0f, 600.0f});
+        }
+        SUMMA_TEST_ASSERT(bred_popup_item_rect(ed, 0u, &item));
+        SUMMA_TEST_ASSERT(item.y >= 0.0f);
+        SUMMA_TEST_ASSERT(!bred_popup_item_rect(ed, 15u, &item));
+
+        /* Without #:on-select it is plain text; it can sit over a window, and dies with it. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define side (bred/display-buffer \"p\" #:side 'left #:size 20))"
+                                  " (bred/popup '(\"docs\") #:at side))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT(bred_popup_item_rect(ed, 0u, &item));
+        SUMMA_TEST_ASSERT(item.x < 260.0f);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/delete-window! side)", "#t"));
+        SUMMA_TEST_ASSERT(!bred_popup_active(ed));
+
+        /* A callback may open the next popup; its errors reach the echo area. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(bred/popup '(\"next\") #:on-select (lambda (i)"
+                                  " (bred/popup '(\"boom\") #:on-select (lambda (i) (error \"kaboom\")))))",
+                                  "#t"));
+        tab_test_send_key(ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT(bred_popup_active(ed));
+        tab_test_send_key(ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT(!bred_popup_active(ed));
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "kaboom") != nullptr);
+
+        /* An empty list closes whatever is open. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (menu) (bred/popup '()))", "#f"));
+        SUMMA_TEST_ASSERT(!bred_popup_active(ed));
+        char out[256] = {0};
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/popup '(1 2))", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/popup '(\"a\") #:at 'nowhere)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(menu)", "#t")); /* freed while open */
+    }
+}
+
+/* Center of the character at (line, col) of the active, unscrolled window. */
+static void click_char(BredEditor* ed, const BredPane* pane, size_t line, size_t col) {
+    const BredBuffer*       buf = &ed->buffers[pane->buffer_idx];
+    const BredGutterMetrics gm  = bred_editor_gutter_metrics(ed, buf);
+    tab_test_click(ed,
+                   pane->rect.x + gm.gutter_w + 8.0f + ((float)col + 0.5f) * gm.char_w,
+                   pane->rect.y + bred_pane_top_inset(ed, pane, buf) + 4.0f + ((float)line + 0.5f) * gm.line_h,
+                   KM_MOUSE_LEFT);
+}
+
+static void test_scheme_buttons_and_status_lines(void) {
+    SCOPED_BRED_TAB_ENV(env, 800u, 600u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define hits '()) (define (hit x) (lambda () (set! hits (cons x hits))))"
+                                  " (bred/set-buffer-text! \"go [one] end\\nsecond\\nthird\")"
+                                  " (bred/add-button! 1 3 8 (hit 'one))"
+                                  " (bred/add-button! 3 0 #f (hit 'three)))",
+                                  "#t"));
+        const BredPane* pane = &ed->panes[0];
+        click_char(ed, pane, 0u, 2u);
+        click_char(ed, pane, 0u, 8u);
+        click_char(ed, pane, 1u, 0u);
+        click_char(ed, pane, 9u, 0u); /* below the last line */
+        SUMMA_TEST_ASSERT(eval_is(ed, "hits", "()"));
+        click_char(ed, pane, 0u, 3u);
+        click_char(ed, pane, 0u, 7u);
+        click_char(ed, pane, 2u, 4u);
+        SUMMA_TEST_ASSERT(eval_is(ed, "hits", "(three one one)"));
+
+        /* The header line pushes the text, and its buttons, down. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (define rows (cdr (bred/window-size))) #t)", "#t"));
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(begin (bred/set-header-line! \"Head\") (bred/set-mode-line! \"Mode\"))", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(< (cdr (bred/window-size)) rows)", "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("Head", ed->buffers[0].header_line);
+        SUMMA_TEST_ASSERT_EQ_STR("Mode", ed->buffers[0].mode_line);
+        SCOPED_BRED_DRAW_LIST(dl) {
+            bred_editor_render_to_list(ed, &env->eng, dl, (KmRect){0.0f, 0.0f, 800.0f, 600.0f});
+            SUMMA_TEST_ASSERT(tab_test_draw_list_has_text(dl, "Head"));
+            SUMMA_TEST_ASSERT(tab_test_draw_list_has_text(dl, "Mode"));
+            SUMMA_TEST_ASSERT(!tab_test_draw_list_has_text(dl, "*scratch*  L"));
+        }
+        click_char(ed, pane, 2u, 0u);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(length hits)", "4"));
+        tab_test_click(ed, pane->rect.x + 100.0f, pane->rect.y + 4.0f, KM_MOUSE_LEFT);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(length hits)", "4"));
+
+        /* Edits elsewhere move buttons along; an edit inside one, or new buffer text, removes it. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/set-point! 1 0) (bred/insert! \"top\\n> \"))", "#t"));
+        BredBuffer* buf = &ed->buffers[0];
+        SUMMA_TEST_ASSERT(bred_buffer_button_at(buf, 1u, 5u) != nullptr);
+        SUMMA_TEST_ASSERT(bred_buffer_button_at(buf, 1u, 4u) == nullptr);
+        SUMMA_TEST_ASSERT(bred_buffer_button_at(buf, 3u, 0u) != nullptr);
+        SUMMA_TEST_ASSERT(bred_buffer_delete_range(buf, 0u, 1u, 1u, 2u, true));
+        SUMMA_TEST_ASSERT(bred_buffer_button_at(buf, 0u, 4u) != nullptr);
+        SUMMA_TEST_ASSERT(bred_buffer_button_at(buf, 0u, 9u) == nullptr);
+        SUMMA_TEST_ASSERT(bred_buffer_button_at(buf, 2u, 0u) != nullptr);
+        SUMMA_TEST_ASSERT(bred_buffer_delete_range(buf, 0u, 5u, 0u, 6u, true));
+        SUMMA_TEST_ASSERT_EQ(1u, buf->button_count);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/set-point! 3 2) (bred/insert! \"x\"))", "#t"));
+        SUMMA_TEST_ASSERT_EQ(0u, buf->button_count);
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(begin (bred/add-button! 1 0 2 (hit 'x)) (bred/set-buffer-text! \"a\"))", "#t"));
+        SUMMA_TEST_ASSERT_EQ(0u, buf->button_count);
+
+        /* RET presses one in a read-only buffer. A button may kill its own buffer, and errors are reported. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/switch-buffer! \"btn\") (bred/set-buffer-text! \"die\\nbad\" #t)"
+                                  " (bred/add-button! 1 0 3 (lambda () (bred/kill-buffer!) (hit 'die)))"
+                                  " (bred/add-button! 2 0 3 (lambda () (error \"kaboom\")))"
+                                  " (bred/exec-command! \"read-only-mode\") (bred/set-point! 2 1))",
+                                  "#t"));
+        tab_test_send_key(ed, KM_KEY_ENTER, 0);
+        SUMMA_TEST_ASSERT(strstr(ed->echo, "kaboom") != nullptr);
+        click_char(ed, pane, 0u, 1u);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(member \"btn\" (bred/buffer-list))", "#f"));
+
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/switch-buffer! \"*scratch*\") (bred/set-header-line! #f)"
+                                  " (bred/set-mode-line! #f) (= rows (cdr (bred/window-size))))",
+                                  "#t"));
+        char out[256] = {0};
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/add-button! 99 0 1 (lambda () 1))", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(bred/add-button! 1 0 1 'nope)", out, sizeof(out)));
+    }
+}
+
+/* bred/lisp/bred/panel.sld and the buffer-panel command are written only in Scheme. */
+static void test_scheme_side_panel_example(void) {
+    SCOPED_BRED_TAB_ENV(env, 1000u, 600u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(begin (bred/create-buffer! \"notes\") (bred/exec-command! \"buffer-panel\"))", "#t"));
+        SUMMA_TEST_ASSERT_EQ(2u, ed->pane_count);
+        SUMMA_TEST_ASSERT_EQ(0u, ed->active_pane);
+        const BredBuffer* panel = &ed->buffers[ed->panes[1].buffer_idx];
+        SUMMA_TEST_ASSERT(panel->read_only);
+        SUMMA_TEST_ASSERT_EQ(3u, panel->button_count);
+        SUMMA_TEST_ASSERT_EQ_STR("notes", panel->lines[2].text);
+
+        click_char(ed, &ed->panes[1], 2u, 1u);
+        SUMMA_TEST_ASSERT_EQ(0u, ed->active_pane);
+        SUMMA_TEST_ASSERT_EQ_STR("notes", bred_editor_active_buffer(ed)->name);
+        SUMMA_TEST_ASSERT_EQ(2u, ed->pane_count);
+
+        /* Running it again refreshes in place; q closes it. */
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(begin (bred/create-buffer! \"more\") (bred/exec-command! \"buffer-panel\"))", "#t"));
+        SUMMA_TEST_ASSERT_EQ(2u, ed->pane_count);
+        SUMMA_TEST_ASSERT_EQ(4u, ed->buffers[ed->panes[1].buffer_idx].button_count);
+        ed->active_pane = 1u;
+        bred_editor_load_pane_cursor(ed);
+        tab_test_send_key(ed, 'q', 0);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->pane_count);
+        SUMMA_TEST_ASSERT_EQ_STR("notes", bred_editor_active_buffer(ed)->name);
+    }
+}
+
 typedef BredBuffer* BredGuide;
 
 static BredGuide guide_load(void) {
@@ -5540,8 +5862,8 @@ static void test_extension_guide_matches_registered_primitives(void) {
 
         /* Documented but no longer defined. */
         char out[256] = {0};
-        SUMMA_TEST_ASSERT(
-            bred_editor_eval_cstr(&ed, "(import (bred helpers) (bred extras) (bred debug))", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(
+            &ed, "(import (bred helpers) (bred extras) (bred panel) (bred debug))", out, sizeof(out)));
         for (size_t i = 0; i < guide->line_count; ++i) {
             char entry[128] = {0};
             if (!guide_entry_name(guide->lines[i].text, entry, sizeof(entry)))
@@ -5929,7 +6251,7 @@ static void test_scheme_prompt_answers(void) {
                                   "(\"Item: \" \"Milk? \")"));
         const BredCommand* order = bred_cmd_find(ed->cmds, ed->cmd_count, "order");
         SCOPED_CSTR(desc, bred_help_build_command(order, ed->binds, ed->bind_count)) {
-            SUMMA_TEST_ASSERT(strstr(desc, "Prompt 2 : Milk? ") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(desc, "Prompts  : Item: , then Milk? ") != nullptr);
         }
         SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-command! \"bad\" car \"\" \"\" '(1))", "list of strings"));
 
@@ -5940,13 +6262,29 @@ static void test_scheme_prompt_answers(void) {
             eval_is(ed, "(list (bred/exec-command! \"order\" '(\"mate\" #f)) got)", "(#t (\"mate\" #f))"));
 
         /* Too few or unusable answers name the prompt and leave nothing open. */
-        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/exec-command! \"order\" '())", "no answer for prompt \"Item: \""));
+        SUMMA_TEST_ASSERT(
+            eval_fails(ed, "(bred/exec-command! \"order\" '())", "no usable answer for prompt \"Item: \""));
         SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
         SUMMA_TEST_ASSERT(eval_is(ed, "got", "canceled"));
-        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/exec-command! \"order\" '(\"tea\"))", "no answer for prompt \"Milk?"));
+        SUMMA_TEST_ASSERT(
+            eval_fails(ed, "(bred/exec-command! \"order\" '(\"tea\"))", "no usable answer for prompt \"Milk?"));
         SUMMA_TEST_ASSERT(eval_fails(
-            ed, "(bred/exec-command! \"order\" '(\"tea\" \"maybe\"))", "unusable answer for prompt \"Milk?"));
-        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/exec-command! \"goto-line\" '(\"3\"))", "built-in prompt"));
+            ed, "(bred/exec-command! \"order\" '(\"tea\" \"maybe\"))", "no usable answer for prompt \"Milk?"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/exec-command! \"order\" '(7))", "no usable answer for prompt \"Item"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-command! \"bad\" car \"\" \"\" '(\"a|b\"))", "'|'"));
+
+        /* Built-in prompts take answers too. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/switch-buffer! \"lines\") (bred/set-buffer-text! \"a\\nb\\nc\")"
+                                  " (list (bred/exec-command! \"goto-line\" '(\"3\")) (bred/point-line)))",
+                                  "(#t 3)"));
+
+        /* An on-cancel that asks again leaves nothing open for a caller that cannot answer. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define (nag) (bred/read-string \"Nag: \" car #:on-cancel nag))"
+                                  " (bred/define-command! \"nag\" nag))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/exec-command! \"nag\" '())", "no usable answer for prompt \"Nag"));
         SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
 
         /* Answers never land in a prompt the user already has open. */
@@ -6006,5 +6344,10 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_extension_guide_matches_registered_primitives);
     SUMMA_TEST_RUN(test_extension_guide_examples_evaluate);
     SUMMA_TEST_RUN(test_multibyte_editing);
+    SUMMA_TEST_RUN(test_split_tree_docking);
+    SUMMA_TEST_RUN(test_scheme_window_api);
+    SUMMA_TEST_RUN(test_scheme_popup);
+    SUMMA_TEST_RUN(test_scheme_buttons_and_status_lines);
+    SUMMA_TEST_RUN(test_scheme_side_panel_example);
     return summa_test_end();
 }

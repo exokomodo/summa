@@ -13,7 +13,6 @@
 #include <bred/bred_kernel.h>
 #include <bred/bred_scheme.h>
 #include <komodo/km_engine.h>
-#include <komodo/km_mcp.h>
 #include <komodo/km_raster.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -314,83 +313,6 @@ static void test_e2e_dron_persistence_roundtrip(void) {
             SUMMA_TEST_ASSERT_EQ_STR("/proc/self/cwd", ed->dbg->source_maps[0].target);
             SUMMA_TEST_ASSERT_EQ_STR("/work", ed->dbg->source_maps[0].local);
         }
-    }
-}
-
-static void test_e2e_mcp_tools_roundtrip(void) {
-    SCOPED_KERNEL(k) {
-        SUMMA_TEST_ASSERT(k.state != nullptr);
-        BredEditor* ed  = bred_kernel_editor(k.state);
-        KmMcpServer srv = {0};
-        km_mcp_init(&srv, ed->engine, ed->scheme);
-        km_mcp_set_server_name(&srv, "bred-test");
-        bred_kernel_register_mcp(&srv, k.state, "bred");
-
-        char out[2048] = {0};
-        SUMMA_TEST_ASSERT(km_mcp_handle_line(
-            &srv,
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/dbg_launch\","
-            "\"arguments\":{\"program\":\"demo.c\",\"backend\":\"mock\"}}}",
-            out,
-            sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "\"isError\":false") != nullptr);
-
-        SUMMA_TEST_ASSERT(km_mcp_handle_line(&srv,
-                                             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/"
-                                             "call\",\"params\":{\"name\":\"bred/dbg_toggle_breakpoint\","
-                                             "\"arguments\":{\"file\":\"demo.c\",\"line\":12}}}",
-                                             out,
-                                             sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "\"isError\":false") != nullptr);
-
-        SUMMA_TEST_ASSERT(km_mcp_handle_line(
-            &srv,
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/dbg_locals\","
-            "\"arguments\":{}}}",
-            out,
-            sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "counter") != nullptr);
-
-        SUMMA_TEST_ASSERT(km_mcp_handle_line(
-            &srv,
-            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/dbg_stack\","
-            "\"arguments\":{}}}",
-            out,
-            sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "#0") != nullptr);
-
-        SUMMA_TEST_ASSERT(km_mcp_handle_line(
-            &srv,
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/dbg_watch_eval\","
-            "\"arguments\":{\"expr\":\"counter * 2\"}}}",
-            out,
-            sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "\"isError\":false") != nullptr);
-
-        SUMMA_TEST_ASSERT(km_mcp_handle_line(
-            &srv,
-            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/dbg_watch_eval\","
-            "\"arguments\":{\"expr\":\"(* vx vy)\",\"scheme\":true}}}",
-            out,
-            sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "\"isError\":false") != nullptr);
-        SUMMA_TEST_ASSERT(strstr(out, "12") != nullptr);
-
-        SUMMA_TEST_ASSERT(km_mcp_handle_line(
-            &srv,
-            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/dbg_step\","
-            "\"arguments\":{\"mode\":\"over\"}}}",
-            out,
-            sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "\"isError\":false") != nullptr);
-
-        SUMMA_TEST_ASSERT(km_mcp_handle_line(
-            &srv,
-            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"bred/dbg_stop\","
-            "\"arguments\":{}}}",
-            out,
-            sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "\"isError\":false") != nullptr);
     }
 }
 
@@ -1149,7 +1071,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_e2e_step_out_of_main_and_header_stepping);
     SUMMA_TEST_RUN(test_e2e_headless_png_capture);
     SUMMA_TEST_RUN(test_e2e_dron_persistence_roundtrip);
-    SUMMA_TEST_RUN(test_e2e_mcp_tools_roundtrip);
     SUMMA_TEST_RUN(test_e2e_debug_config_scm);
     SUMMA_TEST_RUN(test_e2e_daybreak_multi_module_debugging);
     SUMMA_TEST_RUN(test_e2e_daybreak_direct_day_launch);

@@ -45,12 +45,12 @@ working directory. It also accepts absolute, `./`, `../`, and `~/` paths, and th
 Init files, `*scratch*`, and the REPL see the primitives below without importing anything. Code inside a
 `define-library` must import what it uses:
 
-| Library                           | Contents                                                       |
-| --------------------------------- | -------------------------------------------------------------- |
-| `(bred core)`                     | Every `bred/*` primitive registered in C                       |
-| `(bred helpers)`, `(bred extras)` | See [Scheme helpers](#scheme-helpers)                          |
-| `(bred debug)`                    | Every `dbg/*` procedure; the C-registered ones are also global |
-| `(scheme ...)`                    | All of R7RS-small, and the R7RS-large libraries below          |
+| Library                                           | Contents                                                       |
+| ------------------------------------------------- | -------------------------------------------------------------- |
+| `(bred core)`                                     | Every `bred/*` primitive registered in C                       |
+| `(bred helpers)`, `(bred extras)`, `(bred panel)` | See [Scheme helpers](#scheme-helpers)                          |
+| `(bred debug)`                                    | Every `dbg/*` procedure; the C-registered ones are also global |
+| `(scheme ...)`                                    | All of R7RS-small, and the R7RS-large libraries below          |
 
 R7RS-large: `list`, `vector`, `sort`, `set`, `charset`, `hash-table`, `ilist`, `rlist`, `ideque`, `text`, `generator`,
 `lseq`, `stream`, `box`, `ephemeron`, `comparator`, `regex`, `mapping`, `division`, `bitwise`, `fixnum`, `flonum`,
@@ -109,6 +109,7 @@ candidate. An error in any of these procedures is reported in the echo area.
 
 The last argument of `my-greet` declares its prompts, so that a caller who cannot wait for a user knows what to supply:
 `(bred/exec-command! "my-greet" '("Ada" "hello"))`. Answers go to the prompts in order.
+MCP `bred/run_command` does the same with its `inputs`. A declared prompt cannot contain `|`.
 
 ## Hooks
 
@@ -151,7 +152,8 @@ added, so they can be reloaded safely, and keeps hooks added any other way. An e
   develop in a `.scm` file and move it into a library once it settles.
 - Loading stops at the first error, and definitions before it remain. Load, eval, and hook errors are logged to
   `*messages*` without a line number. Command errors only appear in the echo area.
-- Printed results are cut at 511 bytes, and at 240 in the echo area and `*messages*`.
+- Printed results are cut at 240 bytes in the echo area and `*messages*`. MCP `bred/eval_scheme` returns them whole, up
+  to the response size limit.
 - Outside the REPL, `display` and `write` go to the process's stdout, not to a buffer. Under `bred --mcp` that is the
   protocol stream, so use `bred/message!` or return a value instead.
 - Everything runs on the UI thread. A long loop freezes the editor.
@@ -207,6 +209,40 @@ added, so they can be reloaded safely, and keeps hooks added any other way. An e
 - `(bred/mark-clean!)` → ok. Marks the active buffer unmodified.
 - `(bred/split! direction)` → ok. `"right"` or `"below"`; any other string closes the other windows.
 
+### Windows
+
+A window handle is an integer from `(bred/window-list)`. `[window]` defaults to the selected window, and an unknown
+handle raises. Sizes count text columns and lines.
+
+- `(bred/window-list)` → list of windows in layout order, side windows included.
+- `(bred/selected-window)` → the selected window.
+- `(bred/select-window! window)` → ok.
+- `(bred/window-buffer [window])` → name of the buffer it shows.
+- `(bred/set-window-buffer! window name)` → ok. Creates the buffer if needed; does not select the window.
+- `(bred/delete-window! [window])` → ok. `#f` for the last ordinary window.
+- `(bred/delete-other-windows! [window])` → ok. Keeps side windows; `#f` when `window` is one.
+- `(bred/window-size [window])` → pair `(columns . lines)`.
+- `(bred/display-buffer name [#:side side] [#:size n])` → the side window, without selecting it. `side` is `'right`
+  (the default), `'left`, `'top`, or `'bottom`. Each side holds one window, and a second call reuses it.
+
+Side windows stay put when the main area is split, balanced, or collapsed. Switching buffers, opening a file, or
+splitting while one is selected acts on the last ordinary window instead. Killing its buffer, or `q` when that is
+read-only, closes it. A side window keeps its share of the frame when the frame is resized.
+
+### Popups, buttons, and status lines
+
+- `(bred/popup lines [#:at where] [#:on-select proc])` → `#t`, or `#f` when `lines` is empty, which only closes an
+  open popup. `lines` is a list of strings and `where` is `'point` (the default) or a window. With `proc`, the arrows,
+  `RET`, or a click choose a line and `proc` gets its index, from 0. Without it the popup is plain text. Any other key
+  closes it.
+- `(bred/add-button! line start end proc)` → ok. Clicking those columns of the active buffer calls `proc` with no
+  arguments, and so does `RET` if the buffer is read-only. An `end` of `#f` means the end of the line. Buttons follow
+  edits around them; an edit inside one removes it, and `bred/set-buffer-text!` removes them all.
+- `(bred/set-mode-line! text)` → `#t`. Replaces the active buffer's status line; `#f` restores it.
+- `(bred/set-header-line! text)` → `#t`. Shows a line above the active buffer's text; `#f` removes it.
+
+Bagit status and Bible reader buffers draw their own status lines and ignore the last two.
+
 ### Modes
 
 - `(bred/buffer-mode)` → display name of the major mode, such as `"C"`.
@@ -220,8 +256,8 @@ The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `
 - `(bred/define-command! name proc [doc [category [prompts]]])` → ok. `prompts` is a list of prompt strings, or `#t` when
   the command prompts but does not declare how.
 - `(bred/exec-command! name [answers])` → ok. Runs any command, as `M-x` would. With a list of `answers`, never waits:
-  each Scheme prompt takes the next one (a string, or a boolean for yes or no), and a prompt left without a usable
-  answer is canceled and raises an error that names it. Built-in C prompts cannot take answers yet.
+  each prompt takes the next one (a string, or a boolean for yes or no), and a prompt left without a usable answer is
+  canceled and raises an error that names it.
 - `(bred/list-commands)` → list of alists with `name`, `doc`, `category`, `keys`, `prompts`, and `scheme`. `prompts` is
   the declared list or a boolean.
 - `(bred/list-bindings)` → list of alists with `key` and `command`.
@@ -378,7 +414,8 @@ Without a session, queries return an empty list or `#f`, and `dbg/state` returns
 Session and stepping:
 
 - `(dbg/state)` → session state as a string.
-- `(dbg/launch! program [args [backend]])` → ok. `args` is one string.
+- `(dbg/launch! program [args [backend [cwd [stop-on-entry?]]]])` → ok. `args` is one string.
+- `(dbg/last-error)` → why the last launch or debugger request failed, or `""`.
 - `(dbg/stop!)` → ok. Ends the session.
 - `(dbg/continue!)` → ok.
 - `(dbg/pause!)` → ok.
@@ -392,8 +429,10 @@ Session and stepping:
 Inspection:
 
 - `(dbg/locals)` → alist from symbol to value for the selected frame.
+- `(dbg/describe-locals)` → list of alists with `name`, `type`, and `value`, the text shown in the sidebar.
 - `(dbg/var name)` → value of a local or native expression, or `#f`.
 - `(dbg/eval expr)` → result of a native expression, as a string. Raises on failure.
+- `(dbg/eval-scheme expr)` → result of a Scheme expression that sees the frame's locals, as a string. Raises on failure.
 - `(dbg/mem address [length])` → bytevector (default 64 bytes), empty on failure. `address` is a string.
 - `(dbg/reg name)` → register value as a string, or `#f`.
 - `(dbg/stack)` → list of alists with `index`, `func`, `file`, and `line`.
@@ -449,6 +488,12 @@ From `(bred helpers)`:
 - `(bred/on-hook! hook proc)` → same as `bred/add-hook!`.
 - `(bred/status! text)` → same as `bred/message!`.
 - `(bred/buffer-summary)` → string with buffer name, mode, line, and column.
+
+From `(bred panel)`:
+
+- `(bred/open-panel! name side size title entries)` → the side window. `entries` is a list of `(label . thunk)`; each
+  label becomes a clickable line. Opening the same name again replaces the panel.
+- `(bred/buffer-panel!)` → the text shown. Lists buffers in a side panel; this is `M-x buffer-panel`.
 
 From `(bred extras)`, pure functions behind the commands of the same names:
 
@@ -510,6 +555,20 @@ Condensed from `bred/extras.sld`: work on the region if there is one, otherwise 
 (bred/define-command! "my-sort-lines" my/sort-lines! "Sort the region or the whole buffer")
 ```
 
+### Open a side panel
+
+`bred/panel.sld` builds `M-x buffer-panel` this way: labels paired with procedures, shown in a docked window.
+
+```scheme
+(import (bred panel))
+
+(bred/define-command! "bookmarks"
+  (lambda ()
+    (bred/open-panel! "*bookmarks*" 'right 24 "Bookmarks"
+      (list (cons "Scratch" (lambda () (bred/switch-buffer! "*scratch*")))
+            (cons "Messages" (lambda () (bred/switch-buffer! "*messages*")))))))
+```
+
 ## Not possible yet
 
 These need C support that does not exist. Do not try to work around them; follow the ticket. All of them are part of
@@ -520,7 +579,6 @@ These need C support that does not exist. Do not try to work around them; follow
 | Timers, idle callbacks, and hooks for edits, commands, or exit              | [#363](https://github.com/exokomodo/summa/issues/363) |
 | New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
-| Listing or selecting windows, side panels, popups, clickable text           | [#367](https://github.com/exokomodo/summa/issues/367) |
 | `(summa ...)` libraries such as JSON, HTTP, and URL                         | [#368](https://github.com/exokomodo/summa/issues/368) |
 | Async HTTPS requests and streaming                                          | [#369](https://github.com/exokomodo/summa/issues/369) |
 | An extensions directory, unloading, reloading when a file changes           | [#370](https://github.com/exokomodo/summa/issues/370) |

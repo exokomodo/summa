@@ -6,6 +6,7 @@
  */
 
 #include <bred/bred_syntax.h>
+#include <komodo/km_cartridge.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -61,6 +62,14 @@ typedef enum {
 
 struct TerminalKernelState;
 
+/* Clickable text: the bytes [start, end) of one line. */
+typedef struct {
+    size_t      line;
+    size_t      start;
+    size_t      end;
+    KmHostValue action; /* owned Scheme procedure */
+} BredButton;
+
 typedef struct {
     char     name[256];
     bool     is_dir;
@@ -107,12 +116,24 @@ typedef struct BredBuffer {
     uint64_t                    current_time_ms;
     BredSyntaxCache             syntax_cache;
     struct TerminalKernelState* term;
+
+    BredButton* buttons;
+    size_t      button_count;
+    size_t      button_cap;
+    char*       mode_line;   /* replaces the default status text when set */
+    char*       header_line; /* shown above the text when set */
 } BredBuffer;
 
 bool bred_buffer_init(BredBuffer* buf, const char* name);
 void bred_buffer_free(BredBuffer* buf);
 
-bool  bred_buffer_set_text(BredBuffer* buf, const char* text);
+bool bred_buffer_set_text(BredBuffer* buf, const char* text);
+/* Buttons follow edits made around them. One is dropped when an edit lands inside it, and all when the text is
+ * replaced. The action is cloned. */
+bool bred_buffer_add_button(BredBuffer* buf, size_t line, size_t start, size_t end, const KmHostValue* action);
+const BredButton* bred_buffer_button_at(const BredBuffer* buf, size_t line, size_t col);
+void              bred_buffer_clear_buttons(BredBuffer* buf);
+
 char* bred_buffer_to_string(const BredBuffer* buf, size_t* out_len);
 bool  bred_buffer_load_file(BredBuffer* buf, const char* path);
 bool  bred_buffer_save_file(BredBuffer* buf, const char* path_override);

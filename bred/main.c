@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         KmMcpServer mcp = {0};
-        km_mcp_init(&mcp, &engine, nullptr);
+        km_mcp_init(&mcp, nullptr, nullptr); /* no engine: that would add the komodo_* tools */
         km_mcp_set_server_name(&mcp, "bred");
         bred_kernel_register_mcp(&mcp, bst, "bred");
         int rc = km_mcp_run_stdio(&mcp);

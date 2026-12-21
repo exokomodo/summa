@@ -26,7 +26,7 @@ static bool bred_streq_ci(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
-static bool bred_strstr_ci(const char* hay, const char* needle) {
+bool bred_strstr_ci(const char* hay, const char* needle) {
     if (!needle || !*needle)
         return true;
     if (!hay)
@@ -337,7 +337,7 @@ static BredCommand* bred_cmd_slot(
     }
     if (slot) {
         km_host_value_free(&slot->action);
-        km_host_value_free(&slot->prompt_labels);
+        free(slot->prompt_labels);
     } else {
         if (*count == *cap) {
             size_t       next  = *cap ? (*cap * 2u) : 32u;
@@ -372,6 +372,12 @@ bool bred_cmd_register(BredCommand** cmds,
     return true;
 }
 
+void bred_cmd_set_prompts(BredCommand* cmd, bool prompts, const char* labels) {
+    free(cmd->prompt_labels);
+    cmd->prompts       = prompts;
+    cmd->prompt_labels = (prompts && labels) ? bred_km_strdup(labels) : nullptr;
+}
+
 bool bred_cmd_register_scheme(BredCommand**      cmds,
                               size_t*            count,
                               size_t*            cap,
@@ -379,7 +385,8 @@ bool bred_cmd_register_scheme(BredCommand**      cmds,
                               const KmHostValue* action,
                               const char*        doc,
                               const char*        category,
-                              const KmHostValue* prompts_or_null) {
+                              bool               prompts,
+                              const char*        prompt_labels) {
     if (!cmds || !count || !cap || !name || !*name || !action ||
         (action->kind != KM_HOST_STRING && action->kind != KM_HOST_PROC))
         return false;
@@ -395,13 +402,7 @@ bool bred_cmd_register_scheme(BredCommand**      cmds,
     }
     slot->action    = held;
     slot->is_scheme = true;
-    if (prompts_or_null && prompts_or_null->kind == KM_HOST_LIST) {
-        slot->prompts = prompts_or_null->as.list.count > 0;
-        if (slot->prompts)
-            slot->prompt_labels = km_host_value_clone(prompts_or_null);
-    } else {
-        slot->prompts = prompts_or_null && prompts_or_null->kind == KM_HOST_BOOL && prompts_or_null->as.boolean;
-    }
+    bred_cmd_set_prompts(slot, prompts, prompt_labels);
     return true;
 }
 
@@ -415,12 +416,82 @@ const BredCommand* bred_cmd_find(const BredCommand* cmds, size_t count, const ch
     return nullptr;
 }
 
+static size_t bred_edit_distance(const char* a, const char* b) {
+    enum {
+        NAME_MAX_LEN = sizeof(((BredCommand*)nullptr)->name)
+    };
+    const size_t alen = strlen(a);
+    const size_t blen = strlen(b);
+    if (alen >= NAME_MAX_LEN || blen >= NAME_MAX_LEN)
+        return SIZE_MAX;
+    size_t row[NAME_MAX_LEN];
+    for (size_t j = 0; j <= blen; ++j)
+        row[j] = j;
+    for (size_t i = 1; i <= alen; ++i) {
+        size_t diag = row[0];
+        row[0]      = i;
+        for (size_t j = 1; j <= blen; ++j) {
+            const size_t subst = diag + (a[i - 1u] != b[j - 1u] ? 1u : 0u);
+            const size_t gap   = (row[j] < row[j - 1u] ? row[j] : row[j - 1u]) + 1u;
+            diag               = row[j];
+            row[j]             = subst < gap ? subst : gap;
+        }
+    }
+    return row[blen];
+}
+
+void bred_cmd_suggest(const BredCommand* cmds, size_t count, const char* name, char* out, size_t cap) {
+    enum {
+        SUGGEST_MAX = 5
+    };
+    if (!out || cap == 0)
+        return;
+    out[0] = '\0';
+    if (!cmds || !name || !*name)
+        return;
+    const size_t typo_max           = strlen(name) / 4u + 1u;
+    const char*  best[SUGGEST_MAX]  = {};
+    size_t       score[SUGGEST_MAX] = {};
+    size_t       kept               = 0;
+    for (size_t i = 0; i < count; ++i) {
+        /* Typos rank by distance, ahead of commands that merely contain the name. */
+        size_t s = bred_edit_distance(name, cmds[i].name);
+        if (s > typo_max) {
+            if (!bred_strstr_ci(cmds[i].name, name))
+                continue;
+            s = typo_max + 1u;
+        }
+        size_t at = kept;
+        while (at > 0 && score[at - 1u] > s)
+            at--;
+        if (at == SUGGEST_MAX)
+            continue;
+        if (kept < SUGGEST_MAX)
+            kept++;
+        for (size_t j = kept - 1u; j > at; --j) {
+            best[j]  = best[j - 1u];
+            score[j] = score[j - 1u];
+        }
+        best[at]  = cmds[i].name;
+        score[at] = s;
+    }
+    size_t pos = 0;
+    for (size_t i = 0; i < kept; ++i) {
+        const int n = snprintf(out + pos, cap - pos, "%s%s", i > 0 ? ", " : "", best[i]);
+        if (n < 0 || pos + (size_t)n >= cap) {
+            out[pos] = '\0';
+            return;
+        }
+        pos += (size_t)n;
+    }
+}
+
 void bred_cmds_free(BredCommand* cmds, size_t count) {
     if (!cmds)
         return;
     for (size_t i = 0; i < count; ++i) {
         km_host_value_free(&cmds[i].action);
-        km_host_value_free(&cmds[i].prompt_labels);
+        free(cmds[i].prompt_labels);
     }
     free(cmds);
 }
@@ -646,8 +717,16 @@ char* bred_help_build_command(const BredCommand* cmd, const BredKeyBinding* bind
     bred_tb_appendf(&tb, "Category : %s\n", cmd->category);
     bred_tb_appendf(&tb, "Bindings : %s\n", kbuf);
     bred_tb_appendf(&tb, "Summary  : %s\n", cmd->doc[0] ? cmd->doc : "(no documentation)");
-    for (size_t i = 0; cmd->prompt_labels.kind == KM_HOST_LIST && i < cmd->prompt_labels.as.list.count; ++i)
-        bred_tb_appendf(&tb, "Prompt %zu : %s\n", i + 1u, cmd->prompt_labels.as.list.items[i].as.string);
+    if (cmd->prompts) {
+        bred_tb_appendf(&tb, "Prompts  : ");
+        for (const char* p = cmd->prompt_labels ? cmd->prompt_labels : "(unspecified)"; *p; ++p) {
+            if (*p == '|')
+                bred_tb_appendf(&tb, ", then ");
+            else
+                bred_tb_appendf(&tb, "%c", *p);
+        }
+        bred_tb_appendf(&tb, "\n");
+    }
     if (cmd->is_scheme)
         bred_tb_appendf(
             &tb, "Scheme   : %s\n", cmd->action.kind == KM_HOST_STRING ? cmd->action.as.string : "#<procedure>");

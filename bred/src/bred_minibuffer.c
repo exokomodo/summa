@@ -799,6 +799,8 @@ static void bred_mb_submit(BredEditor* ed) {
         char err[256] = {0};
         if (bred_scheme_load_file(ed, arg, err, sizeof(err))) {
             snprintf(ed->echo, sizeof(ed->echo), "Loaded %.200s", arg);
+        } else {
+            ed->bell_triggered = true;
         }
     } else if (mode == BRED_MINI_EVAL_EXPR && arg[0]) {
         if (!bred_editor_eval_cstr(ed, arg, nullptr, 0u))
@@ -806,6 +808,7 @@ static void bred_mb_submit(BredEditor* ed) {
     } else if (mode == BRED_MINI_WRITE_FILE && arg[0]) {
         if (!bred_editor_save_active_buffer(ed, arg)) {
             snprintf(ed->echo, sizeof(ed->echo), "Failed to write %.200s", arg);
+            ed->bell_triggered = true;
         }
     } else if (mode == BRED_MINI_KILL_BUFFER) {
         size_t target = BRED_INVALID_IDX;
@@ -817,6 +820,7 @@ static void bred_mb_submit(BredEditor* ed) {
         }
         if (target == BRED_INVALID_IDX || target >= ed->buffer_count) {
             snprintf(ed->echo, sizeof(ed->echo), "No buffer matching %.200s", arg);
+            ed->bell_triggered = true;
             return;
         }
         if (ed->buffers[target].path[0] != '\0' && ed->buffers[target].dirty) {
@@ -904,12 +908,14 @@ static void bred_mb_submit(BredEditor* ed) {
                 snprintf(cfg.program, sizeof(cfg.program), "%.511s", arg);
             }
         }
-        (void)bred_dbg_launch(ed, &cfg);
+        if (!bred_dbg_launch(ed, &cfg))
+            ed->bell_triggered = true;
     } else if (mode == BRED_MINI_DBG_ATTACH && arg[0]) {
         int64_t pid = strtoll(arg, nullptr, 10);
         if (pid > 0) {
             BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO, .attach_pid = pid};
-            (void)bred_dbg_attach(ed, &cfg);
+            if (!bred_dbg_attach(ed, &cfg))
+                ed->bell_triggered = true;
         } else {
             snprintf(ed->echo, sizeof(ed->echo), "Invalid PID: %.120s", arg);
             ed->bell_triggered = true;
@@ -1370,7 +1376,7 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
     return true;
 }
 
-void bred_minibuffer_cancel(BredEditor* ed) {
+static void bred_mb_quit(BredEditor* ed) {
     ed->mini_mode              = BRED_MINI_NONE;
     ed->mini_input[0]          = '\0';
     ed->mini_cursor            = 0;
@@ -1386,52 +1392,6 @@ void bred_minibuffer_cancel(BredEditor* ed) {
         ed->bell_triggered = true;
     snprintf(ed->echo, sizeof(ed->echo), "Quit");
     bred_prompt_canceled(ed);
-}
-
-static bool bred_prompt_feed(BredEditor* ed, const KmHostValue* answer) {
-    const char* text = answer->kind == KM_HOST_STRING ? answer->as.string : nullptr;
-    if (ed->prompt.style != BRED_PROMPT_YES_NO)
-        return text && bred_prompt_accept_text(ed, text);
-    const bool yes = text ? (strcmp(text, "y") == 0 || strcmp(text, "yes") == 0)
-                          : (answer->kind == KM_HOST_BOOL && answer->as.boolean);
-    const bool no  = text ? (strcmp(text, "n") == 0 || strcmp(text, "no") == 0)
-                          : (answer->kind == KM_HOST_BOOL && !answer->as.boolean);
-    if (!yes && !no)
-        return false;
-    const KmHostValue val = km_host_bool(yes);
-    return bred_prompt_accept(ed, &val);
-}
-
-bool bred_editor_exec_command_with_answers(
-    BredEditor* ed, const char* cmd_name, const KmHostValue* answers, size_t count, char* err_buf, size_t err_cap) {
-    if (!ed || !cmd_name)
-        return false;
-    if (ed->mini_mode != BRED_MINI_NONE) {
-        snprintf(err_buf, err_cap, "%.63s: another minibuffer prompt is active", cmd_name);
-        return false;
-    }
-    bool ok = bred_editor_exec_command(ed, cmd_name);
-    for (size_t i = 0; ed->mini_mode != BRED_MINI_NONE; ++i) {
-        /* ponytail: only Scheme prompts take answers; C prompts submit through their own key handlers (#379) */
-        const bool scheme = ed->mini_mode == BRED_MINI_SCHEME;
-        if (scheme && i < count) {
-            const uint64_t serial = ed->prompt.serial;
-            ok                    = bred_prompt_feed(ed, &answers[i]) && ok;
-            if (ed->prompt.serial != serial)
-                continue;
-        }
-        snprintf(err_buf,
-                 err_cap,
-                 scheme && i < count ? "%.63s: unusable answer for prompt \"%.127s\""
-                                     : "%.63s: no answer for prompt \"%.127s\"",
-                 cmd_name,
-                 scheme ? ed->prompt.text : "(built-in prompt)");
-        bred_minibuffer_cancel(ed);
-        ed->mini_mode = BRED_MINI_NONE; /* in case on-cancel asked again */
-        bred_prompt_release(&ed->prompt);
-        return false;
-    }
-    return ok;
 }
 
 /* 'y' or 'n' when the user answered, else 0. */
@@ -1459,7 +1419,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     }
 
     if (input->keys_pressed[KM_KEY_ESCAPE] || (ctrl && input->keys_pressed['g'])) {
-        bred_minibuffer_cancel(ed);
+        bred_mb_quit(ed);
         return;
     }
     if (ed->mini_mode == BRED_MINI_SCHEME && ed->prompt.style == BRED_PROMPT_YES_NO) {
@@ -1722,4 +1682,124 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     if (input->keys_pressed[KM_KEY_ENTER]) {
         bred_mb_submit(ed);
     }
+}
+
+bool bred_minibuffer_waiting(const BredEditor* ed) {
+    return ed && (ed->mini_mode != BRED_MINI_NONE || ed->describe_key_mode);
+}
+
+static bool bred_mini_is_single_key(const BredEditor* ed) {
+    switch (ed->mini_mode) {
+    case BRED_MINI_SCHEME:
+        return ed->prompt.style == BRED_PROMPT_YES_NO;
+    case BRED_MINI_QREPL_ACT:
+    case BRED_MINI_REG_POINT:
+    case BRED_MINI_REG_JUMP:
+    case BRED_MINI_REG_COPY:
+    case BRED_MINI_REG_INSERT:
+    case BRED_MINI_CONFIRM_QUIT:
+    case BRED_MINI_CONFIRM_KILL:
+    case BRED_MINI_CONFIRM_DIRED_DELETE:
+    case BRED_MINI_CONFIRM_COMPILE_SAVE:
+    case BRED_MINI_BAGIT_CONFIRM_DISCARD:
+    case BRED_MINI_BIBLE_CONFIRM_DOWNLOAD:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool bred_minibuffer_answer(BredEditor* ed, const char* text) {
+    if (!bred_minibuffer_waiting(ed) || !text || strlen(text) >= sizeof(ed->mini_input))
+        return false;
+
+    if (ed->describe_key_mode) {
+        BredKeyChord chord = {};
+        if (!bred_key_parse_chord(text, &chord)) {
+            ed->describe_key_mode = false;
+            snprintf(ed->echo, sizeof(ed->echo), "Invalid key chord: %.200s", text);
+            ed->bell_triggered = true;
+            return true;
+        }
+        for (uint8_t i = 0; i < chord.len && ed->describe_key_mode; ++i) {
+            KmInputState in = {.mods = chord.strokes[i].mods};
+            if (chord.strokes[i].key >= 0 && chord.strokes[i].key < KM_KEY_COUNT)
+                in.keys_pressed[chord.strokes[i].key] = true;
+            bred_editor_update(ed, &in);
+        }
+        return true;
+    }
+
+    if (bred_mini_is_single_key(ed)) {
+        const KmInputState in = {.text_input = {text[0]}, .text_len = text[0] ? 1u : 0u};
+        bred_minibuffer_handle(ed, &in);
+        return true;
+    }
+
+    snprintf(ed->mini_input, sizeof(ed->mini_input), "%s", text);
+    ed->mini_cursor     = strlen(ed->mini_input);
+    ed->mini_select_all = false;
+
+    if (ed->mini_mode == BRED_MINI_ISEARCH_FWD || ed->mini_mode == BRED_MINI_ISEARCH_BWD) {
+        const bool fwd = ed->mini_mode == BRED_MINI_ISEARCH_FWD;
+        if (!bred_search_run(ed, text, ed->isearch_orig_line, ed->isearch_orig_col, fwd, true, true, fwd)) {
+            snprintf(ed->echo, sizeof(ed->echo), "Search failed: %.200s", text);
+            ed->bell_triggered = true;
+        }
+        KmInputState in               = {};
+        in.keys_pressed[KM_KEY_ENTER] = true;
+        bred_minibuffer_handle(ed, &in);
+        return true;
+    }
+
+    bred_mb_on_input_edited(ed);
+    /* project-find-file reports a miss itself; the other pickers would just close. */
+    const bool no_match = bred_mini_is_fuzzy_popup(ed->mini_mode) && ed->mini_cand_count == 0;
+    bred_mb_submit(ed);
+    if (no_match && !bred_minibuffer_waiting(ed) && !ed->bell_triggered) {
+        snprintf(ed->echo, sizeof(ed->echo), "No match for %.200s", text);
+        ed->bell_triggered = true;
+    }
+    return true;
+}
+
+void bred_minibuffer_cancel(BredEditor* ed) {
+    if (!ed)
+        return;
+    ed->describe_key_mode = false;
+    if (ed->mini_mode != BRED_MINI_NONE) {
+        KmInputState in                = {};
+        in.keys_pressed[KM_KEY_ESCAPE] = true;
+        bred_minibuffer_handle(ed, &in);
+    }
+    /* An on-cancel procedure may have asked again. */
+    ed->mini_mode = BRED_MINI_NONE;
+    bred_prompt_release(&ed->prompt);
+}
+
+bool bred_editor_exec_command_with_answers(
+    BredEditor* ed, const char* cmd_name, const KmHostValue* answers, size_t count, char* err_buf, size_t err_cap) {
+    if (!ed || !cmd_name)
+        return false;
+    if (bred_minibuffer_waiting(ed)) {
+        snprintf(err_buf, err_cap, "%.63s: another minibuffer prompt is active", cmd_name);
+        return false;
+    }
+    ed->bell_triggered = false;
+    const bool ok      = bred_editor_exec_command(ed, cmd_name);
+    bool       usable  = true;
+    for (size_t i = 0; usable && i < count && bred_minibuffer_waiting(ed); ++i) {
+        const KmHostValue* a    = &answers[i];
+        const char*        text = a->kind == KM_HOST_BOOL ? (a->as.boolean ? "y" : "n")
+                                                          : (a->kind == KM_HOST_STRING ? a->as.string : nullptr);
+        usable                  = bred_minibuffer_answer(ed, text);
+    }
+    if (!bred_minibuffer_waiting(ed))
+        return ok && !ed->bell_triggered;
+    char prompt[256] = "Describe key: ";
+    if (!ed->describe_key_mode)
+        bred_minibuffer_prompt(ed, prompt, sizeof(prompt), nullptr);
+    snprintf(err_buf, err_cap, "%.63s: no usable answer for prompt \"%.127s\"", cmd_name, prompt);
+    bred_minibuffer_cancel(ed);
+    return false;
 }

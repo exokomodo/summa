@@ -23,7 +23,7 @@ typedef struct {
     KmHostValue   action; /* Scheme commands: procedure, or legacy expression string */
     bool          is_scheme;
     bool          prompts;       /* may wait for user input before finishing */
-    KmHostValue   prompt_labels; /* list of strings when the command declares its prompts, else nil */
+    char*         prompt_labels; /* owned: what each prompt asks, in order, separated by '|'; else null */
 } BredCommand;
 
 enum {
@@ -45,29 +45,37 @@ typedef struct {
     char         cmd_name[64];
 } BredKeyBinding;
 
+/* Case-insensitive substring test; an empty needle matches everything. */
+bool bred_strstr_ci(const char* hay, const char* needle);
+
 bool bred_key_parse_stroke(const char* spec, BredKeyStroke* out);
 bool bred_key_parse_chord(const char* spec, BredKeyChord* out);
 void bred_key_format_stroke(BredKeyStroke st, char* out, size_t cap);
 void bred_key_format_chord(BredKeyChord chord, char* out, size_t cap);
 bool bred_key_stroke_matches(BredKeyStroke bound, int key, uint32_t mods);
 
-bool               bred_cmd_register(BredCommand** cmds,
-                                     size_t*       count,
-                                     size_t*       cap,
-                                     const char*   name,
-                                     const char*   category,
-                                     const char*   doc,
-                                     BredCommandFn fn);
-bool               bred_cmd_register_scheme(BredCommand**      cmds,
-                                            size_t*            count,
-                                            size_t*            cap,
-                                            const char*        name,
-                                            const KmHostValue* action,
-                                            const char*        doc,
-                                            const char*        category,
-                                            const KmHostValue* prompts_or_null);
+bool bred_cmd_register(BredCommand** cmds,
+                       size_t*       count,
+                       size_t*       cap,
+                       const char*   name,
+                       const char*   category,
+                       const char*   doc,
+                       BredCommandFn fn);
+bool bred_cmd_register_scheme(BredCommand**      cmds,
+                              size_t*            count,
+                              size_t*            cap,
+                              const char*        name,
+                              const KmHostValue* action,
+                              const char*        doc,
+                              const char*        category,
+                              bool               prompts,
+                              const char*        prompt_labels);
+/* Declares what a registered command asks for; `labels` is copied, and may be null when that is not known. */
+void               bred_cmd_set_prompts(BredCommand* cmd, bool prompts, const char* labels);
 const BredCommand* bred_cmd_find(const BredCommand* cmds, size_t count, const char* name);
-void               bred_cmds_free(BredCommand* cmds, size_t count);
+/* Comma-separated names of the registered commands closest to `name`; empty when nothing is close. */
+void bred_cmd_suggest(const BredCommand* cmds, size_t count, const char* name, char* out, size_t cap);
+void bred_cmds_free(BredCommand* cmds, size_t count);
 
 bool bred_keymap_bind(BredKeyBinding** binds, size_t* count, size_t* cap, BredKeyChord chord, const char* cmd_name);
 bool bred_keymap_bind_str(BredKeyBinding** binds, size_t* count, size_t* cap, const char* spec, const char* cmd_name);

@@ -29,6 +29,7 @@ cc_library(
         "src/bred_macro.c",
         "src/bred_make.c",
         "src/bred_minibuffer.c",
+        "src/bred_popup.c",
         "src/bred_process.c",
         "src/bred_project.c",
         "src/bred_render.c",
@@ -55,6 +56,7 @@ cc_library(
         "include/bred/bred_keymap.h",
         "include/bred/bred_macro.h",
         "include/bred/bred_make.h",
+        "include/bred/bred_popup.h",
         "include/bred/bred_process.h",
         "include/bred/bred_project.h",
         "include/bred/bred_scheme.h",
@@ -205,6 +207,24 @@ cc_test(
     copts = SUMMA_COPTS,
     deps = [
         ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
+    name = "bred_mcp_test",
+    srcs = ["tests/bred_mcp.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]) + [
+        ":bred",
+    ],
+    deps = [
+        ":core",
+        ":kernel",
         "//:summa",
         "//komodo:core",
     ],
