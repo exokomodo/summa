@@ -22,9 +22,10 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
   `C-x r s`, `C-x r i`).
 - Binary split-tree window management (`C-x 2`, `C-x 3`, `C-x 0`, `C-x 1`, `C-x o`, `C-x ^/{/}/+`)
   with per-pane cursors and outline inactive cursors.
-- Language major modes and stateful multi-line syntax highlighting (Scheme, C/C23, Daybreak, DRON,
-  Markdown, Bazel) with `show-paren-mode`, smart mode-aware `TAB` indentation (`indent-for-tab-command`),
-  and dark/light themes (`M-x theme-toggle`).
+- 19 major modes (Fundamental, Scheme, C/C23, Daybreak, DRON, Markdown, Bazel, Clojure, Rust, Go, TypeScript,
+  JavaScript, HTML, CSS, JSON, YAML, TOML, Shell, Makefile) with stateful multi-line syntax highlighting,
+  `show-paren-mode`, smart mode-aware `TAB` indentation (`indent-for-tab-command`), and dark/light themes
+  (`M-x theme-toggle`).
 - Incremental search (`C-s`, `C-r`, `Cmd-f`), clickable `*occur*` search (`M-s o` / `M-x occur`), query-replace
   (`M-%`), `M-g g` (`goto-line`), dynamic abbreviation completion (`M-/` `dabbrev-expand`), minibuffer Tab
   completion, history, and OS clipboard shortcuts (`Cmd-c`/`v`/`x`/`a`), mark/region/32-entry kill ring
@@ -119,11 +120,8 @@ R7RS libraries seamlessly:
   `(scheme sort)`, `(scheme comparator)`, `(scheme set)`, and `(scheme regex)`: `sort-lines`,
   `delete-duplicate-lines`, `count-words`, and `regex-occur`.
 
-Typed Scheme primitives include `defcmd`, `bred/point-line`, `bred/point-col`, `bred/line-count`,
-`bred/buffer-list`, `bred/region-active?`, `bred/region-text`, `bred/replace-region!`,
-`bred/bind-key!`, `bred/define-command!`, `bred/set-theme-color!`, `bred/load-file`,
-`bred/reload-init!`, and hooks (`after-save-hook`, `find-file-hook`, `mode-hook`) via
-`bred/add-hook!`.
+See [`lisp/EXTENDING.md`](lisp/EXTENDING.md) for how to write an extension: commands, key bindings, hooks,
+reloading, worked examples, and a reference for every `bred/*` and `dbg/*` primitive.
 
 ### Defining Commands & Hooks
 
@@ -166,47 +164,9 @@ Two procedures describe the running editor as association lists:
 
 ### Running Programs
 
-A program is a list of strings: the executable (looked up in `PATH`) and its arguments. No shell is
-involved, so nothing in the arguments is expanded.
-
-```scheme
-;; Wait for the result
-(define r (bred/process-run '("git" "status" "--short") #:cwd (bred/project-root)))
-(cdr (assq 'exit r))   ; 0, or 128 + signal number
-(cdr (assq 'stdout r)) ; string
-(cdr (assq 'stderr r)) ; string
-
-;; Keep editing while it runs
-(define p
-  (bred/process-start '("make" "test")
-    #:on-output (lambda (text) (bred/insert! text))
-    #:on-exit (lambda (code) (bred/message! (number->string code)))))
-```
-
-| Procedure                         | Result                                                              |
-| --------------------------------- | ------------------------------------------------------------------- |
-| `(bred/process-run argv ...)`     | `((exit . int) (stdout . string) (stderr . string))`                |
-| `(bred/process-start argv ...)`   | Process handle                                                      |
-| `(bred/process-send! p string)`   | `#t`, or `#f` when the process is gone or its input is closed       |
-| `(bred/process-close-stdin! p)`   | `#t` if input was open; closes it once everything sent is delivered |
-| `(bred/process-kill! p)`          | `#t` if signaled: `SIGTERM`, then `SIGKILL` after two seconds       |
-| `(bred/process-alive? p)`         | `#t` until `#:on-exit` is due                                       |
-| `(bred/process-list)`             | Handles of all live processes                                       |
-
-Both `bred/process-run` and `bred/process-start` accept these options:
-
-- `#:stdin string` is written to the program, then its input is closed. Without it,
-  `bred/process-run` gives the program empty input and `bred/process-start` leaves input open.
-- `#:cwd dir` sets the directory to run in.
-- `#:env alist` adds or replaces variables, for example `'(("LC_ALL" . "C"))`.
-- `#:binary #t` delivers output as bytevectors. In strings, a NUL byte is shown as `U+FFFD`.
-
-`bred/process-start` also accepts `#:on-output`, `#:on-stderr`, and `#:on-exit`. Without
-`#:on-stderr`, error output goes to `#:on-output` too. Callbacks run on the main thread during editor
-updates (in `bred --mcp`, at the start of each `bred/eval_scheme` call), and a chunk never ends in the
-middle of a UTF-8 character. A program that cannot be started raises an error that names it. Processes
-still running when the editor exits are killed, so use `bred/process-run` or `--frames N` with
-`--headless --eval`.
+`bred/process-run` runs a program and waits for its result; `bred/process-start` runs one in the
+background and hands its output to Scheme callbacks. Both take a list of strings and use no shell. See
+"Processes" in [`lisp/EXTENDING.md`](lisp/EXTENDING.md).
 
 ## Visual Debugger (GDB & LLDB)
 
@@ -287,9 +247,9 @@ etc.) are never shadowed — reference them as `$name` or `(dbg/var "name")`.
 ;; Custom type pretty-printer shown in the sidebar Locals tree
 (dbg/register-printer!
   "Vec2"
-  (lambda (v)
-    (string-append "V(" (number->string (dbg/field v 'x)) ", "
-                        (number->string (dbg/field v 'y)) ")")))
+  "(lambda (v)
+     (string-append \"V(\" (number->string (dbg/field v 'x)) \", \"
+                         (number->string (dbg/field v 'y)) \")\"))")
 ```
 
 Conditional breakpoints accept Scheme predicates prefixed with `scm:` (for example,
@@ -300,8 +260,17 @@ auto-loaded on startup when `-q` is not passed).
 
 When embedded inside `studio/`, Bred renders the toolbar and sidebar within its pane
 bounds, appends `| dbg:<state>` to the pane status line, persists breakpoints/watches/
-source maps/sidebar layout in DRON `BredSession`, and registers 8 MCP tools:
+source maps/sidebar layout in DRON `BredSession`, and registers 16 MCP tools (also served standalone by
+`bred --mcp`):
 
+- `bred/list_buffers`
+- `bred/open_file` (`path`)
+- `bred/get_text` (optional `buffer`)
+- `bred/set_text` (`text`, optional `buffer`)
+- `bred/save` (optional `path`)
+- `bred/eval_scheme` (`expr`)
+- `bred/diagnostics`
+- `bred/open_term`
 - `bred/dbg_launch` (`program`, optional `args`, `backend`, `cwd`, `stop_on_entry`)
 - `bred/dbg_stop`
 - `bred/dbg_step` (`mode`: `"over"`, `"into"`, or `"out"`)
