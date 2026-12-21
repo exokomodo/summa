@@ -1186,9 +1186,10 @@ static bool bred_handle_isearch(BredEditor* ed, const KmInputState* input, bool 
             len                 = 0;
             changed             = true;
         } else {
-            ed->mini_input[--len] = '\0';
-            ed->mini_cursor       = len;
-            changed               = true;
+            len                 = bred_utf8_prev(ed->mini_input, len, len);
+            ed->mini_input[len] = '\0';
+            ed->mini_cursor     = len;
+            changed             = true;
         }
     }
     if (!ctrl && !alt && !gui) {
@@ -1456,14 +1457,12 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     }
     if (input->keys_pressed[KM_KEY_LEFT] || (ctrl && input->keys_pressed['b'])) {
         ed->mini_select_all = false;
-        if (ed->mini_cursor > 0)
-            ed->mini_cursor--;
+        ed->mini_cursor     = bred_utf8_prev(ed->mini_input, len, ed->mini_cursor);
         return;
     }
     if (input->keys_pressed[KM_KEY_RIGHT] || (ctrl && input->keys_pressed['f'])) {
         ed->mini_select_all = false;
-        if (ed->mini_cursor < len)
-            ed->mini_cursor++;
+        ed->mini_cursor     = bred_utf8_next(ed->mini_input, len, ed->mini_cursor);
         return;
     }
     if (ctrl && input->keys_pressed['k']) {
@@ -1482,15 +1481,16 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         bred_mb_on_input_edited(ed);
     } else {
         if (input->keys_pressed[KM_KEY_BACKSPACE] && ed->mini_cursor > 0) {
-            memmove(
-                ed->mini_input + ed->mini_cursor - 1u, ed->mini_input + ed->mini_cursor, len - ed->mini_cursor + 1u);
-            ed->mini_cursor--;
-            len--;
+            const size_t from = bred_utf8_prev(ed->mini_input, len, ed->mini_cursor);
+            memmove(ed->mini_input + from, ed->mini_input + ed->mini_cursor, len - ed->mini_cursor + 1u);
+            len -= ed->mini_cursor - from;
+            ed->mini_cursor = from;
             bred_mb_on_input_edited(ed);
         }
         if ((input->keys_pressed[KM_KEY_DELETE] || (ctrl && input->keys_pressed['d'])) && ed->mini_cursor < len) {
-            memmove(ed->mini_input + ed->mini_cursor, ed->mini_input + ed->mini_cursor + 1u, len - ed->mini_cursor);
-            len--;
+            const size_t next = bred_utf8_next(ed->mini_input, len, ed->mini_cursor);
+            memmove(ed->mini_input + ed->mini_cursor, ed->mini_input + next, len - next + 1u);
+            len -= next - ed->mini_cursor;
             bred_mb_on_input_edited(ed);
         }
     }
