@@ -650,10 +650,9 @@ static void bred_dispatch_prefix_stroke(BredEditor*   ed,
     bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
 }
 
-void bred_editor_update(BredEditor* ed, const KmInputState* input) {
-    if (!ed || !input)
+void bred_editor_poll(BredEditor* ed) {
+    if (!ed)
         return;
-    ed->update_tick++;
     bred_shell_poll(ed);
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
@@ -664,6 +663,13 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)
             terminal_kernel_pump(ed->buffers[i].term);
     }
+}
+
+void bred_editor_update(BredEditor* ed, const KmInputState* input) {
+    if (!ed || !input)
+        return;
+    ed->update_tick++;
+    bred_editor_poll(ed);
     bred_editor_ensure_layout(ed);
     bred_kmacro_record_input(ed, input);
 

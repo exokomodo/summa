@@ -119,7 +119,8 @@ An error in a hook goes to `*messages*` and the remaining hooks still run.
   develop in a `.scm` file and move it into a library once it settles.
 - Loading stops at the first error, and definitions before it remain. Load, eval, and hook errors are logged to
   `*messages*` without a line number. Command errors only appear in the echo area.
-- Printed results are cut at 511 bytes, and at 240 in the echo area and `*messages*`.
+- Printed results are cut at 240 bytes in the echo area and `*messages*`. MCP `bred/eval_scheme` returns them whole, up
+  to the response size limit.
 - Outside the REPL, `display` and `write` go to the process's stdout, not to a buffer. Under `bred --mcp` that is the
   protocol stream, so use `bred/message!` or return a value instead.
 - Everything runs on the UI thread. A long loop freezes the editor.
@@ -365,7 +366,8 @@ Without a session, queries return an empty list or `#f`, and `dbg/state` returns
 Session and stepping:
 
 - `(dbg/state)` → session state as a string.
-- `(dbg/launch! program [args [backend]])` → ok. `args` is one string.
+- `(dbg/launch! program [args [backend [cwd [stop-on-entry?]]]])` → ok. `args` is one string.
+- `(dbg/last-error)` → why the last launch or debugger request failed, or `""`.
 - `(dbg/stop!)` → ok. Ends the session.
 - `(dbg/continue!)` → ok.
 - `(dbg/pause!)` → ok.
@@ -379,8 +381,10 @@ Session and stepping:
 Inspection:
 
 - `(dbg/locals)` → alist from symbol to value for the selected frame.
+- `(dbg/describe-locals)` → list of alists with `name`, `type`, and `value`, the text shown in the sidebar.
 - `(dbg/var name)` → value of a local or native expression, or `#f`.
 - `(dbg/eval expr)` → result of a native expression, as a string. Raises on failure.
+- `(dbg/eval-scheme expr)` → result of a Scheme expression that sees the frame's locals, as a string. Raises on failure.
 - `(dbg/mem address [length])` → bytevector (default 64 bytes), empty on failure. `address` is a string.
 - `(dbg/reg name)` → register value as a string, or `#f`.
 - `(dbg/stack)` → list of alists with `index`, `func`, `file`, and `line`.

@@ -497,9 +497,19 @@ bool bred_minibuffer_complete(BredEditor* ed);
 void bred_minibuffer_clear_candidates(BredEditor* ed);
 void bred_minibuffer_free(BredEditor* ed);
 void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input);
+void bred_minibuffer_prompt(const BredEditor* ed, char* out, size_t cap, bool* out_show_cursor);
+/* True while a command waits for input: an open minibuffer, or describe-key waiting for a chord. */
+bool bred_minibuffer_waiting(const BredEditor* ed);
+/* Answers the open prompt as if `text` replaced its contents and RET was pressed. Single-key prompts take the first
+ * character, describe-key takes a chord. False when nothing waits or `text` is too long for the minibuffer. */
+bool bred_minibuffer_answer(BredEditor* ed, const char* text);
+/* Leaves the open prompt as Escape would. */
+void bred_minibuffer_cancel(BredEditor* ed);
 bool bred_search_find_on_line(const char* text, size_t len, const char* query, size_t start_col, size_t* out_col);
 
 bool bred_show_help_text(BredEditor* ed, char* owned_text);
+/* Advances shells, compiles, debuggers, terminals and downloads. bred_editor_update calls it every frame. */
+void bred_editor_poll(BredEditor* ed);
 void bred_editor_update(BredEditor* ed, const KmInputState* input);
 void bred_editor_render(BredEditor* ed, KmEngine* engine);
 

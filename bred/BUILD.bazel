@@ -213,6 +213,24 @@ cc_test(
 )
 
 cc_test(
+    name = "bred_mcp_test",
+    srcs = ["tests/bred_mcp.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]) + [
+        ":bred",
+    ],
+    deps = [
+        ":core",
+        ":kernel",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
     name = "bred_dbg_e2e_test",
     srcs = ["tests/bred_dbg_e2e.test.c"],
     copts = SUMMA_COPTS,
