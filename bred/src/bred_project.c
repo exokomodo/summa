@@ -7,6 +7,7 @@
 #include <bred/bred_editor.h>
 #include <bred/bred_make.h>
 #include <bred/bred_project.h>
+#include <bred/bred_subprocess.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -1758,19 +1759,6 @@ struct BredCompileProc {
     char         work_dir[BRED_PATH_CAP];
 };
 
-static void bred_compile_set_nonblock_cloexec(int fd) {
-    if (fd < 0)
-        return;
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) {
-        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
-    int fdfl = fcntl(fd, F_GETFD, 0);
-    if (fdfl >= 0) {
-        (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
-    }
-}
-
 static struct BredCompileProc* bred_compile_ensure_proc(BredEditor* ed) {
     if (!ed)
         return nullptr;
@@ -1887,27 +1875,15 @@ static bool bred_compile_drain_pipe(BredEditor* ed, struct BredCompileProc* cp, 
     bool updated = false;
     char chunk[4096];
     for (int iter = 0; iter < max_iters; ++iter) {
-        ssize_t r = read(cp->read_fd, chunk, sizeof(chunk));
-        if (r > 0) {
-            bred_compile_ingest_bytes(ed, cp, chunk, (size_t)r);
-            updated = true;
-        } else if (r == 0) {
-            close(cp->read_fd);
-            cp->read_fd     = -1;
-            cp->eof_reached = true;
-            updated         = true;
+        const ptrdiff_t r = bred_subprocess_read(&cp->read_fd, chunk, sizeof(chunk));
+        if (r == 0)
             break;
-        } else {
-            if (errno == EINTR)
-                continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                break;
-            close(cp->read_fd);
-            cp->read_fd     = -1;
+        updated = true;
+        if (r < 0) {
             cp->eof_reached = true;
-            updated         = true;
             break;
         }
+        bred_compile_ingest_bytes(ed, cp, chunk, (size_t)r);
     }
     return updated;
 }
@@ -1983,29 +1959,8 @@ static void bred_compile_stop_silent(BredEditor* ed) {
     if (!ed || !ed->compile_proc)
         return;
     struct BredCompileProc* cp = ed->compile_proc;
-    if (cp->read_fd >= 0) {
-        close(cp->read_fd);
-        cp->read_fd = -1;
-    }
-    if (cp->pid > 0) {
-        (void)kill(-cp->pgid, SIGTERM);
-        for (int tries = 0; tries < 10; ++tries) {
-            int   st = 0;
-            pid_t r  = waitpid(cp->pid, &st, WNOHANG);
-            if (r == cp->pid || r < 0) {
-                cp->pid = -1;
-                break;
-            }
-            struct timespec ts = {0, 10000000L};
-            (void)nanosleep(&ts, nullptr);
-        }
-        if (cp->pid > 0) {
-            (void)kill(-cp->pgid, SIGKILL);
-            int st = 0;
-            (void)waitpid(cp->pid, &st, 0);
-            cp->pid = -1;
-        }
-    }
+    bred_subprocess_close(&cp->read_fd);
+    bred_subprocess_terminate(&cp->pid, nullptr);
     cp->pgid         = -1;
     cp->running      = false;
     cp->killed       = false;
@@ -2121,42 +2076,18 @@ bool bred_project_compile_start_ex(struct BredEditor* ed,
     if (cidx == BRED_INVALID_IDX)
         return false;
 
-    int out_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) != 0) {
-        snprintf(ed->echo, sizeof(ed->echo), "Failed to execute compile command");
+    BredSubprocess           sub = {0};
+    char                     fail[256];
+    const BredSubprocessSpec spec = {
+        .argv         = (const char* const[]){"/bin/sh", "-c", cmd_copy, nullptr},
+        .cwd          = work_dir,
+        .merge_stderr = true,
+    };
+    if (!bred_subprocess_spawn(&spec, &sub, fail, sizeof(fail))) {
+        snprintf(ed->echo, sizeof(ed->echo), "Failed to execute compile command: %.180s", fail);
         ed->bell_triggered = true;
         return false;
     }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        snprintf(ed->echo, sizeof(ed->echo), "Failed to execute compile command");
-        ed->bell_triggered = true;
-        return false;
-    }
-
-    if (pid == 0) {
-        (void)setpgid(0, 0);
-        if (chdir(work_dir) != 0)
-            _exit(126);
-        int dn = open("/dev/null", O_RDONLY);
-        if (dn >= 0) {
-            (void)dup2(dn, STDIN_FILENO);
-            close(dn);
-        }
-        (void)dup2(out_pipe[1], STDOUT_FILENO);
-        (void)dup2(out_pipe[1], STDERR_FILENO);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        execl("/bin/sh", "sh", "-c", cmd_copy, (char*)nullptr);
-        _exit(127);
-    }
-
-    (void)setpgid(pid, pid);
-    close(out_pipe[1]);
-    bred_compile_set_nonblock_cloexec(out_pipe[0]);
 
     if (record_as_compile_cmd) {
         bred_proj_copy(ed->last_compile_cmd, sizeof(ed->last_compile_cmd), cmd_copy);
@@ -2194,9 +2125,9 @@ bool bred_project_compile_start_ex(struct BredEditor* ed,
     cp->truncated              = false;
     cp->eof_reached            = false;
     cp->user_moved_cursor      = false;
-    cp->pid                    = pid;
-    cp->pgid                   = pid;
-    cp->read_fd                = out_pipe[0];
+    cp->pid                    = sub.pid;
+    cp->pgid                   = sub.pid;
+    cp->read_fd                = sub.stdout_fd;
     cp->total_bytes            = 0;
     cp->cur_line               = (size_t)BRED_RESULTS_HEADER_LINES;
     cp->last_known_cursor_line = (size_t)BRED_RESULTS_HEADER_LINES;
@@ -2229,16 +2160,8 @@ bool bred_project_compile_poll(struct BredEditor* ed) {
     bool updated = bred_compile_drain_pipe(ed, cp, 32);
 
     if (cp->eof_reached) {
-        int   wstatus = 0;
-        pid_t wr      = (cp->pid > 0) ? waitpid(cp->pid, &wstatus, WNOHANG) : cp->pid;
-        if (wr == cp->pid || wr < 0) {
-            int exit_code = -1;
-            if (wr == cp->pid) {
-                if (WIFEXITED(wstatus))
-                    exit_code = WEXITSTATUS(wstatus);
-                else if (WIFSIGNALED(wstatus))
-                    exit_code = 128 + WTERMSIG(wstatus);
-            }
+        int exit_code = -1;
+        if (bred_subprocess_reap(&cp->pid, &exit_code)) {
             bred_compile_finalize(ed, cp, exit_code);
             return true;
         }
@@ -2289,35 +2212,13 @@ bool bred_project_compile_kill(struct BredEditor* ed) {
 
     if (cp->pid > 0) {
         (void)kill(-cp->pgid, SIGTERM);
-        bool reaped = false;
         for (int tries = 0; tries < 15; ++tries) {
             (void)bred_compile_drain_pipe(ed, cp, 16);
-            int   st = 0;
-            pid_t r  = waitpid(cp->pid, &st, WNOHANG);
-            if (r == cp->pid || r < 0) {
-                if (r == cp->pid) {
-                    if (WIFEXITED(st))
-                        exit_code = WEXITSTATUS(st);
-                    else if (WIFSIGNALED(st))
-                        exit_code = 128 + WTERMSIG(st);
-                }
-                reaped = true;
+            if (bred_subprocess_reap(&cp->pid, &exit_code))
                 break;
-            }
-            struct timespec ts = {0, 10000000L};
-            (void)nanosleep(&ts, nullptr);
+            (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, nullptr);
         }
-        if (!reaped) {
-            (void)kill(-cp->pgid, SIGKILL);
-            int   st = 0;
-            pid_t r  = waitpid(cp->pid, &st, 0);
-            if (r == cp->pid) {
-                if (WIFEXITED(st))
-                    exit_code = WEXITSTATUS(st);
-                else if (WIFSIGNALED(st))
-                    exit_code = 128 + WTERMSIG(st);
-            }
-        }
+        bred_subprocess_terminate(&cp->pid, &exit_code);
     }
 
     (void)bred_compile_drain_pipe(ed, cp, 32);

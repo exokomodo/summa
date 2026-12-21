@@ -30,11 +30,13 @@ cc_library(
         "src/bred_make.c",
         "src/bred_minibuffer.c",
         "src/bred_popup.c",
+        "src/bred_process.c",
         "src/bred_project.c",
         "src/bred_render.c",
         "src/bred_scheme.c",
         "src/bred_shell.c",
         "src/bred_split.c",
+        "src/bred_subprocess.c",
         "src/bred_syntax.c",
         "src/bred_xref.c",
     ],
@@ -55,10 +57,12 @@ cc_library(
         "include/bred/bred_macro.h",
         "include/bred/bred_make.h",
         "include/bred/bred_popup.h",
+        "include/bred/bred_process.h",
         "include/bred/bred_project.h",
         "include/bred/bred_scheme.h",
         "include/bred/bred_shell.h",
         "include/bred/bred_split.h",
+        "include/bred/bred_subprocess.h",
         "include/bred/bred_syntax.h",
         "include/bred/bred_xref.h",
     ],
@@ -139,6 +143,24 @@ cc_test(
     ],
     deps = [
         ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
+    name = "bred_process_test",
+    srcs = ["tests/bred_process.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]) + [
+        "//komodo:tests/data/test_mono.ttf",
+    ],
+    deps = [
+        ":core",
+        ":kernel",
         "//:summa",
         "//komodo:core",
     ],

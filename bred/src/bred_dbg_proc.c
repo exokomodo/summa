@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_dbg.h>
+#include <bred/bred_subprocess.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -73,79 +74,29 @@ bool bred_dbg_proc_spawn(BredDbgProc* proc, const char* const* argv, const char*
     bred_dbg_proc_stop(proc);
     bred_dbg_proc_init(proc);
 
-    int in_pipe[2]  = {-1, -1};
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    if (pipe(in_pipe) != 0)
-        return false;
-    if (pipe(out_pipe) != 0) {
-        close(in_pipe[0]);
-        close(in_pipe[1]);
-        return false;
-    }
-    if (pipe(err_pipe) != 0) {
-        close(in_pipe[0]);
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        return false;
-    }
-
     int  pty_master     = -1;
     char pty_slave[128] = {0};
     if (use_pty) {
         (void)bred_dbg_open_pty(&pty_master, pty_slave, sizeof(pty_slave));
     }
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(in_pipe[0]);
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
-        if (pty_master >= 0)
-            close(pty_master);
+    BredSubprocess           sub = {0};
+    char                     err[256];
+    const BredSubprocessSpec spec = {
+        .argv       = argv,
+        .cwd        = (cwd && cwd[0] && access(cwd, X_OK) == 0) ? cwd : nullptr, /* else keep the inherited cwd */
+        .pipe_stdin = true,
+    };
+    if (!bred_subprocess_spawn(&spec, &sub, err, sizeof(err))) {
+        bred_subprocess_close(&pty_master);
         return false;
     }
 
-    if (pid == 0) {
-        (void)setpgid(0, 0);
-        if (cwd && cwd[0]) {
-            if (chdir(cwd) != 0) {
-                /* keep inherited cwd on failure */
-            }
-        }
-        (void)dup2(in_pipe[0], STDIN_FILENO);
-        (void)dup2(out_pipe[1], STDOUT_FILENO);
-        (void)dup2(err_pipe[1], STDERR_FILENO);
-        close(in_pipe[0]);
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
-        if (pty_master >= 0)
-            close(pty_master);
-        execvp(argv[0], (char* const*)argv);
-        _exit(127);
-    }
-
-    (void)setpgid(pid, pid);
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    close(err_pipe[1]);
-
-    bred_dbg_set_nonblock_cloexec(in_pipe[1]);
-    bred_dbg_set_nonblock_cloexec(out_pipe[0]);
-    bred_dbg_set_nonblock_cloexec(err_pipe[0]);
-
-    proc->pid           = (int)pid;
-    proc->pgid          = (int)pid;
-    proc->stdin_fd      = in_pipe[1];
-    proc->stdout_fd     = out_pipe[0];
-    proc->stderr_fd     = err_pipe[0];
+    proc->pid           = (int)sub.pid;
+    proc->pgid          = (int)sub.pid;
+    proc->stdin_fd      = sub.stdin_fd;
+    proc->stdout_fd     = sub.stdout_fd;
+    proc->stderr_fd     = sub.stderr_fd;
     proc->pty_master_fd = pty_master;
     if (pty_slave[0]) {
         snprintf(proc->pty_slave_path, sizeof(proc->pty_slave_path), "%s", pty_slave);
@@ -155,92 +106,44 @@ bool bred_dbg_proc_spawn(BredDbgProc* proc, const char* const* argv, const char*
     return true;
 }
 
-static ptrdiff_t bred_dbg_read_fd(int fd, char* out, size_t cap) {
-    if (fd < 0 || !out || cap == 0)
-        return 0;
-    for (;;) {
-        ssize_t n = read(fd, out, cap);
-        if (n > 0)
-            return (ptrdiff_t)n;
-        if (n == 0)
-            return -1; /* EOF */
-        if (errno == EINTR)
-            continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-            return 0;
-        return -1;
-    }
-}
-
 ptrdiff_t bred_dbg_proc_read_stdout(BredDbgProc* proc, char* out, size_t cap) {
-    if (!proc)
-        return 0;
-    ptrdiff_t n = bred_dbg_read_fd(proc->stdout_fd, out, cap);
-    if (n < 0 && proc->stdout_fd >= 0) {
-        close(proc->stdout_fd);
-        proc->stdout_fd = -1;
-    }
-    return n;
+    return (proc && proc->stdout_fd >= 0) ? bred_subprocess_read(&proc->stdout_fd, out, cap) : 0;
 }
 
 ptrdiff_t bred_dbg_proc_read_stderr(BredDbgProc* proc, char* out, size_t cap) {
-    if (!proc)
-        return 0;
-    ptrdiff_t n = bred_dbg_read_fd(proc->stderr_fd, out, cap);
-    if (n < 0 && proc->stderr_fd >= 0) {
-        close(proc->stderr_fd);
-        proc->stderr_fd = -1;
-    }
-    return n;
+    return (proc && proc->stderr_fd >= 0) ? bred_subprocess_read(&proc->stderr_fd, out, cap) : 0;
 }
 
 ptrdiff_t bred_dbg_proc_read_pty(BredDbgProc* proc, char* out, size_t cap) {
     if (!proc || proc->pty_master_fd < 0)
         return 0;
-    ptrdiff_t n = bred_dbg_read_fd(proc->pty_master_fd, out, cap);
-    if (n < 0) {
-        /* macOS returns EIO on PTY master when slave closes. */
-        return 0;
-    }
-    return n;
+    /* macOS returns EIO on PTY master when slave closes, so read a copy of the fd number and keep the PTY open. */
+    ssize_t n = -1;
+    do {
+        n = read(proc->pty_master_fd, out, cap);
+    } while (n < 0 && errno == EINTR);
+    return n > 0 ? (ptrdiff_t)n : 0;
 }
 
 bool bred_dbg_proc_write_all(BredDbgProc* proc, const char* data, size_t len) {
     if (!proc || proc->stdin_fd < 0 || !data || len == 0)
         return false;
 
-    struct sigaction ignore_sa = {0};
-    struct sigaction prev_sa   = {0};
-    ignore_sa.sa_handler       = SIG_IGN;
-    sigemptyset(&ignore_sa.sa_mask);
-    bool restored = (sigaction(SIGPIPE, &ignore_sa, &prev_sa) == 0);
-
-    size_t sent  = 0;
-    int    spins = 0;
-    bool   ok    = true;
-    while (sent < len) {
-        ssize_t w = write(proc->stdin_fd, data + sent, len - sent);
+    size_t sent = 0;
+    for (int spins = 0; sent < len && spins < 50;) {
+        const ptrdiff_t w = bred_subprocess_write(&proc->stdin_fd, data + sent, len - sent);
+        if (w < 0)
+            return false;
+        sent += (size_t)w;
         if (w > 0) {
-            sent += (size_t)w;
             spins = 0;
             continue;
         }
-        if (w < 0 && errno == EINTR)
-            continue;
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && spins < 50) {
-            struct pollfd pfd = {.fd = proc->stdin_fd, .events = POLLOUT};
-            (void)poll(&pfd, 1, 20);
-            spins++;
-            continue;
-        }
-        ok = false;
-        break;
+        struct pollfd pfd = {.fd = proc->stdin_fd, .events = POLLOUT};
+        (void)poll(&pfd, 1, 20);
+        spins++;
     }
-
-    if (restored) {
-        (void)sigaction(SIGPIPE, &prev_sa, nullptr);
-    }
-    return ok;
+    return sent == len;
 }
 
 bool bred_dbg_proc_interrupt(BredDbgProc* proc) {
@@ -257,25 +160,8 @@ bool bred_dbg_proc_is_alive(BredDbgProc* proc, int* out_exit_code) {
             *out_exit_code = proc->exit_code;
         return false;
     }
-    int   st = 0;
-    pid_t r  = waitpid((pid_t)proc->pid, &st, WNOHANG);
-    if (r == 0)
+    if (!bred_subprocess_reap(&proc->pid, &proc->exit_code))
         return true;
-    if (r == (pid_t)proc->pid) {
-        if (WIFEXITED(st))
-            proc->exit_code = WEXITSTATUS(st);
-        else if (WIFSIGNALED(st))
-            proc->exit_code = 128 + WTERMSIG(st);
-        else
-            proc->exit_code = -1;
-        proc->pid     = -1;
-        proc->pgid    = -1;
-        proc->running = false;
-        if (out_exit_code)
-            *out_exit_code = proc->exit_code;
-        return false;
-    }
-    proc->pid     = -1;
     proc->pgid    = -1;
     proc->running = false;
     if (out_exit_code)
@@ -286,53 +172,11 @@ bool bred_dbg_proc_is_alive(BredDbgProc* proc, int* out_exit_code) {
 void bred_dbg_proc_stop(BredDbgProc* proc) {
     if (!proc)
         return;
-    if (proc->stdin_fd >= 0) {
-        close(proc->stdin_fd);
-        proc->stdin_fd = -1;
-    }
-    if (proc->stdout_fd >= 0) {
-        close(proc->stdout_fd);
-        proc->stdout_fd = -1;
-    }
-    if (proc->stderr_fd >= 0) {
-        close(proc->stderr_fd);
-        proc->stderr_fd = -1;
-    }
-    if (proc->pty_master_fd >= 0) {
-        close(proc->pty_master_fd);
-        proc->pty_master_fd = -1;
-    }
-    if (proc->pid > 0) {
-        (void)kill(-proc->pgid, SIGTERM);
-        for (int i = 0; i < 15; ++i) {
-            int   st = 0;
-            pid_t r  = waitpid((pid_t)proc->pid, &st, WNOHANG);
-            if (r == (pid_t)proc->pid || r < 0) {
-                if (r == (pid_t)proc->pid) {
-                    if (WIFEXITED(st))
-                        proc->exit_code = WEXITSTATUS(st);
-                    else if (WIFSIGNALED(st))
-                        proc->exit_code = 128 + WTERMSIG(st);
-                }
-                proc->pid = -1;
-                break;
-            }
-            struct timespec ts = {0, 10000000L};
-            (void)nanosleep(&ts, nullptr);
-        }
-        if (proc->pid > 0) {
-            (void)kill(-proc->pgid, SIGKILL);
-            int   st = 0;
-            pid_t r  = waitpid((pid_t)proc->pid, &st, 0);
-            if (r == (pid_t)proc->pid) {
-                if (WIFEXITED(st))
-                    proc->exit_code = WEXITSTATUS(st);
-                else if (WIFSIGNALED(st))
-                    proc->exit_code = 128 + WTERMSIG(st);
-            }
-            proc->pid = -1;
-        }
-    }
+    bred_subprocess_close(&proc->stdin_fd);
+    bred_subprocess_close(&proc->stdout_fd);
+    bred_subprocess_close(&proc->stderr_fd);
+    bred_subprocess_close(&proc->pty_master_fd);
+    bred_subprocess_terminate(&proc->pid, &proc->exit_code);
     proc->pgid              = -1;
     proc->running           = false;
     proc->pty_slave_path[0] = '\0';

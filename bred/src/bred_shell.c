@@ -7,6 +7,7 @@
 #include <bred/bred_editor.h>
 #include <bred/bred_project.h>
 #include <bred/bred_shell.h>
+#include <bred/bred_subprocess.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -68,36 +69,12 @@ static struct BredShellState* bred_shell_ensure_state(BredEditor* ed) {
 static void bred_shell_close_slot(BredShellSlot* slot, bool force_kill) {
     if (!slot)
         return;
-    if (slot->write_fd >= 0) {
-        close(slot->write_fd);
-        slot->write_fd = -1;
-    }
-    if (slot->read_fd >= 0) {
-        close(slot->read_fd);
-        slot->read_fd = -1;
-    }
-    if (slot->pid > 0) {
-        if (force_kill) {
-            kill(-slot->pgid, SIGTERM);
-            for (int tries = 0; tries < 10; ++tries) {
-                int   st = 0;
-                pid_t r  = waitpid(slot->pid, &st, WNOHANG);
-                if (r == slot->pid || r < 0) {
-                    slot->pid = -1;
-                    break;
-                }
-                struct timespec ts = {0, 10000000L};
-                nanosleep(&ts, nullptr);
-            }
-            if (slot->pid > 0) {
-                kill(-slot->pgid, SIGKILL);
-                int st = 0;
-                waitpid(slot->pid, &st, 0);
-            }
-        }
-        slot->pid  = -1;
-        slot->pgid = -1;
-    }
+    bred_subprocess_close(&slot->write_fd);
+    bred_subprocess_close(&slot->read_fd);
+    if (force_kill)
+        bred_subprocess_terminate(&slot->pid, nullptr);
+    slot->pid    = -1;
+    slot->pgid   = -1;
     slot->active = false;
 }
 
@@ -131,15 +108,6 @@ static void bred_shell_append_text(BredEditor* ed, size_t buf_idx, const char* t
             ed->panes[i].goal_col              = buf->cursor_col;
             ed->panes[i].ensure_cursor_visible = true;
         }
-    }
-}
-
-static void bred_shell_set_nonblock(int fd) {
-    if (fd < 0)
-        return;
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) {
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     }
 }
 
@@ -182,70 +150,26 @@ bred_shell_spawn_into(BredEditor* ed, size_t buf_idx, const char* cmd, const cha
     if (!slot)
         return false;
 
-    int out_pipe[2] = {-1, -1};
-    int in_pipe[2]  = {-1, -1};
-    if (pipe(out_pipe) != 0)
+    const char*              dir = (work_dir && *work_dir) ? work_dir : st->cwd;
+    BredSubprocess           sub = {0};
+    char                     err[256];
+    const BredSubprocessSpec spec = {
+        .argv         = (const char* const[]){"/bin/sh", "-c", cmd, nullptr},
+        .cwd          = (*dir && access(dir, X_OK) == 0) ? dir : nullptr, /* else keep the inherited cwd */
+        .pipe_stdin   = interactive,
+        .merge_stderr = true,
+    };
+    if (!bred_subprocess_spawn(&spec, &sub, err, sizeof(err)))
         return false;
-    if (interactive && pipe(in_pipe) != 0) {
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        return false;
-    }
-
-    const char* dir = (work_dir && *work_dir) ? work_dir : st->cwd;
-    pid_t       pid = fork();
-    if (pid < 0) {
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        if (interactive) {
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-        }
-        return false;
-    }
-
-    if (pid == 0) {
-        setpgid(0, 0);
-        if (dir && *dir) {
-            if (chdir(dir) != 0) {
-                /* keep inherited cwd on failure */
-            }
-        }
-        if (interactive) {
-            dup2(in_pipe[0], STDIN_FILENO);
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-        } else {
-            int dn = open("/dev/null", O_RDONLY);
-            if (dn >= 0) {
-                dup2(dn, STDIN_FILENO);
-                close(dn);
-            }
-        }
-        dup2(out_pipe[1], STDOUT_FILENO);
-        dup2(out_pipe[1], STDERR_FILENO);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        execl("/bin/sh", "sh", "-c", cmd, (char*)nullptr);
-        _exit(127);
-    }
-
-    setpgid(pid, pid);
-    close(out_pipe[1]);
-    bred_shell_set_nonblock(out_pipe[0]);
-    if (interactive) {
-        close(in_pipe[0]);
-        bred_shell_set_nonblock(in_pipe[1]);
-    }
 
     slot->active      = true;
     slot->interactive = interactive;
-    slot->pid         = pid;
-    slot->pgid        = pid;
-    slot->read_fd     = out_pipe[0];
-    slot->write_fd    = interactive ? in_pipe[1] : -1;
+    slot->pid         = sub.pid;
+    slot->pgid        = sub.pid;
+    slot->read_fd     = sub.stdout_fd;
+    slot->write_fd    = sub.stdin_fd;
     slot->buf_idx     = buf_idx;
-    snprintf(slot->cwd, sizeof(slot->cwd), "%.511s", dir ? dir : ".");
+    snprintf(slot->cwd, sizeof(slot->cwd), "%.511s", dir);
     snprintf(slot->cmd, sizeof(slot->cmd), "%.511s", cmd);
     return true;
 }
@@ -341,21 +265,12 @@ bool bred_shell_poll(BredEditor* ed) {
         if (slot->read_fd >= 0) {
             char chunk[4096];
             for (int iter = 0; iter < 16; ++iter) {
-                ssize_t r = read(slot->read_fd, chunk, sizeof(chunk));
-                if (r > 0) {
-                    bred_shell_append_text(ed, slot->buf_idx, chunk, (size_t)r);
-                    updated = true;
-                } else if (r == 0) {
-                    got_eof = true;
+                const ptrdiff_t r = bred_subprocess_read(&slot->read_fd, chunk, sizeof(chunk));
+                got_eof           = r < 0;
+                if (r <= 0)
                     break;
-                } else {
-                    if (errno == EINTR)
-                        continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK)
-                        break;
-                    got_eof = true;
-                    break;
-                }
+                bred_shell_append_text(ed, slot->buf_idx, chunk, (size_t)r);
+                updated = true;
             }
         }
         int   wait_st = 0;
@@ -364,8 +279,7 @@ bool bred_shell_poll(BredEditor* ed) {
             if (slot->pid > 0 && wr == 0) {
                 waitpid(slot->pid, &wait_st, 0);
             }
-            int code =
-                WIFEXITED(wait_st) ? WEXITSTATUS(wait_st) : (WIFSIGNALED(wait_st) ? 128 + WTERMSIG(wait_st) : 0);
+            const int code = bred_subprocess_exit_code(wait_st);
             if (slot->buf_idx < ed->buffer_count) {
                 BredBuffer* buf = &ed->buffers[slot->buf_idx];
                 char        tail[128];
