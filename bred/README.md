@@ -82,6 +82,7 @@ bazel test //bred/...
 | `C-x (` / `C-x )` / `C-x e`                  | `kmacro-*`                     | Record, end, and replay macro (`C-u`)      |
 | `C-x r k` / `y` / `t`                        | `*-rectangle`                  | Kill, yank, or replace column text         |
 | `C-x C-e`                                    | `eval-last-sexp`               | Evaluate Scheme s-expr before point        |
+| `M-:`                                        | `eval-expression`              | Evaluate a minibuffer Scheme expression    |
 | `M-x repl`                                   | `repl`                         | Open interactive `*repl*` buffer           |
 | `M-x reload-init`                            | `reload-init`                  | Reload `bred/lisp/` and user init          |
 | `C-s` / `C-r` / `Cmd-f`                      | `isearch-forward` / `backward` | Incremental search with highlights         |
@@ -123,6 +124,45 @@ Typed Scheme primitives include `defcmd`, `bred/point-line`, `bred/point-col`, `
 `bred/bind-key!`, `bred/define-command!`, `bred/set-theme-color!`, `bred/load-file`,
 `bred/reload-init!`, and hooks (`after-save-hook`, `find-file-hook`, `mode-hook`) via
 `bred/add-hook!`.
+
+### Defining Commands & Hooks
+
+`bred/define-command!` takes a name, a procedure of no arguments, and optionally a doc string, a
+category, and whether the command prompts for input. The command shows up in `M-x`, `help-menu`,
+`describe-command`, and `apropos-command` like a built-in one, and defining the same name again
+replaces it in place.
+
+```scheme
+(let ((runs 0))
+  (bred/define-command! "count-runs"
+    (lambda ()
+      (set! runs (+ runs 1))
+      (bred/message! (number->string runs)))
+    "Count how often this command ran" ; doc
+    "My Tools"                         ; category (default "Scheme")
+    #f))                               ; prompts for input? (default #f)
+
+(define (announce-save) (bred/message! "saved"))
+(bred/add-hook! "after-save-hook" announce-save)
+(bred/remove-hook! "after-save-hook" announce-save) ; matched by eq?
+```
+
+`(defcmd "name" body ...)` is shorthand for a command without a doc string. Both functions still
+accept an expression string in place of the procedure. An error raised by a command or hook is
+reported in the echo area and leaves everything registered. `reload-init` replaces the hooks that
+init files added earlier and keeps hooks added any other way.
+
+Two procedures describe the running editor as association lists:
+
+```scheme
+(car (bred/list-commands))
+;; => ((name . "forward-char") (doc . "Move cursor forward one character")
+;;     (category . "Navigation") (keys "C-f" "Right") (prompts . #f) (scheme . #f))
+(car (bred/list-bindings))
+;; => ((key . "C-f") (command . "forward-char"))
+```
+
+`prompts` is true when a command may wait for input before it finishes.
 
 ## Visual Debugger (GDB & LLDB)
 

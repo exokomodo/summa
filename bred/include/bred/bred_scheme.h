@@ -16,9 +16,11 @@ bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override);
 bool bred_scheme_load_file(BredEditor* ed, const char* path, char* err_buf, size_t err_cap);
 bool bred_scheme_reload_init(BredEditor* ed);
 
-int  bred_scheme_run_hooks(BredEditor* ed, BredHookKind kind);
-bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const char* expr);
-bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const char* expr_or_null);
+int bred_scheme_run_hooks(BredEditor* ed, BredHookKind kind);
+/* Hook and command actions are a procedure (KM_HOST_PROC) or a legacy expression string (KM_HOST_STRING). */
+bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action);
+bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action_or_null);
+bool bred_scheme_run_action(BredEditor* ed, const KmHostValue* action, char* err_buf, size_t err_cap);
 
 bool bred_repl_open(BredEditor* ed);
 bool bred_scheme_repl_open(BredEditor* ed);

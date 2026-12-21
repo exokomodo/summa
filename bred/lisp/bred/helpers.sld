@@ -19,13 +19,12 @@
                               (cdr entry))))
         pairs))
 
-    (define (bred/on-hook! hook-name expr)
-      (bred/add-hook! hook-name expr))
+    (define (bred/on-hook! hook-name proc)
+      (bred/add-hook! hook-name proc))
 
-    (define (bred/define-simple-command! name expr . doc-opt)
-      (if (null? doc-opt)
-          (bred/define-command! name expr)
-          (bred/define-command! name expr (car doc-opt))))
+    ; opts: [doc [category [prompts?]]]
+    (define (bred/define-simple-command! name proc . opts)
+      (apply bred/define-command! name proc opts))
 
     (define (bred/buffer-summary)
       (string-append

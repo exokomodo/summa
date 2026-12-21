@@ -327,6 +327,34 @@ bool bred_key_stroke_matches(BredKeyStroke bound, int key, uint32_t mods) {
     return bred_stroke_matches_exact(bound, key, mods) || bred_stroke_matches_shifted(bound, key, mods);
 }
 
+/* Returns the slot for `name`, reset in place when it already exists. */
+static BredCommand* bred_cmd_slot(
+    BredCommand** cmds, size_t* count, size_t* cap, const char* name, const char* category, const char* doc) {
+    BredCommand* slot = nullptr;
+    for (size_t i = 0; i < *count && !slot; ++i) {
+        if (strcmp((*cmds)[i].name, name) == 0)
+            slot = &(*cmds)[i];
+    }
+    if (slot) {
+        km_host_value_free(&slot->action);
+    } else {
+        if (*count == *cap) {
+            size_t       next  = *cap ? (*cap * 2u) : 32u;
+            BredCommand* grown = realloc(*cmds, next * sizeof(BredCommand));
+            if (!grown)
+                return nullptr;
+            *cmds = grown;
+            *cap  = next;
+        }
+        slot = &(*cmds)[(*count)++];
+    }
+    memset(slot, 0, sizeof(*slot));
+    snprintf(slot->name, sizeof(slot->name), "%.63s", name);
+    snprintf(slot->category, sizeof(slot->category), "%.31s", category);
+    snprintf(slot->doc, sizeof(slot->doc), "%.255s", doc ? doc : "");
+    return slot;
+}
+
 bool bred_cmd_register(BredCommand** cmds,
                        size_t*       count,
                        size_t*       cap,
@@ -336,72 +364,37 @@ bool bred_cmd_register(BredCommand** cmds,
                        BredCommandFn fn) {
     if (!cmds || !count || !cap || !name || !*name)
         return false;
-    for (size_t i = 0; i < *count; ++i) {
-        if (strcmp((*cmds)[i].name, name) == 0) {
-            BredCommand* slot = &(*cmds)[i];
-            free(slot->scheme_expr);
-            slot->scheme_expr = nullptr;
-            slot->is_scheme   = false;
-            slot->fn          = fn;
-            snprintf(slot->category, sizeof(slot->category), "%.31s", (category && *category) ? category : "General");
-            snprintf(slot->doc, sizeof(slot->doc), "%.255s", doc ? doc : "");
-            return true;
-        }
-    }
-    if (*count == *cap) {
-        size_t       next  = *cap ? (*cap * 2u) : 32u;
-        BredCommand* grown = realloc(*cmds, next * sizeof(BredCommand));
-        if (!grown)
-            return false;
-        *cmds = grown;
-        *cap  = next;
-    }
-    BredCommand* slot = &(*cmds)[(*count)++];
-    memset(slot, 0, sizeof(*slot));
-    snprintf(slot->name, sizeof(slot->name), "%.63s", name);
-    snprintf(slot->category, sizeof(slot->category), "%.31s", (category && *category) ? category : "General");
-    snprintf(slot->doc, sizeof(slot->doc), "%.255s", doc ? doc : "");
-    slot->fn        = fn;
-    slot->is_scheme = false;
+    BredCommand* slot = bred_cmd_slot(cmds, count, cap, name, (category && *category) ? category : "General", doc);
+    if (!slot)
+        return false;
+    slot->fn = fn;
     return true;
 }
 
-bool bred_cmd_register_scheme(
-    BredCommand** cmds, size_t* count, size_t* cap, const char* name, const char* expr, const char* doc) {
-    if (!cmds || !count || !cap || !name || !*name || !expr)
+bool bred_cmd_register_scheme(BredCommand**      cmds,
+                              size_t*            count,
+                              size_t*            cap,
+                              const char*        name,
+                              const KmHostValue* action,
+                              const char*        doc,
+                              const char*        category,
+                              bool               prompts) {
+    if (!cmds || !count || !cap || !name || !*name || !action ||
+        (action->kind != KM_HOST_STRING && action->kind != KM_HOST_PROC))
         return false;
-    char* expr_copy = bred_km_strdup(expr);
-    if (!expr_copy)
+    KmHostValue held = km_host_value_clone(action);
+    if (held.kind == KM_HOST_NIL)
         return false;
-    for (size_t i = 0; i < *count; ++i) {
-        if (strcmp((*cmds)[i].name, name) == 0) {
-            BredCommand* slot = &(*cmds)[i];
-            free(slot->scheme_expr);
-            slot->scheme_expr = expr_copy;
-            slot->is_scheme   = true;
-            slot->fn          = nullptr;
-            snprintf(slot->category, sizeof(slot->category), "Scheme");
-            snprintf(slot->doc, sizeof(slot->doc), "%.255s", (doc && *doc) ? doc : expr);
-            return true;
-        }
+    if ((!doc || !*doc) && held.kind == KM_HOST_STRING)
+        doc = held.as.string;
+    BredCommand* slot = bred_cmd_slot(cmds, count, cap, name, (category && *category) ? category : "Scheme", doc);
+    if (!slot) {
+        km_host_value_free(&held);
+        return false;
     }
-    if (*count == *cap) {
-        size_t       next  = *cap ? (*cap * 2u) : 32u;
-        BredCommand* grown = realloc(*cmds, next * sizeof(BredCommand));
-        if (!grown) {
-            free(expr_copy);
-            return false;
-        }
-        *cmds = grown;
-        *cap  = next;
-    }
-    BredCommand* slot = &(*cmds)[(*count)++];
-    memset(slot, 0, sizeof(*slot));
-    snprintf(slot->name, sizeof(slot->name), "%.63s", name);
-    snprintf(slot->category, sizeof(slot->category), "Scheme");
-    snprintf(slot->doc, sizeof(slot->doc), "%.255s", (doc && *doc) ? doc : expr);
-    slot->scheme_expr = expr_copy;
-    slot->is_scheme   = true;
+    slot->action    = held;
+    slot->is_scheme = true;
+    slot->prompts   = prompts;
     return true;
 }
 
@@ -419,7 +412,7 @@ void bred_cmds_free(BredCommand* cmds, size_t count) {
     if (!cmds)
         return;
     for (size_t i = 0; i < count; ++i) {
-        free(cmds[i].scheme_expr);
+        km_host_value_free(&cmds[i].action);
     }
     free(cmds);
 }
@@ -593,24 +586,15 @@ char* bred_help_build_menu(const BredCommand* cmds, size_t cmd_count, const Bred
     BredTextBuilder tb = {0};
     bred_tb_appendf(&tb, "; *help* - Bred Quick Reference (press 'q' to close)\n\n");
 
-    const char* cats[32] = {0};
-    size_t      ncats    = 0;
-    for (size_t i = 0; i < cmd_count && ncats < 32; ++i) {
+    for (size_t c = 0; c < cmd_count; ++c) {
         bool seen = false;
-        for (size_t j = 0; j < ncats; ++j) {
-            if (strcmp(cats[j], cmds[i].category) == 0) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen)
-            cats[ncats++] = cmds[i].category;
-    }
-
-    for (size_t c = 0; c < ncats; ++c) {
-        bred_tb_appendf(&tb, "## %s\n", cats[c]);
-        for (size_t i = 0; i < cmd_count; ++i) {
-            if (strcmp(cmds[i].category, cats[c]) != 0)
+        for (size_t j = 0; j < c && !seen; ++j)
+            seen = strcmp(cmds[j].category, cmds[c].category) == 0;
+        if (seen)
+            continue;
+        bred_tb_appendf(&tb, "## %s\n", cmds[c].category);
+        for (size_t i = c; i < cmd_count; ++i) {
+            if (strcmp(cmds[i].category, cmds[c].category) != 0)
                 continue;
             char kbuf[128];
             bred_keymap_format_bindings_for_cmd(binds, bind_count, cmds[i].name, kbuf, sizeof(kbuf));
@@ -654,8 +638,9 @@ char* bred_help_build_command(const BredCommand* cmd, const BredKeyBinding* bind
     bred_tb_appendf(&tb, "Category : %s\n", cmd->category);
     bred_tb_appendf(&tb, "Bindings : %s\n", kbuf);
     bred_tb_appendf(&tb, "Summary  : %s\n", cmd->doc[0] ? cmd->doc : "(no documentation)");
-    if (cmd->is_scheme && cmd->scheme_expr)
-        bred_tb_appendf(&tb, "Scheme   : %s\n", cmd->scheme_expr);
+    if (cmd->is_scheme)
+        bred_tb_appendf(
+            &tb, "Scheme   : %s\n", cmd->action.kind == KM_HOST_STRING ? cmd->action.as.string : "#<procedure>");
     return tb.buf ? tb.buf : bred_km_strdup("");
 }
 
