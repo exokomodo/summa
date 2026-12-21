@@ -104,7 +104,7 @@ workspace root), registers `bred/lisp/` (with runfiles fallbacks) and `$HOME/.br
 library search paths via `km_cartridge_add_library_path`, and loads `init.scm`. `init.scm` modularly
 loads `helpers.scm`, `theme.scm`, `modes.scm`, `commands.scm`, `keybindings.scm`, and `scratch.scm` via
 `(bred/load-file ...)`. User configuration is loaded automatically from `~/.config/bred/init.scm` or
-`~/.bred.scm` unless `-q` is passed.
+`~/.bred.scm` unless `-q` is passed, followed by the [extensions](#extensions) directory.
 
 ### R7RS `.sld` Modules (`(bred core)`, `(bred helpers)`, `(bred extras)`, `(bred panel)`)
 
@@ -170,6 +170,11 @@ declared. The guide covers [prompting for input](lisp/EXTENDING.md#prompts).
 `bred/process-run` runs a program and waits for its result; `bred/process-start` runs one in the
 background and hands its output to Scheme callbacks. Both take a list of strings and use no shell. See
 "Processes" in [`lisp/EXTENDING.md`](lisp/EXTENDING.md).
+
+### Extensions
+
+Every `NAME.scm` and `NAME/main.scm` in `~/.config/bred/extensions/` is loaded at startup and reloaded when it changes on
+disk. See [Extensions](lisp/EXTENDING.md#extensions) in the guide.
 
 ## Visual Debugger (GDB & LLDB)
 

@@ -327,6 +327,19 @@ bool bred_key_stroke_matches(BredKeyStroke bound, int key, uint32_t mods) {
     return bred_stroke_matches_exact(bound, key, mods) || bred_stroke_matches_shifted(bound, key, mods);
 }
 
+void bred_cmd_release(BredCommand* cmd) {
+    km_host_value_free(&cmd->action);
+    free(cmd->prompt_labels);
+    cmd->prompt_labels = nullptr;
+}
+
+BredCommand bred_cmd_clone(const BredCommand* cmd) {
+    BredCommand copy   = *cmd;
+    copy.action        = km_host_value_clone(&cmd->action);
+    copy.prompt_labels = cmd->prompt_labels ? bred_km_strdup(cmd->prompt_labels) : nullptr;
+    return copy;
+}
+
 /* Returns the slot for `name`, reset in place when it already exists. */
 static BredCommand* bred_cmd_slot(
     BredCommand** cmds, size_t* count, size_t* cap, const char* name, const char* category, const char* doc) {
@@ -336,8 +349,7 @@ static BredCommand* bred_cmd_slot(
             slot = &(*cmds)[i];
     }
     if (slot) {
-        km_host_value_free(&slot->action);
-        free(slot->prompt_labels);
+        bred_cmd_release(slot);
     } else {
         if (*count == *cap) {
             size_t       next  = *cap ? (*cap * 2u) : 32u;
@@ -490,8 +502,7 @@ void bred_cmds_free(BredCommand* cmds, size_t count) {
     if (!cmds)
         return;
     for (size_t i = 0; i < count; ++i) {
-        km_host_value_free(&cmds[i].action);
-        free(cmds[i].prompt_labels);
+        bred_cmd_release(&cmds[i]);
     }
     free(cmds);
 }
@@ -525,6 +536,7 @@ bool bred_keymap_bind(BredKeyBinding** binds, size_t* count, size_t* cap, BredKe
     }
     BredKeyBinding* slot = &(*binds)[(*count)++];
     slot->chord          = chord;
+    slot->owner          = 0u;
     snprintf(slot->cmd_name, sizeof(slot->cmd_name), "%.63s", cmd_name);
     return true;
 }

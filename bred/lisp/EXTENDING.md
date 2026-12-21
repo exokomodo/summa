@@ -32,9 +32,10 @@ Startup order:
    runfiles or a path relative to the executable, then `bred/lisp` in the workspace.
 2. One user init file: the `--init PATH` file if given, otherwise `~/.config/bred/init.scm`, otherwise `~/.bred.scm`.
    Only the first that exists is loaded.
-3. Debugger config: `.bred-debug.scm` in the project root and working directory, then `~/.config/bred/debug.scm`.
+3. Every [extension](#extensions) in `~/.config/bred/extensions/`.
+4. Debugger config: `.bred-debug.scm` in the project root and working directory, then `~/.config/bred/debug.scm`.
 
-`-q` skips steps 2 and 3.
+`-q` skips steps 2 to 4.
 
 `(import (my tools))` looks for `my/tools.sld` in `bred/lisp/`, then `~/.bred/lib/`, then any directory added with
 `bred/add-load-path!`. `bred/load-file` searches `(bred/load-path)`, which starts as just `bred/lisp/`, and then the
@@ -129,9 +130,45 @@ active buffer. An expression string also works.
 (bred/add-hook! "mode-hook" my/greet-mode)
 ```
 
-Adding the same procedure (by `eq?`) or string twice keeps one copy. `reload-init` replaces the hooks that init files
-added, so they can be reloaded safely, and keeps hooks added any other way. An error in a hook goes to the echo area and
-`*messages*`, and the remaining hooks still run.
+Adding the same procedure (by `eq?`) or string twice keeps one copy. `reload-init` and reloading an extension replace the
+hooks that their files added, so they can be reloaded safely, and keep hooks added any other way. An error in a hook goes
+to the echo area and `*messages*`, and the remaining hooks still run.
+
+## Extensions
+
+An extension is a Scheme file that Bred tracks, so it can be reloaded or removed while the editor runs:
+
+```plaintext
+~/.config/bred/extensions/
+├── greet.scm        # extension "greet"
+└── notes/
+    ├── main.scm     # extension "notes"
+    └── render.scm   # loaded by main.scm with (bred/load-file "render.scm")
+```
+
+Every `NAME.scm` and `NAME/main.scm` is loaded in alphabetical order after the user init file; `-q` skips them. Bred
+checks loaded files about once a second and reloads the ones that changed. Saving a loaded extension from Bred reloads
+it right away. Only the main file is watched, so after editing `render.scm` above run `M-x reload-extension`.
+Under `bred --mcp` the check advances once per request, so call `bred/reload-extension!` instead of waiting for it.
+
+| Command            | Primitive                                    | Purpose                                         |
+| ------------------ | -------------------------------------------- | ----------------------------------------------- |
+| `list-extensions`  | `(bred/list-extensions)`                     | Path, last error, commands, keys, and hooks     |
+| `load-extension`   | `(bred/load-extension! name-or-path)`        | Load by name, by `.scm` file, or by directory   |
+| `reload-extension` | `(bred/reload-extension! name)`              | Load the file again                             |
+| `unload-extension` | `(bred/unload-extension! name)`              | Remove everything the extension registered      |
+|                    | `(bred/set-extension-auto-reload! #f)`       | Turn the periodic check off (on by default)     |
+
+- Reloading first removes the commands, key bindings, and hooks that loading the file registered, so nothing is
+  duplicated and nothing is left over from the old version. Whatever the extension had replaced, such as a built-in
+  key binding, comes back when it is unloaded.
+- Only registrations made while the file loads are tracked. Top-level definitions, theme colors, debugger hooks,
+  background processes, windows, buttons, status lines, and anything registered later from inside a command stay after
+  an unload.
+- When a file fails to load, the version that was running stays in place, including the definitions it uses. The file,
+  line, and message go to `*messages*`. The line is where the failing top-level form starts. Fixing the file loads it.
+- `reload-init` reloads every extension after the init files and picks up new files in the directory.
+- An extension cannot load another one while it is loading. Share code with `bred/load-file` or a library.
 
 ## Evaluate and reload
 
@@ -142,16 +179,18 @@ added, so they can be reloaded safely, and keeps hooks added any other way. An e
 | `M-x eval-buffer`      | Evaluate the whole active buffer                           |
 | `M-x repl`             | Open `*repl*`; it also shows `display` output              |
 | `M-x load-file`        | Load one `.scm` file                                       |
-| `M-x reload-init`      | Load the runtime `init.scm` and the user init file again   |
+| `M-x reload-init`      | Load the init files again, then every extension            |
+| `M-x reload-extension` | Load one [extension](#extensions) again                    |
 | `--eval EXPR`          | Evaluate at startup; combine with `--headless` for scripts |
 | MCP `bred/eval_scheme` | Evaluate `expr` in the running editor                      |
 
-- Reloading re-evaluates into the same environment. Removed definitions, commands, and bindings stay until
-  restart.
+- `load-file` and `reload-init` re-evaluate into the same environment. Removed definitions, commands, and bindings stay
+  until restart. Extensions do not have this problem for commands, bindings, and hooks.
 - An imported `.sld` library is cached. Editing the file and importing it again has no effect until Bred restarts, so
   develop in a `.scm` file and move it into a library once it settles.
-- Loading stops at the first error, and definitions before it remain. Load, eval, and hook errors are logged to
-  `*messages*` without a line number. Command errors only appear in the echo area.
+- Loading stops at the first error, and definitions before it remain, except that a failed extension is rolled back.
+  Load, eval, and hook errors are logged to `*messages*`, with a line number only for extensions. Command
+  errors only appear in the echo area.
 - Printed results are cut at 240 bytes in the echo area and `*messages*`. MCP `bred/eval_scheme` returns them whole, up
   to the response size limit.
 - Outside the REPL, `display` and `write` go to the process's stdout, not to a buffer. Under `bred --mcp` that is the
@@ -285,6 +324,11 @@ See [Prompts](#prompts) for the options. All of these return `#t` as soon as the
 - `(bred/load-path)` → list of directories searched.
 - `(bred/add-load-path! dir)` → ok. Applies to `bred/load-file` and `import`.
 - `(bred/reload-init!)` → ok. Same as `M-x reload-init`.
+- `(bred/list-extensions)` → list of alists with `name`, `path`, `loaded`, `error`, `commands`, `keys`, and `hooks`.
+- `(bred/load-extension! name-or-path)` → `#t`. Raises when the file is missing or fails to load.
+- `(bred/reload-extension! name)` → `#t`. Raises when the extension is not loaded or fails to load.
+- `(bred/unload-extension! name)` → `#t`. Raises when the extension is not loaded.
+- `(bred/set-extension-auto-reload! on?)` → `#t`. Whether changed files are reloaded on their own; on by default.
 
 ### Theme and fonts
 
@@ -581,4 +625,3 @@ These need C support that does not exist. Do not try to work around them; follow
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
 | `(summa ...)` libraries such as JSON, HTTP, and URL                         | [#368](https://github.com/exokomodo/summa/issues/368) |
 | Async HTTPS requests and streaming                                          | [#369](https://github.com/exokomodo/summa/issues/369) |
-| An extensions directory, unloading, reloading when a file changes           | [#370](https://github.com/exokomodo/summa/issues/370) |

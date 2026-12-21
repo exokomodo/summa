@@ -24,6 +24,7 @@ typedef struct {
     bool          is_scheme;
     bool          prompts;       /* may wait for user input before finishing */
     char*         prompt_labels; /* owned: what each prompt asks, in order, separated by '|'; else null */
+    uint32_t      owner;         /* extension that registered it (bred_extension.h), or 0 */
 } BredCommand;
 
 enum {
@@ -43,6 +44,7 @@ typedef struct {
 typedef struct {
     BredKeyChord chord;
     char         cmd_name[64];
+    uint32_t     owner; /* extension that bound it (bred_extension.h), or 0 */
 } BredKeyBinding;
 
 /* Case-insensitive substring test; an empty needle matches everything. */
@@ -70,6 +72,9 @@ bool bred_cmd_register_scheme(BredCommand**      cmds,
                               const char*        category,
                               bool               prompts,
                               const char*        prompt_labels);
+/* A command owns its action and prompt labels: clone copies both, release frees both. */
+BredCommand bred_cmd_clone(const BredCommand* cmd);
+void        bred_cmd_release(BredCommand* cmd);
 /* Declares what a registered command asks for; `labels` is copied, and may be null when that is not known. */
 void               bred_cmd_set_prompts(BredCommand* cmd, bool prompts, const char* labels);
 const BredCommand* bred_cmd_find(const BredCommand* cmds, size_t count, const char* name);
