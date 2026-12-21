@@ -4,12 +4,10 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
-#include <bred/bred_make.h>
 #include <bred/bred_popup.h>
 #include <bred/bred_process.h>
 #include <terminal/terminal_kernel.h>
 #include <bred/bred_scheme.h>
-#include <bred/bred_shell.h>
 #include <bred/bred_timer.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -539,7 +537,6 @@ bool bred_editor_shrink_window(BredEditor* ed) {
 void bred_editor_tick(BredEditor* ed) {
     if (!ed)
         return;
-    bred_shell_poll(ed);
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
@@ -716,7 +713,6 @@ bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
         if (ed->panes[i - 1u].side != BRED_SIDE_NONE && ed->panes[i - 1u].buffer_idx == idx)
             bred_editor_delete_window_id(ed, ed->panes[i - 1u].id);
     }
-    bred_shell_on_buffer_killed(ed, idx);
     bred_project_on_buffer_killed(ed, idx);
     bred_bagit_on_buffer_killed(ed, idx);
     bred_bible_on_buffer_killed(ed, idx);
@@ -1490,61 +1486,11 @@ static bool bred_cmd_toggle_word_wrap(BredEditor* ed) {
     snprintf(ed->echo, sizeof(ed->echo), "Soft wrap: %s", ed->soft_wrap ? "ON" : "OFF");
     return true;
 }
-static bool bred_cmd_indent_tab(BredEditor* ed) {
-    return bred_indent_for_tab(ed);
-}
-static bool bred_cmd_dedent_tab(BredEditor* ed) {
-    return bred_dedent_for_tab(ed);
-}
-static bool bred_cmd_xref_find_definitions(BredEditor* ed) {
-    return bred_xref_find_definitions(ed);
-}
-static bool bred_cmd_xref_pop_marker(BredEditor* ed) {
-    return bred_xref_pop_marker(ed);
-}
-static bool bred_cmd_imenu(BredEditor* ed) {
-    return bred_imenu_open(ed);
-}
 static bool bred_cmd_next_error_in_file(BredEditor* ed) {
     return bred_project_next_error_in_file(ed);
 }
 static bool bred_cmd_previous_error(BredEditor* ed) {
     return bred_project_previous_error(ed);
-}
-static bool bred_cmd_dabbrev_expand(BredEditor* ed) {
-    return bred_dabbrev_expand(ed);
-}
-static bool bred_cmd_occur(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_OCCUR, ed->last_occur_query);
-    return true;
-}
-static bool bred_cmd_point_to_register(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_REG_POINT, "");
-    return true;
-}
-static bool bred_cmd_jump_to_register(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_REG_JUMP, "");
-    return true;
-}
-static bool bred_cmd_copy_to_register(BredEditor* ed) {
-    bred_editor_sync_buf_from_pane(ed);
-    const BredPane* ap = bred_editor_active_pane(ed);
-    size_t          l0 = 0, c0 = 0, l1 = 0, c1 = 0;
-    if (!ap || !bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1) || (l0 == l1 && c0 == c1)) {
-        snprintf(ed->echo, sizeof(ed->echo), "The mark is not set now");
-        return false;
-    }
-    bred_minibuffer_open(ed, BRED_MINI_REG_COPY, "");
-    return true;
-}
-static bool bred_cmd_insert_register(BredEditor* ed) {
-    const BredBuffer* buf = bred_editor_active_buffer(ed);
-    if (buf && buf->read_only) {
-        snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
-        return false;
-    }
-    bred_minibuffer_open(ed, BRED_MINI_REG_INSERT, "");
-    return true;
 }
 static bool bred_cmd_undo(BredEditor* ed) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
@@ -1576,27 +1522,11 @@ static bool bred_cmd_eval_expression(BredEditor* ed) {
 static bool bred_cmd_eval_last_sexp(BredEditor* ed) {
     return bred_editor_eval_before_point(ed);
 }
-static bool bred_cmd_load_file(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_LOAD_FILE, "");
-    return true;
-}
 static bool bred_cmd_reload_init(BredEditor* ed) {
     return bred_scheme_reload_init(ed);
 }
 static bool bred_cmd_list_extensions(BredEditor* ed) {
     return bred_ext_show_list(ed);
-}
-static bool bred_cmd_load_extension(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_EXT_LOAD, "");
-    return true;
-}
-static bool bred_cmd_reload_extension(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_EXT_RELOAD, "");
-    return true;
-}
-static bool bred_cmd_unload_extension(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_EXT_UNLOAD, "");
-    return true;
 }
 static bool bred_cmd_repl(BredEditor* ed) {
     return bred_repl_open(ed);
@@ -1625,18 +1555,8 @@ bool bred_editor_open_term(BredEditor* ed) {
     return buf->term != nullptr;
 }
 
-static bool bred_cmd_shell(BredEditor* ed) {
-    return bred_shell_open(ed, nullptr);
-}
 static bool bred_cmd_term(BredEditor* ed) {
     return bred_editor_open_term(ed);
-}
-static bool bred_cmd_async_shell(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_ASYNC_SHELL, "");
-    return true;
-}
-static bool bred_cmd_shell_interrupt(BredEditor* ed) {
-    return bred_shell_interrupt(ed);
 }
 static bool bred_cmd_split_below(BredEditor* ed) {
     if (bred_editor_split_window(ed, BRED_SPLIT_BELOW)) {
@@ -1741,66 +1661,6 @@ static bool bred_cmd_show_paren_mode(BredEditor* ed) {
     ed->show_paren_mode = !ed->show_paren_mode;
     snprintf(ed->echo, sizeof(ed->echo), "show-paren-mode: %s", ed->show_paren_mode ? "ON" : "OFF");
     return true;
-}
-static bool bred_set_active_mode(BredEditor* ed, BredMajorMode mode) {
-    return bred_editor_set_active_mode(ed, mode);
-}
-static bool bred_cmd_mode_scheme(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_SCHEME);
-}
-static bool bred_cmd_mode_c(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_C);
-}
-static bool bred_cmd_mode_daybreak(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_DAYBREAK);
-}
-static bool bred_cmd_mode_dron(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_DRON);
-}
-static bool bred_cmd_mode_markdown(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_MARKDOWN);
-}
-static bool bred_cmd_mode_bazel(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_BAZEL);
-}
-static bool bred_cmd_mode_clojure(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_CLOJURE);
-}
-static bool bred_cmd_mode_rust(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_RUST);
-}
-static bool bred_cmd_mode_go(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_GO);
-}
-static bool bred_cmd_mode_typescript(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_TYPESCRIPT);
-}
-static bool bred_cmd_mode_javascript(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_JAVASCRIPT);
-}
-static bool bred_cmd_mode_html(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_HTML);
-}
-static bool bred_cmd_mode_css(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_CSS);
-}
-static bool bred_cmd_mode_json(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_JSON);
-}
-static bool bred_cmd_mode_yaml(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_YAML);
-}
-static bool bred_cmd_mode_toml(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_TOML);
-}
-static bool bred_cmd_mode_shell(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_SHELL);
-}
-static bool bred_cmd_mode_makefile(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_MAKEFILE);
-}
-static bool bred_cmd_mode_fundamental(BredEditor* ed) {
-    return bred_set_active_mode(ed, BRED_MODE_FUNDAMENTAL);
 }
 static bool bred_cmd_save_buffer(BredEditor* ed) {
     if (bred_editor_save_active_buffer(ed, nullptr))
@@ -2015,43 +1875,6 @@ static bool bred_cmd_recompile(BredEditor* ed) {
 static bool bred_cmd_compile_kill(BredEditor* ed) {
     return bred_project_compile_kill(ed);
 }
-static bool bred_cmd_make_run(BredEditor* ed) {
-    return bred_make_picker_open(ed, BRED_MAKE_FILTER_ALL, false);
-}
-static bool bred_cmd_make_run_phony(BredEditor* ed) {
-    return bred_make_picker_open(ed, BRED_MAKE_FILTER_PHONY, false);
-}
-static bool bred_cmd_make_run_non_phony(BredEditor* ed) {
-    return bred_make_picker_open(ed, BRED_MAKE_FILTER_NON_PHONY, false);
-}
-static bool bred_cmd_make_set_compile(BredEditor* ed) {
-    return bred_make_picker_open(ed, BRED_MAKE_FILTER_ALL, true);
-}
-static bool bred_cmd_make_set_var(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_MAKE_VAR, "");
-    return true;
-}
-static bool bred_cmd_make_clear_vars(BredEditor* ed) {
-    bred_make_clear_vars(ed);
-    return true;
-}
-static bool bred_cmd_make_list_vars(BredEditor* ed) {
-    return bred_make_list_vars(ed);
-}
-static bool bred_cmd_project_set_transient_dir(BredEditor* ed) {
-    char init_dir[BRED_PATH_CAP] = {};
-    if (ed->transient_project_dir[0]) {
-        bred_project_normalize_path(ed->transient_project_dir, init_dir, sizeof(init_dir));
-    } else if (!bred_project_detect_root(ed, init_dir, sizeof(init_dir))) {
-        bred_project_normalize_path(".", init_dir, sizeof(init_dir));
-    }
-    bred_minibuffer_open(ed, BRED_MINI_PROJECT_TRANSIENT_DIR, init_dir);
-    return true;
-}
-static bool bred_cmd_project_clear_transient_dir(BredEditor* ed) {
-    bred_project_clear_transient_dir(ed);
-    return true;
-}
 static bool bred_cmd_next_error(BredEditor* ed) {
     return bred_project_next_error(ed);
 }
@@ -2066,15 +1889,6 @@ static bool bred_cmd_kmacro_end(BredEditor* ed) {
 }
 static bool bred_cmd_kmacro_end_and_call(BredEditor* ed) {
     return bred_kmacro_end_and_call(ed);
-}
-static bool bred_cmd_kill_rectangle(BredEditor* ed) {
-    return bred_rect_kill(ed);
-}
-static bool bred_cmd_yank_rectangle(BredEditor* ed) {
-    return bred_rect_yank(ed);
-}
-static bool bred_cmd_string_rectangle(BredEditor* ed) {
-    return bred_rect_string_prompt(ed);
 }
 static bool bred_cmd_quit_editor(BredEditor* ed) {
     for (size_t i = 0; i < ed->buffer_count; ++i) {
@@ -2147,9 +1961,6 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     memset(ed->pending_strokes, 0, sizeof(ed->pending_strokes));
     bred_uarg_reset(ed);
     bred_project_find_file_clear(ed);
-    bred_make_picker_clear(ed);
-    bred_xref_clear_selection(ed);
-    bred_dabbrev_reset(ed);
     bred_kmacro_abort_recording(ed);
     if (ed->kmacro_replaying)
         ed->bell_triggered = true;
@@ -2272,10 +2083,6 @@ static bool bred_cmd_query_replace_regexp(BredEditor* ed) {
     }
     ed->qrepl_regex = true;
     bred_minibuffer_open(ed, BRED_MINI_QREPL_FROM, "");
-    return true;
-}
-static bool bred_cmd_goto_line(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_GOTO_LINE, "");
     return true;
 }
 
@@ -2496,23 +2303,9 @@ static void bred_register_builtins(BredEditor* ed) {
         {"kill-sexp", "Editing", "Kill balanced s-expr forward", bred_cmd_kill_sexp},
         {"yank", "Editing", "Insert most recently killed or copied text", bred_cmd_yank},
         {"yank-pop", "Editing", "Replace prior yank with older kill-ring entry", bred_cmd_yank_pop},
-        {"kill-rectangle", "Editing", "Kill column rectangle between point and mark", bred_cmd_kill_rectangle},
-        {"yank-rectangle", "Editing", "Insert most recently killed rectangle at point", bred_cmd_yank_rectangle},
-        {"string-rectangle", "Editing", "Replace column rectangle with prompted string", bred_cmd_string_rectangle},
         {"comment-dwim", "Editing", "Toggle line or region comments for active mode", bred_cmd_comment_dwim},
         {"newline", "Editing", "Insert newline and match indentation", bred_cmd_newline},
         {"open-line", "Editing", "Insert newline after cursor without moving", bred_cmd_open_line},
-        {"indent-tab", "Editing", "Indent current line or region", bred_cmd_indent_tab},
-        {"indent-for-tab-command", "Editing", "Indent current line or region for mode", bred_cmd_indent_tab},
-        {"dedent-line-or-region",
-         "Editing",
-         "Dedent current line or active region by one indent stop",
-         bred_cmd_dedent_tab},
-        {"dabbrev-expand", "Editing", "Expand dynamic abbreviation before point", bred_cmd_dabbrev_expand},
-        {"point-to-register", "Editing", "Save current buffer position into a register", bred_cmd_point_to_register},
-        {"jump-to-register", "Editing", "Jump to buffer position saved in a register", bred_cmd_jump_to_register},
-        {"copy-to-register", "Editing", "Copy active region into a text register", bred_cmd_copy_to_register},
-        {"insert-register", "Editing", "Insert text saved in a register at point", bred_cmd_insert_register},
         {"undo", "Editing", "Undo the previous edit step", bred_cmd_undo},
         {"redo", "Editing", "Redo the previously undone edit step", bred_cmd_redo},
         {"split-window-below", "Windows", "Split active pane top and bottom", bred_cmd_split_below},
@@ -2561,54 +2354,14 @@ static void bred_register_builtins(BredEditor* ed) {
          "Project & Build",
          "Interrupt and kill running *compilation* process group",
          bred_cmd_compile_kill},
-        {"make-run", "Project & Build", "Pick and run a Makefile target as a task", bred_cmd_make_run},
-        {"make-run-phony", "Project & Build", "Pick and run a .PHONY Makefile target", bred_cmd_make_run_phony},
-        {"make-run-non-phony",
-         "Project & Build",
-         "Pick and run a non-phony (file) Makefile target",
-         bred_cmd_make_run_non_phony},
-        {"make-set-compile",
-         "Project & Build",
-         "Pick a Makefile target as the active compile command",
-         bred_cmd_make_set_compile},
-        {"make-set-var",
-         "Project & Build",
-         "Set or unset a Make variable override (VAR=value or VAR=)",
-         bred_cmd_make_set_var},
-        {"make-clear-vars", "Project & Build", "Clear all Make variable overrides", bred_cmd_make_clear_vars},
-        {"make-list-vars", "Project & Build", "List configured Make variable overrides", bred_cmd_make_list_vars},
-        {"project-set-transient-dir",
-         "Project & Build",
-         "Set soft transient project directory for buffers",
-         bred_cmd_project_set_transient_dir},
-        {"project-clear-transient-dir",
-         "Project & Build",
-         "Clear soft transient project directory",
-         bred_cmd_project_clear_transient_dir},
-        {"shell", "Project & Build", "Open interactive non-blocking *shell* buffer", bred_cmd_shell},
         {"term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
         {"ansi-term", "Project & Build", "Open embedded GPU VT100/xterm *terminal* buffer", bred_cmd_term},
-        {"async-shell-command",
-         "Project & Build",
-         "Run async command streaming into *async-shell*",
-         bred_cmd_async_shell},
-        {"shell-interrupt",
-         "Project & Build",
-         "Send SIGINT to running *shell* process group",
-         bred_cmd_shell_interrupt},
         {"next-error", "Project & Build", "Jump to next *grep* or *compilation* match", bred_cmd_next_error},
         {"next-error-in-file",
          "Project & Build",
          "Jump to next diagnostic in active file",
          bred_cmd_next_error_in_file},
         {"previous-error", "Project & Build", "Jump to previous diagnostic", bred_cmd_previous_error},
-        {"xref-find-definitions",
-         "Navigation",
-         "Find symbol definitions across workspace",
-         bred_cmd_xref_find_definitions},
-        {"xref-pop-marker-stack", "Navigation", "Return to prior xref marker location", bred_cmd_xref_pop_marker},
-        {"imenu", "Navigation", "Jump to symbol definition in current buffer", bred_cmd_imenu},
-        {"occur", "Search", "List matching lines from buffer into *occur*", bred_cmd_occur},
         {"universal-argument", "Macros", "Set numeric prefix count for next command", bred_cmd_universal_argument},
         {"kmacro-start-macro", "Macros", "Start recording keyboard macro events", bred_cmd_kmacro_start},
         {"kmacro-end-macro", "Macros", "Stop recording keyboard macro", bred_cmd_kmacro_end},
@@ -2639,12 +2392,8 @@ static void bred_register_builtins(BredEditor* ed) {
          bred_cmd_eval_expression},
         {"eval-buffer", "Scheme", "Evaluate entire active buffer as Scheme", bred_cmd_eval_buffer},
         {"execute-extended-command", "Scheme", "Run a named command via minibuffer", bred_cmd_mx},
-        {"load-file", "Scheme", "Load and evaluate a Scheme file from disk", bred_cmd_load_file},
         {"reload-init", "Scheme", "Reload Bred Scheme runtime and user init", bred_cmd_reload_init},
         {"list-extensions", "Scheme", "List extensions and what each one registered", bred_cmd_list_extensions},
-        {"load-extension", "Scheme", "Load an extension by name or path", bred_cmd_load_extension},
-        {"reload-extension", "Scheme", "Reload an extension from disk", bred_cmd_reload_extension},
-        {"unload-extension", "Scheme", "Remove everything an extension registered", bred_cmd_unload_extension},
         {"repl", "Scheme", "Open interactive *repl* Scheme buffer", bred_cmd_repl},
         {"scheme-repl", "Scheme", "Open interactive *scheme-repl* Scheme buffer", bred_cmd_scheme_repl},
         {"isearch-forward", "Search", "Incremental search forward from point", bred_cmd_isearch_forward},
@@ -2662,7 +2411,6 @@ static void bred_register_builtins(BredEditor* ed) {
          "Search",
          "Interactively regex search and replace with captures",
          bred_cmd_query_replace_regexp},
-        {"goto-line", "Search", "Jump cursor to 1-based line number", bred_cmd_goto_line},
         {"help-menu", "Help", "Open categorized Bred quick-reference help", bred_cmd_help_menu},
         {"describe-bindings", "Help", "List all active keybindings and docstrings", bred_cmd_describe_bindings},
         {"describe-key", "Help", "Inspect the command bound to next key chord", bred_cmd_describe_key},
@@ -2674,25 +2422,6 @@ static void bred_register_builtins(BredEditor* ed) {
         {"text-scale-reset", "Help", "Reset editor font zoom scale to 2.0x", bred_cmd_text_scale_reset},
         {"toggle-word-wrap", "Help", "Toggle line soft-wrapping in panes", bred_cmd_toggle_word_wrap},
         {"show-paren-mode", "Modes", "Toggle matching parenthesis highlighting", bred_cmd_show_paren_mode},
-        {"scheme-mode", "Modes", "Enable Scheme major mode", bred_cmd_mode_scheme},
-        {"c-mode", "Modes", "Enable C/C23 major mode", bred_cmd_mode_c},
-        {"daybreak-mode", "Modes", "Enable Daybreak major mode", bred_cmd_mode_daybreak},
-        {"dron-mode", "Modes", "Enable DRON major mode", bred_cmd_mode_dron},
-        {"markdown-mode", "Modes", "Enable Markdown major mode", bred_cmd_mode_markdown},
-        {"bazel-mode", "Modes", "Enable Bazel/Starlark major mode", bred_cmd_mode_bazel},
-        {"clojure-mode", "Modes", "Enable Clojure/EDN major mode", bred_cmd_mode_clojure},
-        {"rust-mode", "Modes", "Enable Rust major mode", bred_cmd_mode_rust},
-        {"go-mode", "Modes", "Enable Go major mode", bred_cmd_mode_go},
-        {"typescript-mode", "Modes", "Enable TypeScript major mode", bred_cmd_mode_typescript},
-        {"javascript-mode", "Modes", "Enable JavaScript major mode", bred_cmd_mode_javascript},
-        {"html-mode", "Modes", "Enable HTML/XML/SVG major mode", bred_cmd_mode_html},
-        {"css-mode", "Modes", "Enable CSS/SCSS major mode", bred_cmd_mode_css},
-        {"json-mode", "Modes", "Enable JSON/JSONL/JSONC major mode", bred_cmd_mode_json},
-        {"yaml-mode", "Modes", "Enable YAML major mode", bred_cmd_mode_yaml},
-        {"toml-mode", "Modes", "Enable TOML major mode", bred_cmd_mode_toml},
-        {"sh-mode", "Modes", "Enable Shell major mode", bred_cmd_mode_shell},
-        {"makefile-mode", "Modes", "Enable Makefile major mode", bred_cmd_mode_makefile},
-        {"fundamental-mode", "Modes", "Enable plain Fundamental mode", bred_cmd_mode_fundamental},
         {"dbg-start", "Debugger", "Launch debugger target via minibuffer", bred_cmd_dbg_start},
         {"dbg-attach", "Debugger", "Attach debugger to running PID", bred_cmd_dbg_attach},
         {"dbg-continue", "Debugger", "Continue, pause, or launch debug session", bred_cmd_dbg_continue},
@@ -2754,11 +2483,6 @@ static void bred_register_builtins(BredEditor* ed) {
         const char* name;
         const char* labels; /* BredCommand.prompt_labels */
     } PROMPTS[] = {
-        {"string-rectangle", "Text"},
-        {"point-to-register", "Register (one character)"},
-        {"jump-to-register", "Register (one character)"},
-        {"copy-to-register", "Register (one character)"},
-        {"insert-register", "Register (one character)"},
         {"find-file", "Find file"},
         {"dired", "Directory"},
         {"project-find-file", "Project file (fuzzy)"},
@@ -2766,16 +2490,6 @@ static void bred_register_builtins(BredEditor* ed) {
         {"project-grep-regexp", "Search regexp"},
         {"compile", "Directory (only with a prefix argument)|Shell command|Save modified buffers? (y/n, only if any)"},
         {"recompile", "Shell command (only without a previous one)|Save modified buffers? (y/n, only if any)"},
-        {"make-run", "Make target (fuzzy)"},
-        {"make-run-phony", "Make target (fuzzy)"},
-        {"make-run-non-phony", "Make target (fuzzy)"},
-        {"make-set-compile", "Make target (fuzzy)"},
-        {"make-set-var", "VAR=value"},
-        {"project-set-transient-dir", "Directory"},
-        {"async-shell-command", "Shell command"},
-        {"xref-find-definitions", "Definition (fuzzy, only if several match)"},
-        {"imenu", "Symbol (fuzzy)"},
-        {"occur", "Search text"},
         {"switch-to-buffer", "Buffer name"},
         {"close-tab", "Discard changes? (y/n, only if modified)"},
         {"kill-buffer", "Buffer name (empty for the current one)|Discard changes? (y/n, only if modified)"},
@@ -2784,17 +2498,12 @@ static void bred_register_builtins(BredEditor* ed) {
         {"save-buffers-kill-terminal", "Exit anyway? (y/n, only with modified buffers)"},
         {"execute-extended-command", "Command name"},
         {"eval-expression", "Scheme expression"},
-        {"load-file", "Scheme file path"},
-        {"load-extension", "Extension name, .scm file, or directory"},
-        {"reload-extension", "Extension name"},
-        {"unload-extension", "Extension name"},
         {"isearch-forward", "Search text"},
         {"isearch-backward", "Search text"},
         {"isearch-forward-regexp", "Search regexp"},
         {"isearch-backward-regexp", "Search regexp"},
         {"query-replace", "Search text|Replacement|Action per match (y/n/!/q)"},
         {"query-replace-regexp", "Search regexp|Replacement|Action per match (y/n/!/q)"},
-        {"goto-line", "Line number"},
         {"describe-key", "Key chord, such as C-x C-f"},
         {"describe-command", "Command name"},
         {"apropos-command", "Search text"},
@@ -2887,19 +2596,8 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"M-;", "comment-dwim"},
         {"RET", "newline"},
         {"C-o", "open-line"},
-        {"TAB", "indent-for-tab-command"},
-        {"S-TAB", "dedent-line-or-region"},
-        {"M-/", "dabbrev-expand"},
-        {"M-.", "xref-find-definitions"},
-        {"M-,", "xref-pop-marker-stack"},
-        {"C-c i", "imenu"},
         {"M-n", "next-error-in-file"},
         {"M-p", "previous-error"},
-        {"M-s o", "occur"},
-        {"C-x r SPC", "point-to-register"},
-        {"C-x r j", "jump-to-register"},
-        {"C-x r s", "copy-to-register"},
-        {"C-x r i", "insert-register"},
         {"C-/", "undo"},
         {"C-_", "undo"},
         {"Cmd-z", "undo"},
@@ -2915,16 +2613,10 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-M-r", "isearch-backward-regexp"},
         {"M-%", "query-replace"},
         {"C-M-%", "query-replace-regexp"},
-        {"M-&", "async-shell-command"},
-        {"C-c C-c", "shell-interrupt"},
         {"C-c C-k", "compile-kill"},
         {"C-c c", "recompile"},
         {"C-c C", "compile"},
-        {"C-c m r", "make-run"},
-        {"C-c m c", "make-set-compile"},
-        {"C-c m v", "make-set-var"},
         {"C-c t", "term"},
-        {"M-g g", "goto-line"},
         {"M-x", "execute-extended-command"},
         {"C-x C-e", "eval-last-sexp"},
         {"M-:", "eval-expression"},
@@ -2946,9 +2638,6 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-x (", "kmacro-start-macro"},
         {"C-x )", "kmacro-end-macro"},
         {"C-x e", "kmacro-end-and-call-macro"},
-        {"C-x r k", "kill-rectangle"},
-        {"C-x r y", "yank-rectangle"},
-        {"C-x r t", "string-rectangle"},
         {"C-x C-b", "list-buffers"},
         {"C-x b", "switch-to-buffer"},
         {"C-Tab", "next-tab"},
@@ -3136,7 +2825,6 @@ void bred_editor_free(BredEditor* ed) {
     ed->timers = nullptr;
     bred_popup_close(ed);
     bred_process_free(ed);
-    bred_shell_free(ed);
     bred_dbg_free(ed);
     bred_bagit_free(ed);
     bred_bible_free(ed);
@@ -3157,8 +2845,6 @@ void bred_editor_free(BredEditor* ed) {
     bred_faces_free(&ed->faces);
     bred_minibuffer_free(ed);
     bred_project_free(ed);
-    bred_xref_free(ed);
-    bred_ergo_free(ed);
     bred_macro_free(ed);
     bred_scheme_free(ed);
     if (ed->font_id != 0 && ed->engine) {
@@ -3332,14 +3018,14 @@ bool bred_editor_eval_buffer(BredEditor* ed) {
 static bool bred_exec_command_body(BredEditor* ed, const char* cmd_name) {
     if (strcmp(cmd_name, "recenter-top-bottom") != 0)
         ed->recenter_cycle = 0;
-    ed->prev_cmd_was_kill    = ed->last_cmd_was_kill;
-    ed->prev_cmd_was_yank    = ed->last_cmd_was_yank;
-    ed->prev_cmd_was_dabbrev = ed->last_cmd_was_dabbrev;
-    ed->last_cmd_was_kill    = false;
-    ed->last_cmd_was_yank    = false;
-    ed->last_cmd_was_dabbrev = false;
-    if (strcmp(cmd_name, "dabbrev-expand") != 0)
-        bred_dabbrev_reset(ed);
+    ed->prev_cmd_was_kill = ed->last_cmd_was_kill;
+    ed->prev_cmd_was_yank = ed->last_cmd_was_yank;
+    ed->last_cmd_was_kill = false;
+    ed->last_cmd_was_yank = false;
+    if (ed->command_depth <= 1) {
+        memcpy(ed->prev_command, ed->last_command, sizeof(ed->prev_command));
+        snprintf(ed->last_command, sizeof(ed->last_command), "%.63s", cmd_name);
+    }
     /* Decided up front: cmd_name may point into the binding table, which the command can rebind or grow. */
     const bool keep_uarg = strcmp(cmd_name, "universal-argument") == 0 ||
                            strcmp(cmd_name, "kmacro-end-and-call-macro") == 0 ||
@@ -3359,14 +3045,15 @@ static bool bred_exec_command_body(BredEditor* ed, const char* cmd_name) {
     }
     bool ok = false;
     if (cmd->is_scheme) {
-        char err[256] = {0};
+        char       err[256] = {0};
+        const bool rang     = ed->bell_triggered;
+        ed->bell_triggered  = false;
         if (!bred_scheme_run_action(ed, &cmd->action, err, sizeof(err))) {
             snprintf(ed->echo, sizeof(ed->echo), "Command error: %.200s", err);
             ed->bell_triggered = true;
-            ok                 = false;
-        } else {
-            ok = true;
         }
+        ok                 = !ed->bell_triggered; /* bred/bell! is how Scheme says that a command failed */
+        ed->bell_triggered = rang || !ok;
     } else {
         ok = cmd->fn ? cmd->fn(ed) : false;
         if (!ok)

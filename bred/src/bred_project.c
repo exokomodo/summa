@@ -6,7 +6,6 @@
 
 #include <bred/bred_extension.h>
 #include <bred/bred_editor.h>
-#include <bred/bred_make.h>
 #include <bred/bred_project.h>
 #include <bred/bred_subprocess.h>
 #include <ctype.h>
@@ -1439,17 +1438,18 @@ static bool bred_jump_to_loc(BredEditor* ed, const char* base_dir, const char* f
     return true;
 }
 
-bool bred_project_jump_loc_text(struct BredEditor* ed, const char* line_text) {
+bool bred_project_jump_loc_text(struct BredEditor* ed, const char* line_text, const char* dir) {
     if (!ed || !line_text || !*line_text)
         return false;
     char   file[BRED_PATH_CAP] = {};
     size_t line = 0, col = 0;
     if (!bred_parse_diagnostic_line(line_text, file, sizeof(file), &line, &col))
         return false;
-    const char* base =
-        ed->error_base_dir[0]
-            ? ed->error_base_dir
-            : (ed->project_active_root[0] ? ed->project_active_root : (ed->project_root[0] ? ed->project_root : "."));
+    const char* base = dir                          ? dir
+                       : ed->error_base_dir[0]      ? ed->error_base_dir
+                       : ed->project_active_root[0] ? ed->project_active_root
+                       : ed->project_root[0]        ? ed->project_root
+                                                    : ".";
     return bred_jump_to_loc(ed, base, file, line, col);
 }
 
@@ -2660,26 +2660,6 @@ bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* 
         return false;
     }
 
-    if (buf->kind == BRED_BUF_OCCUR) {
-        if (plain_no_mod && input->keys_pressed[KM_KEY_ENTER]) {
-            bred_occur_jump_at_point(ed);
-            return true;
-        }
-        if (bred_special_lower_hit(input, 'n')) {
-            bred_editor_exec_command(ed, "next-line");
-            return true;
-        }
-        if (bred_special_lower_hit(input, 'p')) {
-            bred_editor_exec_command(ed, "previous-line");
-            return true;
-        }
-        if (bred_special_lower_hit(input, 'q')) {
-            bred_editor_exec_command(ed, "quit-window");
-            return true;
-        }
-        return false;
-    }
-
     if (buf->kind == BRED_BUF_GREP || buf->kind == BRED_BUF_COMPILE) {
         if (plain_no_mod && input->keys_pressed[KM_KEY_ENTER]) {
             bred_project_jump_at_point(ed);
@@ -2715,33 +2695,12 @@ bool bred_project_handle_special_key(struct BredEditor* ed, const KmInputState* 
         return false;
     }
 
-    if (buf->kind == BRED_BUF_OCCUR) {
-        if (plain_no_mod && input->keys_pressed[KM_KEY_ENTER]) {
-            bred_occur_jump_at_point(ed);
-            return true;
-        }
-        if (bred_special_lower_hit(input, 'n')) {
-            bred_editor_exec_command(ed, "next-line");
-            return true;
-        }
-        if (bred_special_lower_hit(input, 'p')) {
-            bred_editor_exec_command(ed, "previous-line");
-            return true;
-        }
-        if (bred_special_lower_hit(input, 'q')) {
-            bred_editor_exec_command(ed, "quit-window");
-            return true;
-        }
-        return false;
-    }
-
     return false;
 }
 
 void bred_project_free(struct BredEditor* ed) {
     if (!ed)
         return;
-    bred_make_free(ed);
     bred_compile_stop_silent(ed);
     if (ed->compile_proc) {
         free(ed->compile_proc->line_buf.buf);

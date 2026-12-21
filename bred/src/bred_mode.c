@@ -622,13 +622,14 @@ bool bred_editor_run_revert(BredEditor* ed, uint64_t buffer_id) {
         return false;
     const size_t line = buf->cursor_line;
     const size_t col  = buf->cursor_col;
+    const bool   ro   = buf->read_only || !buf->special; /* a writable special buffer stays writable */
     buf->read_only    = false;
     const bool ok     = bred_buffer_callback(ed, buffer_id, &buf->revert, "Revert");
 
     buf = bred_buffer_by_id(ed, buffer_id);
     if (!buf)
         return ok;
-    buf->read_only      = true;
+    buf->read_only      = ro;
     buf->dirty          = false;
     buf->saved_revision = buf->revision;
     buf->cursor_line    = line < buf->line_count ? line : buf->line_count - 1u;
@@ -930,13 +931,13 @@ bool bred_scm_create_special_buffer(
     BredEditor*              ed        = ud;
     const char*              name      = bred_mode_str(argc, argv, 0u);
     const char*              mode_name = bred_mode_str(argc, argv, 1u);
-    BredScmOption            opts[]    = {{.name = "#:revert"}};
+    BredScmOption            opts[]    = {{.name = "#:revert"}, {.name = "#:writable"}};
     BredMajorMode            mode      = BRED_MODE_NONE;
     if (!name || !mode_name || strlen(name) >= BRED_NAME_CAP) {
-        snprintf(err, err_cap, "%s expects (buffer-name mode [#:revert procedure])", WHO);
+        snprintf(err, err_cap, "%s expects (buffer-name mode [#:revert procedure] [#:writable boolean])", WHO);
         return false;
     }
-    if (!bred_scm_options(WHO, 2u, argc, argv, opts, 1u, err, err_cap))
+    if (!bred_scm_options(WHO, 2u, argc, argv, opts, 2u, err, err_cap))
         return false;
     const KmHostValue* revert = opts[0].value && !bred_hv_is_false(opts[0].value) ? opts[0].value : nullptr;
     if (revert && revert->kind != KM_HOST_PROC) {
@@ -962,7 +963,7 @@ bool bred_scm_create_special_buffer(
     BredBuffer*    buf = &ed->buffers[idx];
     const uint64_t id  = buf->id;
     buf->special       = true;
-    buf->read_only     = true;
+    buf->read_only     = !opts[1].value || bred_hv_is_false(opts[1].value);
     km_host_value_free(&buf->revert);
     buf->revert = km_host_value_clone(revert);
     if (fresh || buf->mode != mode)

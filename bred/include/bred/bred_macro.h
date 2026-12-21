@@ -2,7 +2,7 @@
 #define BRED_BRED_MACRO_H
 
 /*
- * bred/bred_macro.h — keyboard macros, universal prefix argument, and rectangle editing.
+ * bred/bred_macro.h — keyboard macros and universal prefix argument.
  */
 
 #include <komodo/km_types.h>
@@ -28,11 +28,6 @@ void bred_kmacro_abort_recording(struct BredEditor* ed);
 bool   bred_uarg_command(struct BredEditor* ed);
 size_t bred_uarg_take(struct BredEditor* ed, bool* out_had_arg);
 void   bred_uarg_reset(struct BredEditor* ed);
-
-bool bred_rect_kill(struct BredEditor* ed);
-bool bred_rect_yank(struct BredEditor* ed);
-bool bred_rect_string_prompt(struct BredEditor* ed);
-bool bred_rect_string_apply(struct BredEditor* ed, const char* replacement);
 
 void bred_macro_free(struct BredEditor* ed);
 

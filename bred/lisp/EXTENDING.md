@@ -51,6 +51,8 @@ Init files, `*scratch*`, and the REPL see the primitives below without importing
 | `(bred core)`                                     | Every `bred/*` primitive registered in C                       |
 | `(bred helpers)`, `(bred extras)`, `(bred panel)` | See [Scheme helpers](#scheme-helpers)                          |
 | `(bred http)`                                     | See [HTTP requests](#http-requests)                            |
+| `(bred text)`, `(bred edit)`, `(bred occur)`      | See [Editor features in Scheme](#editor-features-in-scheme)    |
+| `(bred xref)`, `(bred make)`, `(bred shell)`      | See [Editor features in Scheme](#editor-features-in-scheme)    |
 | `(bred debug)`                                    | Every `dbg/*` procedure; the C-registered ones are also global |
 | `(scheme ...)`                                    | All of R7RS-small, and the R7RS-large libraries below          |
 
@@ -201,10 +203,15 @@ Options go after the other arguments, each a `#:keyword` and a value. `#f` as a 
 | `#:initial string`   | Text to start with                                                                    |
 | `#:history symbol`   | History that `Up` and `Down` recall; prompts that name the same one share it          |
 | `#:on-cancel proc`   | Called with no arguments on `C-g`, `ESC`, or when another prompt replaces this one    |
+| `#:fuzzy boolean`    | List candidates only: show the ones that fuzzy-match the input, best first, and pass  |
+|                      | the highlighted one to `proc` on `RET`                                                |
+| `#:keys alist`       | Candidates only: `(chord . proc)` entries; the chord closes the prompt and calls      |
+|                      | `proc` with the highlighted candidate (or `#f`) and the input                         |
 
-`TAB` completes. A list of candidates is filtered by prefix. A procedure is called with the current input on `TAB` and
-returns the candidates to offer, in order, with no further filtering. The user can still enter something that is not a
-candidate. An error in any of these procedures is reported in the echo area.
+`TAB` completes. A list of candidates is filtered by prefix. A fuzzy list may also hold `(label . text)` pairs: the
+user sees `label`, the match is scored against `text`, and `proc` gets `label`. A procedure is called with the current
+input on `TAB` and returns the candidates to offer, in order, with no further filtering. The user can still enter
+something that is not a candidate. An error in any of these procedures is reported in the echo area.
 
 The last argument of `my-greet` declares its prompts, so that a caller who cannot wait for a user knows what to supply:
 `(bred/exec-command! "my-greet" '("Ada" "hello"))`. Answers go to the prompts in order.
@@ -370,12 +377,18 @@ server does not load the directory at startup, so load what you need by name.
 
 ### Text and point
 
-- `(bred/buffer-text)` → the active buffer's whole text.
+- `(bred/buffer-text [name])` → the whole text of the active buffer, or of the one named.
 - `(bred/set-buffer-text! text [clean?])` → ok. Replaces everything, moves point to the start, and **discards undo
   history**. A true `clean?` also marks the buffer unmodified.
 - `(bred/insert! text)` → ok. Inserts at point and moves point after it.
 - `(bred/current-line)` → text of the line at point, without its newline.
-- `(bred/line-count)` → number of lines.
+- `(bred/line-count [name])` → number of lines.
+- `(bred/range-text line col end-line end-col [name])` → the text between two positions. Lines count from 1 and columns
+  are bytes from 0; both positions are moved into the buffer.
+- `(bred/replace-range! line col end-line end-col text)` → ok. Replaces that range of the active buffer as one undoable
+  edit. Raises for a read-only buffer.
+- `(bred/append-to-buffer! name text)` → ok. Adds text at the end of a buffer without undo or marking it modified, as
+  process output does; windows that showed its end keep showing it. `#f` when there is no such buffer.
 - `(bred/point-line)` → line of point.
 - `(bred/point-col)` → column of point.
 - `(bred/set-point! line col)` → ok. Clamps to the buffer.
@@ -388,12 +401,28 @@ server does not load the directory at startup, so load what you need by name.
 - `(bred/region-text)` → selected text, or `#f` when there is no region.
 - `(bred/replace-region! text)` → ok. Undoable; clears the region.
 - `(bred/delete-region!)` → ok. Undoable; clears the region.
-- `(bred/set-mark! [active?])` → ok. Sets the mark at point and activates it unless `active?` is `#f`.
+- `(bred/set-mark! [active? [line col]])` → ok. Sets the mark at point, or at the position given, and activates it
+  unless `active?` is `#f`.
+- `(bred/region-bounds)` → `(line col end-line end-col)` of the selected region in order, or `#f`. Same units as
+  `bred/range-text`.
 
 ### Buffers, files, and windows
 
 - `(bred/buffer-name)` → name of the active buffer.
-- `(bred/buffer-path)` → its file path, or `""`.
+- `(bred/buffer-path [name])` → its file path, or `""`.
+- `(bred/buffer-language [name])` → the language its major mode highlights as, such as `"C"`; derived modes report
+  their built-in ancestor.
+- `(bred/file-language path)` → the language a file of that name would open in.
+- `(bred/buffer-special? [name])` → `#t` for special buffers, the REPL, and other buffers Bred fills itself.
+- `(bred/buffer-read-only? [name])` → `#t` when edits are refused.
+- `(bred/expand-file-name path [dir])` → absolute, normalized path. A relative `path` is taken from `dir`, else the
+  working directory; `~` is expanded.
+- `(bred/directory-files dir)` → names in `dir`, without `.` and `..`, in no particular order; `#f` when it is not a
+  directory.
+- `(bred/project-files [dir])` → paths of the project's files relative to `dir`, the project root by default. Skips
+  version control, build output, and ignored directories.
+- `(bred/jump-to-location! text [dir])` → `#t` after opening the `file:line[:col]` location found in `text`. A
+  relative file is taken from `dir`, else the last compile directory or project root.
 - `(bred/buffer-list)` → list of all buffer names.
 - `(bred/switch-buffer! name)` → ok. Creates the buffer if it does not exist.
 - `(bred/create-buffer! name)` → ok. Creates it without switching.
@@ -493,7 +522,7 @@ follows edits, disappears with its text, and plays no part in undo:
 
 ### Modes
 
-- `(bred/buffer-mode)` → display name of the major mode, such as `"C"`.
+- `(bred/buffer-mode [name])` → display name of the major mode, such as `"C"`.
 - `(bred/set-buffer-mode! name)` → ok. Case-insensitive; raises for an unknown name or a minor mode; runs `mode-hook`.
 - `(bred/mode-comment-prefix)` → comment opener for the active mode, such as `"// "`.
 - `(bred/define-mode! name [option value]...)` → `#t`. Defines a major mode, or replaces the one with that name.
@@ -560,9 +589,9 @@ is defined again.
 
 A special buffer is a read-only view that a procedure fills, such as a list or a report.
 
-- `(bred/create-special-buffer! name mode [#:revert proc])` → ok. Creates the buffer in that major mode without
-  switching to it, then calls `proc` to fill it. Calling it again replaces `proc` and refreshes the buffer. Raises when
-  an ordinary buffer has the name. `#f` when `proc` failed.
+- `(bred/create-special-buffer! name mode [#:revert proc] [#:writable #t])` → ok. Creates the buffer in that major
+  mode without switching to it, then calls `proc` to fill it. Calling it again replaces `proc` and refreshes the
+  buffer. Raises when an ordinary buffer has the name. `#f` when `proc` failed.
 - `(bred/revert-buffer! [name])` → ok. Without `name`, the same as `M-x revert-buffer`: calls the active buffer's revert
   procedure, or rereads its file. With `name`, calls that special buffer's procedure without switching to it.
 - `(bred/buffer-local-ref name [default])` → value of a variable of the active buffer, or `default` (`#f` when left
@@ -570,8 +599,9 @@ A special buffer is a read-only view that a procedure fills, such as a list or a
 - `(bred/buffer-local-set! name value)` → `#t`. Any value works and is kept as is, not copied. Variables survive a
   change of mode and go away with the buffer.
 
-A revert procedure takes no arguments and runs with its buffer active and writable. Afterwards the buffer is read-only
-and unmodified again, and point is back on the line it was on. `q` leaves a read-only buffer unless its mode binds `q`.
+A revert procedure takes no arguments and runs with its buffer active and writable. Afterwards the buffer is
+unmodified, read-only unless it was created with `#:writable #t`, and point is back on the line it was on. `q` leaves a
+read-only buffer unless its mode binds `q`.
 Special buffers written in C, such as Bagit status, handle their own keys before a major mode's keymap, but after those
 of minor modes.
 
@@ -588,6 +618,10 @@ of minor modes.
 - `(bred/bind-key! chord command)` → ok. `#f` when the chord does not parse.
 - `(bred/bind-cx! key command)` → ok. Same as binding `"C-x key"`.
 - `(bred/message! text)` → the text shown. Goes to the echo area and `*messages*`; cut at 240 bytes.
+- `(bred/bell! [text])` → `#f`. Rings the bell, shows `text` if given, and makes the running command count as failed.
+  Return it from a command that cannot do its job.
+- `(bred/show-help! text)` → ok. Shows `text` in `*help*`.
+- `(bred/last-command)` → name of the command that ran before the current one, or `""` when text was typed in between.
 - `(bred/messages [count])` → alist with `echo`, the echo area's text, and `messages`, the last `count` lines of
   `*messages*` (default 50), oldest first.
 
@@ -607,6 +641,8 @@ See [Prompts](#prompts) for the options. All of these return `#t` as soon as the
 - `(bred/read-file-name prompt proc [option value ...])` → `#t`. Completes file names and calls `proc` with an absolute
   path, or `""` when nothing was entered.
 - `(bred/y-or-n? prompt proc [#:on-cancel proc])` → `#t`. Calls `proc` with a boolean.
+- `(bred/read-char prompt proc [#:on-cancel proc])` → `#t`. Calls `proc` with the next printable character typed, as a
+  one-character string.
 
 ### Hooks and loading
 
@@ -650,20 +686,15 @@ Color slots:
 - Debugger: `dbg-bp-fg`, `dbg-bp-disabled-fg`, `dbg-bp-cond-fg`, `dbg-pc-bg`, `dbg-pc-fg`, `dbg-frame-bg`,
   `dbg-changed-fg`.
 
-### Search results
-
-- `(bred/show-occur! header body [source-name])` → ok. Shows `*occur*`. Each `body` line should look like
-  `buffer-name:line: text` so that `RET` can jump to it.
-- `(bred/prompt-regex-occur!)` → `#t`. Opens the built-in regex prompt.
-
 ### Project and compile
 
 - `(bred/project-root)` → root directory of the active buffer's project, or `""`.
 - `(bred/project-transient-dir)` → the temporary project directory, or `""`.
 - `(bred/project-set-transient-dir! dir)` → ok. `#f` as `dir` clears it.
 - `(bred/project-clear-transient-dir!)` → `#t`.
-- `(bred/compile! command [dir])` → ok, once started. Runs a shell command in the background, with output in
-  `*compilation*`. `dir` defaults to the project root.
+- `(bred/compile! command [dir [remember?]])` → ok, once started. Runs a shell command in the background, with output in
+  `*compilation*`. `dir` defaults to the project root. `remember?` `#f` leaves the command `bred/recompile!` repeats
+  alone.
 - `(bred/recompile!)` → ok. Repeats the last compile, or prompts when there is none.
 - `(bred/compile-kill!)` → ok. `#f` when nothing is running.
 - `(bred/compile-running?)` → `#t` while a compile is running.
@@ -683,6 +714,8 @@ is expanded. A program that cannot be started raises an error that names it.
 - `(bred/process-send! handle string)` → ok. `#f` when the process is gone or its input is closed.
 - `(bred/process-close-stdin! handle)` → ok. Closes its input once everything sent has been delivered.
 - `(bred/process-kill! handle)` → ok. Sends `SIGTERM`, then `SIGKILL` if it is still running two seconds later.
+- `(bred/process-interrupt! handle)` → ok. Sends `SIGINT` to the process and everything it started, like `C-c` in a
+  terminal. `#f` when it is gone.
 - `(bred/process-alive? handle)` → `#t` until the exit is delivered.
 - `(bred/process-list)` → list of the handles that are still alive.
 
@@ -765,18 +798,6 @@ stopping the request.
 
 - `(bred/http-start method url headers body timeout-ms on-output on-stderr on-exit)` → a process handle. Runs the request
   on a background thread and delivers what `curl --include` would print. The exit code is 28 after a timeout.
-
-### Make
-
-- `(bred/make-targets [filter [dir]])` → list of alists with `name`, `phony`, and `line`; empty without a Makefile.
-  `filter` is `"all"`, `"phony"`, or `"file"`.
-- `(bred/make-run! target [set-compile?])` → ok, once started. A true `set-compile?` also makes it the compile command.
-- `(bred/make-set-compile! target)` → ok. Makes the target the compile command without running it.
-- `(bred/make-set-var! name value)` → ok. Overrides a variable on later runs; an empty or `#f` value unsets it. Also
-  accepts one `"NAME=value"` string.
-- `(bred/make-toggle-var! name [on?])` → ok. Turns an override on or off; `#f` when it does not exist.
-- `(bred/make-clear-vars!)` → `#t`.
-- `(bred/make-vars)` → list of alists with `name`, `value`, and `enabled`.
 
 ### Git (bagit)
 
@@ -895,6 +916,62 @@ From `(bred extras)`, pure functions behind the commands of the same names:
 - `(bred/delete-duplicate-lines-text text)` → two values: the text and the number of lines removed.
 - `(bred/count-words-text text)` → three values: words, lines, and characters.
 - `(bred/regex-occur-matches pattern text)` → list of `(line-number . line)`. `pattern` is a string or an SRE.
+
+## Editor features in Scheme
+
+These commands are written in Scheme on top of the primitives above, so their libraries double as larger samples.
+`commands.scm` imports them, so everything below is also global. Each library's `bred/install-...!` registers its
+commands, modes, and keymaps; `commands.scm` calls them on every load, since a library body runs only once.
+
+From `(bred text)`, small string helpers. Columns in Bred count bytes, so use these with positions:
+
+- `(text-lines text)` → vector of the lines of `text`, without newlines. A trailing newline gives a last empty line.
+- `(byte-length string)` → length in UTF-8 bytes.
+- `(byte-substring string start [end])` → the substring between two byte offsets.
+- `(fail! text)` → `#f`. Same as `bred/bell!`.
+
+From `(bred edit)`: `indent-for-tab-command` and `dedent-line-or-region` for C-like and Lisp-like languages,
+`dabbrev-expand`, the registers (`C-x r SPC`, `j`, `s`, `i`), and the rectangles (`C-x r k`, `y`, `t`).
+
+From `(bred occur)`:
+
+- `(bred/show-occur! header body [source-name])` → ok. Shows `*occur*`. Each `body` line should look like
+  `buffer-name:line: text` so that `RET` can jump to it.
+
+From `(bred extras)`:
+
+- `(bred/prompt-regex-occur!)` → `#t`. Prompts for a regex and runs `bred/regex-occur!` with it.
+
+From `(bred xref)`, behind `M-.`, `M-,`, and `C-c i`:
+
+- `(bred/index-symbols language text file buffer-name)` → definitions in `text`, each a vector
+  `#(name file buffer-name line col kind)` with `line` and `col` counted from 1. Languages: `"C"`, `"Scheme"`,
+  `"Daybreak"`, and `"Markdown"`; others give `()`.
+- `(bred/symbol-at-point)` → the identifier at point, or `#f`.
+
+From `(bred make)`, behind `C-c m r`, `C-c m c`, and `C-c m v`:
+
+- `(bred/make-find-makefile [dir])` → path of the Makefile for `dir`, or for the active buffer: the nearest one up to the
+  project root, then the root, then the transient project directory. `#f` without one.
+- `(bred/make-targets [filter [dir]])` → list of alists with `name`, `phony`, and `line`; empty without a Makefile.
+  `filter` is `"all"`, `"phony"`, or `"file"`.
+- `(bred/make-parse text)` → the targets of a Makefile's text, as vectors `#(name phony? line)`.
+- `(bred/make-command target)` → the shell command that makes `target` with the enabled overrides.
+- `(bred/make-run! target [set-compile? [dir]])` → ok, once started. A true `set-compile?` also makes it the compile
+  command.
+- `(bred/make-set-compile! target [dir])` → ok. Makes the target the compile command without running it.
+- `(bred/make-set-var! name value)` → ok. Overrides a variable on later runs; an empty or `#f` value unsets it. Also
+  accepts one `"NAME=value"` string.
+- `(bred/make-toggle-var! name [on?])` → ok. Turns an override on or off; `#f` when it does not exist.
+- `(bred/make-clear-vars!)` → `#t`.
+- `(bred/make-vars)` → list of alists with `name`, `value`, and `enabled`.
+- `(bred/make-pick! filter compile?)` → `#t`. Opens the target picker; `C-t` or `M-f` cycles the filter and `M-RET`
+  sets the compile command.
+
+From `(bred shell)`: `M-x shell`, a writable `*shell*` buffer whose commands run through `/bin/sh` without blocking,
+`M-&` (`async-shell-command`), and `C-c C-c` (`shell-interrupt`).
+
+- `(bred/async-shell-command! [command])` → ok. Runs `command` in `*async-shell*`, or prompts for it.
 
 ## Worked examples
 
