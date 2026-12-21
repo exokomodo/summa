@@ -6,6 +6,7 @@
  */
 
 #include <bred/bred_mode.h>
+#include <bred/bred_props.h>
 #include <bred/bred_syntax.h>
 #include <komodo/km_cartridge.h>
 #include <stdbool.h>
@@ -43,6 +44,7 @@ typedef struct {
     uint64_t     rev_before;
     uint64_t     rev_after;
     uint64_t     group_id;
+    BredPropList props; /* what the text had when it was last deleted */
 } BredEditOp;
 
 typedef enum {
@@ -127,6 +129,12 @@ typedef struct BredBuffer {
     BredSyntaxCache             syntax_cache;
     struct TerminalKernelState* term;
 
+    BredPropList props;    /* text properties */
+    BredPropList overlays; /* latest last */
+    BredPropList cut;      /* properties of the text deleted last */
+    size_t       next_overlay_id;
+    bool         edit_refused; /* read-only text stopped an edit; the editor reports and clears it */
+
     BredButton* buttons;
     size_t      button_count;
     size_t      button_cap;
@@ -157,6 +165,12 @@ void              bred_buffer_clear_buttons(BredBuffer* buf);
 char* bred_buffer_to_string(const BredBuffer* buf, size_t* out_len);
 bool  bred_buffer_load_file(BredBuffer* buf, const char* path);
 bool  bred_buffer_save_file(BredBuffer* buf, const char* path_override);
+
+/* Attach a clone of `prop` to its range, clamped to the text. They work in read-only buffers and are not undo steps,
+ * but undoing a deletion brings back the properties of its text. Replacing all text drops both. */
+bool bred_buffer_put_property(BredBuffer* buf, const BredProp* prop);
+/* Returns the overlay's id, or 0 for an empty range. */
+size_t bred_buffer_add_overlay(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, unsigned face);
 
 void bred_buffer_set_time_ms(BredBuffer* buf, uint64_t now_ms);
 void bred_buffer_break_undo_coalesce(BredBuffer* buf);

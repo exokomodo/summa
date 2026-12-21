@@ -214,6 +214,7 @@ static void bred_ext_drop_owner(BredEditor* ed, uint32_t owner) {
         bred_ext_bind_remove(st->shadow_binds, &st->shadow_bind_count, s - 1u);
     }
     bred_modes_drop_owner(&ed->modes, owner);
+    bred_faces_drop_owner(&ed->faces, owner);
     bred_scheme_drop_owner_hooks(ed, owner);
     bred_timer_drop_owner(ed, owner);
 }
@@ -233,6 +234,8 @@ typedef struct {
     BredKeyBinding*   shadow_binds;
     size_t            shadow_bind_count;
     struct BredTimer* timers;
+    BredFaceDef*      face_defs;
+    size_t            face_def_count;
     BredTheme         custom_dark;
     BredTheme         custom_light;
     bool              has_custom_theme;
@@ -268,6 +271,7 @@ static void bred_ext_snapshot_free(BredExtSnapshot* snap) {
     bred_cmds_free(snap->shadow_cmds, snap->shadow_cmd_count);
     free(snap->binds);
     free(snap->shadow_binds);
+    free(snap->face_defs);
     for (size_t h = 0; h < BRED_HOOK_COUNT; ++h)
         bred_ext_hooks_free(&snap->hooks[h]);
     bred_timer_list_free(snap->timers);
@@ -287,6 +291,8 @@ static bool bred_ext_snapshot_take(const BredEditor* ed, BredExtSnapshot* snap) 
         .shadow_binds      = bred_ext_copy_array(st->shadow_binds, st->shadow_bind_count, sizeof(BredKeyBinding), &ok),
         .shadow_bind_count = st->shadow_bind_count,
         .timers            = bred_timer_list_copy(ed->timers, &ok),
+        .face_defs         = bred_ext_copy_array(ed->faces.defs, ed->faces.def_count, sizeof(BredFaceDef), &ok),
+        .face_def_count    = ed->faces.def_count,
         .custom_dark       = ed->custom_dark,
         .custom_light      = ed->custom_light,
         .has_custom_theme  = ed->has_custom_theme,
@@ -326,9 +332,12 @@ static void bred_ext_snapshot_restore(BredEditor* ed, BredExtSnapshot* snap) {
     bred_timer_list_free(ed->timers);
     ed->timers = snap->timers;
     bred_modes_restore(&ed->modes, &snap->modes);
-    ed->custom_dark      = snap->custom_dark;
-    ed->custom_light     = snap->custom_light;
-    ed->has_custom_theme = snap->has_custom_theme;
+    free(ed->faces.defs);
+    ed->faces.defs      = snap->face_defs;
+    ed->faces.def_count = ed->faces.def_cap = snap->face_def_count;
+    ed->custom_dark                         = snap->custom_dark;
+    ed->custom_light                        = snap->custom_light;
+    ed->has_custom_theme                    = snap->has_custom_theme;
 }
 
 /* ── Files ─── */

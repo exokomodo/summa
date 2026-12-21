@@ -83,11 +83,9 @@ static bool bred_hit_test_pane_pos(const BredEditor* ed,
     size_t col_off = (mx <= text_x) ? 0u : (size_t)((mx - text_x + char_w * 0.5f) / char_w);
 
     if (!ed->soft_wrap) {
-        size_t     line    = pane->scroll_line + vis_row;
-        const bool on_line = line < buf->line_count;
-        if (!on_line)
-            line = buf->line_count - 1u;
-        size_t col = pane->scroll_col + col_off;
+        size_t     line    = 0;
+        const bool on_line = bred_buffer_line_at_row(buf, pane->scroll_line, vis_row, &line);
+        size_t     col     = bred_buffer_visible_col(buf, line, pane->scroll_col, col_off);
         if (col > buf->lines[line].len)
             col = buf->lines[line].len;
         *out_line = line;
@@ -104,6 +102,8 @@ static bool bred_hit_test_pane_pos(const BredEditor* ed,
 
     size_t cur_row = 0;
     for (size_t li = pane->scroll_line; li < buf->line_count; ++li) {
+        if (bred_buffer_line_hidden(buf, li))
+            continue;
         const BredLine* ln     = &buf->lines[li];
         size_t          chunks = (ln->len == 0) ? 1u : ((ln->len + visible_cols - 1u) / visible_cols);
         if (vis_row < cur_row + chunks) {
@@ -532,20 +532,16 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
             if (buf && buf->kind == BRED_BUF_TERM)
                 return false;
             if (buf && buf->line_count > 0) {
-                size_t vis        = bred_pane_vis_lines_est(ed, p);
-                size_t max_scroll = buf->line_count > vis ? (buf->line_count - vis) : 0u;
-                int    delta      = (int)(input->scroll_y * 3.0f);
+                size_t vis = bred_pane_vis_lines_est(ed, p);
+                size_t max_scroll =
+                    bred_buffer_visible_line(buf, buf->line_count - 1u, 1 - (long)(vis > 0 ? vis : 1u));
+                int delta = (int)(input->scroll_y * 3.0f);
                 if (delta == 0)
                     delta = input->scroll_y > 0.0f ? 1 : -1;
-                if (delta > 0) {
-                    size_t up      = (size_t)delta;
-                    p->scroll_line = p->scroll_line > up ? (p->scroll_line - up) : 0u;
-                } else {
-                    size_t down = (size_t)(-delta);
-                    p->scroll_line += down;
-                    if (p->scroll_line > max_scroll)
-                        p->scroll_line = max_scroll;
-                }
+                const size_t from = p->scroll_line < buf->line_count ? p->scroll_line : buf->line_count - 1u;
+                p->scroll_line    = bred_buffer_visible_line(buf, from, -(long)delta);
+                if (delta < 0 && p->scroll_line > max_scroll)
+                    p->scroll_line = max_scroll;
                 p->ensure_cursor_visible = false;
             }
             return true;
@@ -919,7 +915,10 @@ static void bred_update_step(BredEditor* ed, const KmInputState* input) {
         if (has_printable && ap && bred_pane_ordered_region(ap, &l0, &c0, &l1, &c1) && !(l0 == l1 && c0 == c1)) {
             bred_buffer_undo_begin_group(buf);
             replaced_group = true;
-            bred_buffer_delete_range(buf, l0, c0, l1, c1, true);
+            if (!bred_buffer_delete_range(buf, l0, c0, l1, c1, true)) {
+                bred_buffer_undo_end_group(buf);
+                return;
+            }
             ap->mark_active     = false;
             ap->mark_from_shift = false;
         }
@@ -950,4 +949,10 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     bred_timer_note_input(ed, input);
     bred_update_step(ed, input);
     bred_scheme_run_pending_hooks(ed);
+    BredBuffer* buf = bred_editor_active_buffer(ed);
+    if (buf && buf->edit_refused) {
+        buf->edit_refused = false;
+        snprintf(ed->echo, sizeof(ed->echo), "Text is read-only");
+        ed->bell_triggered = true;
+    }
 }

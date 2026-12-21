@@ -164,7 +164,9 @@ struct SummaRegex {
     uint32_t             class_len;
     uint32_t             group_count;
     uint32_t             flags;
-    bool                 has_first_byte;
+    bool                 has_first; /* every match starts with a byte in `first` */
+    SummaRegexCharClass  first;
+    bool                 has_first_byte; /* there is only one such byte */
     uint8_t              first_byte;
     bool                 starts_with_start_text;
 };
@@ -1317,27 +1319,88 @@ static bool summa_regex__compile_node(SummaRegexCompiler* const c, const uint32_
     return false;
 }
 
+/* Collects the bytes a match can start with, by walking the program up to its first consuming instructions. */
 static void summa_regex__analyze_prefix(SummaRegex* const re) {
-    uint32_t pc    = 0u;
-    uint32_t steps = 0u;
-    while (pc < re->prog_len && steps < re->prog_len) {
-        const SummaRegexInst inst = re->prog[pc];
-        if (inst.op == SUMMA_REGEX__OP_SAVE) {
-            pc++;
-        } else if (inst.op == SUMMA_REGEX__OP_JMP) {
-            pc = inst.x;
-        } else if (inst.op == SUMMA_REGEX__OP_BYTE) {
-            re->has_first_byte = true;
-            re->first_byte     = inst.byte;
-            return;
-        } else if (inst.op == SUMMA_REGEX__OP_ASSERT && inst.byte == SUMMA_REGEX__ASSERT_START_TEXT) {
-            re->starts_with_start_text = true;
-            return;
-        } else {
-            return;
-        }
-        steps++;
+    uint32_t pc = 0u;
+    while (pc < re->prog_len && re->prog[pc].op == SUMMA_REGEX__OP_SAVE) {
+        pc++;
     }
+    if (pc < re->prog_len && re->prog[pc].op == SUMMA_REGEX__OP_ASSERT &&
+        re->prog[pc].byte == SUMMA_REGEX__ASSERT_START_TEXT) {
+        re->starts_with_start_text = true;
+        return;
+    }
+
+    bool* const     seen  = calloc(re->prog_len, sizeof(*seen));
+    uint32_t* const stack = malloc(((size_t)re->prog_len * 2u + 1u) * sizeof(*stack));
+    bool            known = seen && stack;
+    uint32_t        sp    = 0u;
+    if (known) {
+        stack[sp++] = 0u;
+    }
+    while (known && sp > 0u) {
+        pc = stack[--sp];
+        if (seen[pc]) {
+            continue;
+        }
+        seen[pc]                  = true;
+        const SummaRegexInst inst = re->prog[pc];
+        switch (inst.op) {
+        case SUMMA_REGEX__OP_JMP:
+            stack[sp++] = inst.x;
+            break;
+        case SUMMA_REGEX__OP_SPLIT:
+            stack[sp++] = inst.x;
+            stack[sp++] = inst.y;
+            break;
+        case SUMMA_REGEX__OP_SAVE:
+        case SUMMA_REGEX__OP_ASSERT: /* may fail, which only makes the set larger than it has to be */
+            stack[sp++] = pc + 1u;
+            break;
+        case SUMMA_REGEX__OP_BYTE:
+        case SUMMA_REGEX__OP_BYTE_ICASE:
+        case SUMMA_REGEX__OP_CLASS:
+            for (uint32_t b = 0u; b < 256u; b++) {
+                const uint8_t byte =
+                    inst.op == SUMMA_REGEX__OP_BYTE_ICASE ? summa_regex__ascii_lower((uint8_t)b) : (uint8_t)b;
+                if (inst.op == SUMMA_REGEX__OP_CLASS ? summa_regex__cc_has(&re->classes[inst.x], byte)
+                                                     : byte == inst.byte) {
+                    re->first.bits[b / 64u] |= UINT64_C(1) << (b % 64u);
+                }
+            }
+            break;
+        default: /* matches the empty string, or nearly any byte */
+            known = false;
+            break;
+        }
+    }
+    free(seen);
+    free(stack);
+    re->has_first  = known;
+    uint32_t count = 0u;
+    for (uint32_t b = 0u; known && b < 256u; b++) {
+        if (summa_regex__cc_has(&re->first, (uint8_t)b)) {
+            re->first_byte = (uint8_t)b;
+            count++;
+        }
+    }
+    re->has_first_byte = count == 1u;
+}
+
+/* The first position from `pos` on where a match can start, or SUMMA_REGEX__UNSET when there is none. */
+static size_t
+summa_regex__next_start(const SummaRegex* const re, const char* const text, const size_t len, size_t pos) {
+    if (!re->has_first) {
+        return pos;
+    }
+    if (re->has_first_byte) {
+        const char* const hit = pos < len ? (const char*)memchr(text + pos, re->first_byte, len - pos) : nullptr;
+        return hit ? (size_t)(hit - text) : SUMMA_REGEX__UNSET;
+    }
+    while (pos < len && !summa_regex__cc_has(&re->first, (uint8_t)text[pos])) {
+        pos++;
+    }
+    return pos < len ? pos : SUMMA_REGEX__UNSET;
 }
 
 /* ── Compilation API ─────────────────────────────────────────────────────── */
@@ -1492,7 +1555,6 @@ static void summa_regex__vm_free(SummaRegexVm* const vm) {
 }
 
 static bool summa_regex__vm_init(SummaRegexVm* const vm, const SummaRegex* const re, const bool need_caps) {
-    *vm                  = (SummaRegexVm){};
     const uint32_t p_len = re->prog_len;
     const uint32_t slots = need_caps ? re->group_count * 2u : 0u;
     vm->prog_len         = p_len;
@@ -1507,6 +1569,8 @@ static bool summa_regex__vm_init(SummaRegexVm* const vm, const SummaRegex* const
 
     if (p_len <= SUMMA_REGEX__INLINE_STATES && slots <= SUMMA_REGEX__INLINE_SLOTS &&
         list_caps_len <= SUMMA_REGEX__INLINE_CAPS_LEN && dfs_cap <= SUMMA_REGEX__INLINE_DFS_LEN) {
+        /* The other arrays are written before they are read, and too big to clear for every call. */
+        memset(vm->inline_seen_gen, 0, (size_t)p_len * sizeof(uint32_t));
         vm->use_heap  = false;
         vm->curr_pcs  = vm->inline_curr_pcs;
         vm->next_pcs  = vm->inline_next_pcs;
@@ -1521,7 +1585,13 @@ static bool summa_regex__vm_init(SummaRegexVm* const vm, const SummaRegex* const
         return true;
     }
 
-    vm->use_heap = true;
+    vm->use_heap  = true;
+    vm->heap_caps = nullptr;
+    vm->curr_caps = nullptr;
+    vm->next_caps = nullptr;
+    vm->work_caps = nullptr;
+    vm->init_caps = nullptr;
+    vm->best_caps = nullptr;
     size_t total_pcs_count;
     if (!summa_regex__mul_size((size_t)p_len, 2u, &total_pcs_count)) {
         return false;
@@ -1712,12 +1782,11 @@ static bool summa_regex__exec_vm(SummaRegexVm* const     vm,
     SummaRegexThreadList next = {.pcs = vm->next_pcs, .caps = vm->next_caps, .len = 0u};
 
     size_t pos = start_offset;
-    if (!anchored_start && re->has_first_byte && pos < len) {
-        const char* const hit = (const char*)memchr(text + pos, re->first_byte, len - pos);
-        if (!hit) {
+    if (!anchored_start) {
+        pos = summa_regex__next_start(re, text, len, pos);
+        if (pos == SUMMA_REGEX__UNSET) {
             return false;
         }
-        pos = (size_t)(hit - text);
     }
 
     uint32_t curr_gen = summa_regex__vm_next_gen(vm);
@@ -1725,15 +1794,12 @@ static bool summa_regex__exec_vm(SummaRegexVm* const     vm,
 
     for (; pos <= len; pos++) {
         if (!matched && (!anchored_start || pos == start_offset)) {
-            if (!anchored_start && curr.len == 0u && re->has_first_byte) {
-                if (pos >= len) {
+            if (!anchored_start && curr.len == 0u) {
+                const size_t start = summa_regex__next_start(re, text, len, pos);
+                if (start == SUMMA_REGEX__UNSET) {
                     break;
                 }
-                const char* const hit = (const char*)memchr(text + pos, re->first_byte, len - pos);
-                if (!hit) {
-                    break;
-                }
-                pos = (size_t)(hit - text);
+                pos = start;
             }
             summa_regex__add_thread(vm, re, &curr, 0u, vm->init_caps, text, len, pos, curr_gen, need_caps);
         }
@@ -1855,6 +1921,10 @@ static bool summa_regex__find_internal(const SummaRegex* const  re,
                                        SummaRegexMatch* const   out) {
     summa_regex__clear_match_outputs(caps, max_caps, out);
     if (!re || (!text && len > 0u) || len == SIZE_MAX || start_offset > len) {
+        return false;
+    }
+    /* Setting up the machine costs more than ruling out most texts. */
+    if (!anchored_start && summa_regex__next_start(re, text, len, start_offset) == SUMMA_REGEX__UNSET) {
         return false;
     }
 

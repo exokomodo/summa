@@ -8,6 +8,7 @@
 #include <bred/bred_bible.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_extension.h>
+#include <bred/bred_highlight.h>
 #include <bred/bred_make.h>
 #include <bred/bred_popup.h>
 #include <bred/bred_process.h>
@@ -813,7 +814,7 @@ typedef struct {
     size_t      offset;
 } BredThemeSlot;
 
-static bool bred_apply_theme_slot(BredTheme* th, const char* slot, KmColor col) {
+bool bred_theme_slot(const char* name, size_t* out_offset) {
     static const BredThemeSlot SLOTS[] = {
         {"bg", offsetof(BredTheme, bg)},
         {"bg-inactive", offsetof(BredTheme, bg_inactive)},
@@ -859,9 +860,8 @@ static bool bred_apply_theme_slot(BredTheme* th, const char* slot, KmColor col) 
         {"dbg-changed-fg", offsetof(BredTheme, dbg_changed_fg)},
     };
     for (size_t i = 0; i < sizeof(SLOTS) / sizeof(SLOTS[0]); ++i) {
-        if (strcmp(SLOTS[i].name, slot) == 0) {
-            KmColor* ptr = (KmColor*)((char*)th + SLOTS[i].offset);
-            *ptr         = col;
+        if (strcmp(SLOTS[i].name, name) == 0) {
+            *out_offset = SLOTS[i].offset;
             return true;
         }
     }
@@ -920,6 +920,15 @@ static bool bred_hv_truthy(const KmHostValue* v) {
     return v->kind != KM_HOST_NIL;
 }
 
+/* Whether read-only text stopped the edit just tried; sets the error message then. */
+static bool bred_scm_edit_refused(BredBuffer* buf, bool ok, char* err, size_t err_cap) {
+    if (ok || !buf->edit_refused)
+        return false;
+    buf->edit_refused = false;
+    snprintf(err, err_cap, "text is read-only");
+    return true;
+}
+
 static bool
 bred_scm_insert(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     BredEditor* ed  = ud;
@@ -943,6 +952,8 @@ bred_scm_insert(size_t argc, const KmHostValue* argv, KmHostValue* out, char* er
     size_t bcol    = buf->cursor_col;
     size_t bllen   = buf->lines[bline].len;
     bool   ok      = bred_buffer_insert_text(buf, str, strlen(str), true);
+    if (bred_scm_edit_refused(buf, ok, err, err_cap))
+        return false;
     bred_editor_sync_pane_from_buf(ed);
     bred_editor_adjust_other_panes(ed, buf_idx, blines, bline, bcol, bllen);
     *out = km_host_bool(ok);
@@ -1244,6 +1255,8 @@ bred_scm_replace_region(size_t argc, const KmHostValue* argv, KmHostValue* out, 
     size_t bcol    = buf->cursor_col;
     size_t bllen   = buf->lines[bline].len;
     bool   ok      = bred_buffer_replace_range(buf, l0, c0, l1, c1, txt, strlen(txt), true);
+    if (bred_scm_edit_refused(buf, ok, err, err_cap))
+        return false;
     if (ok) {
         ap->mark_active     = false;
         ap->mark_from_shift = false;
@@ -1276,6 +1289,8 @@ bred_scm_delete_region(size_t argc, const KmHostValue* argv, KmHostValue* out, c
     size_t bcol    = buf->cursor_col;
     size_t bllen   = buf->lines[bline].len;
     bool   ok      = bred_buffer_delete_range(buf, l0, c0, l1, c1, true);
+    if (bred_scm_edit_refused(buf, ok, err, err_cap))
+        return false;
     if (ok) {
         ap->mark_active     = false;
         ap->mark_from_shift = false;
@@ -1734,12 +1749,14 @@ bred_scm_set_theme_color(size_t argc, const KmHostValue* argv, KmHostValue* out,
     else if (which && strcmp(which, "light") == 0)
         target = &ed->custom_light;
 
-    if (!bred_apply_theme_slot(target, slot, km_color_rgba(r, g, b, a))) {
+    size_t offset = 0;
+    if (!bred_theme_slot(slot, &offset)) {
         snprintf(err, err_cap, "unknown theme color slot: %.64s", slot);
         return false;
     }
-    ed->has_custom_theme = true;
-    *out                 = km_host_bool(true);
+    *(KmColor*)((char*)target + offset) = km_color_rgba(r, g, b, a);
+    ed->has_custom_theme                = true;
+    *out                                = km_host_bool(true);
     return true;
 }
 
@@ -1752,7 +1769,8 @@ static bool bred_scm_reset_theme_colors(
     BredEditor* ed   = ud;
     ed->custom_dark  = bred_theme_default(true);
     ed->custom_light = bred_theme_default(false);
-    *out             = km_host_bool(true);
+    bred_faces_drop_theme(&ed->faces);
+    *out = km_host_bool(true);
     return true;
 }
 
@@ -2984,6 +3002,7 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/set-buffer-mode!", bred_scm_set_buffer_mode},
         {"bred/define-mode!", bred_scm_define_mode},
         {"bred/define-minor-mode!", bred_scm_define_minor_mode},
+        {"bred/define-highlighter!", bred_scm_define_highlighter},
         {"bred/toggle-minor-mode!", bred_scm_toggle_minor_mode},
         {"bred/buffer-minor-modes", bred_scm_buffer_minor_modes},
         {"bred/mode-comment-prefix", bred_scm_mode_comment_prefix},
@@ -3027,6 +3046,14 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/set-mode-line!", bred_scm_set_mode_line},
         {"bred/set-header-line!", bred_scm_set_header_line},
         {"bred/add-button!", bred_scm_add_button},
+        {"bred/put-text-property!", bred_scm_put_text_property},
+        {"bred/get-text-property", bred_scm_get_text_property},
+        {"bred/remove-text-properties!", bred_scm_remove_text_properties},
+        {"bred/make-overlay!", bred_scm_make_overlay},
+        {"bred/delete-overlay!", bred_scm_delete_overlay},
+        {"bred/clear-overlays!", bred_scm_clear_overlays},
+        {"bred/define-face!", bred_scm_define_face},
+        {"bred/set-theme-face!", bred_scm_set_theme_face},
         {"bred/theme-toggle!", bred_scm_theme_toggle},
         {"bred/set-theme-color!", bred_scm_set_theme_color},
         {"bred/reset-theme-colors!", bred_scm_reset_theme_colors},
@@ -3159,6 +3186,8 @@ void bred_scheme_attach(BredEditor* ed) {
         ed->scheme, core_parts, 2u, lib_entries, sizeof(lib_entries) / sizeof(lib_entries[0]));
     (void)km_cartridge_keep_native_args(ed->scheme, "bred/buffer-local-ref", 1u);
     (void)km_cartridge_keep_native_args(ed->scheme, "bred/buffer-local-set!", 1u);
+    (void)km_cartridge_keep_native_args(ed->scheme, "bred/put-text-property!", 5u);
+    (void)km_cartridge_keep_native_args(ed->scheme, "bred/get-text-property", 3u);
     bred_dbg_scheme_attach(ed);
     bred_scheme_register_summa_libs(ed);
 }

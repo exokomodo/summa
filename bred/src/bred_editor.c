@@ -3154,6 +3154,7 @@ void bred_editor_free(BredEditor* ed) {
     bred_cmds_free(ed->cmds, ed->cmd_count);
     free(ed->binds);
     bred_modes_free(&ed->modes);
+    bred_faces_free(&ed->faces);
     bred_minibuffer_free(ed);
     bred_project_free(ed);
     bred_xref_free(ed);

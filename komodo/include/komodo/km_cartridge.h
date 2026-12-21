@@ -90,7 +90,11 @@ KmHostValue km_host_bytevector_dup(const uint8_t* bytes, size_t len);
 KmHostValue km_host_value_clone(const KmHostValue* src);
 /* True when both values are the same procedure (eq?); false for any other kind. */
 bool km_host_proc_same(const KmHostValue* a, const KmHostValue* b);
-void km_host_value_free(KmHostValue* val);
+/* True when both hold an equal boolean, exact integer, symbol, or string as KM_HOST_VALUE. */
+bool km_host_value_same(const KmHostValue* a, const KmHostValue* b);
+/* Converts a KM_HOST_VALUE the way native arguments are; clones any other kind. */
+KmHostValue km_host_value_convert(const KmHostValue* val);
+void        km_host_value_free(KmHostValue* val);
 
 KmCartridge* km_cartridge_create(KmEngine* engine);
 void         km_cartridge_destroy(KmCartridge* cart);
@@ -101,6 +105,9 @@ bool         km_cartridge_define_native(KmCartridge* cart, const char* name, KmH
  * the Scheme value itself. Returning one, or a clone, hands back the same value. False when there is no such native.
  */
 bool km_cartridge_keep_native_args(KmCartridge* cart, const char* name, size_t first);
+/* While locked, every host native and km/host-call raises an error, so that Scheme code can run without changing the
+ * host. Returns the state it had. */
+bool km_cartridge_lock_host(KmCartridge* cart, bool locked);
 /* Name of the index-th host native registered on cart, or nullptr past the end. A name registered both
  * globally and in a library is listed twice. */
 const char* km_cartridge_native_name(const KmCartridge* cart, size_t index);

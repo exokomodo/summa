@@ -25,6 +25,8 @@ cc_library(
         "src/bred_editor.c",
         "src/bred_ergo.c",
         "src/bred_extension.c",
+        "src/bred_face.c",
+        "src/bred_highlight.c",
         "src/bred_http.c",
         "src/bred_input.c",
         "src/bred_keymap.c",
@@ -35,6 +37,7 @@ cc_library(
         "src/bred_popup.c",
         "src/bred_process.c",
         "src/bred_project.c",
+        "src/bred_props.c",
         "src/bred_render.c",
         "src/bred_scheme.c",
         "src/bred_scheme_libs.c",
@@ -60,6 +63,8 @@ cc_library(
         "include/bred/bred_editor.h",
         "include/bred/bred_ergo.h",
         "include/bred/bred_extension.h",
+        "include/bred/bred_face.h",
+        "include/bred/bred_highlight.h",
         "include/bred/bred_http.h",
         "include/bred/bred_keymap.h",
         "include/bred/bred_macro.h",
@@ -68,6 +73,7 @@ cc_library(
         "include/bred/bred_popup.h",
         "include/bred/bred_process.h",
         "include/bred/bred_project.h",
+        "include/bred/bred_props.h",
         "include/bred/bred_scheme.h",
         "include/bred/bred_shell.h",
         "include/bred/bred_split.h",
@@ -202,6 +208,21 @@ cc_test(
         "lisp/EXTENDING.md",
         "//komodo:tests/data/test_mono.ttf",
     ],
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
+    name = "bred_face_test",
+    srcs = ["tests/bred_face.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]),
     deps = [
         ":core",
         "//:summa",

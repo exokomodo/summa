@@ -1,4 +1,5 @@
 #include <bred/bred_buffer.h>
+#include <bred/bred_highlight.h>
 #include <bred/bred_syntax.h>
 #include <ctype.h>
 #include <stdlib.h>
@@ -13,7 +14,7 @@ void bred_span_list_free(BredSpanList* list) {
     list->cap   = 0;
 }
 
-static void bred_emit_span(BredSpanList* out, size_t start, size_t len, BredTokKind kind) {
+void bred_span_push(BredSpanList* out, size_t start, size_t len, unsigned kind) {
     if (!out || len == 0)
         return;
     if (out->count > 0) {
@@ -240,15 +241,15 @@ static void bred_tok_clojure(const char* text, size_t len, BredLexState* st, Bre
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == ';') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 1u < len && text[i] == '#' && text[i + 1u] == '_') {
-            bred_emit_span(out, i, 2u, BRED_TOK_COMMENT);
+            bred_span_push(out, i, 2u, BRED_TOK_COMMENT);
             i += 2u;
             continue;
         }
@@ -267,7 +268,7 @@ static void bred_tok_clojure(const char* text, size_t len, BredLexState* st, Bre
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '"') {
@@ -284,7 +285,7 @@ static void bred_tok_clojure(const char* text, size_t len, BredLexState* st, Bre
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '\\') {
@@ -294,14 +295,14 @@ static void bred_tok_clojure(const char* text, size_t len, BredLexState* st, Bre
                 while (i < len && !bred_is_clj_delim((unsigned char)text[i]))
                     i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '^') {
             size_t start = i++;
             while (i < len && !bred_is_clj_delim((unsigned char)text[i]))
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_PREPROC);
+            bred_span_push(out, start, i - start, BRED_TOK_PREPROC);
             continue;
         }
         if (text[i] == ':') {
@@ -310,13 +311,13 @@ static void bred_tok_clojure(const char* text, size_t len, BredLexState* st, Bre
                 i++;
             while (i < len && !bred_is_clj_delim((unsigned char)text[i]))
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_CONSTANT);
+            bred_span_push(out, start, i - start, BRED_TOK_CONSTANT);
             continue;
         }
         if (text[i] == '(' || text[i] == ')' || text[i] == '[' || text[i] == ']' || text[i] == '{' || text[i] == '}' ||
             text[i] == '\'' || text[i] == '`' || text[i] == '~' || text[i] == '@' || text[i] == ',') {
             size_t n = (text[i] == '~' && i + 1u < len && text[i + 1u] == '@') ? 2u : 1u;
-            bred_emit_span(out, i, n, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, n, BRED_TOK_OPERATOR);
             i += n;
             continue;
         }
@@ -324,14 +325,14 @@ static void bred_tok_clojure(const char* text, size_t len, BredLexState* st, Bre
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
         size_t start = i;
         while (i < len && !bred_is_clj_delim((unsigned char)text[i]))
             i++;
         if (i == start) {
-            bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
             i++;
             continue;
         }
@@ -350,15 +351,15 @@ static void bred_tok_clojure(const char* text, size_t len, BredLexState* st, Bre
             }
         }
         if (is_num) {
-            bred_emit_span(out, start, wlen, BRED_TOK_NUMBER);
+            bred_span_push(out, start, wlen, BRED_TOK_NUMBER);
         } else if (bred_word_in_list(text + start, wlen, KWS, sizeof(KWS) / sizeof(KWS[0]))) {
-            bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+            bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
         } else if (bred_word_in_list(text + start, wlen, BUILTINS, sizeof(BUILTINS) / sizeof(BUILTINS[0]))) {
-            bred_emit_span(out, start, wlen, BRED_TOK_BUILTIN);
+            bred_span_push(out, start, wlen, BRED_TOK_BUILTIN);
         } else if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-            bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+            bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
         } else {
-            bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
         }
     }
 }
@@ -396,7 +397,7 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (st->block_comment_depth > 0) {
@@ -414,7 +415,7 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (st->in_string) {
@@ -430,11 +431,11 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '/') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '*') {
@@ -454,7 +455,7 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if ((i == 0 || (out->count == 1 && out->items[0].kind == BRED_TOK_DEFAULT)) &&
@@ -474,7 +475,7 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_PREPROC);
+            bred_span_push(out, start, i - start, BRED_TOK_PREPROC);
             continue;
         }
         /* Raw string r"...", r#"..."#, br"...", br#"..."# */
@@ -502,7 +503,7 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
                     }
                     i++;
                 }
-                bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+                bred_span_push(out, start, i - start, BRED_TOK_STRING);
                 continue;
             }
         }
@@ -522,7 +523,7 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '"') {
@@ -539,7 +540,7 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         /* Char literal 'x', '\n', '\u{...}' vs lifetime 'a */
@@ -568,23 +569,23 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
                 i += 3u;
             }
             if (is_ch) {
-                bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+                bred_span_push(out, start, i - start, BRED_TOK_STRING);
                 continue;
             }
             if (i + 1u < len && bred_is_c_ident_start((unsigned char)text[i + 1u])) {
                 i++;
                 while (i < len && bred_is_c_ident_cont((unsigned char)text[i]))
                     i++;
-                bred_emit_span(out, start, i - start, BRED_TOK_TYPE);
+                bred_span_push(out, start, i - start, BRED_TOK_TYPE);
                 continue;
             }
-            bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
             i++;
             continue;
         }
         if (isdigit((unsigned char)text[i])) {
             size_t n = bred_scan_number_ext(text, len, i, true, false);
-            bred_emit_span(out, i, n, BRED_TOK_NUMBER);
+            bred_span_push(out, i, n, BRED_TOK_NUMBER);
             i += n;
             continue;
         }
@@ -595,15 +596,15 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
             size_t wlen = i - start;
             if (i < len && text[i] == '!' && (i + 1u == len || text[i + 1u] != '=')) {
                 i++;
-                bred_emit_span(out, start, i - start, BRED_TOK_BUILTIN);
+                bred_span_push(out, start, i - start, BRED_TOK_BUILTIN);
             } else if (bred_word_in_list(text + start, wlen, KWS, sizeof(KWS) / sizeof(KWS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+                bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
             } else if (bred_word_in_list(text + start, wlen, TYPES, sizeof(TYPES) / sizeof(TYPES[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_TYPE);
+                bred_span_push(out, start, wlen, BRED_TOK_TYPE);
             } else if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -611,10 +612,10 @@ static void bred_tok_rust(const char* text, size_t len, BredLexState* st, BredSp
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -664,7 +665,7 @@ static void bred_tok_go(const char* text, size_t len, BredLexState* st, BredSpan
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (st->block_comment_depth > 0) {
@@ -677,7 +678,7 @@ static void bred_tok_go(const char* text, size_t len, BredLexState* st, BredSpan
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (st->in_string) {
@@ -694,11 +695,11 @@ static void bred_tok_go(const char* text, size_t len, BredLexState* st, BredSpan
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '/') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '*') {
@@ -713,7 +714,7 @@ static void bred_tok_go(const char* text, size_t len, BredLexState* st, BredSpan
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (text[i] == '`') {
@@ -727,7 +728,7 @@ static void bred_tok_go(const char* text, size_t len, BredLexState* st, BredSpan
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '"' || text[i] == '\'') {
@@ -746,12 +747,12 @@ static void bred_tok_go(const char* text, size_t len, BredLexState* st, BredSpan
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (isdigit((unsigned char)text[i])) {
             size_t n = bred_scan_number_ext(text, len, i, false, true);
-            bred_emit_span(out, i, n, BRED_TOK_NUMBER);
+            bred_span_push(out, i, n, BRED_TOK_NUMBER);
             i += n;
             continue;
         }
@@ -761,15 +762,15 @@ static void bred_tok_go(const char* text, size_t len, BredLexState* st, BredSpan
                 i++;
             size_t wlen = i - start;
             if (bred_word_in_list(text + start, wlen, KWS, sizeof(KWS) / sizeof(KWS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+                bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
             } else if (bred_word_in_list(text + start, wlen, TYPES, sizeof(TYPES) / sizeof(TYPES[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_TYPE);
+                bred_span_push(out, start, wlen, BRED_TOK_TYPE);
             } else if (bred_word_in_list(text + start, wlen, BUILTINS, sizeof(BUILTINS) / sizeof(BUILTINS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_BUILTIN);
+                bred_span_push(out, start, wlen, BRED_TOK_BUILTIN);
             } else if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -777,10 +778,10 @@ static void bred_tok_go(const char* text, size_t len, BredLexState* st, BredSpan
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -848,7 +849,7 @@ static void bred_tok_js_ts(const char* text, size_t len, BredLexState* st, BredS
 
     size_t i = 0;
     if (len >= 2u && text[0] == '#' && text[1] == '!') {
-        bred_emit_span(out, 0, len, BRED_TOK_PREPROC);
+        bred_span_push(out, 0, len, BRED_TOK_PREPROC);
         return;
     }
     while (i < len) {
@@ -865,7 +866,7 @@ static void bred_tok_js_ts(const char* text, size_t len, BredLexState* st, BredS
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (st->block_comment_depth > 0) {
@@ -878,7 +879,7 @@ static void bred_tok_js_ts(const char* text, size_t len, BredLexState* st, BredS
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (st->in_string) {
@@ -895,11 +896,11 @@ static void bred_tok_js_ts(const char* text, size_t len, BredLexState* st, BredS
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '/') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '*') {
@@ -914,14 +915,14 @@ static void bred_tok_js_ts(const char* text, size_t len, BredLexState* st, BredS
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (text[i] == '@') {
             size_t start = i++;
             while (i < len && bred_is_js_ident_cont((unsigned char)text[i]))
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_PREPROC);
+            bred_span_push(out, start, i - start, BRED_TOK_PREPROC);
             continue;
         }
         if (text[i] == '`') {
@@ -938,7 +939,7 @@ static void bred_tok_js_ts(const char* text, size_t len, BredLexState* st, BredS
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '"' || text[i] == '\'') {
@@ -957,12 +958,12 @@ static void bred_tok_js_ts(const char* text, size_t len, BredLexState* st, BredS
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (isdigit((unsigned char)text[i])) {
             size_t n = bred_scan_number_ext(text, len, i, false, true);
-            bred_emit_span(out, i, n, BRED_TOK_NUMBER);
+            bred_span_push(out, i, n, BRED_TOK_NUMBER);
             i += n;
             continue;
         }
@@ -973,15 +974,15 @@ static void bred_tok_js_ts(const char* text, size_t len, BredLexState* st, BredS
             size_t wlen = i - start;
             if (bred_word_in_list(text + start, wlen, JS_KWS, sizeof(JS_KWS) / sizeof(JS_KWS[0])) ||
                 (is_ts && bred_word_in_list(text + start, wlen, TS_KWS, sizeof(TS_KWS) / sizeof(TS_KWS[0])))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+                bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
             } else if (is_ts && bred_word_in_list(text + start, wlen, TYPES, sizeof(TYPES) / sizeof(TYPES[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_TYPE);
+                bred_span_push(out, start, wlen, BRED_TOK_TYPE);
             } else if (bred_word_in_list(text + start, wlen, BUILTINS, sizeof(BUILTINS) / sizeof(BUILTINS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_BUILTIN);
+                bred_span_push(out, start, wlen, BRED_TOK_BUILTIN);
             } else if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -989,10 +990,10 @@ static void bred_tok_js_ts(const char* text, size_t len, BredLexState* st, BredS
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -1010,7 +1011,7 @@ static void bred_tok_html(const char* text, size_t len, BredLexState* st, BredSp
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (st->in_tag) {
@@ -1025,24 +1026,24 @@ static void bred_tok_html(const char* text, size_t len, BredLexState* st, BredSp
                     }
                     i++;
                 }
-                bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+                bred_span_push(out, start, i - start, BRED_TOK_STRING);
                 continue;
             }
             if (text[i] <= ' ') {
                 size_t start = i;
                 while (i < len && text[i] <= ' ')
                     i++;
-                bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
                 continue;
             }
             if (i + 1u < len && text[i] == '/' && text[i + 1u] == '>') {
-                bred_emit_span(out, i, 2u, BRED_TOK_OPERATOR);
+                bred_span_push(out, i, 2u, BRED_TOK_OPERATOR);
                 i += 2u;
                 st->in_tag = false;
                 continue;
             }
             if (text[i] == '>') {
-                bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+                bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
                 i++;
                 st->in_tag = false;
                 continue;
@@ -1060,11 +1061,11 @@ static void bred_tok_html(const char* text, size_t len, BredLexState* st, BredSp
                     }
                     i++;
                 }
-                bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+                bred_span_push(out, start, i - start, BRED_TOK_STRING);
                 continue;
             }
             if (text[i] == '=') {
-                bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+                bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
                 i++;
                 continue;
             }
@@ -1074,10 +1075,10 @@ static void bred_tok_html(const char* text, size_t len, BredLexState* st, BredSp
                 i++;
             }
             if (i == start) {
-                bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+                bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
                 i++;
             } else {
-                bred_emit_span(out, start, i - start, BRED_TOK_BUILTIN);
+                bred_span_push(out, start, i - start, BRED_TOK_BUILTIN);
             }
             continue;
         }
@@ -1093,7 +1094,7 @@ static void bred_tok_html(const char* text, size_t len, BredLexState* st, BredSp
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (i + 1u < len && text[i] == '<' && (text[i + 1u] == '!' || text[i + 1u] == '?')) {
@@ -1102,18 +1103,18 @@ static void bred_tok_html(const char* text, size_t len, BredLexState* st, BredSp
                 i++;
             if (i < len)
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_PREPROC);
+            bred_span_push(out, start, i - start, BRED_TOK_PREPROC);
             continue;
         }
         if (text[i] == '<') {
             size_t op_len = (i + 1u < len && text[i + 1u] == '/') ? 2u : 1u;
-            bred_emit_span(out, i, op_len, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, op_len, BRED_TOK_OPERATOR);
             i += op_len;
             size_t tstart = i;
             while (i < len && (isalnum((unsigned char)text[i]) || text[i] == '-' || text[i] == '_' || text[i] == ':'))
                 i++;
             if (i > tstart) {
-                bred_emit_span(out, tstart, i - tstart, BRED_TOK_KEYWORD);
+                bred_span_push(out, tstart, i - tstart, BRED_TOK_KEYWORD);
                 st->in_tag = true;
             }
             continue;
@@ -1124,16 +1125,16 @@ static void bred_tok_html(const char* text, size_t len, BredLexState* st, BredSp
                 i++;
             if (i < len && text[i] == ';') {
                 i++;
-                bred_emit_span(out, start, i - start, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, i - start, BRED_TOK_CONSTANT);
             } else {
-                bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             }
             continue;
         }
         size_t start = i++;
         while (i < len && text[i] != '<' && text[i] != '&')
             i++;
-        bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+        bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
     }
 }
 
@@ -1154,7 +1155,7 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (st->in_string) {
@@ -1171,7 +1172,7 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '*') {
@@ -1186,11 +1187,11 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '/') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (text[i] == '"' || text[i] == '\'') {
@@ -1209,19 +1210,19 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '@') {
             size_t start = i++;
             while (i < len && (isalnum((unsigned char)text[i]) || text[i] == '-' || text[i] == '_'))
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_PREPROC);
+            bred_span_push(out, start, i - start, BRED_TOK_PREPROC);
             continue;
         }
         if (text[i] == '!' && i + 10u <= len && memcmp(text + i, "!important", 10) == 0 &&
             (i + 10u == len || (!isalnum((unsigned char)text[i + 10u]) && text[i + 10u] != '-'))) {
-            bred_emit_span(out, i, 10u, BRED_TOK_KEYWORD);
+            bred_span_push(out, i, 10u, BRED_TOK_KEYWORD);
             i += 10u;
             continue;
         }
@@ -1235,7 +1236,7 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
             }
             size_t hlen   = i - start - 1u;
             bool   is_col = hex && (hlen == 3u || hlen == 4u || hlen == 6u || hlen == 8u);
-            bred_emit_span(out, start, i - start, is_col ? BRED_TOK_CONSTANT : BRED_TOK_TYPE);
+            bred_span_push(out, start, i - start, is_col ? BRED_TOK_CONSTANT : BRED_TOK_TYPE);
             continue;
         }
         if (i + 1u < len && text[i] == '-' && text[i + 1u] == '-') {
@@ -1243,7 +1244,7 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
             i += 2u;
             while (i < len && (isalnum((unsigned char)text[i]) || text[i] == '-' || text[i] == '_'))
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_BUILTIN);
+            bred_span_push(out, start, i - start, BRED_TOK_BUILTIN);
             continue;
         }
         if (text[i] == '.' &&
@@ -1251,7 +1252,7 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
             size_t start = i++;
             while (i < len && (isalnum((unsigned char)text[i]) || text[i] == '-' || text[i] == '_'))
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_TYPE);
+            bred_span_push(out, start, i - start, BRED_TOK_TYPE);
             continue;
         }
         if (text[i] == ':' && i + 1u < len &&
@@ -1261,7 +1262,7 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
                 i++;
             while (i < len && (isalnum((unsigned char)text[i]) || text[i] == '-' || text[i] == '_'))
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_KEYWORD);
+            bred_span_push(out, start, i - start, BRED_TOK_KEYWORD);
             continue;
         }
         if (isdigit((unsigned char)text[i]) ||
@@ -1271,7 +1272,7 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
                 i++;
             while (i < len && bred_is_css_unit_char((unsigned char)text[i]))
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_NUMBER);
+            bred_span_push(out, start, i - start, BRED_TOK_NUMBER);
             continue;
         }
         if (isalpha((unsigned char)text[i]) || text[i] == '-' || text[i] == '_') {
@@ -1283,11 +1284,11 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
             while (p < len && (text[p] == ' ' || text[p] == '\t'))
                 p++;
             if (i < len && text[i] == '(') {
-                bred_emit_span(out, start, wlen, BRED_TOK_BUILTIN);
+                bred_span_push(out, start, wlen, BRED_TOK_BUILTIN);
             } else if (p < len && text[p] == ':' && (p + 1u >= len || text[p + 1u] != ':')) {
-                bred_emit_span(out, start, wlen, BRED_TOK_TYPE);
+                bred_span_push(out, start, wlen, BRED_TOK_TYPE);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -1295,10 +1296,10 @@ static void bred_tok_css(const char* text, size_t len, BredLexState* st, BredSpa
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -1318,11 +1319,11 @@ static void bred_tok_json(const char* text, size_t len, BredLexState* st, BredSp
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '/') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '*') {
@@ -1337,7 +1338,7 @@ static void bred_tok_json(const char* text, size_t len, BredLexState* st, BredSp
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (text[i] == '"') {
@@ -1356,7 +1357,7 @@ static void bred_tok_json(const char* text, size_t len, BredLexState* st, BredSp
             while (p < len && (text[p] == ' ' || text[p] == '\t'))
                 p++;
             BredTokKind kind = (p < len && text[p] == ':') ? BRED_TOK_TYPE : BRED_TOK_STRING;
-            bred_emit_span(out, start, i - start, kind);
+            bred_span_push(out, start, i - start, kind);
             continue;
         }
         if (isdigit((unsigned char)text[i]) ||
@@ -1365,7 +1366,7 @@ static void bred_tok_json(const char* text, size_t len, BredLexState* st, BredSp
             if (text[i] == '-')
                 i++;
             i += bred_scan_number_ext(text, len, i, false, false);
-            bred_emit_span(out, start, i - start, BRED_TOK_NUMBER);
+            bred_span_push(out, start, i - start, BRED_TOK_NUMBER);
             continue;
         }
         if (isalpha((unsigned char)text[i])) {
@@ -1374,9 +1375,9 @@ static void bred_tok_json(const char* text, size_t len, BredLexState* st, BredSp
                 i++;
             size_t wlen = i - start;
             if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -1384,10 +1385,10 @@ static void bred_tok_json(const char* text, size_t len, BredLexState* st, BredSp
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -1413,7 +1414,7 @@ static void bred_tok_yaml(const char* text, size_t len, BredLexState* st, BredSp
     (void)st;
     if (len >= 3u && (memcmp(text, "---", 3) == 0 || memcmp(text, "...", 3) == 0) &&
         (len == 3u || text[3] == ' ' || text[3] == '\t')) {
-        bred_emit_span(out, 0, len, BRED_TOK_PREPROC);
+        bred_span_push(out, 0, len, BRED_TOK_PREPROC);
         return;
     }
 
@@ -1421,13 +1422,13 @@ static void bred_tok_yaml(const char* text, size_t len, BredLexState* st, BredSp
     while (i < len && (text[i] == ' ' || text[i] == '\t'))
         i++;
     if (i > 0)
-        bred_emit_span(out, 0, i, BRED_TOK_DEFAULT);
+        bred_span_push(out, 0, i, BRED_TOK_DEFAULT);
     if (i < len && text[i] == '#') {
-        bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+        bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
         return;
     }
     if (i + 1u < len && text[i] == '-' && (text[i + 1u] == ' ' || text[i + 1u] == '\t')) {
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
         while (i < len && (text[i] == ' ' || text[i] == '\t'))
             i++;
@@ -1442,10 +1443,10 @@ static void bred_tok_yaml(const char* text, size_t len, BredLexState* st, BredSp
             size_t ke = i;
             while (ke > ks && (text[ke - 1u] == ' ' || text[ke - 1u] == '\t'))
                 ke--;
-            bred_emit_span(out, ks, ke - ks, BRED_TOK_KEYWORD);
+            bred_span_push(out, ks, ke - ks, BRED_TOK_KEYWORD);
             if (ke < i)
-                bred_emit_span(out, ke, i - ke, BRED_TOK_DEFAULT);
-            bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+                bred_span_push(out, ke, i - ke, BRED_TOK_DEFAULT);
+            bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
             i++;
         } else {
             i = ks;
@@ -1455,7 +1456,7 @@ static void bred_tok_yaml(const char* text, size_t len, BredLexState* st, BredSp
     while (i < len) {
         if (text[i] == '#') {
             if (i == 0 || text[i - 1u] == ' ' || text[i - 1u] == '\t') {
-                bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+                bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
                 break;
             }
         }
@@ -1472,18 +1473,18 @@ static void bred_tok_yaml(const char* text, size_t len, BredLexState* st, BredSp
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '&' || text[i] == '*' || text[i] == '!') {
             size_t start = i++;
             while (i < len && text[i] > ' ' && text[i] != ',' && text[i] != ']' && text[i] != '}')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_TYPE);
+            bred_span_push(out, start, i - start, BRED_TOK_TYPE);
             continue;
         }
         if (text[i] == '~' && (i + 1u == len || text[i + 1u] <= ' ' || text[i + 1u] == ',')) {
-            bred_emit_span(out, i, 1u, BRED_TOK_CONSTANT);
+            bred_span_push(out, i, 1u, BRED_TOK_CONSTANT);
             i++;
             continue;
         }
@@ -1494,7 +1495,7 @@ static void bred_tok_yaml(const char* text, size_t len, BredLexState* st, BredSp
                 i++;
             i += bred_scan_number_ext(text, len, i, false, false);
             if (i == len || text[i] <= ' ' || text[i] == ',' || text[i] == ']' || text[i] == '}') {
-                bred_emit_span(out, start, i - start, BRED_TOK_NUMBER);
+                bred_span_push(out, start, i - start, BRED_TOK_NUMBER);
                 continue;
             }
             i = start;
@@ -1505,9 +1506,9 @@ static void bred_tok_yaml(const char* text, size_t len, BredLexState* st, BredSp
                 i++;
             size_t wlen = i - start;
             if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -1515,10 +1516,10 @@ static void bred_tok_yaml(const char* text, size_t len, BredLexState* st, BredSp
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -1539,7 +1540,7 @@ static void bred_tok_toml(const char* text, size_t len, BredLexState* st, BredSp
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (i == 0 || (out->count == 1 && out->items[0].kind == BRED_TOK_DEFAULT)) {
@@ -1547,12 +1548,12 @@ static void bred_tok_toml(const char* text, size_t len, BredLexState* st, BredSp
                 size_t start = i;
                 while (i < len && text[i] != '#')
                     i++;
-                bred_emit_span(out, start, i - start, BRED_TOK_PREPROC);
+                bred_span_push(out, start, i - start, BRED_TOK_PREPROC);
                 continue;
             }
         }
         if (text[i] == '#') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 2u < len && ((text[i] == '"' && text[i + 1u] == '"' && text[i + 2u] == '"') ||
@@ -1570,7 +1571,7 @@ static void bred_tok_toml(const char* text, size_t len, BredLexState* st, BredSp
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '"' || text[i] == '\'') {
@@ -1586,7 +1587,7 @@ static void bred_tok_toml(const char* text, size_t len, BredLexState* st, BredSp
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (isdigit((unsigned char)text[i]) ||
@@ -1599,7 +1600,7 @@ static void bred_tok_toml(const char* text, size_t len, BredLexState* st, BredSp
                                text[i] == 'x' || text[i] == 'o' || text[i] == 'b' || text[i] == '+')) {
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_NUMBER);
+            bred_span_push(out, start, i - start, BRED_TOK_NUMBER);
             continue;
         }
         if (isalpha((unsigned char)text[i]) || text[i] == '_') {
@@ -1611,11 +1612,11 @@ static void bred_tok_toml(const char* text, size_t len, BredLexState* st, BredSp
             while (p < len && (text[p] == ' ' || text[p] == '\t'))
                 p++;
             if (p < len && text[p] == '=') {
-                bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+                bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
             } else if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -1623,10 +1624,10 @@ static void bred_tok_toml(const char* text, size_t len, BredLexState* st, BredSp
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -1644,7 +1645,7 @@ static void bred_tok_shell(const char* text, size_t len, BredLexState* st, BredS
     };
 
     if (len >= 2u && text[0] == '#' && text[1] == '!') {
-        bred_emit_span(out, 0, len, BRED_TOK_PREPROC);
+        bred_span_push(out, 0, len, BRED_TOK_PREPROC);
         return;
     }
 
@@ -1664,12 +1665,12 @@ static void bred_tok_shell(const char* text, size_t len, BredLexState* st, BredS
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '#') {
             if (i == 0 || text[i - 1u] <= ' ' || text[i - 1u] == ';') {
-                bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+                bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
                 break;
             }
         }
@@ -1689,7 +1690,7 @@ static void bred_tok_shell(const char* text, size_t len, BredLexState* st, BredS
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '$') {
@@ -1707,12 +1708,12 @@ static void bred_tok_shell(const char* text, size_t len, BredLexState* st, BredS
                 while (i < len && bred_is_c_ident_cont((unsigned char)text[i]))
                     i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_BUILTIN);
+            bred_span_push(out, start, i - start, BRED_TOK_BUILTIN);
             continue;
         }
         if (isdigit((unsigned char)text[i])) {
             size_t n = bred_scan_number_ext(text, len, i, false, false);
-            bred_emit_span(out, i, n, BRED_TOK_NUMBER);
+            bred_span_push(out, i, n, BRED_TOK_NUMBER);
             i += n;
             continue;
         }
@@ -1722,13 +1723,13 @@ static void bred_tok_shell(const char* text, size_t len, BredLexState* st, BredS
                 i++;
             size_t wlen = i - start;
             if (i < len && text[i] == '=') {
-                bred_emit_span(out, start, wlen, BRED_TOK_TYPE);
+                bred_span_push(out, start, wlen, BRED_TOK_TYPE);
             } else if (bred_word_in_list(text + start, wlen, KWS, sizeof(KWS) / sizeof(KWS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+                bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
             } else if (bred_word_in_list(text + start, wlen, BUILTINS, sizeof(BUILTINS) / sizeof(BUILTINS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_BUILTIN);
+                bred_span_push(out, start, wlen, BRED_TOK_BUILTIN);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -1736,10 +1737,10 @@ static void bred_tok_shell(const char* text, size_t len, BredLexState* st, BredS
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -1756,10 +1757,10 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
     size_t i = 0;
     /* Tab-indented recipe line */
     if (len > 0 && text[0] == '\t') {
-        bred_emit_span(out, 0, 1u, BRED_TOK_DEFAULT);
+        bred_span_push(out, 0, 1u, BRED_TOK_DEFAULT);
         i = 1u;
         if (i < len && (text[i] == '@' || text[i] == '-' || text[i] == '+')) {
-            bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
             i++;
         }
         while (i < len) {
@@ -1768,7 +1769,7 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
                 size_t start = i++;
                 while (i < len) {
                     if (text[i] == '$' && i + 1u < len && (text[i + 1u] == '(' || text[i + 1u] == '{')) {
-                        bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+                        bred_span_push(out, start, i - start, BRED_TOK_STRING);
                         size_t vs = i;
                         char   cl = (text[i + 1u] == '(') ? ')' : '}';
                         i += 2u;
@@ -1776,15 +1777,15 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
                             i++;
                         if (i < len)
                             i++;
-                        bred_emit_span(out, vs, i - vs, BRED_TOK_BUILTIN);
+                        bred_span_push(out, vs, i - vs, BRED_TOK_BUILTIN);
                         start = i;
                         continue;
                     }
                     if (text[i] == '$' && i + 1u < len &&
                         (text[i + 1u] == '@' || text[i + 1u] == '<' || text[i + 1u] == '^' || text[i + 1u] == '?' ||
                          text[i + 1u] == '*')) {
-                        bred_emit_span(out, start, i - start, BRED_TOK_STRING);
-                        bred_emit_span(out, i, 2u, BRED_TOK_BUILTIN);
+                        bred_span_push(out, start, i - start, BRED_TOK_STRING);
+                        bred_span_push(out, i, 2u, BRED_TOK_BUILTIN);
                         i += 2u;
                         start = i;
                         continue;
@@ -1798,7 +1799,7 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
                         i++;
                     }
                 }
-                bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+                bred_span_push(out, start, i - start, BRED_TOK_STRING);
                 continue;
             }
             if (text[i] == '$') {
@@ -1817,13 +1818,13 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
                 } else if (i < len) {
                     i++;
                 }
-                bred_emit_span(out, start, i - start, BRED_TOK_BUILTIN);
+                bred_span_push(out, start, i - start, BRED_TOK_BUILTIN);
                 continue;
             }
             size_t start = i++;
             while (i < len && text[i] != '$' && text[i] != '"' && text[i] != '\'')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
         }
         return;
     }
@@ -1831,9 +1832,9 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
     while (i < len && text[i] == ' ')
         i++;
     if (i > 0)
-        bred_emit_span(out, 0, i, BRED_TOK_DEFAULT);
+        bred_span_push(out, 0, i, BRED_TOK_DEFAULT);
     if (i < len && text[i] == '#') {
-        bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+        bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
         return;
     }
 
@@ -1844,16 +1845,16 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
             i++;
         size_t wlen = i - s;
         if (wlen > 0 && bred_word_in_list(text + s, wlen, DIRS, sizeof(DIRS) / sizeof(DIRS[0]))) {
-            bred_emit_span(out, s, wlen, BRED_TOK_PREPROC);
+            bred_span_push(out, s, wlen, BRED_TOK_PREPROC);
         } else if (wlen > 0) {
             size_t p = i;
             while (p < len && text[p] == ' ')
                 p++;
             if (p < len && (text[p] == '=' || ((text[p] == ':' || text[p] == '?' || text[p] == '+') && p + 1u < len &&
                                                text[p + 1u] == '='))) {
-                bred_emit_span(out, s, wlen, BRED_TOK_TYPE);
+                bred_span_push(out, s, wlen, BRED_TOK_TYPE);
             } else if (p < len && text[p] == ':') {
-                bred_emit_span(out, s, wlen, BRED_TOK_KEYWORD);
+                bred_span_push(out, s, wlen, BRED_TOK_KEYWORD);
             } else {
                 i = s;
             }
@@ -1862,7 +1863,7 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
 
     while (i < len) {
         if (text[i] == '#') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (text[i] == '$') {
@@ -1881,7 +1882,7 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
             } else if (i < len) {
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_BUILTIN);
+            bred_span_push(out, start, i - start, BRED_TOK_BUILTIN);
             continue;
         }
         if (text[i] == '"' || text[i] == '\'') {
@@ -1894,18 +1895,18 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] <= ' ') {
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
         if (text[i] == ':' || text[i] == '=' || text[i] == '?' || text[i] == '+') {
-            bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
             i++;
             continue;
         }
@@ -1914,7 +1915,7 @@ static void bred_tok_makefile(const char* text, size_t len, BredLexState* st, Br
                text[i] != ':' && text[i] != '=' && text[i] != '?' && text[i] != '+') {
             i++;
         }
-        bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+        bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
     }
 }
 
@@ -1982,7 +1983,7 @@ static void bred_tok_scheme(const char* text, size_t len, BredLexState* st, Bred
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (st->in_string) {
@@ -1998,11 +1999,11 @@ static void bred_tok_scheme(const char* text, size_t len, BredLexState* st, Bred
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == ';') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 1u < len && text[i] == '#' && text[i + 1u] == '|') {
@@ -2020,7 +2021,7 @@ static void bred_tok_scheme(const char* text, size_t len, BredLexState* st, Bred
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (text[i] == '"') {
@@ -2037,7 +2038,7 @@ static void bred_tok_scheme(const char* text, size_t len, BredLexState* st, Bred
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (i + 1u < len && text[i] == '#' && text[i + 1u] == '\\') {
@@ -2048,24 +2049,24 @@ static void bred_tok_scheme(const char* text, size_t len, BredLexState* st, Bred
                 while (i < len && isalpha((unsigned char)text[i]))
                     i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (i + 1u < len && text[i] == '#' && (text[i + 1u] == 't' || text[i + 1u] == 'f') &&
             (i + 2u == len || bred_is_scheme_delim((unsigned char)text[i + 2u]))) {
-            bred_emit_span(out, i, 2u, BRED_TOK_CONSTANT);
+            bred_span_push(out, i, 2u, BRED_TOK_CONSTANT);
             i += 2u;
             continue;
         }
         if (i + 1u < len && text[i] == '#' && text[i + 1u] == '(') {
-            bred_emit_span(out, i, 2u, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, 2u, BRED_TOK_OPERATOR);
             i += 2u;
             continue;
         }
         if (text[i] == '(' || text[i] == ')' || text[i] == '[' || text[i] == ']' || text[i] == '\'' ||
             text[i] == '`' || text[i] == ',') {
             size_t n = (text[i] == ',' && i + 1u < len && text[i + 1u] == '@') ? 2u : 1u;
-            bred_emit_span(out, i, n, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, n, BRED_TOK_OPERATOR);
             i += n;
             continue;
         }
@@ -2073,7 +2074,7 @@ static void bred_tok_scheme(const char* text, size_t len, BredLexState* st, Bred
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
 
@@ -2096,17 +2097,17 @@ static void bred_tok_scheme(const char* text, size_t len, BredLexState* st, Bred
             }
         }
         if (is_num) {
-            bred_emit_span(out, start, wlen, BRED_TOK_NUMBER);
+            bred_span_push(out, start, wlen, BRED_TOK_NUMBER);
         } else if (bred_word_in_list(text + start, wlen, KWS, sizeof(KWS) / sizeof(KWS[0]))) {
-            bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+            bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
         } else if (bred_word_in_list(text + start, wlen, BUILTINS, sizeof(BUILTINS) / sizeof(BUILTINS[0])) ||
                    (wlen >= 3 && memcmp(text + start, "km/", 3) == 0) ||
                    (wlen >= 5 && memcmp(text + start, "bred/", 5) == 0)) {
-            bred_emit_span(out, start, wlen, BRED_TOK_BUILTIN);
+            bred_span_push(out, start, wlen, BRED_TOK_BUILTIN);
         } else if (text[start] == ':') {
-            bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+            bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
         } else {
-            bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
         }
     }
 }
@@ -2129,7 +2130,7 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
     size_t i = 0;
     while (i < len) {
         if (st->in_preproc_cont) {
-            bred_emit_span(out, i, len - i, BRED_TOK_PREPROC);
+            bred_span_push(out, i, len - i, BRED_TOK_PREPROC);
             size_t t = len;
             while (t > 0 && text[t - 1u] == '\r')
                 t--;
@@ -2151,7 +2152,7 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (st->in_string) {
@@ -2168,12 +2169,12 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (i == 0 || (out->count == 1 && out->items[0].kind == BRED_TOK_DEFAULT)) {
             if (text[i] == '#') {
-                bred_emit_span(out, i, len - i, BRED_TOK_PREPROC);
+                bred_span_push(out, i, len - i, BRED_TOK_PREPROC);
                 size_t t = len;
                 while (t > 0 && text[t - 1u] == '\r')
                     t--;
@@ -2182,7 +2183,7 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
             }
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '/') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 1u < len && text[i] == '/' && text[i + 1u] == '*') {
@@ -2202,7 +2203,7 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_COMMENT);
+            bred_span_push(out, start, i - start, BRED_TOK_COMMENT);
             continue;
         }
         if (text[i] == '"' || text[i] == '\'') {
@@ -2221,12 +2222,12 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
                     i++;
                 }
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (isdigit((unsigned char)text[i])) {
             size_t n = bred_scan_number_c(text, len, i);
-            bred_emit_span(out, i, n, BRED_TOK_NUMBER);
+            bred_span_push(out, i, n, BRED_TOK_NUMBER);
             i += n;
             continue;
         }
@@ -2236,13 +2237,13 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
                 i++;
             size_t wlen = i - start;
             if (bred_word_in_list(text + start, wlen, KWS, sizeof(KWS) / sizeof(KWS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+                bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
             } else if (bred_word_in_list(text + start, wlen, TYPES, sizeof(TYPES) / sizeof(TYPES[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_TYPE);
+                bred_span_push(out, start, wlen, BRED_TOK_TYPE);
             } else if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -2250,10 +2251,10 @@ static void bred_tok_c(const char* text, size_t len, BredLexState* st, BredSpanL
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -2310,11 +2311,11 @@ static void bred_tok_daybreak(const char* text, size_t len, BredLexState* st, Br
                 } else
                     i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '?' || (i == 0 && len >= 2 && text[0] == '#' && text[1] == '!')) {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (text[i] == '"') {
@@ -2330,12 +2331,12 @@ static void bred_tok_daybreak(const char* text, size_t len, BredLexState* st, Br
                 } else
                     i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (isdigit((unsigned char)text[i])) {
             size_t n = bred_scan_number_c(text, len, i);
-            bred_emit_span(out, i, n, BRED_TOK_NUMBER);
+            bred_span_push(out, i, n, BRED_TOK_NUMBER);
             i += n;
             continue;
         }
@@ -2345,20 +2346,20 @@ static void bred_tok_daybreak(const char* text, size_t len, BredLexState* st, Br
                 i++;
             size_t wlen = i - start;
             if (bred_word_in_list(text + start, wlen, KWS, sizeof(KWS) / sizeof(KWS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+                bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
             } else if (bred_word_in_list(text + start, wlen, TYPES, sizeof(TYPES) / sizeof(TYPES[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_TYPE);
+                bred_span_push(out, start, wlen, BRED_TOK_TYPE);
             } else if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
             } else if (bred_word_in_list(text + start, wlen, BUILTINS, sizeof(BUILTINS) / sizeof(BUILTINS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_BUILTIN);
+                bred_span_push(out, start, wlen, BRED_TOK_BUILTIN);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
         if (i + 1u < len && ((text[i] == '<' && text[i + 1u] == '-') || (text[i] == '=' && text[i + 1u] == '>'))) {
-            bred_emit_span(out, i, 2u, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, 2u, BRED_TOK_OPERATOR);
             i += 2u;
             continue;
         }
@@ -2366,10 +2367,10 @@ static void bred_tok_daybreak(const char* text, size_t len, BredLexState* st, Br
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -2389,11 +2390,11 @@ static void bred_tok_dron(const char* text, size_t len, BredLexState* st, BredSp
                 } else
                     i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == ';') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 2u < len && text[i] == '#' && text[i + 1u] == 'x' && text[i + 2u] == '"') {
@@ -2410,7 +2411,7 @@ static void bred_tok_dron(const char* text, size_t len, BredLexState* st, BredSp
                 } else
                     i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '"') {
@@ -2426,7 +2427,7 @@ static void bred_tok_dron(const char* text, size_t len, BredLexState* st, BredSp
                 } else
                     i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == ':' || text[i] == '@' || text[i] == '^') {
@@ -2435,11 +2436,11 @@ static void bred_tok_dron(const char* text, size_t len, BredLexState* st, BredSp
             size_t start = i++;
             while (i < len && text[i] > ' ' && text[i] != '(' && text[i] != ')' && text[i] != '{' && text[i] != '}')
                 i++;
-            bred_emit_span(out, start, i - start, kind);
+            bred_span_push(out, start, i - start, kind);
             continue;
         }
         if (text[i] == '(' || text[i] == ')' || text[i] == '{' || text[i] == '}') {
-            bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+            bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
             i++;
             continue;
         }
@@ -2447,7 +2448,7 @@ static void bred_tok_dron(const char* text, size_t len, BredLexState* st, BredSp
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
         size_t start = i;
@@ -2458,12 +2459,12 @@ static void bred_tok_dron(const char* text, size_t len, BredLexState* st, BredSp
         size_t wlen = i - start;
         if ((wlen == 3 && memcmp(text + start, "nil", 3) == 0) ||
             (wlen == 2 && (memcmp(text + start, "#t", 2) == 0 || memcmp(text + start, "#f", 2) == 0))) {
-            bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+            bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
         } else if (isdigit((unsigned char)text[start]) || ((text[start] == '-' || text[start] == '+') && wlen > 1 &&
                                                            isdigit((unsigned char)text[start + 1u]))) {
-            bred_emit_span(out, start, wlen, BRED_TOK_NUMBER);
+            bred_span_push(out, start, wlen, BRED_TOK_NUMBER);
         } else {
-            bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
         }
     }
 }
@@ -2482,19 +2483,19 @@ static void bred_tok_markdown(const char* text, size_t len, BredLexState* st, Br
     if (st->frontmatter_state == 0u) {
         if (bred_is_delim_line(text, len, "---")) {
             st->frontmatter_state = 1u;
-            bred_emit_span(out, 0, len, BRED_TOK_PREPROC);
+            bred_span_push(out, 0, len, BRED_TOK_PREPROC);
             return;
         }
         if (bred_is_delim_line(text, len, "+++")) {
             st->frontmatter_state = 3u;
-            bred_emit_span(out, 0, len, BRED_TOK_PREPROC);
+            bred_span_push(out, 0, len, BRED_TOK_PREPROC);
             return;
         }
         st->frontmatter_state = 2u;
     } else if (st->frontmatter_state == 1u) {
         if (bred_is_delim_line(text, len, "---") || bred_is_delim_line(text, len, "...")) {
             st->frontmatter_state = 2u;
-            bred_emit_span(out, 0, len, BRED_TOK_PREPROC);
+            bred_span_push(out, 0, len, BRED_TOK_PREPROC);
             return;
         }
         bred_tok_yaml(text, len, st, out);
@@ -2502,7 +2503,7 @@ static void bred_tok_markdown(const char* text, size_t len, BredLexState* st, Br
     } else if (st->frontmatter_state == 3u) {
         if (bred_is_delim_line(text, len, "+++")) {
             st->frontmatter_state = 2u;
-            bred_emit_span(out, 0, len, BRED_TOK_PREPROC);
+            bred_span_push(out, 0, len, BRED_TOK_PREPROC);
             return;
         }
         bred_tok_toml(text, len, st, out);
@@ -2511,24 +2512,24 @@ static void bred_tok_markdown(const char* text, size_t len, BredLexState* st, Br
 
     if (len >= 3 && strncmp(text, "```", 3) == 0) {
         st->in_code_fence = !st->in_code_fence;
-        bred_emit_span(out, 0, len, BRED_TOK_COMMENT);
+        bred_span_push(out, 0, len, BRED_TOK_COMMENT);
         return;
     }
     if (st->in_code_fence) {
-        bred_emit_span(out, 0, len, BRED_TOK_STRING);
+        bred_span_push(out, 0, len, BRED_TOK_STRING);
         return;
     }
     if (len > 0 && text[0] == '#') {
-        bred_emit_span(out, 0, len, BRED_TOK_KEYWORD);
+        bred_span_push(out, 0, len, BRED_TOK_KEYWORD);
         return;
     }
     if (len > 0 && text[0] == '>') {
-        bred_emit_span(out, 0, len, BRED_TOK_COMMENT);
+        bred_span_push(out, 0, len, BRED_TOK_COMMENT);
         return;
     }
     size_t i = 0;
     if (len >= 2 && (text[0] == '-' || text[0] == '*' || text[0] == '+') && text[1] == ' ') {
-        bred_emit_span(out, 0, 2u, BRED_TOK_OPERATOR);
+        bred_span_push(out, 0, 2u, BRED_TOK_OPERATOR);
         i = 2u;
     }
     while (i < len) {
@@ -2538,7 +2539,7 @@ static void bred_tok_markdown(const char* text, size_t len, BredLexState* st, Br
                 i++;
             if (i < len)
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (i + 1u < len && text[i] == '*' && text[i + 1u] == '*') {
@@ -2548,13 +2549,13 @@ static void bred_tok_markdown(const char* text, size_t len, BredLexState* st, Br
                 i++;
             if (i + 1u < len)
                 i += 2u;
-            bred_emit_span(out, start, i - start, BRED_TOK_BUILTIN);
+            bred_span_push(out, start, i - start, BRED_TOK_BUILTIN);
             continue;
         }
         size_t start = i++;
         while (i < len && text[i] != '`' && !(i + 1u < len && text[i] == '*' && text[i + 1u] == '*'))
             i++;
-        bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+        bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
     }
 }
 
@@ -2605,11 +2606,11 @@ static void bred_tok_bazel(const char* text, size_t len, BredLexState* st, BredS
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '#') {
-            bred_emit_span(out, i, len - i, BRED_TOK_COMMENT);
+            bred_span_push(out, i, len - i, BRED_TOK_COMMENT);
             break;
         }
         if (i + 2u < len && ((text[i] == '"' && text[i + 1u] == '"' && text[i + 2u] == '"') ||
@@ -2627,7 +2628,7 @@ static void bred_tok_bazel(const char* text, size_t len, BredLexState* st, BredS
                 }
                 i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (text[i] == '"' || text[i] == '\'') {
@@ -2642,12 +2643,12 @@ static void bred_tok_bazel(const char* text, size_t len, BredLexState* st, BredS
                 } else
                     i++;
             }
-            bred_emit_span(out, start, i - start, BRED_TOK_STRING);
+            bred_span_push(out, start, i - start, BRED_TOK_STRING);
             continue;
         }
         if (isdigit((unsigned char)text[i])) {
             size_t n = bred_scan_number_c(text, len, i);
-            bred_emit_span(out, i, n, BRED_TOK_NUMBER);
+            bred_span_push(out, i, n, BRED_TOK_NUMBER);
             i += n;
             continue;
         }
@@ -2657,13 +2658,13 @@ static void bred_tok_bazel(const char* text, size_t len, BredLexState* st, BredS
                 i++;
             size_t wlen = i - start;
             if (bred_word_in_list(text + start, wlen, KWS, sizeof(KWS) / sizeof(KWS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_KEYWORD);
+                bred_span_push(out, start, wlen, BRED_TOK_KEYWORD);
             } else if (bred_word_in_list(text + start, wlen, BUILTINS, sizeof(BUILTINS) / sizeof(BUILTINS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_BUILTIN);
+                bred_span_push(out, start, wlen, BRED_TOK_BUILTIN);
             } else if (bred_word_in_list(text + start, wlen, CONSTS, sizeof(CONSTS) / sizeof(CONSTS[0]))) {
-                bred_emit_span(out, start, wlen, BRED_TOK_CONSTANT);
+                bred_span_push(out, start, wlen, BRED_TOK_CONSTANT);
             } else {
-                bred_emit_span(out, start, wlen, BRED_TOK_DEFAULT);
+                bred_span_push(out, start, wlen, BRED_TOK_DEFAULT);
             }
             continue;
         }
@@ -2671,10 +2672,10 @@ static void bred_tok_bazel(const char* text, size_t len, BredLexState* st, BredS
             size_t start = i;
             while (i < len && text[i] <= ' ')
                 i++;
-            bred_emit_span(out, start, i - start, BRED_TOK_DEFAULT);
+            bred_span_push(out, start, i - start, BRED_TOK_DEFAULT);
             continue;
         }
-        bred_emit_span(out, i, 1u, BRED_TOK_OPERATOR);
+        bred_span_push(out, i, 1u, BRED_TOK_OPERATOR);
         i++;
     }
 }
@@ -2747,7 +2748,7 @@ void bred_syntax_tokenize_line(
         bred_tok_makefile(text, len, state, dst);
         break;
     default:
-        bred_emit_span(dst, 0, len, BRED_TOK_DEFAULT);
+        bred_span_push(dst, 0, len, BRED_TOK_DEFAULT);
         break;
     }
     if (!out)
@@ -2759,7 +2760,7 @@ static bool bred_lex_state_eq(BredLexState a, BredLexState b) {
            a.string_delim == b.string_delim && a.in_triple_quote == b.in_triple_quote &&
            a.in_code_fence == b.in_code_fence && a.in_preproc_cont == b.in_preproc_cont &&
            a.in_raw_string == b.in_raw_string && a.raw_delim_hashes == b.raw_delim_hashes && a.in_tag == b.in_tag &&
-           a.frontmatter_state == b.frontmatter_state;
+           a.frontmatter_state == b.frontmatter_state && a.highlighter_state == b.highlighter_state;
 }
 
 void bred_syntax_cache_free(BredSyntaxCache* cache) {
@@ -2790,8 +2791,10 @@ static bool bred_syntax_cache_ensure_cap(BredSyntaxCache* cache, size_t need) {
 void bred_syntax_cache_invalidate(BredBuffer* buf, size_t from_line, size_t to_line, ptrdiff_t line_delta) {
     if (!buf)
         return;
-    BredSyntaxCache* c = &buf->syntax_cache;
-    if (c->count == 0 || c->cached_mode != bred_buffer_language(buf)) {
+    BredSyntaxCache*       c  = &buf->syntax_cache;
+    const BredHighlighter* hl = bred_buffer_highlighter(buf);
+    if (c->count == 0 || c->cached_mode != bred_buffer_language(buf) ||
+        c->cached_highlighter != bred_highlighter_id(hl)) {
         bred_syntax_cache_free(c);
         return;
     }
@@ -2871,15 +2874,18 @@ void bred_syntax_cache_invalidate(BredBuffer* buf, size_t from_line, size_t to_l
 void bred_syntax_cache_prepare(BredBuffer* buf, size_t up_to_line) {
     if (!buf || buf->line_count == 0)
         return;
-    BredSyntaxCache* c = &buf->syntax_cache;
-    if (c->cached_mode != bred_buffer_language(buf) || c->count != buf->line_count) {
+    BredSyntaxCache* c  = &buf->syntax_cache;
+    BredHighlighter* hl = bred_buffer_highlighter(buf);
+    if (c->cached_mode != bred_buffer_language(buf) || c->cached_highlighter != bred_highlighter_id(hl) ||
+        c->count != buf->line_count) {
         bred_syntax_cache_free(c);
         if (!bred_syntax_cache_ensure_cap(c, buf->line_count))
             return;
-        c->count       = buf->line_count;
-        c->cached_mode = bred_buffer_language(buf);
-        c->lexed_end   = 0;
-        c->has_dirty   = false;
+        c->count              = buf->line_count;
+        c->cached_mode        = bred_buffer_language(buf);
+        c->cached_highlighter = bred_highlighter_id(hl);
+        c->lexed_end          = 0;
+        c->has_dirty          = false;
     }
 
     size_t target = up_to_line < buf->line_count ? up_to_line : (buf->line_count - 1u);
@@ -2903,7 +2909,10 @@ void bred_syntax_cache_prepare(BredBuffer* buf, size_t up_to_line) {
         BredLexState    old_end = entry->end_state;
         bool            had_old = entry->has_prev_end;
 
-        bred_syntax_tokenize_line(c->cached_mode, buf->lines[li].text, buf->lines[li].len, &st, &entry->spans);
+        if (hl)
+            bred_highlighter_line(hl, buf->lines[li].text, buf->lines[li].len, &st, &entry->spans);
+        else
+            bred_syntax_tokenize_line(c->cached_mode, buf->lines[li].text, buf->lines[li].len, &st, &entry->spans);
         entry->end_state    = st;
         entry->valid        = true;
         entry->has_prev_end = true;
@@ -3030,31 +3039,6 @@ BredTheme bred_theme_default(bool dark) {
     };
 }
 
-KmColor bred_theme_tok_color(const BredTheme* th, BredTokKind kind) {
-    switch (kind) {
-    case BRED_TOK_COMMENT:
-        return th->comment_fg;
-    case BRED_TOK_KEYWORD:
-        return th->keyword_fg;
-    case BRED_TOK_BUILTIN:
-        return th->builtin_fg;
-    case BRED_TOK_TYPE:
-        return th->type_fg;
-    case BRED_TOK_STRING:
-        return th->string_fg;
-    case BRED_TOK_NUMBER:
-        return th->number_fg;
-    case BRED_TOK_CONSTANT:
-        return th->constant_fg;
-    case BRED_TOK_PREPROC:
-        return th->preproc_fg;
-    case BRED_TOK_OPERATOR:
-        return th->operator_fg;
-    default:
-        return th->fg;
-    }
-}
-
 static bool bred_is_open_delim(char ch) {
     return ch == '(' || ch == '[' || ch == '{';
 }
@@ -3110,9 +3094,11 @@ bool bred_syntax_find_matching_paren(const BredBuffer* buf,
     if (!have)
         return false;
 
-    BredParenEntry* stack = nullptr;
-    size_t          sp    = 0;
-    size_t          scap  = 0;
+    /* The rules of a highlighter need not mention parentheses for them to count. */
+    const bool      plain_too = bred_buffer_highlighter(buf) != nullptr;
+    BredParenEntry* stack     = nullptr;
+    size_t          sp        = 0;
+    size_t          scap      = 0;
 
     bool   src_is_delim  = false;
     bool   found         = false;
@@ -3128,7 +3114,7 @@ bool bred_syntax_find_matching_paren(const BredBuffer* buf,
             continue;
         for (size_t s = 0; s < cached_sp->count && !found; ++s) {
             BredTokenSpan span = cached_sp->items[s];
-            if (span.kind != BRED_TOK_OPERATOR)
+            if (span.kind != BRED_TOK_OPERATOR && !(plain_too && span.kind == BRED_TOK_DEFAULT))
                 continue;
             for (size_t c = span.start; c < span.start + span.len; ++c) {
                 char d = cur->text[c];

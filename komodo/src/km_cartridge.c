@@ -38,6 +38,7 @@ struct KmCartridge {
     KmHostNativeNode*      host_natives;
     float                  ui_scroll_slots[KM_UI_SCROLL_STACK_CAP];
     char                   last_host_err[256];
+    bool                   host_locked;
 };
 
 static char* km_cstr_dup(const char* s) {
@@ -1746,6 +1747,21 @@ bool km_host_proc_same(const KmHostValue* a, const KmHostValue* b) {
     }
 }
 
+bool km_host_value_same(const KmHostValue* a, const KmHostValue* b) {
+    if (!a || !b || a->kind != KM_HOST_VALUE || b->kind != KM_HOST_VALUE || !a->as.proc || !b->as.proc)
+        return false;
+    const SummaSchemeValue* va = a->as.proc;
+    switch (va->type) {
+    case SummaSchemeBooleanType:
+    case SummaSchemeIntegerType:
+    case SummaSchemeSymbolType:
+    case SummaSchemeStringType:
+        return summa_scheme_value_equals(va, b->as.proc);
+    default:
+        return false;
+    }
+}
+
 void km_host_value_free(KmHostValue* val) {
     if (!val)
         return;
@@ -1858,6 +1874,12 @@ static KmHostValue km_scm_to_host_val(SummaSchemeValue v) {
     }
 }
 
+KmHostValue km_host_value_convert(const KmHostValue* val) {
+    return val && val->kind == KM_HOST_VALUE && val->as.proc
+               ? km_scm_to_host_val(*(const SummaSchemeValue*)val->as.proc)
+               : km_host_value_clone(val);
+}
+
 static SummaSchemeValue km_host_to_scm_val(const KmHostValue* hv) {
     if (!hv)
         return summa_scheme_unspecified();
@@ -1937,6 +1959,8 @@ static SummaSchemeError km_ffi_host_native_trampoline(const SummaSchemeEnvironme
     KmHostNativeNode* node = ud;
     if (!node || !node->fn || !node->cart)
         return summa_make_error("host native: invalid registration");
+    if (node->cart->host_locked)
+        return summa_make_error("the host cannot be called from here");
     size_t       argc = args ? args->length : 0;
     KmHostValue* argv = argc > 0 ? calloc(argc, sizeof(KmHostValue)) : nullptr;
     if (argc > 0 && !argv)
@@ -1973,6 +1997,8 @@ km_ffi_host_call(const SummaSchemeEnvironment env, const SummaList args, void* u
     const char*  arg = args->length >= 2 ? km_scm_cstr(args->value[1]) : "";
     if (!cmd || args->length < 1 || args->length > 2)
         return summa_make_error("km/host-call expects (cmd [arg])");
+    if (c->host_locked)
+        return summa_make_error("the host cannot be called from here");
     if (c->host_alloc_fn) {
         char* owned        = nullptr;
         char  err_buf[256] = {0};
@@ -2466,6 +2492,12 @@ bool km_cartridge_keep_native_args(KmCartridge* cart, const char* name, size_t f
         found            = true;
     }
     return found;
+}
+
+bool km_cartridge_lock_host(KmCartridge* cart, bool locked) {
+    const bool was    = cart->host_locked;
+    cart->host_locked = locked;
+    return was;
 }
 
 const char* km_cartridge_native_name(const KmCartridge* cart, size_t index) {

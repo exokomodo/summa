@@ -14,6 +14,7 @@
 
 struct BredEditor;
 struct BredBuffer;
+struct BredHighlighter;
 
 enum {
     BRED_MODE_NAME_CAP = 64,
@@ -55,6 +56,10 @@ typedef struct BredModeRegistry {
     BredKeymap* keymaps; /* handle is index + 1 */
     size_t      keymap_count;
     size_t      keymap_cap;
+
+    struct BredHighlighter** highlighters; /* see bred_highlight.h; the last one for a mode wins */
+    size_t                   highlighter_count;
+    size_t                   highlighter_cap;
 } BredModeRegistry;
 
 typedef struct {
@@ -76,7 +81,10 @@ void bred_editor_settle_modes(struct BredEditor* ed);
 const BredMode* bred_mode_get(const BredModeRegistry* reg, BredMajorMode mode);
 /* Finds a major or minor mode by name, ignoring case, or by an alias of a built-in one. */
 bool bred_mode_find(const BredModeRegistry* reg, const char* name, BredMajorMode* out);
-/* The nearest built-in mode among a mode and its parents. It decides highlighting, indentation and comments. */
+/* The parent, or BRED_MODE_NONE while no major mode has that name. */
+BredMajorMode bred_mode_parent(const BredModeRegistry* reg, BredMajorMode mode);
+/* The nearest built-in mode among a mode and its parents. It decides indentation, comments, and highlighting
+ * where no highlighter is defined. */
 BredMajorMode bred_mode_language(const BredModeRegistry* reg, BredMajorMode mode);
 BredMajorMode bred_buffer_language(const struct BredBuffer* buf);
 /* File name patterns first, then the shebang line. Later definitions win, so Scheme modes precede built-in ones. */

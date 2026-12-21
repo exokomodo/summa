@@ -7,6 +7,7 @@
 
 #include <bred/bred_buffer.h>
 #include <bred/bred_ergo.h>
+#include <bred/bred_face.h>
 #include <bred/bred_keymap.h>
 #include <bred/bred_macro.h>
 #include <bred/bred_make.h>
@@ -312,6 +313,7 @@ typedef struct BredEditor {
     size_t          bind_cap;
 
     BredModeRegistry modes;
+    BredFaces        faces;
 
     char**                 load_paths;
     size_t                 load_path_count;

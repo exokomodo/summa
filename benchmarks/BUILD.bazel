@@ -10,5 +10,19 @@ load("//:defs.bzl", "SUMMA_COPTS")
         copts = SUMMA_COPTS,
         deps = ["//:summa"],
     )
-    for src in glob(["*/main.c"])
+    for src in glob(
+        ["*/main.c"],
+        exclude = ["bred_*/main.c"],
+    )
 ]
+
+# Benchmarks of the editor also link it.
+cc_binary(
+    name = "bred_highlight",
+    srcs = ["bred_highlight/main.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        "//bred:core",
+        "//komodo:core",
+    ],
+)
