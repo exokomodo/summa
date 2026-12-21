@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_bagit.h>
-#include <bred/bred_bible.h>
 #include <bred/bred_extension.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_scheme.h>
@@ -488,8 +487,6 @@ void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* i
     ed->mini_select_all = false;
     if (bred_bagit_is_minibuffer_mode(mode))
         bred_bagit_minibuffer_populate_candidates(ed);
-    else if (bred_bible_is_minibuffer_mode(mode))
-        bred_bible_minibuffer_populate_candidates(ed);
 }
 
 static void bred_mb_complete_paths(BredEditor* ed, const char* prefix) {
@@ -640,10 +637,8 @@ bool bred_minibuffer_complete(BredEditor* ed) {
             }
         }
     } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE ||
-               ed->mini_mode == BRED_MINI_DBG_LAUNCH || ed->mini_mode == BRED_MINI_BIBLE_LOAD_LOCAL) {
+               ed->mini_mode == BRED_MINI_DBG_LAUNCH) {
         bred_mb_complete_paths(ed, pfx);
-    } else if (bred_bible_is_minibuffer_mode(ed->mini_mode)) {
-        bred_bible_minibuffer_complete(ed);
     } else if (ed->mini_mode == BRED_MINI_SCHEME) {
         bred_prompt_complete(ed);
     }
@@ -722,8 +717,6 @@ static void bred_mb_submit(BredEditor* ed) {
         ed->kmacro_from_mx = false;
     } else if (bred_bagit_is_minibuffer_mode(mode)) {
         bred_bagit_minibuffer_submit(ed, mode, arg);
-    } else if (bred_bible_is_minibuffer_mode(mode)) {
-        bred_bible_minibuffer_submit(ed, mode, arg);
     } else if (mode == BRED_MINI_SWITCH_BUFFER && arg[0]) {
         size_t bi = bred_editor_find_or_create_buffer(ed, arg);
         if (bi != BRED_INVALID_IDX) {
@@ -1390,7 +1383,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
     }
 
     if (ed->mini_mode == BRED_MINI_CONFIRM_QUIT || ed->mini_mode == BRED_MINI_CONFIRM_KILL ||
-        ed->mini_mode == BRED_MINI_BAGIT_CONFIRM_DISCARD || ed->mini_mode == BRED_MINI_BIBLE_CONFIRM_DOWNLOAD) {
+        ed->mini_mode == BRED_MINI_BAGIT_CONFIRM_DISCARD) {
         const char ans = bred_mb_yes_no(input);
         if (ans == 'y') {
             BredMinibufferMode mode = ed->mini_mode;
@@ -1399,8 +1392,6 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
                 ed->quit_requested = true;
             } else if (mode == BRED_MINI_BAGIT_CONFIRM_DISCARD) {
                 (void)bred_bagit_confirm_discard(ed);
-            } else if (mode == BRED_MINI_BIBLE_CONFIRM_DOWNLOAD) {
-                (void)bred_bible_confirm_download(ed);
             } else if (ed->confirm_buf_idx < ed->buffer_count) {
                 char kname[BRED_NAME_CAP];
                 snprintf(kname, sizeof(kname), "%.63s", ed->buffers[ed->confirm_buf_idx].name);
@@ -1408,14 +1399,8 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
                 snprintf(ed->echo, sizeof(ed->echo), "Killed buffer %.200s", kname);
             }
         } else if (ans == 'n') {
-            BredMinibufferMode mode = ed->mini_mode;
-            ed->mini_mode           = BRED_MINI_NONE;
-            if (mode == BRED_MINI_BIBLE_CONFIRM_DOWNLOAD) {
-                bred_bible_cancel_download(ed);
-                snprintf(ed->echo, sizeof(ed->echo), "Bible download cancelled");
-            } else {
-                snprintf(ed->echo, sizeof(ed->echo), "Cancelled");
-            }
+            ed->mini_mode = BRED_MINI_NONE;
+            snprintf(ed->echo, sizeof(ed->echo), "Cancelled");
         }
         return;
     }
@@ -1584,7 +1569,6 @@ static bool bred_mini_is_single_key(const BredEditor* ed) {
     case BRED_MINI_CONFIRM_QUIT:
     case BRED_MINI_CONFIRM_KILL:
     case BRED_MINI_BAGIT_CONFIRM_DISCARD:
-    case BRED_MINI_BIBLE_CONFIRM_DOWNLOAD:
         return true;
     default:
         return false;

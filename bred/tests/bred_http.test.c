@@ -137,6 +137,8 @@ static void start_server(HttpEnv* env, const char* scheme) {
              "       (http-response 201 (list (cons \"X-Seen\" (http-request-header req \"Authorization\"))"
              "                                (cons \"X-Method\" (http-request-method req)))"
              "                      (http-request-body req)))"
+             "      ((string=? (http-request-path req) \"/bin\")"
+             "       (http-response 200 '() (bytevector 0 255 13 10 13 10 65)))"
              "      ((string=? (http-request-path req) \"/sse\")"
              "       (http-sse-response '()"
              "         (lambda (s)"
@@ -199,6 +201,14 @@ static void check_every_transfer(const char* scheme) {
                                " #:on-response on-done #:on-error on-error)"));
         SUMMA_TEST_ASSERT(update_until(env, "(and done #t)"));
         SUMMA_TEST_ASSERT(is_true(env, "(and (= 404 (field 'status done)) (string=? \"\" (field 'body done)))"));
+
+        /* Binary bodies arrive as bytevectors, NUL and CRLF bytes intact. */
+        SUMMA_TEST_ASSERT(eval(env,
+                               "(reset!) (http-request \"GET\" (string-append base \"/bin\") #:binary #t"
+                               " #:on-response on-done #:on-error on-error)"));
+        SUMMA_TEST_ASSERT(update_until(env, "(and done #t)"));
+        SUMMA_TEST_ASSERT(is_true(
+            env, "(and (= 200 (field 'status done)) (equal? (bytevector 0 255 13 10 13 10 65) (field 'body done)))"));
 
         /* SSE, one event at a time. */
         SUMMA_TEST_ASSERT(eval(env,

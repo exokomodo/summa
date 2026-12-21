@@ -67,14 +67,6 @@ typedef enum {
     BRED_MINI_BAGIT_RESET,
     BRED_MINI_BAGIT_CHERRY_PICK,
     BRED_MINI_BAGIT_REMOTE_BRANCH,
-    BRED_MINI_BIBLE_GOTO,
-    BRED_MINI_BIBLE_TRANSLATION,
-    BRED_MINI_BIBLE_ADD_TRANSLATION,
-    BRED_MINI_BIBLE_LINK,
-    BRED_MINI_BIBLE_DOWNLOAD,
-    BRED_MINI_BIBLE_CONFIRM_DOWNLOAD,
-    BRED_MINI_BIBLE_SEARCH,
-    BRED_MINI_BIBLE_LOAD_LOCAL,
     BRED_MINI_SCHEME, /* any prompt opened from Scheme; see BredPrompt */
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
@@ -90,6 +82,7 @@ typedef enum {
     BRED_HOOK_BUFFER_SWITCH,
     BRED_HOOK_KILL_BUFFER,
     BRED_HOOK_WINDOW_CHANGE,
+    BRED_HOOK_WINDOW_SCROLL,
     BRED_HOOK_EXIT,
     BRED_HOOK_COUNT,
 } BredHookKind;
@@ -305,6 +298,7 @@ typedef struct BredEditor {
     char                   hook_report[BRED_ECHO_CAP]; /* callback error to show again once the step is over */
     uint64_t               seen_buffer_id;             /* active buffer and window layout when their hooks last ran */
     uint64_t               seen_windows;
+    uint64_t               seen_scrolls;
     struct BredTimer*      timers;
     int64_t                last_timer_id;
     double                 last_input_s;
@@ -316,7 +310,6 @@ typedef struct BredEditor {
     char                   repl_hist_draft[BRED_PATH_CAP];
     struct BredDbgState*   dbg;
     struct BredBagitState* bagit;
-    struct BredBibleState* bible;
     struct BredExtState*   ext;
     uint32_t               dbg_cond_bp_id;
     bool                   windmove_shift_arrows;

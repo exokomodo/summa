@@ -4,7 +4,8 @@
  * TU in the link instantiates.
  *
  * WORKER_POOL, ARENA, JSON, REGEX and DEFLATE live in komodo/src/km_summa_impl.c;
- * CRYPTO, UTF8, X509, TLS13 and HTTP_TLS live in bred_bible_impl.c; SCHEME and HASH_MAP
+ * USFM, CRYPTO, UTF8, X509, TLS13 and HTTP_TLS live in bred_summa_impl.c; ZIP lives in
+ * komodo/src/km_summa_impl.c; SCHEME and HASH_MAP
  * live in komodo/src/km_cartridge.c. None of those may be defined here.
  */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
@@ -169,8 +170,14 @@
 #define SUMMA_CRYPTO_SCHEME_IMPLEMENTATION
 #include <summa/crypto/crypto_scheme.h>
 
+#define SUMMA_ZIP_SCHEME_IMPLEMENTATION
+#include <summa/zip/zip_scheme.h>
+
 #define SUMMA_REGEX_SCHEME_IMPLEMENTATION
 #include <summa/regex/regex_scheme.h>
+
+#define SUMMA_USFM_SCHEME_IMPLEMENTATION
+#include <summa/usfm/usfm_scheme.h>
 
 #define SUMMA_WORKER_POOL_SCHEME_IMPLEMENTATION
 #include <summa/worker_pool/worker_pool_scheme.h>

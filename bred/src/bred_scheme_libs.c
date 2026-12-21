@@ -65,10 +65,12 @@
 #include <summa/toml/toml_scheme.h>
 #include <summa/trie/trie_scheme.h>
 #include <summa/url/url_scheme.h>
+#include <summa/usfm/usfm_scheme.h>
 #include <summa/uuid/uuid_scheme.h>
 #include <summa/worker_pool/worker_pool_scheme.h>
 #include <summa/xml/xml_scheme.h>
 #include <summa/yaml/yaml_scheme.h>
+#include <summa/zip/zip_scheme.h>
 
 /* (summa http) is one library spread over several headers. As extensions, the parts are also
  * registered in the interpreter each server worker thread creates for its handler. */
@@ -156,10 +158,12 @@ static const BredSummaLib SUMMA_LIBS[] = {
     {{"summa", "toml"}, summa_toml_scheme_register, false},
     {{"summa", "trie"}, summa_trie_scheme_register, false},
     {{"summa", "url"}, summa_url_scheme_register, false},
+    {{"summa", "usfm"}, summa_usfm_scheme_register, false},
     {{"summa", "uuid"}, summa_uuid_scheme_register, false},
     {{"summa", "worker-pool"}, summa_worker_pool_scheme_register, false},
     {{"summa", "xml"}, summa_xml_scheme_register, false},
     {{"summa", "yaml"}, summa_yaml_scheme_register, false},
+    {{"summa", "zip"}, summa_zip_scheme_register, false},
 };
 
 void bred_scheme_register_summa_libs(BredEditor* ed) {
@@ -191,4 +195,5 @@ void bred_scheme_shutdown_summa_libs(void) {
     summa_worker_pool_scheme_shutdown_all();
     summa_log_scheme_shutdown_all();
     summa_kv_scheme_shutdown_all();
+    summa_usfm_scheme_close_all();
 }

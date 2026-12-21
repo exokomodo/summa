@@ -5,7 +5,6 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_bagit.h>
-#include <bred/bred_bible.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_extension.h>
 #include <bred/bred_highlight.h>
@@ -485,6 +484,7 @@ static const char* const BRED_HOOK_NAMES[BRED_HOOK_COUNT] = {
     [BRED_HOOK_BUFFER_SWITCH] = "buffer-switch-hook",
     [BRED_HOOK_KILL_BUFFER]   = "kill-buffer-hook",
     [BRED_HOOK_WINDOW_CHANGE] = "window-change-hook",
+    [BRED_HOOK_WINDOW_SCROLL] = "window-scroll-hook",
     [BRED_HOOK_EXIT]          = "exit-hook",
 };
 
@@ -799,6 +799,16 @@ static uint64_t bred_windows_fingerprint(BredEditor* ed) {
     return hash;
 }
 
+/* Changes when a window shows another first line. */
+static uint64_t bred_scroll_fingerprint(const BredEditor* ed) {
+    uint64_t hash = 14695981039346656037u;
+    for (size_t i = 0; i < ed->pane_count; ++i) {
+        hash = bred_hash_bytes(hash, &ed->panes[i].id, sizeof(ed->panes[i].id));
+        hash = bred_hash_bytes(hash, &ed->panes[i].scroll_line, sizeof(ed->panes[i].scroll_line));
+    }
+    return hash;
+}
+
 void bred_scheme_run_pending_hooks(BredEditor* ed) {
     if (!ed || !ed->scheme || ed->command_depth > 0 || ed->hook_depth > 0)
         return;
@@ -819,6 +829,11 @@ void bred_scheme_run_pending_hooks(BredEditor* ed) {
         ed->seen_windows = windows;
         bred_scheme_run_hooks(ed, BRED_HOOK_WINDOW_CHANGE, bred_editor_active_buffer_idx(ed), 0u, nullptr);
     }
+    const uint64_t scrolls = bred_scroll_fingerprint(ed);
+    if (scrolls != ed->seen_scrolls) {
+        ed->seen_scrolls = scrolls;
+        bred_scheme_run_hooks(ed, BRED_HOOK_WINDOW_SCROLL, bred_editor_active_buffer_idx(ed), 0u, nullptr);
+    }
     if (ed->hook_report[0]) {
         memcpy(ed->echo, ed->hook_report, sizeof(ed->echo));
         ed->hook_report[0] = '\0';
@@ -830,6 +845,7 @@ void bred_scheme_reset_pending_hooks(BredEditor* ed) {
         ed->buffers[i].change = (BredChange){0};
     ed->seen_buffer_id = bred_editor_buffer_id(ed, bred_editor_active_buffer_idx(ed));
     ed->seen_windows   = bred_windows_fingerprint(ed);
+    ed->seen_scrolls   = bred_scroll_fingerprint(ed);
 }
 
 typedef struct {
@@ -1861,6 +1877,113 @@ bred_scm_window_size(size_t argc, const KmHostValue* argv, KmHostValue* out, cha
 }
 
 static bool
+bred_scm_window_start(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    const BredEditor* ed  = ud;
+    size_t            idx = 0;
+    if (!bred_scm_window_arg(ud, argc >= 1 ? &argv[0] : nullptr, "bred/window-start", &idx, err, err_cap))
+        return false;
+    *out = km_host_int((int64_t)ed->panes[idx].scroll_line + 1);
+    return true;
+}
+
+static bool bred_scm_set_window_start(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed  = ud;
+    size_t      idx = 0;
+    if (argc != 2 || argv[1].kind != KM_HOST_INT) {
+        snprintf(err, err_cap, "bred/set-window-start! expects (window line)");
+        return false;
+    }
+    if (!bred_scm_window_arg(ed, &argv[0], "bred/set-window-start!", &idx, err, err_cap))
+        return false;
+    BredPane*         p      = &ed->panes[idx];
+    const BredBuffer* buf    = p->buffer_idx < ed->buffer_count ? &ed->buffers[p->buffer_idx] : nullptr;
+    const int64_t     last   = buf && buf->line_count > 0 ? (int64_t)buf->line_count - 1 : 0;
+    const int64_t     line   = argv[1].as.integer - 1;
+    p->scroll_line           = (size_t)(line < 0 ? 0 : line > last ? last : line);
+    p->ensure_cursor_visible = false;
+    *out                     = km_host_bool(true);
+    return true;
+}
+
+static int bred_scm_name_cmp(const void* a, const void* b) {
+    return strcmp(*(char* const*)a, *(char* const*)b);
+}
+
+static bool
+bred_scm_directory_files(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)ud;
+    const char* dir = argc == 1 ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!dir) {
+        snprintf(err, err_cap, "bred/directory-files expects (directory)");
+        return false;
+    }
+    DIR* dp = opendir(dir);
+    if (!dp) {
+        *out = km_host_bool(false);
+        return true;
+    }
+    char**         names = nullptr;
+    size_t         n = 0, cap = 0;
+    bool           ok = true;
+    struct dirent* de;
+    while (ok && (de = readdir(dp)) != nullptr) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        if (n == cap) {
+            cap          = cap ? cap * 2u : 32u;
+            char** grown = realloc(names, cap * sizeof(*names));
+            ok           = grown != nullptr;
+            names        = grown ? grown : names;
+        }
+        if (ok) {
+            names[n] = bred_scm_strdup(de->d_name);
+            ok       = names[n] != nullptr;
+            n += ok ? 1u : 0u;
+        }
+    }
+    closedir(dp);
+    if (ok)
+        qsort(names, n, sizeof(*names), bred_scm_name_cmp);
+    *out = km_host_list_new(ok ? n : 0u);
+    for (size_t i = 0; i < n; ++i) {
+        if (ok)
+            km_host_list_push(out, km_host_string_dup(names[i]));
+        free(names[i]);
+    }
+    free(names);
+    if (!ok) {
+        km_host_value_free(out);
+        snprintf(err, err_cap, "bred/directory-files: out of memory");
+    }
+    return ok;
+}
+
+static bool
+bred_scm_make_directory(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)ud;
+    const char* dir = argc == 1 ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!dir || !*dir) {
+        snprintf(err, err_cap, "bred/make-directory! expects (directory)");
+        return false;
+    }
+    *out = km_host_bool(bred_mkdir_p(dir));
+    return true;
+}
+
+static bool
+bred_scm_kill_new(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    const char* text = argc == 1 ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!text) {
+        snprintf(err, err_cap, "bred/kill-new! expects (text)");
+        return false;
+    }
+    bred_editor_kill_ring_push(ud, text);
+    *out = km_host_bool(true);
+    return true;
+}
+
+static bool
 bred_scm_display_buffer(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     static const char* const WHO     = "bred/display-buffer";
     static const char* const SIDES[] = {[BRED_SIDE_LEFT]   = "left",
@@ -2593,136 +2716,6 @@ bred_scm_bagit_running(size_t argc, const KmHostValue* argv, KmHostValue* out, c
     return true;
 }
 
-static bool
-bred_scm_bible_open(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)err;
-    (void)err_cap;
-    BredEditor* ed = ud;
-    const char* id = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : "bsb";
-    *out           = km_host_bool(bred_bible_open(ed, (id && id[0]) ? id : "bsb"));
-    return true;
-}
-
-static bool
-bred_scm_bible_goto(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed  = ud;
-    const char* ref = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
-    if (!ref || !ref[0]) {
-        snprintf(err, err_cap, "bred/bible-goto! expects non-empty reference string");
-        return false;
-    }
-    *out = km_host_bool(bred_bible_goto(ed, ref));
-    return true;
-}
-
-static bool bred_scm_bible_translation(
-    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed = ud;
-    const char* id = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
-    if (!id || !id[0]) {
-        snprintf(err, err_cap, "bred/bible-translation! expects translation id string");
-        return false;
-    }
-    *out = km_host_bool(bred_bible_switch_translation(ed, id));
-    return true;
-}
-
-static bool bred_scm_bible_add_translation(
-    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed = ud;
-    const char* id = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
-    if (!id || !id[0]) {
-        snprintf(err, err_cap, "bred/bible-add-translation! expects translation id string");
-        return false;
-    }
-    *out = km_host_bool(bred_bible_add_translation(ed, id));
-    return true;
-}
-
-static bool
-bred_scm_bible_link(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)err;
-    (void)err_cap;
-    BredEditor* ed  = ud;
-    const char* grp = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : "A";
-    if (!grp || !grp[0] || strcmp(grp, "unlinked") == 0 || strcmp(grp, "Unlinked") == 0 || strcmp(grp, "0") == 0) {
-        *out = km_host_bool(bred_bible_unlink(ed));
-        return true;
-    }
-    char c = (char)toupper((unsigned char)grp[0]);
-    if (c < 'A' || c > 'Z') {
-        *out = km_host_bool(false);
-        return true;
-    }
-    *out = km_host_bool(bred_bible_set_link_group(ed, (uint8_t)(c - 'A' + 1)));
-    return true;
-}
-
-static bool
-bred_scm_bible_unlink(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)argc;
-    (void)argv;
-    (void)err;
-    (void)err_cap;
-    BredEditor* ed = ud;
-    *out           = km_host_bool(bred_bible_unlink(ed));
-    return true;
-}
-
-static bool
-bred_scm_bible_download(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed = ud;
-    const char* id = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
-    if (!id || !id[0]) {
-        snprintf(err, err_cap, "bred/bible-download! expects translation id string");
-        return false;
-    }
-    *out = km_host_bool(bred_bible_prompt_download(ed, id, false));
-    return true;
-}
-
-static bool bred_scm_bible_load_local(
-    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed   = ud;
-    const char* id   = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
-    const char* path = (argc >= 2u) ? bred_hv_cstr(&argv[1]) : nullptr;
-    const char* name = (argc >= 3u) ? bred_hv_cstr(&argv[2]) : id;
-    if (!id || !id[0] || !path || !path[0]) {
-        snprintf(err, err_cap, "bred/bible-load-local! expects id and path strings");
-        return false;
-    }
-    *out = km_host_bool(bred_bible_load_local(ed, id, path, name));
-    return true;
-}
-
-static bool
-bred_scm_bible_search(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed = ud;
-    const char* q  = (argc >= 1u) ? bred_hv_cstr(&argv[0]) : nullptr;
-    if (!q || !q[0]) {
-        snprintf(err, err_cap, "bred/bible-search expects non-empty query string");
-        return false;
-    }
-    *out = km_host_bool(bred_bible_search(ed, q));
-    return true;
-}
-
-static bool
-bred_scm_bible_state(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)argc;
-    (void)argv;
-    (void)err;
-    (void)err_cap;
-    BredEditor* ed       = ud;
-    char        buf[128] = "";
-    if (!bred_bible_format_state(ed, buf, sizeof(buf))) {
-        *out = km_host_bool(false);
-        return true;
-    }
-    *out = km_host_string_dup(buf);
-    return true;
-}
-
 /* Appends the names in `files` and frees them. */
 static KmHostValue bred_scm_take_names(char** files, size_t count) {
     KmHostValue list = km_host_list_new(count);
@@ -2747,25 +2740,6 @@ bred_scm_project_files(size_t argc, const KmHostValue* argv, KmHostValue* out, c
     if (dir)
         (void)bred_project_collect_files(dir, &files, &count, 0u);
     *out = bred_scm_take_names(files, count);
-    return true;
-}
-
-static bool
-bred_scm_directory_files(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    (void)ud;
-    const char* dir = argc == 1u ? bred_hv_cstr(&argv[0]) : nullptr;
-    if (!dir) {
-        snprintf(err, err_cap, "bred/directory-files expects directory path");
-        return false;
-    }
-    DIR* d = opendir(dir);
-    *out   = d ? km_host_list_new(0u) : km_host_bool(false);
-    for (const struct dirent* ent = d ? readdir(d) : nullptr; ent; ent = readdir(d)) {
-        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0)
-            km_host_list_push(out, km_host_string_dup(ent->d_name));
-    }
-    if (d)
-        closedir(d);
     return true;
 }
 
@@ -3072,6 +3046,11 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/delete-window!", bred_scm_delete_window},
         {"bred/delete-other-windows!", bred_scm_delete_other_windows},
         {"bred/window-size", bred_scm_window_size},
+        {"bred/window-start", bred_scm_window_start},
+        {"bred/set-window-start!", bred_scm_set_window_start},
+        {"bred/directory-files", bred_scm_directory_files},
+        {"bred/make-directory!", bred_scm_make_directory},
+        {"bred/kill-new!", bred_scm_kill_new},
         {"bred/display-buffer", bred_scm_display_buffer},
         {"bred/popup", bred_scm_popup},
         {"bred/set-mode-line!", bred_scm_set_mode_line},
@@ -3135,30 +3114,9 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/bagit-unstage-all!", bred_scm_bagit_unstage_all},
         {"bred-bagit-running?", bred_scm_bagit_running},
         {"bred/bagit-running?", bred_scm_bagit_running},
-        {"bred-bible!", bred_scm_bible_open},
-        {"bred/bible!", bred_scm_bible_open},
-        {"bred-bible-goto!", bred_scm_bible_goto},
-        {"bred/bible-goto!", bred_scm_bible_goto},
-        {"bred-bible-translation!", bred_scm_bible_translation},
-        {"bred/bible-translation!", bred_scm_bible_translation},
-        {"bred-bible-add-translation!", bred_scm_bible_add_translation},
-        {"bred/bible-add-translation!", bred_scm_bible_add_translation},
-        {"bred-bible-link!", bred_scm_bible_link},
-        {"bred/bible-link!", bred_scm_bible_link},
-        {"bred-bible-unlink!", bred_scm_bible_unlink},
-        {"bred/bible-unlink!", bred_scm_bible_unlink},
-        {"bred-bible-download!", bred_scm_bible_download},
-        {"bred/bible-download!", bred_scm_bible_download},
-        {"bred-bible-load-local!", bred_scm_bible_load_local},
-        {"bred/bible-load-local!", bred_scm_bible_load_local},
-        {"bred-bible-search", bred_scm_bible_search},
-        {"bred/bible-search", bred_scm_bible_search},
-        {"bred-bible-state", bred_scm_bible_state},
-        {"bred/bible-state", bred_scm_bible_state},
         {"bred-project-root", bred_scm_project_root},
         {"bred/project-root", bred_scm_project_root},
         {"bred/project-files", bred_scm_project_files},
-        {"bred/directory-files", bred_scm_directory_files},
         {"bred/expand-file-name", bred_scm_expand_file_name},
         {"bred/jump-to-location!", bred_scm_jump_to_location},
         {"bred-project-transient-dir", bred_scm_project_transient_dir},
