@@ -2,7 +2,7 @@
 #define BRED_BRED_PROCESS_H
 
 /*
- * bred/bred_process.h — bred/process-* Scheme primitives and the processes they start.
+ * bred/bred_process.h — bred/process-* and bred/http-start Scheme primitives and what they start.
  */
 
 #include <bred/bred_editor.h>
@@ -16,6 +16,7 @@ void bred_process_free(BredEditor* ed);
 bool bred_scm_process_run(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
 bool bred_scm_process_start(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_http_start(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
 bool bred_scm_process_send(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
 bool bred_scm_process_close_stdin(

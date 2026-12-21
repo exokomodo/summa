@@ -71,6 +71,17 @@ static void bred_subprocess_set_nonblock(int fd) {
         (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
+bool bred_subprocess_open_pipe(int fds[2]) {
+    pthread_mutex_lock(&bred_subprocess_lock);
+    const bool ok = bred_subprocess_pipe(fds);
+    pthread_mutex_unlock(&bred_subprocess_lock);
+    if (!ok)
+        bred_subprocess_close_pair(fds);
+    bred_subprocess_set_nonblock(fds[0]);
+    bred_subprocess_set_nonblock(fds[1]);
+    return ok;
+}
+
 /* The inherited environment with `extra` entries replacing same-named ones. Only the array is allocated. */
 static const char** bred_subprocess_build_env(const char* const* extra) {
     size_t inherited = 0u;

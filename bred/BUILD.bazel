@@ -25,6 +25,7 @@ cc_library(
         "src/bred_editor.c",
         "src/bred_ergo.c",
         "src/bred_extension.c",
+        "src/bred_http.c",
         "src/bred_input.c",
         "src/bred_keymap.c",
         "src/bred_macro.c",
@@ -57,6 +58,7 @@ cc_library(
         "include/bred/bred_editor.h",
         "include/bred/bred_ergo.h",
         "include/bred/bred_extension.h",
+        "include/bred/bred_http.h",
         "include/bred/bred_keymap.h",
         "include/bred/bred_macro.h",
         "include/bred/bred_make.h",
@@ -145,6 +147,21 @@ cc_test(
     ]) + [
         "//komodo:tests/data/test_mono.ttf",
     ],
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
+    name = "bred_http_test",
+    srcs = ["tests/bred_http.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]),
     deps = [
         ":core",
         "//:summa",

@@ -172,6 +172,12 @@ Two procedures describe the running editor as association lists:
 background and hands its output to Scheme callbacks. Both take a list of strings and use no shell. See
 "Processes" in [`lisp/EXTENDING.md`](lisp/EXTENDING.md).
 
+### HTTP Requests
+
+`(import (bred http))` gives Scheme `http-request` and `http-stream`, which run in the background and hand responses or
+Server-Sent Events to callbacks. `https://` URLs need `curl`. See
+[HTTP requests](lisp/EXTENDING.md#http-requests) in the guide.
+
 ### Extensions
 
 Every `NAME.scm` and `NAME/main.scm` in `~/.config/bred/extensions/` is loaded at startup and reloaded when it changes on

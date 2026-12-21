@@ -2783,6 +2783,7 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/project-clear-transient-dir!", bred_scm_project_clear_transient_dir},
         {"bred/process-run", bred_scm_process_run},
         {"bred/process-start", bred_scm_process_start},
+        {"bred/http-start", bred_scm_http_start},
         {"bred/process-send!", bred_scm_process_send},
         {"bred/process-close-stdin!", bred_scm_process_close_stdin},
         {"bred/process-kill!", bred_scm_process_kill},
