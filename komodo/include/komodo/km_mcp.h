@@ -33,12 +33,15 @@ typedef struct KmMcpServer {
     bool         running;
     char         server_name[64];
     char         namespace_filter[256];
+    char         instructions[1024];
     size_t       tool_count;
     KmMcpToolDef tools[KM_MCP_MAX_TOOLS];
 } KmMcpServer;
 
 void km_mcp_init(KmMcpServer* srv, KmEngine* engine, KmCartridge* cartridge);
 void km_mcp_set_server_name(KmMcpServer* srv, const char* name);
+/* Guidance the client gets from `initialize`; none by default. */
+void km_mcp_set_instructions(KmMcpServer* srv, const char* text);
 void km_mcp_set_namespace_filter(KmMcpServer* srv, const char* prefixes_csv_or_null);
 bool km_mcp_register_tool(KmMcpServer* srv,
                           const char*  name,

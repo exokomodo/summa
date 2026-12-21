@@ -139,6 +139,12 @@ int main(int argc, char** argv) {
         KmMcpServer mcp = {0};
         km_mcp_init(&mcp, nullptr, nullptr); /* no engine: that would add the komodo_* tools */
         km_mcp_set_server_name(&mcp, "bred");
+        km_mcp_set_instructions(
+            &mcp,
+            "1. Read bred/extension_guide to learn how Bred is extended in Scheme.\n"
+            "2. Find what already exists with bred/list_commands and bred/list_extensions.\n"
+            "3. Save code with bred/write_extension, load it with bred/reload_extension, fix any error it reports, "
+            "then try it with bred/run_command.");
         bred_kernel_register_mcp(&mcp, bst, "bred");
         int rc = km_mcp_run_stdio(&mcp);
         bred_kernel_vtable()->destroy(bst);

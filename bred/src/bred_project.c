@@ -27,6 +27,29 @@
 #include <time.h>
 #include <unistd.h>
 
+bool bred_mkdir_p(const char* path) {
+    if (!path || !path[0])
+        return false;
+    char tmp[BRED_PATH_CAP];
+    int  w = snprintf(tmp, sizeof(tmp), "%.511s", path);
+    if (w < 0 || (size_t)w >= sizeof(tmp))
+        return false;
+    size_t len = strlen(tmp);
+    while (len > 1u && tmp[len - 1u] == '/')
+        tmp[--len] = '\0';
+    for (char* p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+                return false;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+        return false;
+    return true;
+}
+
 enum {
     BRED_DIRED_HEADER_LINES   = 2,
     BRED_RESULTS_HEADER_LINES = 2,

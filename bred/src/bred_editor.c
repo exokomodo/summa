@@ -3215,6 +3215,18 @@ void bred_editor_log(BredEditor* ed, const char* msg) {
     m->read_only = was;
 }
 
+KmHostValue bred_editor_messages(const BredEditor* ed, size_t count) {
+    KmHostValue       lines = km_host_list_new(0u);
+    const BredBuffer* log   = ed->buffer_count >= 2u ? &ed->buffers[1] : nullptr;
+    const size_t      total = log ? log->line_count : 0u;
+    for (size_t i = count < total ? total - count : 0u; i < total; ++i)
+        km_host_list_push(&lines, km_host_string_dup(log->lines[i].text));
+    KmHostValue out = km_host_list_new(2u);
+    km_host_list_push(&out, km_host_pair_new(km_host_symbol_dup("echo"), km_host_string_dup(ed->echo)));
+    km_host_list_push(&out, km_host_pair_new(km_host_symbol_dup("messages"), lines));
+    return out;
+}
+
 bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size_t out_cap) {
     if (!ed || !ed->scheme || !expr)
         return false;

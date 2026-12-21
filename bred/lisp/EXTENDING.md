@@ -266,12 +266,15 @@ Every `NAME.scm` and `NAME/main.scm` is loaded in alphabetical order after the u
 checks loaded files about once a second and reloads the ones that changed. Saving a loaded extension from Bred reloads
 it right away. Only the main file is watched, so after editing `render.scm` above run `M-x reload-extension`.
 Under `bred --mcp` the check advances once per request, so call `bred/reload-extension!` instead of waiting for it.
+MCP clients have `bred/write_extension`, `bred/reload_extension`, `bred/list_extensions`, and `bred/get_messages`. That
+server does not load the directory at startup, so load what you need by name.
 
 | Command            | Primitive                                    | Purpose                                         |
 | ------------------ | -------------------------------------------- | ----------------------------------------------- |
 | `list-extensions`  | `(bred/list-extensions)`                     | Path, last error, and what it registered        |
 | `load-extension`   | `(bred/load-extension! name-or-path)`        | Load by name, by `.scm` file, or by directory   |
-| `reload-extension` | `(bred/reload-extension! name)`              | Load the file again                             |
+| `reload-extension` | `(bred/reload-extension! name)`              | Load the file again, or for the first time      |
+|                    | `(bred/write-extension! path text)`          | Create or replace a file in the directory       |
 | `unload-extension` | `(bred/unload-extension! name)`              | Remove everything the extension registered      |
 |                    | `(bred/set-extension-auto-reload! #f)`       | Turn the periodic check off (on by default)     |
 
@@ -475,6 +478,8 @@ of minor modes.
 - `(bred/bind-key! chord command)` → ok. `#f` when the chord does not parse.
 - `(bred/bind-cx! key command)` → ok. Same as binding `"C-x key"`.
 - `(bred/message! text)` → the text shown. Goes to the echo area and `*messages*`; cut at 240 bytes.
+- `(bred/messages [count])` → alist with `echo`, the echo area's text, and `messages`, the last `count` lines of
+  `*messages*` (default 50), oldest first.
 
 ### Prompting
 
@@ -497,9 +502,14 @@ See [Prompts](#prompts) for the options. All of these return `#t` as soon as the
 - `(bred/add-load-path! dir)` → ok. Applies to `bred/load-file` and `import`.
 - `(bred/reload-init!)` → ok. Same as `M-x reload-init`.
 - `(bred/list-extensions)` → list of alists with `name`, `path`, `loaded`, `error`, `commands`, `keys`, `hooks`, and
-  `modes`.
+  `modes`. Files in the extension directory that are not loaded come last.
 - `(bred/load-extension! name-or-path)` → `#t`. Raises when the file is missing or fails to load.
-- `(bred/reload-extension! name)` → `#t`. Raises when the extension is not loaded or fails to load.
+- `(bred/reload-extension! name)` → `#t`. Loads it from the extension directory if it is not loaded yet. Raises when
+  that fails.
+- `(bred/write-extension! path text)` → the extension's name, to pass to `bred/reload-extension!`. `path` is relative to
+  the extension directory, such as `"greet.scm"` or `"notes/render.scm"`; `.scm` is added when there is no suffix.
+  Raises for absolute paths, `..`, hidden names, and symlinks. Replaces an existing file.
+- `(bred/extension-guide [section])` → this guide, or the part under one heading. Raises for an unknown heading.
 - `(bred/unload-extension! name)` → `#t`. Raises when the extension is not loaded.
 - `(bred/set-extension-auto-reload! on?)` → `#t`. Whether changed files are reloaded on their own; on by default.
 

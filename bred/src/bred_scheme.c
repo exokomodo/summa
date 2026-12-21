@@ -1931,6 +1931,47 @@ static bool bred_scm_unload_extension(
     return bred_scm_ext_call("bred/unload-extension!", bred_ext_unload, argc, argv, out, err, err_cap, ud);
 }
 
+static bool
+bred_scm_write_extension(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)ud;
+    const char* path = argc >= 1 ? bred_hv_cstr(&argv[0]) : nullptr;
+    const char* text = argc >= 2 ? bred_hv_cstr(&argv[1]) : nullptr;
+    if (!path || !text) {
+        snprintf(err, err_cap, "bred/write-extension! expects a path and the file's text");
+        return false;
+    }
+    char name[BRED_NAME_CAP];
+    if (!bred_ext_write(path, text, strlen(text), name, sizeof(name), err, err_cap))
+        return false;
+    *out = km_host_string_dup(name);
+    return true;
+}
+
+static bool
+bred_scm_extension_guide(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    const char* section = argc >= 1 ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (argc >= 1 && !section) {
+        snprintf(err, err_cap, "bred/extension-guide expects a section title");
+        return false;
+    }
+    char* text = bred_ext_guide(ud, section, err, err_cap);
+    if (!text)
+        return false;
+    *out = km_host_string_take(text);
+    return true;
+}
+
+static bool
+bred_scm_messages(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    int64_t count = BRED_MESSAGES_DEFAULT;
+    if (argc >= 1 && (!bred_hv_int(&argv[0], &count) || count < 1)) {
+        snprintf(err, err_cap, "bred/messages expects a count of at least 1");
+        return false;
+    }
+    *out = bred_editor_messages(ud, (size_t)count);
+    return true;
+}
+
 static bool bred_scm_set_extension_auto_reload(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     if (argc < 1) {
@@ -2845,6 +2886,9 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/reload-extension!", bred_scm_reload_extension},
         {"bred/unload-extension!", bred_scm_unload_extension},
         {"bred/set-extension-auto-reload!", bred_scm_set_extension_auto_reload},
+        {"bred/write-extension!", bred_scm_write_extension},
+        {"bred/extension-guide", bred_scm_extension_guide},
+        {"bred/messages", bred_scm_messages},
         {"bred/add-hook!", bred_scm_add_hook},
         {"bred/remove-hook!", bred_scm_remove_hook},
         {"bred/run-hooks!", bred_scm_run_hooks},

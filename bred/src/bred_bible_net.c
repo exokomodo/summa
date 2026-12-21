@@ -73,29 +73,6 @@ static bool bible_str_ends_with_ci(const char* s, const char* suffix) {
     return true;
 }
 
-static bool bible_mkdir_p(const char* path) {
-    if (!path || !path[0])
-        return false;
-    char tmp[BRED_PATH_CAP];
-    int  w = snprintf(tmp, sizeof(tmp), "%.511s", path);
-    if (w < 0 || (size_t)w >= sizeof(tmp))
-        return false;
-    size_t len = strlen(tmp);
-    while (len > 1u && tmp[len - 1u] == '/')
-        tmp[--len] = '\0';
-    for (char* p = tmp + 1; *p; ++p) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
-                return false;
-            *p = '/';
-        }
-    }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
-        return false;
-    return true;
-}
-
 static void bible_sha256_hex(const uint8_t digest[32], char out[65]) {
     static const char HEX[] = "0123456789abcdef";
     for (size_t i = 0u; i < 32u; ++i) {
@@ -356,7 +333,7 @@ static void* bible_download_worker(void* arg) {
     snprintf(tmp_zip, sizeof(tmp_zip), "%.500s/archive.zip.tmp", job->dest_dir);
     snprintf(manifest_path, sizeof(manifest_path), "%.500s/manifest.json", job->dest_dir);
 
-    if (!bible_mkdir_p(usfm_dir)) {
+    if (!bred_mkdir_p(usfm_dir)) {
         snprintf(job->error, sizeof(job->error), "Cannot create directory %.180s", usfm_dir);
         atomic_store(&job->phase, BRED_BIBLE_DL_ERROR);
         return nullptr;

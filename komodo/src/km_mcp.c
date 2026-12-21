@@ -291,6 +291,11 @@ void km_mcp_set_server_name(KmMcpServer* srv, const char* name) {
         snprintf(srv->server_name, sizeof(srv->server_name), "%.63s", name);
 }
 
+void km_mcp_set_instructions(KmMcpServer* srv, const char* text) {
+    if (srv)
+        snprintf(srv->instructions, sizeof(srv->instructions), "%s", text ? text : "");
+}
+
 void km_mcp_set_namespace_filter(KmMcpServer* srv, const char* prefixes_csv_or_null) {
     if (!srv)
         return;
@@ -425,6 +430,8 @@ bool km_mcp_handle_line(KmMcpServer* srv, const char* line, char* out_buf, size_
         summa_json_object_set(&res, "protocolVersion", summa_json_string("2024-11-05"));
         summa_json_object_set(&res, "capabilities", caps);
         summa_json_object_set(&res, "serverInfo", sinfo);
+        if (srv->instructions[0])
+            summa_json_object_set(&res, "instructions", summa_json_string(srv->instructions));
         summa_json_object_set(&root, "result", res);
         bool ok = km_mcp_serialize_into(&root, out_buf, out_cap);
         summa_json_free(&root);
