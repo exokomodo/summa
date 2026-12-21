@@ -22,7 +22,7 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
   `C-x r s`, `C-x r i`).
 - Binary split-tree window management (`C-x 2`, `C-x 3`, `C-x 0`, `C-x 1`, `C-x o`, `C-x ^/{/}/+`)
   with per-pane cursors and outline inactive cursors.
-- 19 major modes (Fundamental, Scheme, C/C23, Daybreak, DRON, Markdown, Bazel, Clojure, Rust, Go, TypeScript,
+- 19 built-in major modes (Fundamental, Scheme, C/C23, Daybreak, DRON, Markdown, Bazel, Clojure, Rust, Go, TypeScript,
   JavaScript, HTML, CSS, JSON, YAML, TOML, Shell, Makefile) with stateful multi-line syntax highlighting,
   `show-paren-mode`, smart mode-aware `TAB` indentation (`indent-for-tab-command`), and dark/light themes
   (`M-x theme-toggle`).
@@ -166,6 +166,13 @@ Two procedures describe the running editor as association lists:
 
 `prompts` is true when a command may wait for input before it finishes, or the list of prompts it
 declared. The guide covers [prompting for input](lisp/EXTENDING.md#prompts).
+
+### Defining Modes
+
+`bred/define-mode!` and `bred/define-minor-mode!` add modes with their own keymaps, enter and exit procedures, and (for
+major modes) file name patterns and shebangs. Keys are looked up in the buffer's minor modes, then its major mode and
+that mode's parents, then the global keymap. `bred/create-special-buffer!` makes a read-only buffer that a procedure
+fills and `M-x revert-buffer` refreshes. See "Modes" in [`lisp/EXTENDING.md`](lisp/EXTENDING.md).
 
 ### Running Programs
 

@@ -12,7 +12,10 @@
 
 typedef struct BredBuffer BredBuffer;
 
-typedef enum {
+/* Index of a mode in the registry of bred_mode.h, which starts with these built-in ones. */
+typedef unsigned BredMajorMode;
+
+enum {
     BRED_MODE_FUNDAMENTAL = 0,
     BRED_MODE_SCHEME,
     BRED_MODE_C,
@@ -32,7 +35,9 @@ typedef enum {
     BRED_MODE_TOML,
     BRED_MODE_SHELL,
     BRED_MODE_MAKEFILE,
-} BredMajorMode;
+    BRED_MODE_BUILTIN_COUNT,
+    BRED_MODE_NONE = 0x7fffffff,
+};
 
 typedef enum {
     BRED_TOK_DEFAULT = 0,
@@ -87,7 +92,7 @@ typedef struct {
     size_t          dirty_to;
     size_t          lexed_end;
     bool            has_dirty;
-    BredMajorMode   cached_mode;
+    BredMajorMode   cached_mode; /* language, see bred_buffer_language() */
     size_t          last_relexed_count;
 } BredSyntaxCache;
 
@@ -139,13 +144,6 @@ typedef struct {
     KmColor dbg_frame_bg;
     KmColor dbg_changed_fg;
 } BredTheme;
-
-BredMajorMode bred_mode_detect(const char* name, const char* path);
-BredMajorMode
-bred_mode_detect_content(const char* name, const char* path, const char* first_line, size_t first_line_len);
-const char* bred_mode_name(BredMajorMode mode);
-bool        bred_mode_from_name(const char* name, BredMajorMode* out);
-const char* bred_mode_line_comment(BredMajorMode mode);
 
 void bred_span_list_free(BredSpanList* list);
 void bred_syntax_tokenize_line(

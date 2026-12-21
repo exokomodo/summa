@@ -12,6 +12,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <terminal/terminal_kernel.h>
 
 static bool bred_rect_contains(KmRect r, float x, float y) {
@@ -568,8 +569,10 @@ static bool bred_handle_describe_key(BredEditor* ed, const KmInputState* input) 
     if (ed->describe_key_len < BRED_KEY_CHORD_MAX) {
         ed->describe_key_strokes[ed->describe_key_len++] = st;
     }
-    if (ed->describe_key_len < BRED_KEY_CHORD_MAX &&
-        bred_keymap_is_prefix_seq(ed->binds, ed->bind_count, ed->describe_key_strokes, ed->describe_key_len)) {
+    const char*        cname = nullptr;
+    BredKeyLayer       layer = {.binds = ed->binds, .count = ed->bind_count};
+    const BredKeyMatch match = bred_key_resolve(ed, ed->describe_key_strokes, ed->describe_key_len, &cname, &layer);
+    if (match == BRED_KEY_PREFIX) {
         ed->describe_key_has_prefix = true;
         ed->describe_key_prefix     = ed->describe_key_strokes[0];
         BredKeyChord pfx_chord      = {.len = ed->describe_key_len};
@@ -584,14 +587,12 @@ static bool bred_handle_describe_key(BredEditor* ed, const KmInputState* input) 
     BredKeyChord chord = {.len = ed->describe_key_len};
     for (uint8_t i = 0; i < ed->describe_key_len; ++i)
         chord.strokes[i] = ed->describe_key_strokes[i];
-    const char* cname =
-        bred_keymap_lookup_seq(ed->binds, ed->bind_count, ed->describe_key_strokes, ed->describe_key_len);
     ed->describe_key_mode       = false;
     ed->describe_key_has_prefix = false;
     ed->describe_key_len        = 0;
 
     const BredCommand* cmd      = cname ? bred_cmd_find(ed->cmds, ed->cmd_count, cname) : nullptr;
-    char*              txt      = bred_help_build_key(chord, cname, cmd, ed->binds, ed->bind_count);
+    char*              txt      = bred_help_build_key(chord, cname, cmd, layer.binds, layer.count);
     char               cstr[96] = {};
     bred_key_format_chord(chord, cstr, sizeof(cstr));
     snprintf(ed->echo, sizeof(ed->echo), "%.96s -> %.96s", cstr, cname ? cname : "(undefined)");
@@ -614,7 +615,9 @@ static void bred_dispatch_prefix_stroke(BredEditor*   ed,
     if (seq_len < BRED_KEY_CHORD_MAX)
         seq[seq_len++] = st;
 
-    if (seq_len < BRED_KEY_CHORD_MAX && bred_keymap_is_prefix_seq(ed->binds, ed->bind_count, seq, seq_len)) {
+    const char*  cmd   = nullptr;
+    BredKeyLayer layer = {0};
+    if (bred_key_resolve(ed, seq, seq_len, &cmd, &layer) == BRED_KEY_PREFIX) {
         for (uint8_t i = 0; i < seq_len; ++i)
             ed->pending_strokes[i] = seq[i];
         ed->pending_len    = seq_len;
@@ -630,7 +633,6 @@ static void bred_dispatch_prefix_stroke(BredEditor*   ed,
         return;
     }
 
-    const char* cmd = bred_keymap_lookup_seq(ed->binds, ed->bind_count, seq, seq_len);
     ed->pending_len = 0;
     ed->has_prefix  = false;
     ed->prefix_cx   = false;
@@ -649,6 +651,24 @@ static void bred_dispatch_prefix_stroke(BredEditor*   ed,
         bred_uarg_reset(ed);
     }
     bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
+}
+
+/* True when the pressed key belongs to a minor mode, whose keys come before those of built-in special buffers. */
+static bool bred_minor_mode_claims(BredEditor* ed, const KmInputState* input) {
+    if (bred_editor_active_buffer(ed)->minor_count == 0)
+        return false;
+    int k = 0;
+    while (k < KM_KEY_COUNT && !input->keys_pressed[k])
+        k++;
+    BredKeyStroke seq[BRED_KEY_CHORD_MAX] = {};
+    const uint8_t pending                 = ed->has_prefix ? ed->pending_len : 0u;
+    if (k == KM_KEY_COUNT || pending >= BRED_KEY_CHORD_MAX)
+        return false;
+    memcpy(seq, ed->pending_strokes, pending * sizeof(*seq));
+    seq[pending]       = (BredKeyStroke){.key = k, .mods = input->mods};
+    const char*  cmd   = nullptr;
+    BredKeyLayer layer = {0};
+    return bred_key_resolve(ed, seq, (uint8_t)(pending + 1u), &cmd, &layer) != BRED_KEY_UNBOUND && layer.minor;
 }
 
 void bred_editor_poll(BredEditor* ed) {
@@ -753,15 +773,11 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     if (ed->engine) {
         bred_buffer_set_time_ms(buf, (uint64_t)(ed->engine->elapsed * 1000.0));
     }
-    if (bred_repl_handle_key(ed, input))
+    const bool claimed = bred_minor_mode_claims(ed, input);
+    if (!claimed && (bred_repl_handle_key(ed, input) || bred_shell_handle_key(ed, input) ||
+                     bred_dbg_sidebar_handle_key(ed, input) || bred_dbg_console_handle_key(ed, input)))
         return;
-    if (bred_shell_handle_key(ed, input))
-        return;
-    if (bred_dbg_sidebar_handle_key(ed, input))
-        return;
-    if (bred_dbg_console_handle_key(ed, input))
-        return;
-    if (buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
+    if (!claimed && buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
         bool allow_bred = ed->has_prefix || (ctrl && input->keys_pressed['x']) || (alt && input->keys_pressed['x']) ||
                           (ctrl && input->keys_pressed[KM_KEY_TAB]) ||
                           (gui && !ctrl && !alt && input->keys_pressed['w']);
@@ -789,11 +805,8 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             return;
         }
     }
-    if (bred_bagit_handle_key(ed, input))
-        return;
-    if (bred_bible_handle_key(ed, input))
-        return;
-    if (bred_project_handle_special_key(ed, input))
+    if (!claimed && (bred_bagit_handle_key(ed, input) || bred_bible_handle_key(ed, input) ||
+                     bred_project_handle_special_key(ed, input)))
         return;
 
     size_t blines        = buf->line_count;
@@ -815,7 +828,12 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
         bool has_mod    = (ctrl || alt || gui);
         bool is_special = (k < 32 || k >= 127);
 
-        if (buf->read_only && !has_mod && k == 'q') {
+        BredKeyStroke      st    = {.key = k, .mods = input->mods};
+        const char*        cmd   = nullptr;
+        BredKeyLayer       layer = {0};
+        const BredKeyMatch match = bred_key_resolve(ed, &st, 1u, &cmd, &layer);
+
+        if (buf->read_only && !has_mod && k == 'q' && !layer.mode) {
             bred_editor_exec_command(ed, "quit-window");
             return;
         }
@@ -826,9 +844,9 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
             return;
         }
 
-        if (has_mod || is_special) {
-            BredKeyStroke st = {.key = k, .mods = input->mods};
-            if (bred_keymap_is_prefix_seq(ed->binds, ed->bind_count, &st, 1u)) {
+        /* The keymap of a mode may bind plain letters; the global one leaves them for typing. */
+        if (has_mod || is_special || layer.mode) {
+            if (match == BRED_KEY_PREFIX) {
                 ed->pending_strokes[0] = st;
                 ed->pending_len        = 1;
                 ed->has_prefix         = true;
@@ -841,7 +859,6 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
                 snprintf(ed->echo, sizeof(ed->echo), "%s-", pstr);
                 return;
             }
-            const char* cmd = bred_keymap_lookup_seq(ed->binds, ed->bind_count, &st, 1u);
             if (cmd) {
                 /* Flush printable text from the same frame before executing Enter/Tab */
                 if (!text_inserted && !has_mod && (k == KM_KEY_ENTER || k == KM_KEY_TAB) && input->text_len > 0 &&
@@ -871,6 +888,19 @@ void bred_editor_update(BredEditor* ed, const KmInputState* input) {
     }
 
     if (!text_inserted && !mouse_consumed && !ctrl && !alt && !gui && !ed->has_prefix && input->text_len > 0) {
+        /* A character whose key event did not match, as on layouts that shift differently. */
+        if (input->text_len == 1u && input->text_input[0] > ' ' && input->text_input[0] < 127) {
+            const char          ch    = input->text_input[0];
+            const bool          upper = ch >= 'A' && ch <= 'Z';
+            const BredKeyStroke st    = {.key = upper ? ch - 'A' + 'a' : ch, .mods = upper ? KM_MOD_SHIFT : 0u};
+            const char*         cmd   = nullptr;
+            BredKeyLayer        layer = {0};
+            if (bred_key_resolve(ed, &st, 1u, &cmd, &layer) != BRED_KEY_UNBOUND && layer.mode) {
+                ed->pending_len = 0;
+                bred_dispatch_prefix_stroke(ed, st, pane_id, buf_idx, blines, bline, bcol, bllen);
+                return;
+            }
+        }
         if (buf->read_only) {
             snprintf(ed->echo, sizeof(ed->echo), "Buffer is read-only");
             ed->bell_triggered = true;

@@ -17,6 +17,8 @@ typedef struct KmHostNativeNode {
     KmHostNativeFn           fn;
     void*                    userdata;
     SummaSchemeSymbolName    name;
+    bool                     keep_args;
+    size_t                   keep_first;
     struct KmHostNativeNode* next;
 } KmHostNativeNode;
 
@@ -1676,12 +1678,12 @@ KmHostValue km_host_bytevector_dup(const uint8_t* bytes, size_t len) {
     return v;
 }
 
-static KmHostValue km_host_proc_retain(const SummaSchemeValue* proc) {
+static KmHostValue km_host_retain(KmHostValueKind kind, const SummaSchemeValue* value) {
     SummaSchemeValue* held = calloc(1, sizeof(*held));
     if (!held)
         return km_host_nil();
-    summa_scheme_value_copy(held, proc);
-    return (KmHostValue){.kind = KM_HOST_PROC, .as.proc = held};
+    summa_scheme_value_copy(held, value);
+    return (KmHostValue){.kind = kind, .as.proc = held};
 }
 
 KmHostValue km_host_value_clone(const KmHostValue* src) {
@@ -1719,7 +1721,8 @@ KmHostValue km_host_value_clone(const KmHostValue* src) {
     case KM_HOST_BYTEVECTOR:
         return km_host_bytevector_dup(src->as.bytes.data, src->as.bytes.len);
     case KM_HOST_PROC:
-        return src->as.proc ? km_host_proc_retain(src->as.proc) : km_host_nil();
+    case KM_HOST_VALUE:
+        return src->as.proc ? km_host_retain(src->kind, src->as.proc) : km_host_nil();
     case KM_HOST_NIL:
     default:
         return km_host_nil();
@@ -1764,7 +1767,7 @@ void km_host_value_free(KmHostValue* val) {
         free(val->as.list.items);
     } else if (val->kind == KM_HOST_BYTEVECTOR) {
         free(val->as.bytes.data);
-    } else if (val->kind == KM_HOST_PROC && val->as.proc) {
+    } else if ((val->kind == KM_HOST_PROC || val->kind == KM_HOST_VALUE) && val->as.proc) {
         summa_scheme_value_free(val->as.proc);
         free(val->as.proc);
     }
@@ -1849,7 +1852,7 @@ static KmHostValue km_scm_to_host_val(SummaSchemeValue v) {
     case SummaSchemeProcedureType:
     case SummaSchemeContinuationType:
     case SummaSchemeParameterType:
-        return km_host_proc_retain(&v);
+        return km_host_retain(KM_HOST_PROC, &v);
     default:
         return km_host_nil();
     }
@@ -1912,7 +1915,8 @@ static SummaSchemeValue km_host_to_scm_val(const KmHostValue* hv) {
                 : summa_scheme_bytevector_make(0u, 0u);
         return summa_make_scheme_bytevector(bv);
     }
-    case KM_HOST_PROC: {
+    case KM_HOST_PROC:
+    case KM_HOST_VALUE: {
         if (!hv->as.proc)
             return summa_scheme_unspecified();
         SummaSchemeValue proc = {};
@@ -1938,7 +1942,8 @@ static SummaSchemeError km_ffi_host_native_trampoline(const SummaSchemeEnvironme
     if (argc > 0 && !argv)
         return summa_make_error("host native: out of memory");
     for (size_t i = 0; i < argc; ++i) {
-        argv[i] = km_scm_to_host_val(args->value[i]);
+        argv[i] = node->keep_args && i >= node->keep_first ? km_host_retain(KM_HOST_VALUE, &args->value[i])
+                                                           : km_scm_to_host_val(args->value[i]);
     }
     KmHostValue host_out     = km_host_nil();
     char        err_buf[256] = {0};
@@ -2449,6 +2454,18 @@ bool km_cartridge_define_native(KmCartridge* cart, const char* name, KmHostNativ
     SummaSchemeError err =
         summa_scheme_environment_define_native(cart->env, name, km_ffi_host_native_trampoline, node);
     return !err.had;
+}
+
+bool km_cartridge_keep_native_args(KmCartridge* cart, const char* name, size_t first) {
+    bool found = false;
+    for (KmHostNativeNode* node = cart && name ? cart->host_natives : nullptr; node; node = node->next) {
+        if (!node->name || strcmp(node->name->value, name) != 0)
+            continue;
+        node->keep_args  = true;
+        node->keep_first = first;
+        found            = true;
+    }
+    return found;
 }
 
 const char* km_cartridge_native_name(const KmCartridge* cart, size_t index) {

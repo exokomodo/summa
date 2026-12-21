@@ -122,7 +122,7 @@ bool bred_xref_symbol_at_point(const BredBuffer* buf, size_t line, size_t col, c
     if (ln->len == 0)
         return false;
 
-    bool   is_scm = (buf->mode == BRED_MODE_SCHEME);
+    bool   is_scm = (bred_buffer_language(buf) == BRED_MODE_SCHEME);
     size_t c      = col < ln->len ? col : ln->len - 1u;
 
     if (is_scm) {
@@ -1038,7 +1038,8 @@ bool bred_xref_index_buffer(const BredBuffer* buf, BredSymbolDef** out_defs, siz
     char*  text = bred_buffer_to_string(buf, &len);
     if (!text)
         return false;
-    bool ok = bred_xref_index_text(buf->mode, text, len, buf->path, buf->name, out_defs, out_count, out_cap);
+    bool ok =
+        bred_xref_index_text(bred_buffer_language(buf), text, len, buf->path, buf->name, out_defs, out_count, out_cap);
     free(text);
     return ok;
 }
@@ -1226,7 +1227,7 @@ bool bred_xref_find_definitions(BredEditor* ed) {
 
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         const BredBuffer* b = &ed->buffers[i];
-        if (b->kind != BRED_BUF_NORMAL || !bred_xref_is_indexable_mode(b->mode))
+        if (b->kind != BRED_BUF_NORMAL || !bred_xref_is_indexable_mode(bred_buffer_language(b)))
             continue;
         char norm[BRED_PATH_CAP] = {};
         if (b->path[0]) {
@@ -1243,7 +1244,8 @@ bool bred_xref_find_definitions(BredEditor* ed) {
         size_t blen = 0;
         char*  btxt = bred_buffer_to_string(b, &blen);
         if (btxt) {
-            bred_xref_index_text(b->mode, btxt, blen, norm[0] ? norm : "", b->name, &all_defs, &all_count, &all_cap);
+            bred_xref_index_text(
+                bred_buffer_language(b), btxt, blen, norm[0] ? norm : "", b->name, &all_defs, &all_count, &all_cap);
             free(btxt);
         }
     }
@@ -1254,7 +1256,8 @@ bool bred_xref_find_definitions(BredEditor* ed) {
         size_t file_count = 0;
         if (bred_project_collect_files(root, &files, &file_count, BRED_XREF_MAX_FILES)) {
             for (size_t fi = 0; fi < file_count; ++fi) {
-                BredMajorMode fm = bred_mode_detect(files[fi], files[fi]);
+                BredMajorMode fm =
+                    bred_mode_language(&ed->modes, bred_modes_detect(&ed->modes, files[fi], files[fi], nullptr, 0u));
                 if (!bred_xref_is_indexable_mode(fm))
                     continue;
                 char full[BRED_PATH_CAP] = {};

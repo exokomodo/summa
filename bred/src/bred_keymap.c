@@ -541,6 +541,47 @@ bool bred_keymap_bind(BredKeyBinding** binds, size_t* count, size_t* cap, BredKe
     return true;
 }
 
+bool bred_keymap_bind_owned(
+    BredKeyBinding** binds, size_t* count, size_t* cap, const char* spec, const char* cmd_name, uint32_t owner) {
+    BredKeyChord chord = {0};
+    if (!bred_key_parse_chord(spec, &chord))
+        return false;
+    size_t top = 0;
+    while (top < *count && !bred_chords_equal((*binds)[top].chord, chord))
+        top++;
+    if (top == *count || (*binds)[top].owner == owner) {
+        if (!bred_keymap_bind(binds, count, cap, chord, cmd_name))
+            return false;
+        (*binds)[top].owner = owner;
+        return true;
+    }
+    BredKeyBinding* grown = realloc(*binds, (*count + 1u) * sizeof(*grown));
+    if (!grown)
+        return false;
+    *binds = grown;
+    *cap   = *count + 1u;
+    memmove(&grown[1], grown, *count * sizeof(*grown));
+    (*count)++;
+    grown[0] = (BredKeyBinding){.chord = chord, .owner = owner};
+    snprintf(grown[0].cmd_name, sizeof(grown[0].cmd_name), "%.63s", cmd_name);
+    for (size_t i = *count; i-- > 1u;) {
+        if (grown[i].owner == owner && bred_chords_equal(grown[i].chord, chord)) {
+            memmove(&grown[i], &grown[i + 1u], (*count - i - 1u) * sizeof(*grown));
+            (*count)--;
+        }
+    }
+    return true;
+}
+
+void bred_keymap_drop_owner(BredKeyBinding* binds, size_t* count, uint32_t owner) {
+    size_t kept = 0;
+    for (size_t i = 0; i < *count; ++i) {
+        if (binds[i].owner != owner)
+            binds[kept++] = binds[i];
+    }
+    *count = kept;
+}
+
 bool bred_keymap_bind_str(BredKeyBinding** binds, size_t* count, size_t* cap, const char* spec, const char* cmd_name) {
     BredKeyChord chord = {0};
     if (!bred_key_parse_chord(spec, &chord))
@@ -698,19 +739,32 @@ char* bred_help_build_menu(const BredCommand* cmds, size_t cmd_count, const Bred
     return tb.buf;
 }
 
-char* bred_help_build_bindings(const BredCommand*    cmds,
-                               size_t                cmd_count,
-                               const BredKeyBinding* binds,
-                               size_t                bind_count) {
+char* bred_help_build_bindings(const BredCommand*  cmds,
+                               size_t              cmd_count,
+                               const BredKeyLayer* layers,
+                               size_t              layer_count) {
     BredTextBuilder tb = {0};
     bred_tb_appendf(&tb, "; *help* - Active Keybindings (press 'q' to close)\n\n");
     bred_tb_appendf(&tb, "%-20s %-28s %s\n", "Key Chord", "Command", "Description");
     bred_tb_appendf(&tb, "%-20s %-28s %s\n", "---------", "-------", "-----------");
-    for (size_t i = 0; i < bind_count; ++i) {
-        char cstr[64];
-        bred_key_format_chord(binds[i].chord, cstr, sizeof(cstr));
-        const BredCommand* cmd = bred_cmd_find(cmds, cmd_count, binds[i].cmd_name);
-        bred_tb_appendf(&tb, "%-20s %-28s %s\n", cstr, binds[i].cmd_name, cmd ? cmd->doc : "");
+    for (size_t l = 0; l < layer_count; ++l) {
+        const BredKeyLayer* layer = &layers[l];
+        if (layer->mode)
+            bred_tb_appendf(&tb, "\n%s mode %s\n", layer->minor ? "Minor" : "Major", layer->mode);
+        else if (layer_count > 1u)
+            bred_tb_appendf(&tb, "\nGlobal\n");
+        for (size_t i = 0; i < layer->count; ++i) {
+            const BredKeyBinding* bind = &layer->binds[i];
+            size_t                over = 0;
+            while (over < i && !bred_chords_equal(layer->binds[over].chord, bind->chord))
+                over++;
+            if (over < i)
+                continue; /* covered by the binding of another owner */
+            char cstr[64];
+            bred_key_format_chord(bind->chord, cstr, sizeof(cstr));
+            const BredCommand* cmd = bred_cmd_find(cmds, cmd_count, bind->cmd_name);
+            bred_tb_appendf(&tb, "%-20s %-28s %s\n", cstr, bind->cmd_name, cmd ? cmd->doc : "");
+        }
     }
     if (!tb.buf)
         return bred_km_strdup("");

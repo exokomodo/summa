@@ -31,6 +31,7 @@ typedef enum {
     KM_HOST_VECTOR,
     KM_HOST_BYTEVECTOR,
     KM_HOST_PROC,
+    KM_HOST_VALUE, /* any Scheme value, unconverted; see km_cartridge_keep_native_args */
 } KmHostValueKind;
 
 typedef struct KmHostValue {
@@ -54,7 +55,7 @@ typedef struct KmHostValue {
             uint8_t* data;
             size_t   len;
         } bytes;
-        void* proc; /* owned reference that keeps the Scheme procedure alive */
+        void* proc; /* KM_HOST_PROC and KM_HOST_VALUE: owned reference that keeps the Scheme value alive */
     } as;
 } KmHostValue;
 
@@ -96,6 +97,10 @@ void         km_cartridge_destroy(KmCartridge* cart);
 void         km_cartridge_set_host_dispatch(KmCartridge* cart, KmHostDispatchFn fn, void* userdata);
 void         km_cartridge_set_host_dispatch_alloc(KmCartridge* cart, KmHostDispatchAllocFn fn, void* userdata);
 bool         km_cartridge_define_native(KmCartridge* cart, const char* name, KmHostNativeFn fn, void* userdata);
+/* Passes the arguments of every native registered as `name`, from index `first` on, as KM_HOST_VALUE: a reference to
+ * the Scheme value itself. Returning one, or a clone, hands back the same value. False when there is no such native.
+ */
+bool km_cartridge_keep_native_args(KmCartridge* cart, const char* name, size_t first);
 /* Name of the index-th host native registered on cart, or nullptr past the end. A name registered both
  * globally and in a library is listed twice. */
 const char* km_cartridge_native_name(const KmCartridge* cart, size_t index);

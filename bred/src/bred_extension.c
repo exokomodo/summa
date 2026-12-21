@@ -207,6 +207,7 @@ static void bred_ext_drop_owner(BredEditor* ed, uint32_t owner) {
         ed->binds[i] = st->shadow_binds[s - 1u];
         bred_ext_bind_remove(st->shadow_binds, &st->shadow_bind_count, s - 1u);
     }
+    bred_modes_drop_owner(&ed->modes, owner);
     bred_scheme_drop_owner_hooks(ed, owner);
 }
 
@@ -214,18 +215,19 @@ static void bred_ext_drop_owner(BredEditor* ed, uint32_t owner) {
 
 /* Every registry an extension can change, copied before a load so a failed one can be undone. */
 typedef struct {
-    BredCommand*    cmds;
-    size_t          cmd_count;
-    BredKeyBinding* binds;
-    size_t          bind_count;
-    BredHookList    hooks[BRED_HOOK_COUNT];
-    BredCommand*    shadow_cmds;
-    size_t          shadow_cmd_count;
-    BredKeyBinding* shadow_binds;
-    size_t          shadow_bind_count;
-    BredTheme       custom_dark;
-    BredTheme       custom_light;
-    bool            has_custom_theme;
+    BredCommand*     cmds;
+    size_t           cmd_count;
+    BredKeyBinding*  binds;
+    size_t           bind_count;
+    BredHookList     hooks[BRED_HOOK_COUNT];
+    BredModeRegistry modes;
+    BredCommand*     shadow_cmds;
+    size_t           shadow_cmd_count;
+    BredKeyBinding*  shadow_binds;
+    size_t           shadow_bind_count;
+    BredTheme        custom_dark;
+    BredTheme        custom_light;
+    bool             has_custom_theme;
 } BredExtSnapshot;
 
 static void* bred_ext_copy_array(const void* items, size_t count, size_t item_size, bool* ok) {
@@ -260,6 +262,7 @@ static void bred_ext_snapshot_free(BredExtSnapshot* snap) {
     free(snap->shadow_binds);
     for (size_t h = 0; h < BRED_HOOK_COUNT; ++h)
         bred_ext_hooks_free(&snap->hooks[h]);
+    bred_modes_free(&snap->modes);
 }
 
 static bool bred_ext_snapshot_take(const BredEditor* ed, BredExtSnapshot* snap) {
@@ -285,6 +288,7 @@ static bool bred_ext_snapshot_take(const BredEditor* ed, BredExtSnapshot* snap) 
             dst[i].action = km_host_value_clone(&src->items[i].action);
         snap->hooks[h] = (BredHookList){.items = dst, .count = src->count, .cap = src->count};
     }
+    ok = bred_modes_copy(&ed->modes, &snap->modes) && ok;
     if (!ok)
         bred_ext_snapshot_free(snap);
     return ok;
@@ -309,6 +313,7 @@ static void bred_ext_snapshot_restore(BredEditor* ed, BredExtSnapshot* snap) {
         bred_ext_hooks_free(&ed->hooks[h]);
         ed->hooks[h] = snap->hooks[h];
     }
+    bred_modes_restore(&ed->modes, &snap->modes);
     ed->custom_dark      = snap->custom_dark;
     ed->custom_light     = snap->custom_light;
     ed->has_custom_theme = snap->has_custom_theme;
@@ -467,11 +472,13 @@ static bool bred_ext_run(BredEditor* ed, BredExtension* ext, char* err, size_t e
 
     if (ok) {
         bred_ext_snapshot_free(&snap);
+        bred_editor_settle_modes(ed);
         ext->loaded   = true;
         ext->error[0] = '\0';
         return true;
     }
     bred_ext_snapshot_restore(ed, &snap);
+    bred_editor_settle_modes(ed);
     snprintf(ext->error, sizeof(ext->error), "line %zu: %s", line, kerr);
     snprintf(err, err_cap, "%s:%zu: %s", ext->name, line, kerr);
     char msg[BRED_PATH_CAP + 384];
@@ -538,6 +545,7 @@ bool bred_ext_unload(BredEditor* ed, const char* name, char* err, size_t err_cap
         return false;
     }
     bred_ext_drop_owner(ed, ext->id);
+    bred_editor_settle_modes(ed);
     BredExtState* st = ed->ext;
     const size_t  i  = (size_t)(ext - st->items);
     memmove(ext, ext + 1, (st->count - i - 1u) * sizeof(*ext));
@@ -650,7 +658,12 @@ KmHostValue bred_ext_list(const BredEditor* ed) {
                     km_host_list_push(&hooks, km_host_string_dup(bred_scheme_hook_name((BredHookKind)h)));
             }
         }
-        KmHostValue rec = km_host_list_new(7u);
+        KmHostValue modes = km_host_list_new(0u);
+        for (size_t i = 0; i < ed->modes.count; ++i) {
+            if (ed->modes.items[i].owner == ext->id)
+                km_host_list_push(&modes, km_host_string_dup(ed->modes.items[i].name));
+        }
+        KmHostValue rec = km_host_list_new(8u);
         bred_ext_put(&rec, "name", km_host_string_dup(ext->name));
         bred_ext_put(&rec, "path", km_host_string_dup(ext->path));
         bred_ext_put(&rec, "loaded", km_host_bool(ext->loaded));
@@ -658,6 +671,7 @@ KmHostValue bred_ext_list(const BredEditor* ed) {
         bred_ext_put(&rec, "commands", commands);
         bred_ext_put(&rec, "keys", keys);
         bred_ext_put(&rec, "hooks", hooks);
+        bred_ext_put(&rec, "modes", modes);
         km_host_list_push(&list, rec);
     }
     return list;
@@ -679,7 +693,7 @@ bool bred_ext_show_list(BredEditor* ed) {
         if (ext->error[0])
             fprintf(out, "  error: %s\n", ext->error);
         const KmHostValue* fields = list.as.list.items[e].as.list.items;
-        for (size_t f = 4u; f < 7u; ++f) {
+        for (size_t f = 4u; f < 8u; ++f) {
             const KmHostValue* names = fields[f].as.pair.cdr;
             if (names->as.list.count == 0u)
                 continue;
