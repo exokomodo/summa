@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ── Scoped Test Helpers ────────────────────────────────────────────────────── */
@@ -298,7 +299,7 @@ static bool wait_idle(BredEditor* ed) {
             return true;
         KmInputState in = {0};
         bred_editor_update(ed, &in);
-        usleep(10000);
+        nanosleep(&(struct timespec){.tv_nsec = 10000000L}, nullptr);
     }
     if (bred_editor_eval_cstr(ed, "(bred/messages 10)", out, sizeof(out)))
         fprintf(stderr, "wait_idle timed out: %s\n", out);
