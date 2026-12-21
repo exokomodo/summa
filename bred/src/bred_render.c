@@ -293,18 +293,26 @@ bred_draw_str(const BredEditor* ed, KmDrawList* dl, const char* s, float x, floa
     bred_draw_str_n(ed, dl, s, strlen(s), x, y, scale, col);
 }
 
-static float bred_col_x(
-    const BredEditor* ed, const BredLine* line, size_t col_start, size_t target_col, float text_x, float char_w) {
-    if (target_col <= col_start)
-        return text_x;
-    size_t span_len = target_col - col_start;
-    if (!ed || ed->font_id == 0 || !ed->engine || col_start >= line->len)
-        return text_x + (float)span_len * char_w;
-    size_t clamped = target_col <= line->len ? (target_col - col_start) : (line->len - col_start);
-    float  px      = bred_measure_n(ed, line->text + col_start, clamped, char_w);
-    if (target_col > line->len)
-        px += (float)(target_col - line->len) * char_w;
-    return text_x + px;
+/* Where a column of a line is drawn when `col_start` is at `text_x`. Hidden text has no width. */
+static float bred_col_x(const BredEditor* ed,
+                        const BredBuffer* buf,
+                        size_t            line_idx,
+                        size_t            col_start,
+                        size_t            target_col,
+                        float             text_x,
+                        float             char_w) {
+    const BredLine* line = &buf->lines[line_idx];
+    const size_t    stop = target_col < line->len ? target_col : line->len;
+    size_t          col  = col_start;
+    float           x    = text_x;
+    while (col < stop) {
+        bool         hidden = false;
+        const size_t run    = bred_buffer_visible_run(buf, line_idx, col, &hidden);
+        const size_t end    = run < stop ? run : stop;
+        x += hidden ? 0.0f : bred_measure_n(ed, line->text + col, end - col, char_w);
+        col = end;
+    }
+    return target_col > col ? x + (float)(target_col - col) * char_w : x;
 }
 
 float bred_pane_top_inset(const BredEditor* ed, const BredPane* pane, const BredBuffer* buf) {
@@ -325,15 +333,18 @@ KmRect bred_pane_point_rect(const BredEditor* ed, const BredPane* pane) {
     size_t                  left = pane->scroll_col;
     if (ed->soft_wrap && pane->visible_cols > 0) {
         for (size_t i = pane->scroll_line; i < line; ++i) {
+            if (bred_buffer_line_hidden(buf, i))
+                continue;
             const size_t len = buf->lines[i].len;
             row += len == 0 ? 1u : (len + pane->visible_cols - 1u) / pane->visible_cols;
         }
         row += pane->cursor_col / pane->visible_cols;
         left = pane->cursor_col - pane->cursor_col % pane->visible_cols;
-    } else if (line > pane->scroll_line) {
-        row = line - pane->scroll_line;
+    } else {
+        for (size_t i = pane->scroll_line; i < line; ++i)
+            row += !bred_buffer_line_hidden(buf, i);
     }
-    const float x = bred_col_x(ed, &buf->lines[line], left, pane->cursor_col, tx, gm.char_w);
+    const float x = bred_col_x(ed, buf, line, left, pane->cursor_col, tx, gm.char_w);
     return (KmRect){x, ty + (float)row * gm.line_h, gm.char_w, gm.line_h};
 }
 
@@ -349,22 +360,148 @@ static void bred_draw_buttons(const BredEditor* ed,
                               float             char_w,
                               float             glyph_h) {
     for (size_t i = 0; i < buf->button_count; ++i) {
-        const BredButton* b  = &buf->buttons[i];
-        const size_t      s  = b->start > col_start ? b->start : col_start;
-        const size_t      e  = b->end < col_end ? b->end : col_end;
-        const BredLine*   ln = &buf->lines[line_idx];
+        const BredButton* b = &buf->buttons[i];
+        const size_t      s = b->start > col_start ? b->start : col_start;
+        const size_t      e = b->end < col_end ? b->end : col_end;
         if (b->line != line_idx || s >= e)
             continue;
-        const float x0 = bred_col_x(ed, ln, col_start, s, text_x, char_w);
-        const float x1 = bred_col_x(ed, ln, col_start, e, text_x, char_w);
+        const float x0 = bred_col_x(ed, buf, line_idx, col_start, s, text_x, char_w);
+        const float x1 = bred_col_x(ed, buf, line_idx, col_start, e, text_x, char_w);
         km_draw_rect(dl, (KmRect){x0, ly + glyph_h + 1.0f, x1 - x0, 1.0f}, th->accent);
     }
+}
+
+/* The style of the text at `col`: overlays, latest first, then its face property, then the highlighting. Returns where
+ * it may change next. `near` holds the ranges that touch the line, properties before overlays. */
+static size_t bred_text_style(const BredEditor*      ed,
+                              const BredProp* const* near,
+                              size_t                 near_count,
+                              size_t                 line_idx,
+                              size_t                 col,
+                              size_t                 end,
+                              unsigned               face,
+                              BredFaceAttrs*         attrs,
+                              bool*                  hidden) {
+    *attrs  = (BredFaceAttrs){0};
+    *hidden = false;
+    for (size_t i = near_count; i > 0; --i) {
+        const BredProp* p  = near[i - 1u];
+        const size_t    c0 = p->l0 < line_idx ? 0u : p->c0;
+        const size_t    c1 = p->l1 > line_idx ? SIZE_MAX : p->c1;
+        if (col >= c1)
+            continue;
+        const size_t change = col < c0 ? c0 : c1;
+        end                 = change < end ? change : end;
+        if (col >= c0 && p->kind == BRED_PROP_INVISIBLE)
+            *hidden = true;
+        else if (col >= c0)
+            bred_face_apply(&ed->faces, p->face, ed->dark_theme, attrs);
+    }
+    bred_face_apply(&ed->faces, face, ed->dark_theme, attrs);
+    return end;
+}
+
+enum {
+    BRED_ITALIC_BANDS = 4,
+};
+
+/* No font has bold or slanted glyphs here: bold is drawn twice, and italic in bands that lean to the right. */
+static void bred_draw_styled(const BredEditor*    ed,
+                             KmDrawList*          dl,
+                             const char*          text,
+                             size_t               len,
+                             const BredFaceAttrs* attrs,
+                             KmRect               r,
+                             float                scale,
+                             KmColor              fg) {
+    for (float bold = 0.0f; bold <= (attrs->bold > 0 ? 1.0f : 0.0f); bold += 1.0f) {
+        if (attrs->italic <= 0) {
+            bred_draw_str_n(ed, dl, text, len, r.x + bold, r.y, scale, fg);
+            continue;
+        }
+        const float band = r.h / (float)BRED_ITALIC_BANDS;
+        for (int i = 0; i < BRED_ITALIC_BANDS; ++i) {
+            const float  lean  = (float)(BRED_ITALIC_BANDS - 1 - i);
+            const float  above = i == 0 ? 4.0f : 0.0f; /* accents and descenders reach out of the cell */
+            const float  below = i == BRED_ITALIC_BANDS - 1 ? 6.0f : 0.0f;
+            const KmRect clip  = {r.x, r.y + (float)i * band - above, r.w + 5.0f, band + above + below};
+            km_draw_push_clip(dl, clip);
+            bred_draw_str_n(ed, dl, text, len, r.x + lean + bold, r.y, scale, fg);
+            km_draw_pop_clip(dl);
+        }
+    }
+    if (attrs->underline > 0)
+        km_draw_rect(dl, (KmRect){r.x, r.y + r.h, r.w, 1.0f}, fg);
+}
+
+/* Draws the text of a line, or only what is behind it, so that the region and search matches can go in between. */
+static void bred_draw_runs(const BredEditor*   ed,
+                           KmDrawList*         dl,
+                           const BredTheme*    th,
+                           const BredBuffer*   buf,
+                           size_t              line_idx,
+                           const BredSpanList* spans,
+                           size_t              col_start,
+                           size_t              col_end,
+                           float               text_x,
+                           float               ly,
+                           float               scale,
+                           float               char_w,
+                           float               glyph_h,
+                           bool                behind) {
+    const BredPropList* const lists[] = {&buf->props, &buf->overlays};
+    const BredProp*           few[32];
+    const BredProp**          near  = few;
+    size_t                    count = 0;
+    size_t                    cap   = sizeof(few) / sizeof(few[0]);
+    for (size_t l = 0; l < 2u; ++l) {
+        for (size_t i = 0; i < lists[l]->count; ++i) {
+            const BredProp* p = &lists[l]->items[i];
+            if ((p->kind != BRED_PROP_FACE && p->kind != BRED_PROP_INVISIBLE) || p->l0 > line_idx || p->l1 < line_idx)
+                continue;
+            if (count == cap) {
+                const BredProp** grown = realloc(near == few ? nullptr : near, 2u * cap * sizeof(*grown));
+                if (!grown)
+                    break;
+                if (near == few)
+                    memcpy(grown, few, sizeof(few));
+                near = grown;
+                cap *= 2u;
+            }
+            near[count++] = p;
+        }
+    }
+    const char* text = buf->lines[line_idx].text;
+    for (size_t s = 0; s < spans->count && spans->items[s].start < col_end; ++s) {
+        const BredTokenSpan sp   = spans->items[s];
+        const size_t        stop = sp.start + sp.len < col_end ? sp.start + sp.len : col_end;
+        size_t              col  = sp.start > col_start ? sp.start : col_start;
+        while (col < stop) {
+            BredFaceAttrs attrs  = {0};
+            bool          hidden = false;
+            const size_t  end    = bred_text_style(ed, near, count, line_idx, col, stop, sp.kind, &attrs, &hidden);
+            if (!hidden && (!behind || attrs.bg.kind != BRED_COLOR_UNSET)) {
+                const float  x = bred_col_x(ed, buf, line_idx, col_start, col, text_x, char_w);
+                const float  w = bred_measure_n(ed, text + col, end - col, char_w);
+                const KmRect r = {x, ly, w, glyph_h};
+                if (behind)
+                    km_draw_rect(
+                        dl, (KmRect){x, ly - 1.0f, w, glyph_h + 2.0f}, bred_face_color(&attrs.bg, th, th->bg));
+                else
+                    bred_draw_styled(
+                        ed, dl, text + col, end - col, &attrs, r, scale, bred_face_color(&attrs.fg, th, th->fg));
+            }
+            col = end;
+        }
+    }
+    if (near != few)
+        free(near);
 }
 
 static void bred_draw_line_slice(const BredEditor*   ed,
                                  KmDrawList*         dl,
                                  const BredTheme*    th,
-                                 const BredLine*     line,
+                                 const BredBuffer*   buf,
                                  const BredSpanList* spans,
                                  size_t              col_start,
                                  size_t              col_end,
@@ -393,12 +530,14 @@ static void bred_draw_line_slice(const BredEditor*   ed,
                                  size_t              dbg_col1,
                                  bool                dbg_span_top,
                                  const SummaRegex*   search_re) {
+    const BredLine* line = &buf->lines[line_idx];
+    bred_draw_runs(ed, dl, th, buf, line_idx, spans, col_start, col_end, text_x, ly, scale, char_w, glyph_h, true);
     if (has_dbg_span && dbg_col1 > dbg_col0) {
         size_t ds = dbg_col0 < col_start ? col_start : dbg_col0;
         size_t de = dbg_col1 > col_end ? col_end : dbg_col1;
         if (de > ds) {
-            float   x0  = bred_col_x(ed, line, col_start, ds, text_x, char_w);
-            float   x1  = bred_col_x(ed, line, col_start, de, text_x, char_w);
+            float   x0  = bred_col_x(ed, buf, line_idx, col_start, ds, text_x, char_w);
+            float   x1  = bred_col_x(ed, buf, line_idx, col_start, de, text_x, char_w);
             KmColor sbg = dbg_span_top ? km_color_lerp(th->dbg_pc_bg, th->dbg_pc_fg, 0.35f) : th->dbg_frame_bg;
             km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, sbg);
             km_draw_rect(dl, (KmRect){x0, ly + glyph_h, x1 - x0, 1.5f}, dbg_span_top ? th->dbg_pc_fg : th->accent);
@@ -412,8 +551,8 @@ static void bred_draw_line_slice(const BredEditor*   ed,
         if (sel_e > col_end)
             sel_e = col_end;
         if (sel_e > sel_s) {
-            float x0 = bred_col_x(ed, line, col_start, sel_s, text_x, char_w);
-            float x1 = bred_col_x(ed, line, col_start, sel_e, text_x, char_w);
+            float x0 = bred_col_x(ed, buf, line_idx, col_start, sel_s, text_x, char_w);
+            float x1 = bred_col_x(ed, buf, line_idx, col_start, sel_e, text_x, char_w);
             km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, th->region_bg);
         }
     }
@@ -434,8 +573,8 @@ static void bred_draw_line_slice(const BredEditor*   ed,
                         bool    is_cur = (ed->isearch_found && line_idx == ed->isearch_match_line &&
                                           rm.start == ed->isearch_match_col);
                         KmColor mbg    = is_cur ? th->search_cur_bg : th->search_match_bg;
-                        float   x0     = bred_col_x(ed, line, col_start, ms, text_x, char_w);
-                        float   x1     = bred_col_x(ed, line, col_start, me, text_x, char_w);
+                        float   x0     = bred_col_x(ed, buf, line_idx, col_start, ms, text_x, char_w);
+                        float   x1     = bred_col_x(ed, buf, line_idx, col_start, me, text_x, char_w);
                         km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, mbg);
                     }
                     pos = rm.end;
@@ -459,8 +598,8 @@ static void bred_draw_line_slice(const BredEditor*   ed,
                         bool is_cur =
                             (ed->isearch_found && line_idx == ed->isearch_match_line && mc == ed->isearch_match_col);
                         KmColor mbg = is_cur ? th->search_cur_bg : th->search_match_bg;
-                        float   x0  = bred_col_x(ed, line, col_start, ms, text_x, char_w);
-                        float   x1  = bred_col_x(ed, line, col_start, me, text_x, char_w);
+                        float   x0  = bred_col_x(ed, buf, line_idx, col_start, ms, text_x, char_w);
+                        float   x1  = bred_col_x(ed, buf, line_idx, col_start, me, text_x, char_w);
                         km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, mbg);
                     }
                     pos = mc + qlen;
@@ -471,35 +610,21 @@ static void bred_draw_line_slice(const BredEditor*   ed,
     if (has_paren) {
         KmColor pbg = p_mismatch ? th->paren_mismatch_bg : th->paren_match_bg;
         if (line_idx == p_src_line && p_src_col >= col_start && p_src_col < col_end) {
-            float x0 = bred_col_x(ed, line, col_start, p_src_col, text_x, char_w);
-            float x1 = bred_col_x(ed, line, col_start, p_src_col + 1u, text_x, char_w);
+            float x0 = bred_col_x(ed, buf, line_idx, col_start, p_src_col, text_x, char_w);
+            float x1 = bred_col_x(ed, buf, line_idx, col_start, p_src_col + 1u, text_x, char_w);
             km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, pbg);
         }
         if (!p_mismatch && line_idx == p_dst_line && p_dst_col >= col_start && p_dst_col < col_end) {
-            float x0 = bred_col_x(ed, line, col_start, p_dst_col, text_x, char_w);
-            float x1 = bred_col_x(ed, line, col_start, p_dst_col + 1u, text_x, char_w);
+            float x0 = bred_col_x(ed, buf, line_idx, col_start, p_dst_col, text_x, char_w);
+            float x1 = bred_col_x(ed, buf, line_idx, col_start, p_dst_col + 1u, text_x, char_w);
             km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, pbg);
         }
     }
 
-    for (size_t s = 0; s < spans->count; ++s) {
-        BredTokenSpan sp = spans->items[s];
-        if (sp.len == 0)
-            continue;
-        size_t sp_end = sp.start + sp.len;
-        if (sp_end <= col_start || sp.start >= col_end)
-            continue;
-        size_t vs = sp.start > col_start ? sp.start : col_start;
-        size_t ve = sp_end < col_end ? sp_end : col_end;
-        if (ve > vs) {
-            float   sx  = bred_col_x(ed, line, col_start, vs, text_x, char_w);
-            KmColor col = bred_theme_tok_color(th, sp.kind);
-            bred_draw_str_n(ed, dl, line->text + vs, ve - vs, sx, ly, scale, col);
-        }
-    }
+    bred_draw_runs(ed, dl, th, buf, line_idx, spans, col_start, col_end, text_x, ly, scale, char_w, glyph_h, false);
 
     if (draw_cursor) {
-        float cx = bred_col_x(ed, line, col_start, cursor_col, text_x, char_w);
+        float cx = bred_col_x(ed, buf, line_idx, col_start, cursor_col, text_x, char_w);
         float cw = (ed->font_id != 0 && cursor_col < line->len)
                        ? bred_measure_n(ed, line->text + cursor_col, 1u, char_w)
                        : char_w;
@@ -508,7 +633,7 @@ static void bred_draw_line_slice(const BredEditor*   ed,
         KmRect cursor_r = {cx, ly - 1.0f, cw, glyph_h + 2.0f};
         if (active && !ed->pane_unfocused) {
             km_draw_rect(dl, cursor_r, th->cursor_bg);
-            if (cursor_col < line->len) {
+            if (cursor_col < line->len && !bred_buffer_property_at(buf, line_idx, cursor_col, "invisible")) {
                 bred_draw_str_n(ed, dl, line->text + cursor_col, 1u, cx, ly, scale, th->cursor_fg);
             }
         } else {
@@ -619,15 +744,16 @@ static void bred_render_pane(
     if (active && pane->ensure_cursor_visible) {
         if (pane->cursor_line < pane->scroll_line)
             pane->scroll_line = pane->cursor_line;
-        if (pane->cursor_line >= pane->scroll_line + visible_lines)
-            pane->scroll_line = pane->cursor_line - visible_lines + 1u;
+        const size_t top = bred_buffer_visible_line(buf, pane->cursor_line, 1 - (long)visible_lines);
+        if (pane->scroll_line < top)
+            pane->scroll_line = top;
 
         if (ed->soft_wrap) {
             pane->scroll_col = 0;
         } else {
             if (pane->cursor_col < pane->scroll_col)
                 pane->scroll_col = pane->cursor_col;
-            if (pane->cursor_col >= pane->scroll_col + visible_cols)
+            if (pane->cursor_col >= bred_buffer_visible_col(buf, pane->cursor_line, pane->scroll_col, visible_cols))
                 pane->scroll_col = pane->cursor_col - visible_cols + 1u;
         }
         pane->ensure_cursor_visible = false;
@@ -692,6 +818,8 @@ static void bred_render_pane(
     km_draw_push_clip(dl, text_area);
     size_t vis_row = 0;
     for (size_t line_idx = pane->scroll_line; line_idx < buf->line_count && vis_row < visible_lines; ++line_idx) {
+        if (bred_buffer_line_hidden(buf, line_idx))
+            continue;
         const BredLine*     line      = &buf->lines[line_idx];
         const BredErrorLoc* diag      = bred_diagnostic_at_line(ed, buf, line_idx);
         KmColor             diag_fg   = th->diag_info_fg;
@@ -763,9 +891,9 @@ static void bred_render_pane(
             bool   has_dbg_span = ed->dbg && bred_dbg_buffer_active_span(
                                                  ed->dbg, buf, line_idx + 1u, &dbg_col0, &dbg_col1, &dbg_span_top);
             size_t col_start    = pane->scroll_col;
-            size_t col_end      = col_start + visible_cols + 1u;
-            bool   draw_cursor  = (line_idx == pane->cursor_line && pane->cursor_col >= col_start &&
-                                   pane->cursor_col <= col_start + visible_cols);
+            size_t col_end      = bred_buffer_visible_col(buf, line_idx, col_start, visible_cols) + 1u;
+            bool   draw_cursor =
+                (line_idx == pane->cursor_line && pane->cursor_col >= col_start && pane->cursor_col < col_end);
             if (buf->kind == BRED_BUF_BAGIT_VIEW) {
                 KmColor vfg     = th->fg;
                 KmColor vbg     = th->bg;
@@ -780,7 +908,7 @@ static void bred_render_pane(
                 if (ve > vs)
                     bred_draw_str_n(ed, dl, line->text + vs, ve - vs, text_x, ly, scale, vfg);
                 if (draw_cursor) {
-                    float  cx       = bred_col_x(ed, line, col_start, pane->cursor_col, text_x, char_w);
+                    float  cx       = bred_col_x(ed, buf, line_idx, col_start, pane->cursor_col, text_x, char_w);
                     KmRect cursor_r = {cx, ly - 1.0f, char_w, glyph_h + 2.0f};
                     if (active && !ed->pane_unfocused)
                         km_draw_rect(dl, cursor_r, th->cursor_bg);
@@ -793,7 +921,7 @@ static void bred_render_pane(
             bred_draw_line_slice(ed,
                                  dl,
                                  th,
-                                 line,
+                                 buf,
                                  line_spans,
                                  col_start,
                                  col_end,
@@ -825,6 +953,7 @@ static void bred_render_pane(
             bred_draw_buttons(ed, dl, th, buf, line_idx, col_start, col_end, text_x, ly, char_w, glyph_h);
             vis_row++;
         } else {
+            /* ponytail: rows are cut by byte count, so hidden text inside a wrapped line leaves its row short. */
             size_t chunks = (line->len == 0) ? 1u : ((line->len + visible_cols - 1u) / visible_cols);
             if (line_idx == pane->cursor_line && pane->cursor_col == line->len && line->len > 0 &&
                 (line->len % visible_cols) == 0) {
@@ -902,7 +1031,7 @@ static void bred_render_pane(
                     if (ve > vs)
                         bred_draw_str_n(ed, dl, line->text + vs, ve - vs, text_x, ly, scale, vfg);
                     if (draw_cursor) {
-                        float  cx       = bred_col_x(ed, line, col_start, pane->cursor_col, text_x, char_w);
+                        float  cx       = bred_col_x(ed, buf, line_idx, col_start, pane->cursor_col, text_x, char_w);
                         KmRect cursor_r = {cx, ly - 1.0f, char_w, glyph_h + 2.0f};
                         if (active && !ed->pane_unfocused)
                             km_draw_rect(dl, cursor_r, th->cursor_bg);
@@ -915,7 +1044,7 @@ static void bred_render_pane(
                 bred_draw_line_slice(ed,
                                      dl,
                                      th,
-                                     line,
+                                     buf,
                                      line_spans,
                                      col_start,
                                      col_end,

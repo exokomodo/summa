@@ -25,7 +25,8 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
 - 19 built-in major modes (Fundamental, Scheme, C/C23, Daybreak, DRON, Markdown, Bazel, Clojure, Rust, Go, TypeScript,
   JavaScript, HTML, CSS, JSON, YAML, TOML, Shell, Makefile) with stateful multi-line syntax highlighting,
   `show-paren-mode`, smart mode-aware `TAB` indentation (`indent-for-tab-command`), and dark/light themes
-  (`M-x theme-toggle`).
+  (`M-x theme-toggle`). Extensions add modes with their own highlighters, faces, text properties, and overlays from
+  Scheme; see [EXTENDING.md](lisp/EXTENDING.md).
 - Incremental search (`C-s`, `C-r`, `Cmd-f`), clickable `*occur*` search (`M-s o` / `M-x occur`), query-replace
   (`M-%`), `M-g g` (`goto-line`), dynamic abbreviation completion (`M-/` `dabbrev-expand`), minibuffer Tab
   completion, history, and OS clipboard shortcuts (`Cmd-c`/`v`/`x`/`a`), mark/region/32-entry kill ring

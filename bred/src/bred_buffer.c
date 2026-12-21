@@ -60,6 +60,7 @@ static bool bred_lines_ensure_cap(BredBuffer* buf, size_t need) {
 
 static void bred_edit_op_free(BredEditOp* op) {
     free(op->text);
+    bred_props_free(&op->props);
     op->text = nullptr;
     op->len  = 0;
 }
@@ -238,6 +239,45 @@ static void bred_text_replaced(BredBuffer* buf, size_t l0, size_t c0, size_t l1,
     bred_buttons_adjust(buf, l0, c0, l1, c1, nl, nc);
 }
 
+bool bred_buffer_put_property(BredBuffer* buf, const BredProp* prop) {
+    BredProp p = *prop;
+    bred_clamp_pos(buf, &p.l0, &p.c0);
+    bred_clamp_pos(buf, &p.l1, &p.c1);
+    bred_order_positions(&p.l0, &p.c0, &p.l1, &p.c1);
+    return !bred_pos_before(p.l0, p.c0, p.l1, p.c1) || bred_props_put(&buf->props, &p);
+}
+
+size_t bred_buffer_add_overlay(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, unsigned face) {
+    bred_clamp_pos(buf, &l0, &c0);
+    bred_clamp_pos(buf, &l1, &c1);
+    bred_order_positions(&l0, &c0, &l1, &c1);
+    const BredProp overlay = {
+        .l0 = l0, .c0 = c0, .l1 = l1, .c1 = c1, .kind = BRED_PROP_FACE, .face = face, .id = buf->next_overlay_id + 1u};
+    if (!bred_pos_before(l0, c0, l1, c1) || !bred_props_add(&buf->overlays, &overlay))
+        return 0u;
+    return ++buf->next_overlay_id;
+}
+
+static void bred_ranges_inserted(BredBuffer* buf, size_t line, size_t col, size_t end_line, size_t end_col) {
+    bred_text_replaced(buf, line, col, line, col, end_line, end_col);
+    bred_props_inserted(&buf->props, line, col, end_line, end_col);
+    bred_props_inserted(&buf->overlays, line, col, end_line, end_col);
+}
+
+static void bred_ranges_deleted(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1) {
+    bred_text_replaced(buf, l0, c0, l1, c1, l0, c0);
+    bred_props_deleted(&buf->props, l0, c0, l1, c1, &buf->cut);
+    bred_props_deleted(&buf->overlays, l0, c0, l1, c1, nullptr);
+}
+
+/* True, and noted for the editor, when read-only text is in the way. */
+static bool bred_refuse_edit(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1) {
+    if (!bred_buffer_locked(buf, l0, c0, l1, c1))
+        return false;
+    buf->edit_refused = true;
+    return true;
+}
+
 static bool bred_raw_insert(BredBuffer* buf,
                             size_t      line,
                             size_t      col,
@@ -270,7 +310,7 @@ static bool bred_raw_insert(BredBuffer* buf,
         memcpy(cur->text + col, text, len);
         cur->len += len;
         bred_syntax_cache_invalidate(buf, line, line, 0);
-        bred_text_replaced(buf, line, col, line, col, line, col + len);
+        bred_ranges_inserted(buf, line, col, line, col + len);
         if (out_end_line)
             *out_end_line = line;
         if (out_end_col)
@@ -360,7 +400,7 @@ static bool bred_raw_insert(BredBuffer* buf,
 
     buf->line_count += nl_count;
     bred_syntax_cache_invalidate(buf, line, line, (ptrdiff_t)nl_count);
-    bred_text_replaced(buf, line, col, line, col, line + nl_count, last_seg);
+    bred_ranges_inserted(buf, line, col, line + nl_count, last_seg);
     if (out_end_line)
         *out_end_line = line + nl_count;
     if (out_end_col)
@@ -372,6 +412,7 @@ static bool
 bred_raw_delete(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, char** out_deleted, size_t* out_len) {
     if (!buf || buf->line_count == 0)
         return false;
+    bred_props_free(&buf->cut);
     bred_clamp_pos(buf, &l0, &c0);
     bred_clamp_pos(buf, &l1, &c1);
     bred_order_positions(&l0, &c0, &l1, &c1);
@@ -394,7 +435,7 @@ bred_raw_delete(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, cha
         memmove(cur->text + c0, cur->text + c1, cur->len - c1 + 1u);
         cur->len -= (c1 - c0);
         bred_syntax_cache_invalidate(buf, l0, l0, 0);
-        bred_text_replaced(buf, l0, c0, l1, c1, l0, c0);
+        bred_ranges_deleted(buf, l0, c0, l1, c1);
         return true;
     }
 
@@ -418,7 +459,7 @@ bred_raw_delete(BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, cha
     }
     buf->line_count -= removed;
     bred_syntax_cache_invalidate(buf, l0, l1, -(ptrdiff_t)removed);
-    bred_text_replaced(buf, l0, c0, l1, c1, l0, c0);
+    bred_ranges_deleted(buf, l0, c0, l1, c1);
     return true;
 }
 
@@ -475,6 +516,8 @@ static bool bred_record_edit(BredBuffer*  buf,
                 if (grown) {
                     memmove(grown + len, grown, top->len + 1u);
                     memcpy(grown, text, len);
+                    for (size_t i = 0; i < buf->cut.count; ++i)
+                        (void)bred_props_add(&top->props, &buf->cut.items[i]);
                     top->len += len;
                     top->text                = grown;
                     top->line                = l0;
@@ -516,6 +559,10 @@ static bool bred_record_edit(BredBuffer*  buf,
         .rev_after          = rev_after,
         .group_id           = gid,
     };
+    if (kind == BRED_EDIT_DELETE) {
+        buf->undo_ops[buf->undo_len - 1u].props = buf->cut;
+        buf->cut                                = (BredPropList){0};
+    }
     buf->undo_cursor = buf->undo_len;
 
     if (allow_coalesce) {
@@ -562,6 +609,9 @@ void bred_buffer_free(BredBuffer* buf) {
     terminal_kernel_destroy_embedded(buf->term);
     buf->term = nullptr;
     bred_buffer_clear_buttons(buf);
+    bred_props_free(&buf->props);
+    bred_props_free(&buf->overlays);
+    bred_props_free(&buf->cut);
     free(buf->mode_line);
     free(buf->header_line);
     free(buf->minors);
@@ -584,6 +634,8 @@ bool bred_buffer_set_text(BredBuffer* buf, const char* text) {
     }
     buf->line_count = 0;
     bred_buffer_clear_buttons(buf);
+    bred_props_free(&buf->props);
+    bred_props_free(&buf->overlays);
     bred_clear_undo_ops(buf);
 
     const char* s = text ? text : "";
@@ -745,26 +797,55 @@ void bred_buffer_undo_end_group(BredBuffer* buf) {
     }
 }
 
-bool bred_buffer_undo(BredBuffer* buf) {
-    if (!buf || buf->read_only || buf->undo_cursor == 0)
+/* Repeats or reverts a recorded edit. Its text comes back with exactly the properties it was deleted with. */
+static bool bred_apply_op(BredBuffer* buf, BredEditOp* op, bool insert) {
+    if (!insert) {
+        if (!bred_raw_delete(buf, op->line, op->col, op->end_line, op->end_col, nullptr, nullptr))
+            return false;
+        bred_props_free(&op->props);
+        op->props = buf->cut;
+        buf->cut  = (BredPropList){0};
+        return true;
+    }
+    if (!bred_raw_insert(buf, op->line, op->col, op->text, op->len, nullptr, nullptr))
+        return false;
+    (void)bred_props_remove(&buf->props, op->line, op->col, op->end_line, op->end_col, nullptr);
+    for (size_t i = 0; i < op->props.count; ++i)
+        (void)bred_props_put(&buf->props, &op->props.items[i]);
+    return true;
+}
+
+/* Undoes or redoes one group. A group that fails part way, or that read-only text stops, is left as it was. */
+static bool bred_undo_step(BredBuffer* buf, bool undo) {
+    if (!buf || buf->read_only || buf->undo_cursor == (undo ? 0u : buf->undo_len))
         return false;
     buf->undo_can_coalesce = false;
-    uint64_t gid           = buf->undo_ops[buf->undo_cursor - 1u].group_id;
-    while (buf->undo_cursor > 0 && buf->undo_ops[buf->undo_cursor - 1u].group_id == gid) {
-        const BredEditOp* op = &buf->undo_ops[--buf->undo_cursor];
-        bool              ok = false;
-        if (op->kind == BRED_EDIT_INSERT) {
-            ok = bred_raw_delete(buf, op->line, op->col, op->end_line, op->end_col, nullptr, nullptr);
-        } else {
-            ok = bred_raw_insert(buf, op->line, op->col, op->text, op->len, nullptr, nullptr);
-        }
-        if (!ok) {
-            buf->undo_cursor++;
+    const size_t   start   = buf->undo_cursor;
+    const size_t   line    = buf->cursor_line;
+    const size_t   col     = buf->cursor_col;
+    const uint64_t rev     = buf->revision;
+    const uint64_t gid     = buf->undo_ops[undo ? start - 1u : start].group_id;
+    while (buf->undo_cursor != (undo ? 0u : buf->undo_len)) {
+        BredEditOp* op = &buf->undo_ops[undo ? buf->undo_cursor - 1u : buf->undo_cursor];
+        if (op->group_id != gid)
+            break;
+        const bool   insert = (op->kind == BRED_EDIT_INSERT) != undo;
+        const size_t l1     = insert ? op->line : op->end_line;
+        const size_t c1     = insert ? op->col : op->end_col;
+        if (bred_refuse_edit(buf, op->line, op->col, l1, c1) || !bred_apply_op(buf, op, insert)) {
+            while (buf->undo_cursor != start) {
+                op = &buf->undo_ops[undo ? buf->undo_cursor++ : --buf->undo_cursor];
+                (void)bred_apply_op(buf, op, (op->kind == BRED_EDIT_INSERT) == undo);
+            }
+            buf->cursor_line = line;
+            buf->cursor_col  = col;
+            buf->revision    = rev;
             return false;
         }
-        buf->cursor_line = op->cursor_before_line;
-        buf->cursor_col  = op->cursor_before_col;
-        buf->revision    = op->rev_before;
+        buf->undo_cursor = undo ? buf->undo_cursor - 1u : buf->undo_cursor + 1u;
+        buf->cursor_line = undo ? op->cursor_before_line : op->cursor_after_line;
+        buf->cursor_col  = undo ? op->cursor_before_col : op->cursor_after_col;
+        buf->revision    = undo ? op->rev_before : op->rev_after;
     }
     bred_clamp_cursor(buf);
     buf->goal_col = buf->cursor_col;
@@ -772,31 +853,12 @@ bool bred_buffer_undo(BredBuffer* buf) {
     return true;
 }
 
+bool bred_buffer_undo(BredBuffer* buf) {
+    return bred_undo_step(buf, true);
+}
+
 bool bred_buffer_redo(BredBuffer* buf) {
-    if (!buf || buf->read_only || buf->undo_cursor >= buf->undo_len)
-        return false;
-    buf->undo_can_coalesce = false;
-    uint64_t gid           = buf->undo_ops[buf->undo_cursor].group_id;
-    while (buf->undo_cursor < buf->undo_len && buf->undo_ops[buf->undo_cursor].group_id == gid) {
-        const BredEditOp* op = &buf->undo_ops[buf->undo_cursor++];
-        bool              ok = false;
-        if (op->kind == BRED_EDIT_INSERT) {
-            ok = bred_raw_insert(buf, op->line, op->col, op->text, op->len, nullptr, nullptr);
-        } else {
-            ok = bred_raw_delete(buf, op->line, op->col, op->end_line, op->end_col, nullptr, nullptr);
-        }
-        if (!ok) {
-            buf->undo_cursor--;
-            return false;
-        }
-        buf->cursor_line = op->cursor_after_line;
-        buf->cursor_col  = op->cursor_after_col;
-        buf->revision    = op->rev_after;
-    }
-    bred_clamp_cursor(buf);
-    buf->goal_col = buf->cursor_col;
-    buf->dirty    = (buf->revision != buf->saved_revision);
-    return true;
+    return bred_undo_step(buf, false);
 }
 
 char* bred_buffer_get_range(const BredBuffer* buf, size_t l0, size_t c0, size_t l1, size_t c1, size_t* out_len) {
@@ -856,7 +918,7 @@ bool bred_buffer_delete_range(BredBuffer* buf, size_t l0, size_t c0, size_t l1, 
     bred_clamp_pos(buf, &l0, &c0);
     bred_clamp_pos(buf, &l1, &c1);
     bred_order_positions(&l0, &c0, &l1, &c1);
-    if (l0 == l1 && c0 == c1)
+    if ((l0 == l1 && c0 == c1) || bred_refuse_edit(buf, l0, c0, l1, c1))
         return false;
 
     size_t cb_line = buf->cursor_line;
@@ -900,6 +962,8 @@ bool bred_buffer_replace_range(
     bred_clamp_pos(buf, &l0, &c0);
     bred_clamp_pos(buf, &l1, &c1);
     bred_order_positions(&l0, &c0, &l1, &c1);
+    if (bred_refuse_edit(buf, l0, c0, l1, c1))
+        return false;
 
     if (record_undo)
         bred_buffer_undo_begin_group(buf);
@@ -919,6 +983,8 @@ bool bred_buffer_insert_char(BredBuffer* buf, char ch, bool record_undo) {
     if (!buf || buf->read_only || buf->line_count == 0)
         return false;
     bred_clamp_cursor(buf);
+    if (bred_refuse_edit(buf, buf->cursor_line, buf->cursor_col, buf->cursor_line, buf->cursor_col))
+        return false;
 
     char   norm    = (ch == '\r') ? '\n' : ch;
     size_t cb_line = buf->cursor_line;
@@ -946,6 +1012,9 @@ bool bred_buffer_insert_text(BredBuffer* buf, const char* text, size_t len, bool
         return false;
     if (len == 0)
         return true;
+    bred_clamp_cursor(buf);
+    if (bred_refuse_edit(buf, buf->cursor_line, buf->cursor_col, buf->cursor_line, buf->cursor_col))
+        return false;
 
     char*  norm = malloc(len + 1u);
     size_t nlen = 0;
@@ -962,7 +1031,6 @@ bool bred_buffer_insert_text(BredBuffer* buf, const char* text, size_t len, bool
     }
     norm[nlen] = '\0';
 
-    bred_clamp_cursor(buf);
     size_t cb_line = buf->cursor_line;
     size_t cb_col  = buf->cursor_col;
     size_t el      = cb_line;
@@ -1003,7 +1071,8 @@ bool bred_buffer_backspace(BredBuffer* buf, bool record_undo) {
 
     char*  deleted = nullptr;
     size_t dlen    = 0;
-    if (!bred_raw_delete(buf, l0, c0, cb_line, cb_col, record_undo ? &deleted : nullptr, &dlen))
+    if (bred_refuse_edit(buf, l0, c0, cb_line, cb_col) ||
+        !bred_raw_delete(buf, l0, c0, cb_line, cb_col, record_undo ? &deleted : nullptr, &dlen))
         return false;
 
     buf->cursor_line = l0;
@@ -1052,7 +1121,8 @@ bool bred_buffer_delete_char(BredBuffer* buf, bool record_undo) {
 
     char*  deleted = nullptr;
     size_t dlen    = 0;
-    if (!bred_raw_delete(buf, cb_line, cb_col, l1, c1, record_undo ? &deleted : nullptr, &dlen))
+    if (bred_refuse_edit(buf, cb_line, cb_col, l1, c1) ||
+        !bred_raw_delete(buf, cb_line, cb_col, l1, c1, record_undo ? &deleted : nullptr, &dlen))
         return false;
 
     buf->goal_col = buf->cursor_col;
@@ -1109,39 +1179,58 @@ char* bred_buffer_kill_line(BredBuffer* buf, bool record_undo) {
     return nullptr;
 }
 
+static bool bred_step_forward(BredBuffer* buf) {
+    const BredLine* cur = &buf->lines[buf->cursor_line];
+    if (buf->cursor_col < cur->len) {
+        buf->cursor_col = bred_utf8_next(cur->text, cur->len, buf->cursor_col);
+    } else if (buf->cursor_line + 1u < buf->line_count) {
+        buf->cursor_line++;
+        buf->cursor_col = 0;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool bred_step_backward(BredBuffer* buf) {
+    const BredLine* cur = &buf->lines[buf->cursor_line];
+    if (buf->cursor_col > 0) {
+        buf->cursor_col = bred_utf8_prev(cur->text, cur->len, buf->cursor_col);
+    } else if (buf->cursor_line > 0) {
+        buf->cursor_line--;
+        buf->cursor_col = buf->lines[buf->cursor_line].len;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool bred_cursor_on_hidden(const BredBuffer* buf) {
+    return buf->props.kinds[BRED_PROP_INVISIBLE] > 0u &&
+           bred_buffer_property_at(buf, buf->cursor_line, buf->cursor_col, "invisible");
+}
+
 void bred_buffer_move(BredBuffer* buf, int dline, int dcol) {
     if (!buf || buf->line_count == 0)
         return;
     bred_buffer_break_undo_coalesce(buf);
+    bred_clamp_cursor(buf);
     if (dline != 0) {
-        long target = (long)buf->cursor_line + (long)dline;
-        if (target < 0)
-            target = 0;
-        if ((size_t)target >= buf->line_count)
-            target = (long)(buf->line_count - 1u);
-        buf->cursor_line = (size_t)target;
+        buf->cursor_line = bred_buffer_visible_line(buf, buf->cursor_line, dline);
         if (dcol == 0)
             buf->cursor_col = buf->goal_col;
+        bred_clamp_cursor(buf);
+        while (bred_cursor_on_hidden(buf) && buf->cursor_col < buf->lines[buf->cursor_line].len)
+            bred_step_forward(buf);
     }
-    if (dcol > 0) {
-        for (int i = 0; i < dcol; ++i) {
-            const BredLine* cur = &buf->lines[buf->cursor_line];
-            if (buf->cursor_col < cur->len) {
-                buf->cursor_col = bred_utf8_next(cur->text, cur->len, buf->cursor_col);
-            } else if (buf->cursor_line + 1u < buf->line_count) {
-                buf->cursor_line++;
-                buf->cursor_col = 0;
-            }
+    for (int i = 0; i < dcol; ++i) {
+        while (bred_step_forward(buf) && bred_cursor_on_hidden(buf)) {
         }
-    } else if (dcol < 0) {
-        for (int i = 0; i < -dcol; ++i) {
-            const BredLine* cur = &buf->lines[buf->cursor_line];
-            if (buf->cursor_col > 0) {
-                buf->cursor_col = bred_utf8_prev(cur->text, cur->len, buf->cursor_col);
-            } else if (buf->cursor_line > 0) {
-                buf->cursor_line--;
-                buf->cursor_col = buf->lines[buf->cursor_line].len;
-            }
+    }
+    for (int i = 0; i > dcol; --i) {
+        while (bred_step_backward(buf) && bred_cursor_on_hidden(buf)) {
+        }
+        while (bred_cursor_on_hidden(buf) && bred_step_forward(buf)) { /* the buffer starts with hidden text */
         }
     }
     bred_clamp_cursor(buf);

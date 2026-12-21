@@ -1,5 +1,6 @@
 #include <bred/bred_editor.h>
 #include <bred/bred_extension.h>
+#include <bred/bred_highlight.h>
 #include <bred/bred_mode.h>
 #include <bred/bred_scheme.h>
 #include <ctype.h>
@@ -199,6 +200,7 @@ void bred_modes_free(BredModeRegistry* reg) {
     for (size_t i = 0; i < reg->keymap_count; ++i)
         free(reg->keymaps[i].binds);
     free(reg->keymaps);
+    bred_highlighters_free(reg);
     *reg = (BredModeRegistry){0};
 }
 
@@ -257,6 +259,7 @@ bool bred_modes_copy(const BredModeRegistry* reg, BredModeRegistry* out) {
             dst->count = dst->cap = src->count;
         }
     }
+    ok = ok && bred_highlighters_copy(reg, out);
     if (!ok)
         bred_modes_free(out);
     return ok;
@@ -277,7 +280,11 @@ void bred_modes_restore(BredModeRegistry* reg, BredModeRegistry* copy) {
     }
     free(copy->items);
     free(copy->keymaps);
-    *copy = (BredModeRegistry){0};
+    bred_highlighters_free(reg);
+    reg->highlighters      = copy->highlighters;
+    reg->highlighter_count = copy->highlighter_count;
+    reg->highlighter_cap   = copy->highlighter_cap;
+    *copy                  = (BredModeRegistry){0};
 }
 
 /* True when `mode` is `target` or one of its descendants, also through dead modes, which can come back. */
@@ -301,6 +308,7 @@ static void bred_mode_unshadow(BredMode* top, uint32_t owner) {
 }
 
 void bred_modes_drop_owner(BredModeRegistry* reg, uint32_t owner) {
+    bred_highlighters_drop_owner(reg, owner);
     for (size_t i = 0; i < reg->count; ++i) {
         BredMode* top = &reg->items[i];
         bred_mode_unshadow(top, owner);
@@ -344,8 +352,7 @@ static bool bred_mode_usable(const BredModeRegistry* reg, BredMajorMode mode, bo
     return mode < bred_mode_count(reg) && !bred_mode_get(reg, mode)->dead && bred_mode_get(reg, mode)->minor == minor;
 }
 
-/* The parent, or BRED_MODE_NONE while no major mode has that name. */
-static BredMajorMode bred_mode_parent(const BredModeRegistry* reg, BredMajorMode mode) {
+BredMajorMode bred_mode_parent(const BredModeRegistry* reg, BredMajorMode mode) {
     const BredMajorMode parent = bred_mode_get(reg, mode)->parent;
     return bred_mode_usable(reg, parent, false) ? parent : BRED_MODE_NONE;
 }

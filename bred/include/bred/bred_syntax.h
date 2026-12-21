@@ -39,6 +39,7 @@ enum {
     BRED_MODE_NONE = 0x7fffffff,
 };
 
+/* Token kinds are the ids of the built-in faces, see bred_face.h. */
 typedef enum {
     BRED_TOK_DEFAULT = 0,
     BRED_TOK_COMMENT,
@@ -53,9 +54,9 @@ typedef enum {
 } BredTokKind;
 
 typedef struct {
-    size_t      start;
-    size_t      len;
-    BredTokKind kind;
+    size_t   start;
+    size_t   len;
+    unsigned kind; /* face id: a BredTokKind, or any face of a highlighter defined in Scheme */
 } BredTokenSpan;
 
 typedef struct {
@@ -75,6 +76,7 @@ typedef struct {
     uint8_t  raw_delim_hashes;
     bool     in_tag;
     uint8_t  frontmatter_state;
+    int64_t  highlighter_state; /* see bred_highlight.h */
 } BredLexState;
 
 typedef struct {
@@ -92,7 +94,8 @@ typedef struct {
     size_t          dirty_to;
     size_t          lexed_end;
     bool            has_dirty;
-    BredMajorMode   cached_mode; /* language, see bred_buffer_language() */
+    BredMajorMode   cached_mode;        /* language, see bred_buffer_language() */
+    uint64_t        cached_highlighter; /* its id, or 0 */
     size_t          last_relexed_count;
 } BredSyntaxCache;
 
@@ -146,6 +149,7 @@ typedef struct {
 } BredTheme;
 
 void bred_span_list_free(BredSpanList* list);
+void bred_span_push(BredSpanList* out, size_t start, size_t len, unsigned kind);
 void bred_syntax_tokenize_line(
     BredMajorMode mode, const char* text, size_t len, BredLexState* state, BredSpanList* out);
 void bred_syntax_cache_free(BredSyntaxCache* cache);
@@ -154,7 +158,8 @@ void bred_syntax_cache_prepare(BredBuffer* buf, size_t up_to_line);
 const BredSpanList* bred_syntax_cache_get_line(BredBuffer* buf, size_t line_idx);
 
 BredTheme bred_theme_default(bool dark);
-KmColor   bred_theme_tok_color(const BredTheme* th, BredTokKind kind);
+/* Finds the offset in BredTheme of the color called `name`, such as "comment-fg". */
+bool bred_theme_slot(const char* name, size_t* out_offset);
 
 bool bred_syntax_find_matching_paren(const BredBuffer* buf,
                                      size_t            line,

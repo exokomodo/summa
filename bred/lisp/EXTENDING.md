@@ -311,12 +311,12 @@ server does not load the directory at startup, so load what you need by name.
 | `unload-extension` | `(bred/unload-extension! name)`              | Remove everything the extension registered      |
 |                    | `(bred/set-extension-auto-reload! #f)`       | Turn the periodic check off (on by default)     |
 
-- Reloading first removes the commands, key bindings, hooks, timers, and modes that loading the file registered, so
-  nothing is duplicated and nothing is left over from the old version. Whatever the extension had replaced, such as a built-in
-  key binding, comes back when it is unloaded.
+- Reloading first removes the commands, key bindings, hooks, timers, modes, faces, and highlighters that loading the
+  file registered, so nothing is duplicated and nothing is left over from the old version. Whatever the extension had
+  replaced, such as a built-in key binding, comes back when it is unloaded.
 - Only registrations made while the file loads are tracked. Top-level definitions, theme colors, debugger hooks,
-  background processes, windows, buttons, status lines, and anything registered later from inside a command, hook, or
-  timer stay after an unload.
+  background processes, windows, buttons, status lines, text properties, overlays, and anything registered later from
+  inside a command, hook, or timer stay after an unload.
 - Buffers stay in a mode while its extension reloads, and `#:on-enter` does not run again. When the mode is gone
   afterwards, they go to `Fundamental`, minor modes are switched off, and `#:on-exit` does not run. Special buffers, their
   variables, and their revert procedures stay. An extension that redefines a mode, built-in ones included, uncovers the
@@ -441,6 +441,56 @@ read-only, closes it. A side window keeps its share of the frame when the frame 
 
 Bagit status and Bible reader buffers draw their own status lines and ignore the last two.
 
+### Faces
+
+A face is a named text style. These exist from the start, take their color from the theme, and are what the built-in
+highlighting uses: `default`, `comment`, `keyword`, `builtin`, `type`, `string`, `number`, `constant`, `preproc`, and
+`operator`.
+
+- `(bred/define-face! name [option value]...)` → `#t`. Defines a face, or replaces the one with that name. Text that
+  uses it changes at once.
+- `(bred/set-theme-face! name [option value]...)` → `#t`. Restyles an existing face for one theme, over whatever its
+  definition says, now or later. `#:theme` is `'dark` or `'light` and defaults to the current one.
+  `bred/reset-theme-colors!` undoes it.
+
+Options for both. What a face leaves out is up to the face it inherits, and then to the text under it:
+
+- `#:fg color` and `#:bg color`. A color is a list `'(r g b)` or `'(r g b a)`, a CSS color such as `"#ff8800"` or
+  `"tomato"`, or the name of a [theme color slot](#theme-and-fonts) such as `"accent"`, which follows the theme.
+- `#:bold`, `#:italic`, and `#:underline` take `#t` or `#f`. An explicit `#f` turns off what would be inherited.
+- `#:inherit face`.
+
+### Text properties and overlays
+
+A text property is a named value on a range of the active buffer. Ranges run from a line and column up to, but not
+including, another one. To cover a whole line with its newline, end at column 0 of the next line.
+
+- `(bred/put-text-property! start-line start-col end-line end-col name value)` → `#t`. Replaces the property of that
+  name in the range. A value of `#f` removes it.
+- `(bred/get-text-property line col name [default])` → the value on the character after that position, else `default` or
+  `#f`. You get back the same object you put in.
+- `(bred/remove-text-properties! start-line start-col end-line end-col [name]...)` → `#t`. Without names it removes all
+  of them.
+
+Any name will do for your own data. Three have a meaning:
+
+- `'face` draws the text in the face its value names.
+- `'read-only` refuses edits to the text, with an error from Scheme. Typing at either end of the range still works.
+  Undo does not change such text either. To change it yourself, remove the property first.
+- `'invisible` hides the text. Lines whose text and newline are hidden take no room, and the cursor skips them.
+
+Properties follow the text around them. Text inserted inside a range gets its properties; text inserted at either end
+does not. Undoing a deletion brings back the properties the text had. Setting one is not an undo step, does not
+mark the buffer modified, and works in read-only buffers. `bred/set-buffer-text!` drops all properties and overlays.
+
+An overlay colors text for a moment, such as the current match, without touching its properties. It is drawn over them,
+follows edits, disappears with its text, and plays no part in undo:
+
+- `(bred/make-overlay! start-line start-col end-line end-col face)` → its integer id, or `#f` for an empty range. Where
+  overlays overlap, the latest wins.
+- `(bred/delete-overlay! id)` → ok. `#f` when it is gone already.
+- `(bred/clear-overlays!)` → `#t`. Removes all overlays of the active buffer.
+
 ### Modes
 
 - `(bred/buffer-mode)` → display name of the major mode, such as `"C"`.
@@ -465,8 +515,9 @@ Options for both kinds of mode. `#f` is the same as leaving one out:
 Options for `bred/define-mode!` only:
 
 - `#:parent name` is a major mode to inherit from. Its keys apply after the mode's own, its `#:on-enter` runs first,
-  and its `#:on-exit` runs last. Highlighting, indentation, and comments come from the nearest built-in ancestor, or
-  `Fundamental` without one.
+  and its `#:on-exit` runs last. Its highlighter applies unless the mode has its own. Without any highlighter,
+  highlighting comes from the nearest built-in ancestor, or `Fundamental` without one. Indentation and comments always
+  do.
 - `#:file-patterns list` selects the mode for files by name, without the directory. `"*.ext"` ignores case. Other
   patterns are globs (`*`, `?`, `[a-z]`, `{a,b}`).
 - `#:shebangs list` names interpreters, such as `"python3"`, for files whose name matches no pattern. `env` is seen
@@ -479,6 +530,31 @@ new definition leaves out.
 
 The 19 built-in modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `Bazel`, `Clojure`, `Rust`, `Go`,
 `TypeScript`, `JavaScript`, `HTML`, `CSS`, `JSON`, `YAML`, `TOML`, `Shell`, and `Makefile`.
+
+### Highlighters
+
+- `(bred/define-highlighter! mode rules)` → `#t`. Highlights a major mode, built-in ones included, and the modes that
+  inherit from it. Replaces the highlighter the mode had; `#f` instead of `rules` removes yours again.
+
+`rules` is a list. Bred matches it in C and only looks again at the lines an edit affects. Each rule is a list too:
+
+```plaintext
+(regex face)                         color the match
+(regex (face ...))                   color capture groups 1, 2, ...; #f skips a group
+(regex face #:end regex option ...)  color from the match to where the second regex matches, on any later line
+```
+
+- The rule that matches first in the line wins, and among those the one listed first. The search goes on after its match,
+  so a keyword inside a comment stays a comment. A regex sees one line without its newline.
+- `#:escape regex` is text inside the construct that cannot end it, such as `"\\\\."` for a backslash and what follows.
+- `#:nested #t` counts starts inside the construct, which then needs as many ends.
+- `#:end "$"` ends it with the line.
+
+For what regexes cannot express, pass a procedure instead of rules. It is called with a line and an integer state, and
+returns a list of `(start end face)` in order, counted in characters. The list may begin with an integer: that is the
+state for the next line, 0 when left out and on the first line. The procedure runs while Bred draws, on every line that
+needs it, so keep it fast. It cannot call `bred/` primitives. An error is logged, and turns the highlighter off until it
+is defined again.
 
 ### Special buffers
 
@@ -559,7 +635,7 @@ See [Prompts](#prompts) for the options. All of these return `#t` as soon as the
 - `(bred/theme-toggle!)` → `"dark"` or `"light"`, the theme now in use.
 - `(bred/set-theme-color! slot r g b [a [theme]])` → `#t`. Channels are 0 to 255. `theme` is `"dark"` or `"light"` and
   defaults to the current one. Raises for an unknown slot.
-- `(bred/reset-theme-colors!)` → `#t`. Restores both default themes.
+- `(bred/reset-theme-colors!)` → `#t`. Restores both default themes, and undoes `bred/set-theme-face!`.
 - `(bred/load-font! path [size])` → ok. Loads a TTF, TTC, or OTF file.
 - `(bred/add-fallback-font! path)` → ok. `#f` when the bitmap font is in use.
 
@@ -943,11 +1019,56 @@ A mode for files needs no buffer of its own. This one highlights as Shell and ad
   #:shebangs '("just"))
 ```
 
+### Highlight a language
+
+A mode for a small language with keywords, strings, and nested block comments, both of which may span lines:
+
+```scheme
+(bred/define-face! 'my-label #:inherit 'type #:underline #t)
+
+(bred/define-mode! "Toy" #:file-patterns '("*.toy"))
+
+(bred/define-highlighter! "Toy"
+  '(("\\b(?:let|if|else|end)\\b" keyword)
+    ("\\b[0-9]+\\b" number)
+    ("\\b(fun)\\s+(\\w+)" (keyword my-label))
+    ("\"" string #:end "\"" #:escape "\\\\.")
+    ("/\\*" comment #:end "\\*/" #:nested #t)
+    ("//.*" comment)))
+```
+
+The same mode could be highlighted by a procedure. This one only knows comments between `{-` and `-}` lines, and uses
+state 1 for being inside:
+
+```scheme
+(bred/define-highlighter! "Toy"
+  (lambda (line state)
+    (let ((all (list 0 (string-length line) 'comment)))
+      (cond ((string=? line "{-") (list 1 all))
+            ((string=? line "-}") (list 0 all))
+            ((= state 1) (list 1 all))
+            (else '())))))
+```
+
+### Fold and mark text
+
+These commands hide the lines below point and show them again:
+
+```scheme
+(bred/define-command! "my-fold"
+  (lambda ()
+    (let ((line (bred/point-line)))
+      (if (< line (bred/line-count))
+          (bred/put-text-property! (+ line 1) 0 (bred/line-count) 0 'invisible #t))))
+  "Hide the lines below point, up to the last one")
+
+(bred/define-command! "my-unfold"
+  (lambda ()
+    (bred/remove-text-properties! 1 0 (bred/line-count) 0 'invisible))
+  "Show hidden lines")
+```
+
 ## Not possible yet
 
-These need C support that does not exist. Do not try to work around them; follow the ticket. All of them are part of
-[#359](https://github.com/exokomodo/summa/issues/359).
-
-| Missing                                                                     | Ticket                                                |
-| --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
+Everything [#359](https://github.com/exokomodo/summa/issues/359) set out to add is in place. When something needs C
+support that does not exist, do not work around it; open an issue.

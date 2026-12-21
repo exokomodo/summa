@@ -652,6 +652,48 @@ void test_redos_linear_time(void) {
     }
 }
 
+/* Where a match can start is narrowed by its first byte; every way into a pattern has to count. */
+void test_first_byte_search(void) {
+    static const struct {
+        const char* pattern;
+        uint32_t    flags;
+        const char* text;
+        size_t      from;
+        size_t      start; /* SIZE_MAX: no match */
+    } CASES[] = {
+        {"\\b(?:if|else)\\b", SUMMA_REGEX_NONE, "elif iff else if", 0u, 9u},
+        {"\\b(?:if|else)\\b", SUMMA_REGEX_NONE, "elif iff else if", 10u, 14u},
+        {"x*yz", SUMMA_REGEX_NONE, "x xy yz", 0u, 5u},
+        {"(?:a?|b)c", SUMMA_REGEX_NONE, "..b.c", 0u, 4u},
+        {"[0-9]+[a-c]", SUMMA_REGEX_NONE, "x 12 345b", 0u, 5u},
+        {"[^a-z ]", SUMMA_REGEX_NONE, "abc \xc3\xa9", 0u, 4u},
+        {"(?:IF|q)", SUMMA_REGEX_ICASE, "an if", 0u, 3u},
+        {"k", SUMMA_REGEX_ICASE, "aK", 0u, 1u},
+        {"^b", SUMMA_REGEX_MULTILINE, "ab\nb", 0u, 3u},
+        {"^b", SUMMA_REGEX_NONE, "ab\nb", 0u, SIZE_MAX},
+        {"(?:^|,)b", SUMMA_REGEX_NONE, "ab,b", 0u, 2u},
+        {"(?:x|)", SUMMA_REGEX_NONE, "ab", 1u, 1u},
+        {"$", SUMMA_REGEX_NONE, "ab", 0u, 2u},
+        {"(?:x|$)", SUMMA_REGEX_NONE, "ab", 0u, 2u},
+        {".b", SUMMA_REGEX_NONE, "\nb\nab", 0u, 3u},
+        {"[xy]z", SUMMA_REGEX_NONE, "x y zz", 0u, SIZE_MAX},
+        {"[xy]", SUMMA_REGEX_NONE, "", 0u, SIZE_MAX},
+        {"(?:xa|yb){40}|z", SUMMA_REGEX_NONE, "xa yb z", 0u, 6u}, /* too big for the inline machine */
+    };
+    for (size_t i = 0u; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+        SummaRegexError err = {};
+        SCOPED_REGEX(re, summa_regex_compile(CASES[i].pattern, CASES[i].flags, &err)) {
+            SUMMA_TEST_ASSERT(err.ok);
+            SummaRegexMatch m = {};
+            const bool      hit =
+                summa_regex_find_at(re, CASES[i].text, strlen(CASES[i].text), CASES[i].from, nullptr, 0u, &m);
+            SUMMA_TEST_ASSERT_EQ(CASES[i].start, hit ? m.start : SIZE_MAX);
+            if (CASES[i].from == 0u)
+                SUMMA_TEST_ASSERT(hit == summa_regex_is_match(re, CASES[i].text, strlen(CASES[i].text)));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("regex", argc, argv);
     SUMMA_TEST_RUN(test_literals_and_basic_matching);
@@ -664,5 +706,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_replace_all);
     SUMMA_TEST_RUN(test_compile_errors);
     SUMMA_TEST_RUN(test_redos_linear_time);
+    SUMMA_TEST_RUN(test_first_byte_search);
     return summa_test_end();
 }
