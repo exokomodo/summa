@@ -853,7 +853,22 @@ dbg_scm_launch(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err
         snprintf(cfg.args, sizeof(cfg.args), "%.511s", dbg_hv_str(&argv[1]));
     if (argc >= 3 && dbg_hv_str(&argv[2]))
         (void)bred_dbg_backend_from_name(dbg_hv_str(&argv[2]), &cfg.backend);
+    if (argc >= 4 && dbg_hv_str(&argv[3]))
+        snprintf(cfg.cwd, sizeof(cfg.cwd), "%.511s", dbg_hv_str(&argv[3]));
+    if (argc >= 5)
+        cfg.stop_on_entry = argv[4].kind == KM_HOST_BOOL && argv[4].as.boolean;
     *out = km_host_bool(bred_dbg_launch(ed, &cfg));
+    return true;
+}
+
+static bool
+dbg_scm_last_error(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredEditor* ed = ud;
+    *out                 = km_host_string_dup(ed->dbg ? ed->dbg->last_error : "");
     return true;
 }
 
@@ -954,6 +969,27 @@ dbg_scm_locals(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err
     return true;
 }
 
+/* What the sidebar shows, as alists: name, type and the formatted (possibly pretty-printed) value. */
+static bool
+dbg_scm_describe_locals(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredEditor* ed   = ud;
+    KmHostValue       list = km_host_list_new(ed->dbg ? ed->dbg->local_count : 0u);
+    for (size_t i = 0; ed->dbg && i < ed->dbg->local_count; ++i) {
+        const BredDbgVar* v   = &ed->dbg->locals[i];
+        KmHostValue       obj = km_host_list_new(3u);
+        (void)km_host_list_push(&obj, dbg_scm_alist_entry("name", km_host_string_dup(v->name)));
+        (void)km_host_list_push(&obj, dbg_scm_alist_entry("type", km_host_string_dup(v->type_name)));
+        (void)km_host_list_push(&obj, dbg_scm_alist_entry("value", km_host_string_dup(v->display_val)));
+        (void)km_host_list_push(&list, obj);
+    }
+    *out = list;
+    return true;
+}
+
 static bool dbg_scm_var(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     BredEditor* ed   = ud;
     const char* name = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
@@ -996,6 +1032,23 @@ static bool dbg_scm_eval(size_t argc, const KmHostValue* argv, KmHostValue* out,
     char ebuf[BRED_DBG_MSG_CAP]   = {0};
     if (!bred_dbg_eval_native(ud, expr, val, sizeof(val), type, sizeof(type), ebuf, sizeof(ebuf))) {
         snprintf(err, err_cap, "%s", ebuf[0] ? ebuf : "dbg/eval failed");
+        return false;
+    }
+    *out = km_host_string_dup(val);
+    return true;
+}
+
+static bool
+dbg_scm_eval_scheme(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    const char* expr = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
+    if (!expr || !expr[0]) {
+        snprintf(err, err_cap, "dbg/eval-scheme expects expression string");
+        return false;
+    }
+    char val[BRED_DBG_VALUE_CAP] = {0};
+    char ebuf[BRED_DBG_MSG_CAP]  = {0};
+    if (!bred_dbg_eval_scheme_expr(ud, expr, val, sizeof(val), ebuf, sizeof(ebuf))) {
+        snprintf(err, err_cap, "%s", ebuf[0] ? ebuf : "dbg/eval-scheme failed");
         return false;
     }
     *out = km_host_string_dup(val);
@@ -1109,8 +1162,8 @@ static bool dbg_scm_bps(size_t argc, const KmHostValue* argv, KmHostValue* out, 
 static bool
 dbg_scm_toggle_bp(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     const char* file = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
-    if (!file || argc < 2 || argv[1].kind != KM_HOST_INT) {
-        snprintf(err, err_cap, "dbg/toggle-breakpoint! expects (file line)");
+    if (!file || argc < 2 || argv[1].kind != KM_HOST_INT || argv[1].as.integer <= 0) {
+        snprintf(err, err_cap, "dbg/toggle-breakpoint! expects (file positive-line)");
         return false;
     }
     *out = km_host_bool(bred_dbg_toggle_breakpoint(ud, file, (size_t)argv[1].as.integer));
@@ -1445,6 +1498,7 @@ void bred_dbg_scheme_attach(BredEditor* ed) {
     static const struct Reg NATIVES[] = {
         {"dbg/state", dbg_scm_state},
         {"dbg/launch!", dbg_scm_launch},
+        {"dbg/last-error", dbg_scm_last_error},
         {"dbg/stop!", dbg_scm_stop},
         {"dbg/continue!", dbg_scm_cont},
         {"dbg/pause!", dbg_scm_pause},
@@ -1454,8 +1508,10 @@ void bred_dbg_scheme_attach(BredEditor* ed) {
         {"dbg/select-frame!", dbg_scm_select_frame},
         {"dbg/select-thread!", dbg_scm_select_thread},
         {"dbg/locals", dbg_scm_locals},
+        {"dbg/describe-locals", dbg_scm_describe_locals},
         {"dbg/var", dbg_scm_var},
         {"dbg/eval", dbg_scm_eval},
+        {"dbg/eval-scheme", dbg_scm_eval_scheme},
         {"dbg/mem", dbg_scm_mem},
         {"dbg/reg", dbg_scm_reg},
         {"dbg/stack", dbg_scm_stack},

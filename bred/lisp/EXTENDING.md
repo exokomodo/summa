@@ -17,7 +17,7 @@ Put this in `~/.config/bred/init.scm`, then run `M-x reload-init`. `C-c u` now u
   (bred/set-buffer-text! (string-upcase (bred/buffer-text)))
   (bred/message! "Upcased buffer"))
 
-(bred/define-command! "upcase-buffer" "(my/upcase-buffer!)" "Upcase the whole buffer")
+(bred/define-command! "upcase-buffer" my/upcase-buffer! "Upcase the whole buffer")
 (bred/bind-key! "C-c u" "upcase-buffer")
 ```
 
@@ -58,8 +58,8 @@ R7RS-large: `list`, `vector`, `sort`, `set`, `charset`, `hash-table`, `ilist`, `
 
 ## Commands and keys
 
-A command is a name, an expression **string**, and an optional doc string (up to 255 bytes). The string is evaluated in
-the global environment on each call, so it can only reach global names. Passing a procedure is an error.
+A command is a name, a procedure of no arguments, and optionally a doc string (up to 255 bytes), a category, and whether
+it prompts for input. An expression string evaluated in the global environment also works in place of the procedure.
 
 `defcmd`, a macro from `commands.scm`, wraps a body in a closure and registers it for you, without a doc string:
 
@@ -79,8 +79,8 @@ and `Cmd-`. Named keys are `SPC`, `TAB`, `RET`, `ESC`, `BACKSPACE`, `DELETE`, `L
 
 ## Hooks
 
-Three hooks exist, and all of them are global. Each takes an expression string, evaluated with no arguments; read the
-state you need from the active buffer.
+Three hooks exist, and all of them are global. Each takes a procedure of no arguments, or an
+expression string; read the state you need from the active buffer.
 
 | Hook              | Runs after                                                       |
 | ----------------- | ---------------------------------------------------------------- |
@@ -92,11 +92,11 @@ state you need from the active buffer.
 (define (my/greet-mode)
   (bred/message! (string-append "Mode: " (bred/buffer-mode))))
 
-(bred/add-hook! "mode-hook" "(my/greet-mode)")
+(bred/add-hook! "mode-hook" my/greet-mode)
 ```
 
-Adding the same string twice keeps one copy, so an init file can be reloaded safely. Register a call to a named
-procedure, as above, and redefining the procedure updates the hook. Changing the string adds a second hook instead.
+Adding the same procedure or string twice keeps one copy. `reload-init` replaces the hooks that init files added earlier
+and keeps hooks added any other way.
 An error in a hook goes to `*messages*` and the remaining hooks still run.
 
 ## Evaluate and reload
@@ -117,7 +117,8 @@ An error in a hook goes to `*messages*` and the remaining hooks still run.
   develop in a `.scm` file and move it into a library once it settles.
 - Loading stops at the first error, and definitions before it remain. Load, eval, and hook errors are logged to
   `*messages*` without a line number. Command errors only appear in the echo area.
-- Printed results are cut at 511 bytes, and at 240 in the echo area and `*messages*`.
+- Printed results are cut at 240 bytes in the echo area and `*messages*`. MCP `bred/eval_scheme` returns them whole, up
+  to the response size limit.
 - Outside the REPL, `display` and `write` go to the process's stdout, not to a buffer. Under `bred --mcp` that is the
   protocol stream, so use `bred/message!` or return a value instead.
 - Everything runs on the UI thread. A long loop freezes the editor.
@@ -183,7 +184,9 @@ The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `
 
 ### Commands, keys, and messages
 
-- `(bred/define-command! name expr [doc])` → ok. `expr` is a string.
+- `(bred/define-command! name proc [doc [category [prompts?]]])` → ok. `proc` can also be an expression string.
+- `(bred/list-commands)` → list of alists with `name`, `doc`, `category`, `keys`, `prompts`, and `scheme`.
+- `(bred/list-bindings)` → list of alists with `key` and `command`.
 - `(bred/exec-command! name)` → ok. Runs any command, as `M-x` would.
 - `(bred/bind-key! chord command)` → ok. `#f` when the chord does not parse.
 - `(bred/bind-cx! key command)` → ok. Same as binding `"C-x key"`.
@@ -191,8 +194,8 @@ The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `
 
 ### Hooks and loading
 
-- `(bred/add-hook! hook expr)` → ok. Raises for an unknown hook name.
-- `(bred/remove-hook! hook [expr])` → ok. Without `expr`, removes every entry on that hook.
+- `(bred/add-hook! hook proc)` → ok. Raises for an unknown hook name.
+- `(bred/remove-hook! hook [proc])` → ok. Without `proc`, removes every entry on that hook.
 - `(bred/run-hooks! hook)` → number of entries run, including any that failed.
 - `(bred/load-file path)` → `#t`. Raises when the file is missing or fails to load.
 - `(bred/load-path)` → list of directories searched.
@@ -284,7 +287,8 @@ Without a session, queries return an empty list or `#f`, and `dbg/state` returns
 Session and stepping:
 
 - `(dbg/state)` → session state as a string.
-- `(dbg/launch! program [args [backend]])` → ok. `args` is one string.
+- `(dbg/launch! program [args [backend [cwd [stop-on-entry?]]]])` → ok. `args` is one string.
+- `(dbg/last-error)` → why the last launch or debugger request failed, or `""`.
 - `(dbg/stop!)` → ok. Ends the session.
 - `(dbg/continue!)` → ok.
 - `(dbg/pause!)` → ok.
@@ -298,8 +302,10 @@ Session and stepping:
 Inspection:
 
 - `(dbg/locals)` → alist from symbol to value for the selected frame.
+- `(dbg/describe-locals)` → list of alists with `name`, `type`, and `value`, the text shown in the sidebar.
 - `(dbg/var name)` → value of a local or native expression, or `#f`.
 - `(dbg/eval expr)` → result of a native expression, as a string. Raises on failure.
+- `(dbg/eval-scheme expr)` → result of a Scheme expression that sees the frame's locals, as a string. Raises on failure.
 - `(dbg/mem address [length])` → bytevector (default 64 bytes), empty on failure. `address` is a string.
 - `(dbg/reg name)` → register value as a string, or `#f`.
 - `(dbg/stack)` → list of alists with `index`, `func`, `file`, and `line`.
@@ -344,15 +350,13 @@ These are written in Scheme, so their source doubles as sample code.
 
 From `bred/lisp/*.scm`, defined globally:
 
-- `(bred/run-command name)` → `#t` if a `defcmd` command of that name exists. Prefer `bred/exec-command!`.
-- `(bred/register-command-proc! name proc)` → the name. This is what `defcmd` expands to.
 - `(bred/mode-comment-prefix)` → comment opener for the active mode, such as `"// "`.
 
 From `(bred helpers)`:
 
 - `(bred/bind-keys! pairs)` → unspecified. Binds a list of `(chord command)` entries.
-- `(bred/define-simple-command! name expr [doc])` → same as `bred/define-command!`.
-- `(bred/on-hook! hook expr)` → same as `bred/add-hook!`.
+- `(bred/define-simple-command! name proc [doc [category [prompts?]]])` → same as `bred/define-command!`.
+- `(bred/on-hook! hook proc)` → same as `bred/add-hook!`.
 - `(bred/status! text)` → same as `bred/message!`.
 - `(bred/buffer-summary)` → string with buffer name, mode, line, and column.
 
@@ -378,7 +382,7 @@ From `helpers.scm` and `commands.scm`: read state, then show it in the echo area
                    "/" (number->string (bred/line-count))
                    " C" (number->string (bred/point-col)))))
 
-(bred/define-command! "describe-point" "(bred/describe-point!)" "Report buffer mode, point, and line count")
+(bred/define-command! "describe-point" bred/describe-point! "Report buffer mode, point, and line count")
 ```
 
 ### Insert text that depends on the mode
@@ -391,7 +395,7 @@ From `modes.scm` and `commands.scm`: branch on the major mode, then edit at poin
     (bred/insert! (string-append pfx "=== Bred x summa/scheme ===\n"))
     (bred/message! "Inserted banner")))
 
-(bred/define-command! "insert-banner" "(bred/insert-banner!)" "Insert comment banner matching buffer mode")
+(bred/define-command! "insert-banner" bred/insert-banner! "Insert comment banner matching buffer mode")
 ```
 
 ### Package a command as a library
@@ -413,7 +417,7 @@ Condensed from `bred/extras.sld`: work on the region if there is one, otherwise 
       (bred/message! "Sorted lines"))))
 
 (import (my lines))
-(bred/define-command! "my-sort-lines" "(my/sort-lines!)" "Sort the region or the whole buffer")
+(bred/define-command! "my-sort-lines" my/sort-lines! "Sort the region or the whole buffer")
 ```
 
 ## Not possible yet
@@ -423,7 +427,6 @@ These need C support that does not exist. Do not try to work around them; follow
 
 | Missing                                                                     | Ticket                                                |
 | --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Procedures as commands or hooks, listing commands, `M-:`                    | [#361](https://github.com/exokomodo/summa/issues/361) |
 | Running a subprocess and reading its output (`bred/compile!` only shows it) | [#362](https://github.com/exokomodo/summa/issues/362) |
 | Timers, idle callbacks, and hooks for edits, commands, or exit              | [#363](https://github.com/exokomodo/summa/issues/363) |
 | Prompting for input or offering completions                                 | [#364](https://github.com/exokomodo/summa/issues/364) |
