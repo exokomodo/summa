@@ -24,6 +24,7 @@ typedef struct {
     bool          is_scheme;
     bool          prompts;       /* may wait for user input before finishing */
     const char*   prompt_labels; /* built-ins: what each prompt asks, in order, separated by '|'; else null */
+    uint32_t      owner;         /* extension that registered it (bred_extension.h), or 0 */
 } BredCommand;
 
 enum {
@@ -43,6 +44,7 @@ typedef struct {
 typedef struct {
     BredKeyChord chord;
     char         cmd_name[64];
+    uint32_t     owner; /* extension that bound it (bred_extension.h), or 0 */
 } BredKeyBinding;
 
 /* Case-insensitive substring test; an empty needle matches everything. */

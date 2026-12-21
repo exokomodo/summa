@@ -2,6 +2,7 @@
 
 #include <bred/bred_bagit.h>
 #include <bred/bred_bible.h>
+#include <bred/bred_extension.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_editor.h>
@@ -477,6 +478,9 @@ bool bred_minibuffer_complete(BredEditor* ed) {
         bred_mb_complete_paths(ed, pfx);
     } else if (bred_bible_is_minibuffer_mode(ed->mini_mode)) {
         bred_bible_minibuffer_complete(ed);
+    } else if (ed->mini_mode == BRED_MINI_EXT_LOAD || ed->mini_mode == BRED_MINI_EXT_RELOAD ||
+               ed->mini_mode == BRED_MINI_EXT_UNLOAD) {
+        bred_ext_complete(ed, pfx);
     }
 
     if (ed->mini_cand_count == 0)
@@ -662,6 +666,21 @@ static void bred_mb_submit(BredEditor* ed) {
         if (bred_scheme_load_file(ed, arg, err, sizeof(err))) {
             snprintf(ed->echo, sizeof(ed->echo), "Loaded %.200s", arg);
         } else {
+            ed->bell_triggered = true;
+        }
+    } else if ((mode == BRED_MINI_EXT_LOAD || mode == BRED_MINI_EXT_RELOAD || mode == BRED_MINI_EXT_UNLOAD) &&
+               arg[0]) {
+        char        err[256] = {0};
+        const bool  ok       = mode == BRED_MINI_EXT_LOAD     ? bred_ext_load(ed, arg, err, sizeof(err))
+                               : mode == BRED_MINI_EXT_RELOAD ? bred_ext_reload(ed, arg, err, sizeof(err))
+                                                              : bred_ext_unload(ed, arg, err, sizeof(err));
+        const char* verb     = mode == BRED_MINI_EXT_LOAD     ? "Loaded"
+                               : mode == BRED_MINI_EXT_RELOAD ? "Reloaded"
+                                                              : "Unloaded";
+        if (ok) {
+            snprintf(ed->echo, sizeof(ed->echo), "%s extension %.200s", verb, arg);
+        } else {
+            snprintf(ed->echo, sizeof(ed->echo), "Extension error: %.200s", err);
             ed->bell_triggered = true;
         }
     } else if (mode == BRED_MINI_EVAL_EXPR && arg[0]) {

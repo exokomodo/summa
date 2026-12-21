@@ -516,6 +516,7 @@ bool bred_keymap_bind(BredKeyBinding** binds, size_t* count, size_t* cap, BredKe
     }
     BredKeyBinding* slot = &(*binds)[(*count)++];
     slot->chord          = chord;
+    slot->owner          = 0u;
     snprintf(slot->cmd_name, sizeof(slot->cmd_name), "%.63s", cmd_name);
     return true;
 }

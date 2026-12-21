@@ -1,5 +1,6 @@
 #include <bred/bred_bagit.h>
 #include <bred/bred_bible.h>
+#include <bred/bred_extension.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
@@ -175,7 +176,10 @@ bool bred_editor_save_active_buffer(BredEditor* ed, const char* path_override) {
     BredBuffer* buf = bred_editor_active_buffer(ed);
     if (buf && bred_buffer_save_file(buf, path_override)) {
         snprintf(ed->echo, sizeof(ed->echo), "Saved %.200s", buf->path);
+        char path[BRED_PATH_CAP]; /* a hook can move or kill the buffer */
+        memcpy(path, buf->path, sizeof(path));
         bred_scheme_run_hooks(ed, BRED_HOOK_AFTER_SAVE);
+        bred_ext_file_saved(ed, path);
         return true;
     }
     return false;
@@ -500,6 +504,7 @@ void bred_editor_tick(BredEditor* ed) {
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
     bred_process_poll(ed);
+    bred_ext_poll(ed);
 }
 
 static void bred_pane_show_buffer(const BredEditor* ed, BredPane* p, size_t idx) {
@@ -1460,6 +1465,21 @@ static bool bred_cmd_load_file(BredEditor* ed) {
 }
 static bool bred_cmd_reload_init(BredEditor* ed) {
     return bred_scheme_reload_init(ed);
+}
+static bool bred_cmd_list_extensions(BredEditor* ed) {
+    return bred_ext_show_list(ed);
+}
+static bool bred_cmd_load_extension(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_EXT_LOAD, "");
+    return true;
+}
+static bool bred_cmd_reload_extension(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_EXT_RELOAD, "");
+    return true;
+}
+static bool bred_cmd_unload_extension(BredEditor* ed) {
+    bred_minibuffer_open(ed, BRED_MINI_EXT_UNLOAD, "");
+    return true;
 }
 static bool bred_cmd_repl(BredEditor* ed) {
     return bred_repl_open(ed);
@@ -2495,6 +2515,10 @@ static void bred_register_builtins(BredEditor* ed) {
         {"execute-extended-command", "Scheme", "Run a named command via minibuffer", bred_cmd_mx},
         {"load-file", "Scheme", "Load and evaluate a Scheme file from disk", bred_cmd_load_file},
         {"reload-init", "Scheme", "Reload Bred Scheme runtime and user init", bred_cmd_reload_init},
+        {"list-extensions", "Scheme", "List extensions and what each one registered", bred_cmd_list_extensions},
+        {"load-extension", "Scheme", "Load an extension by name or path", bred_cmd_load_extension},
+        {"reload-extension", "Scheme", "Reload an extension from disk", bred_cmd_reload_extension},
+        {"unload-extension", "Scheme", "Remove everything an extension registered", bred_cmd_unload_extension},
         {"repl", "Scheme", "Open interactive *repl* Scheme buffer", bred_cmd_repl},
         {"scheme-repl", "Scheme", "Open interactive *scheme-repl* Scheme buffer", bred_cmd_scheme_repl},
         {"isearch-forward", "Search", "Incremental search forward from point", bred_cmd_isearch_forward},
@@ -2635,6 +2659,9 @@ static void bred_register_builtins(BredEditor* ed) {
         {"execute-extended-command", "Command name"},
         {"eval-expression", "Scheme expression"},
         {"load-file", "Scheme file path"},
+        {"load-extension", "Extension name, .scm file, or directory"},
+        {"reload-extension", "Extension name"},
+        {"unload-extension", "Extension name"},
         {"isearch-forward", "Search text"},
         {"isearch-backward", "Search text"},
         {"isearch-forward-regexp", "Search regexp"},
@@ -2991,6 +3018,7 @@ void bred_editor_free(BredEditor* ed) {
     bred_dbg_free(ed);
     bred_bagit_free(ed);
     bred_bible_free(ed);
+    bred_ext_free(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         bred_buffer_free(&ed->buffers[i]);
     }

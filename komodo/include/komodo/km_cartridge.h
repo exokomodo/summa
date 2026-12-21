@@ -108,7 +108,11 @@ bool        km_cartridge_register_library(KmCartridge*             cart,
 KmEngine* km_cartridge_engine(KmCartridge* cart);
 bool      km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf, size_t err_cap);
 bool      km_cartridge_load_file(KmCartridge* cart, const char* path, char* err_buf, size_t err_cap);
-bool      km_cartridge_eval(
+/* Reads the whole file before evaluating any of it, and does not call km-init. On an error, puts back the top-level
+ * definitions the file had changed and sets `out_line` to where the failing top-level form starts. */
+bool km_cartridge_load_file_atomic(
+    KmCartridge* cart, const char* path, size_t* out_line, char* err_buf, size_t err_cap);
+bool km_cartridge_eval(
     KmCartridge* cart, const char* expr, char* out_buf, size_t out_cap, char* err_buf, size_t err_cap);
 bool km_cartridge_eval_with_bindings(KmCartridge*         cart,
                                      const KmHostBinding* bindings,

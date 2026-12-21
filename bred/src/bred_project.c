@@ -4,6 +4,7 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_extension.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_make.h>
 #include <bred/bred_project.h>
@@ -1988,8 +1989,12 @@ size_t bred_project_save_modified_buffers(struct BredEditor* ed) {
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         BredBuffer* b = &ed->buffers[i];
         if (b->kind == BRED_BUF_NORMAL && b->path[0] != '\0' && b->dirty && !b->read_only) {
-            if (bred_buffer_save_file(b, nullptr))
+            if (bred_buffer_save_file(b, nullptr)) {
                 saved++;
+                char path[BRED_PATH_CAP]; /* reloading an extension can move the buffer array */
+                memcpy(path, b->path, sizeof(path));
+                bred_ext_file_saved(ed, path);
+            }
         }
     }
     return saved;
