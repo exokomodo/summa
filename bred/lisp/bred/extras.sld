@@ -3,6 +3,7 @@
           bred/delete-duplicate-lines!
           bred/count-words!
           bred/regex-occur!
+          bred/prompt-regex-occur!
           bred/sort-lines-text
           bred/delete-duplicate-lines-text
           bred/count-words-text
@@ -15,7 +16,8 @@
           (scheme comparator)
           (scheme set)
           (scheme regex)
-          (bred core))
+          (bred core)
+          (bred occur))
   (begin
     (define (ends-with-newline? txt)
       (let ((n (string-length txt)))
@@ -246,10 +248,21 @@
                   (loop (cdr xs)
                         (cons "\n" (cons txt (cons ": " (cons ln (cons ":" (cons buf-name acc))))))))))))
 
+    (define last-pattern "")
+
+    (define (bred/prompt-regex-occur!)
+      (bred/read-string "Regex occur: "
+        (lambda (pat)
+          (if (string=? pat "")
+              (bred/bell! "Regex occur pattern is empty")
+              (bred/regex-occur! pat)))
+        #:initial last-pattern))
+
     (define bred/regex-occur!
       (case-lambda
         (() (bred/prompt-regex-occur!))
         ((pat)
+         (when (string? pat) (set! last-pattern pat))
          (let* ((buf-name (bred/buffer-name))
                 (txt (bred/buffer-text))
                 (matches (bred/regex-occur-matches pat txt))

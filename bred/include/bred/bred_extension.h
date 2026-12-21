@@ -46,7 +46,6 @@ char* bred_ext_guide(const BredEditor* ed, const char* section_or_null, char* er
  * (modes str ...)) */
 KmHostValue bred_ext_list(const BredEditor* ed);
 bool        bred_ext_show_list(BredEditor* ed);
-void        bred_ext_complete(BredEditor* ed, const char* prefix);
 
 /* Id of the extension being loaded, or 0. */
 uint32_t bred_ext_current(const BredEditor* ed);

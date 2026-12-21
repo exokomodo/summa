@@ -488,6 +488,15 @@ bool bred_scm_process_kill(
     return true;
 }
 
+bool bred_scm_process_interrupt(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    struct BredProcess* p = nullptr;
+    if (!bred_process_find("bred/process-interrupt!", argc, argv, ud, &p, err, err_cap))
+        return false;
+    *out = km_host_bool(p && p->sub.pid > 0 && kill(-p->sub.pid, SIGINT) == 0);
+    return true;
+}
+
 bool bred_scm_process_alive(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     struct BredProcess* p = nullptr;

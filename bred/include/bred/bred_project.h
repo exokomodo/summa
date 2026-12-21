@@ -50,7 +50,9 @@ void bred_project_update_fuzzy_candidates(struct BredEditor* ed);
 void bred_project_find_file_clear(struct BredEditor* ed);
 
 bool bred_parse_diagnostic_line(const char* line, char* out_file, size_t file_cap, size_t* out_line, size_t* out_col);
-bool bred_project_jump_loc_text(struct BredEditor* ed, const char* line_text);
+/* Opens the `file:line[:col]:` that starts the text. Relative files are looked up in `dir`, or without it where the
+ * last compile or search ran. */
+bool bred_project_jump_loc_text(struct BredEditor* ed, const char* line_text, const char* dir);
 bool bred_project_grep(struct BredEditor* ed, const char* query, const char* root_override);
 bool bred_project_grep_regexp(struct BredEditor* ed, const char* pattern, const char* root_override);
 bool bred_project_query_replace_regexp(

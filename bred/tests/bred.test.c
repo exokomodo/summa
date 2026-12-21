@@ -6,11 +6,8 @@
 #include <bred/bred_buffer.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_editor.h>
-#include <bred/bred_make.h>
 #include <bred/bred_popup.h>
 #include <bred/bred_project.h>
-#include <bred/bred_shell.h>
-#include <bred/bred_xref.h>
 #include <komodo/km_raster.h>
 #include <math.h>
 #include <stdlib.h>
@@ -43,37 +40,6 @@ static void free_file_list(BredScopedFileList fl) {
     BredScopedFileList var##_box = {0};                                         \
     bred_project_collect_files((root), &var##_box.items, &var##_box.count, 0u); \
     SUMMA_TEST_SCOPED_VALUE(BredScopedFileList, var, var##_box, free_file_list)
-
-typedef struct {
-    BredSymbolDef* items;
-    size_t         count;
-    size_t         cap;
-} BredScopedSymList;
-
-static void free_sym_list(BredScopedSymList sl) {
-    free(sl.items);
-}
-
-#define SCOPED_SYMS(var, buf_ptr)                                                          \
-    BredScopedSymList var##_box = {0};                                                     \
-    bred_xref_index_buffer((buf_ptr), &var##_box.items, &var##_box.count, &var##_box.cap); \
-    SUMMA_TEST_SCOPED_VALUE(BredScopedSymList, var, var##_box, free_sym_list)
-
-static void free_make_target_list(BredMakeTargetList list) {
-    bred_make_target_list_free(&list);
-}
-
-#define SCOPED_MAKE_TARGETS_TEXT(var, txt, len)                                    \
-    BredMakeTargetList var##_box = {0};                                            \
-    bool               var##_ok  = bred_make_parse_text((txt), (len), &var##_box); \
-    SUMMA_TEST_ASSERT(var##_ok);                                                   \
-    SUMMA_TEST_SCOPED_VALUE(BredMakeTargetList, var, var##_box, free_make_target_list)
-
-#define SCOPED_MAKE_TARGETS_FILE(var, path)                                  \
-    BredMakeTargetList var##_box = {0};                                      \
-    bool               var##_ok  = bred_make_parse_file((path), &var##_box); \
-    SUMMA_TEST_ASSERT(var##_ok);                                             \
-    SUMMA_TEST_SCOPED_VALUE(BredMakeTargetList, var, var##_box, free_make_target_list)
 
 static void write_test_file(const char* path, const void* data, size_t len) {
     FILE* f = fopen(path, "wb");
@@ -1198,7 +1164,7 @@ static void test_isearch_query_replace_and_goto_line(void) {
     /* M-g g goto-line and M-x goto-line */
     send_key_step(&eng, &ed, 'g', KM_MOD_ALT);
     send_key_step(&eng, &ed, 'g', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_GOTO_LINE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "4");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     SUMMA_TEST_ASSERT_EQ(3u, ed.panes[0].cursor_line);
@@ -2212,7 +2178,7 @@ static void test_scheme_list_commands_and_eval_expression(void) {
     SUMMA_TEST_ASSERT(eval_is(&ed,
                               "(find-cmd \"goto-line\")",
                               "((name . \"goto-line\") (doc . \"Jump cursor to 1-based line number\")"
-                              " (category . \"Search\") (keys \"M-g g\") (prompts \"Line number\") (scheme . #f))"));
+                              " (category . \"Search\") (keys \"M-g g\") (prompts \"Line number\") (scheme . #t))"));
     SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"forward-char\" 'keys)", "(\"C-f\" \"Right\")"));
     SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"forward-char\" 'prompts)", "#f"));
     SUMMA_TEST_ASSERT(eval_is(&ed, "(field \"sort-lines\" 'keys)", "()"));
@@ -2920,7 +2886,6 @@ static void test_kmacro_and_rectangle_editing(void) {
     send_key_step(&eng, &ed, 'r', 0);
     send_key_step(&eng, &ed, 'k', 0);
 
-    SUMMA_TEST_ASSERT_EQ(4u, ed.rect_kill_count);
     SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "01567") == 0);
     SUMMA_TEST_ASSERT(strcmp(buf->lines[1].text, "ab") == 0);
     SUMMA_TEST_ASSERT(strcmp(buf->lines[2].text, "01") == 0);
@@ -2961,7 +2926,7 @@ static void test_kmacro_and_rectangle_editing(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'r', 0);
     send_key_step(&eng, &ed, 't', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_STRING_RECTANGLE, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "--");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     SUMMA_TEST_ASSERT(strcmp(ybuf->lines[0].text, "alpha--end") == 0);
@@ -3153,54 +3118,22 @@ static void test_xref_imenu_and_marker_stack(void) {
     bred_editor_set_project_root(&ed, root);
 
     /* Index C header, Scheme, Daybreak, Markdown directly */
+    static const char* const SYMS = "(map (lambda (d) (list (vector-ref d 0) (vector-ref d 5) (vector-ref d 3)))"
+                                    " (bred/index-symbols (bred/buffer-language) (bred/buffer-text) \"\" \"\"))";
     SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, util_h) != BRED_INVALID_IDX);
-    SCOPED_SYMS(h_syms, bred_editor_active_buffer(&ed)) {
-        bool saw_macro = false, saw_struct = false, saw_enum = false, saw_td = false, saw_fn = false;
-        for (size_t i = 0; i < h_syms.count; ++i) {
-            if (strcmp(h_syms.items[i].name, "UTIL_MAGIC") == 0 && h_syms.items[i].kind == BRED_SYM_MACRO)
-                saw_macro = true;
-            if (strcmp(h_syms.items[i].name, "Widget") == 0 && h_syms.items[i].kind == BRED_SYM_STRUCT)
-                saw_struct = true;
-            if (strcmp(h_syms.items[i].name, "Color") == 0 && h_syms.items[i].kind == BRED_SYM_ENUM)
-                saw_enum = true;
-            if (strcmp(h_syms.items[i].name, "Point2D") == 0 && h_syms.items[i].kind == BRED_SYM_TYPEDEF)
-                saw_td = true;
-            if (strcmp(h_syms.items[i].name, "shared_helper") == 0 && h_syms.items[i].kind == BRED_SYM_FUNC)
-                saw_fn = true;
-            SUMMA_TEST_ASSERT(strcmp(h_syms.items[i].name, "compute_sum") != 0); /* prototype only */
-        }
-        SUMMA_TEST_ASSERT(saw_macro && saw_struct && saw_enum && saw_td && saw_fn);
-    }
-
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              SYMS,
+                              "((\"UTIL_H\" \"macro\" 2) (\"UTIL_MAGIC\" \"macro\" 3) (\"Widget\" \"struct\" 4)"
+                              " (\"Color\" \"enum\" 7) (\"Point2D\" \"typedef\" 12) (\"shared_helper\" \"fn\" 14))"));
     SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, lib_scm) != BRED_INVALID_IDX);
-    SCOPED_SYMS(s_syms, bred_editor_active_buffer(&ed)) {
-        bool saw_lib = false, saw_cube = false, saw_syn = false, saw_cmd = false;
-        for (size_t i = 0; i < s_syms.count; ++i) {
-            if (strcmp(s_syms.items[i].name, "(demo math)") == 0 && s_syms.items[i].kind == BRED_SYM_SCHEME_LIB)
-                saw_lib = true;
-            if (strcmp(s_syms.items[i].name, "cube") == 0 && s_syms.items[i].kind == BRED_SYM_SCHEME_DEF)
-                saw_cube = true;
-            if (strcmp(s_syms.items[i].name, "when-pos") == 0 && s_syms.items[i].kind == BRED_SYM_SCHEME_SYNTAX)
-                saw_syn = true;
-            if (strcmp(s_syms.items[i].name, "say-hi") == 0 && s_syms.items[i].kind == BRED_SYM_SCHEME_CMD)
-                saw_cmd = true;
-        }
-        SUMMA_TEST_ASSERT(saw_lib && saw_cube && saw_syn && saw_cmd);
-    }
-
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              SYMS,
+                              "((\"(demo math)\" \"library\" 1) (\"cube\" \"define\" 4) (\"when-pos\" \"syntax\" 5)"
+                              " (\"say-hi\" \"defcmd\" 6))"));
     SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, mod_day) != BRED_INVALID_IDX);
-    SCOPED_SYMS(d_syms, bred_editor_active_buffer(&ed)) {
-        SUMMA_TEST_ASSERT_EQ(2u, d_syms.count);
-        SUMMA_TEST_ASSERT(strcmp(d_syms.items[0].name, "Vec2") == 0);
-        SUMMA_TEST_ASSERT(strcmp(d_syms.items[1].name, "dot_prod") == 0);
-    }
-
+    SUMMA_TEST_ASSERT(eval_is(&ed, SYMS, "((\"Vec2\" \"type\" 2) (\"dot_prod\" \"fun\" 3))"));
     SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, doc_md) != BRED_INVALID_IDX);
-    SCOPED_SYMS(m_syms, bred_editor_active_buffer(&ed)) {
-        SUMMA_TEST_ASSERT_EQ(2u, m_syms.count);
-        SUMMA_TEST_ASSERT(strcmp(m_syms.items[0].name, "Overview") == 0);
-        SUMMA_TEST_ASSERT(strcmp(m_syms.items[1].name, "Architecture Details") == 0);
-    }
+    SUMMA_TEST_ASSERT(eval_is(&ed, SYMS, "((\"Overview\" \"heading\" 1) (\"Architecture Details\" \"heading\" 5))"));
 
     /* M-. single match jumps immediately and pushes marker; M-, returns */
     SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, main_c) != BRED_INVALID_IDX);
@@ -3211,13 +3144,14 @@ static void test_xref_imenu_and_marker_stack(void) {
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
     SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->name, "util.c") == 0);
     SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
-    SUMMA_TEST_ASSERT_EQ(1u, ed.xref_stack_len);
+    SUMMA_TEST_ASSERT_EQ_STR("compute_sum -> util.c:2", ed.echo);
 
     send_key_step(&eng, &ed, ',', KM_MOD_ALT);
     SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->name, "main.c") == 0);
     SUMMA_TEST_ASSERT_EQ(2u, ed.panes[0].cursor_line);
     SUMMA_TEST_ASSERT_EQ(14u, ed.panes[0].cursor_col);
-    SUMMA_TEST_ASSERT_EQ(0u, ed.xref_stack_len);
+    send_key_step(&eng, &ed, ',', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT_EQ_STR("Marker stack is empty", ed.echo);
 
     /* Verify M-< / M-> still work without colliding with M-, / M-. */
     send_key_step(&eng, &ed, '<', KM_MOD_ALT | KM_MOD_SHIFT);
@@ -3230,7 +3164,8 @@ static void test_xref_imenu_and_marker_stack(void) {
     ed.panes[0].cursor_col  = 34; /* inside shared_helper */
     bred_editor_load_pane_cursor(&ed);
     send_key_step(&eng, &ed, '.', KM_MOD_ALT);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_XREF_SELECT, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
+    SUMMA_TEST_ASSERT(bred_minibuffer_is_fuzzy(&ed));
     SUMMA_TEST_ASSERT(ed.mini_cand_count >= 2u);
     km_engine_begin_step(&eng, 0.016f);
     bred_editor_render(&ed, &eng);
@@ -3251,7 +3186,7 @@ static void test_xref_imenu_and_marker_stack(void) {
     SUMMA_TEST_ASSERT(bred_editor_open_file(&ed, util_h) != BRED_INVALID_IDX);
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'i', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_IMENU, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     SUMMA_TEST_ASSERT(ed.mini_cand_count >= 5u);
     send_text_step(&eng, &ed, "Point2D");
     SUMMA_TEST_ASSERT_EQ(1u, ed.mini_cand_count);
@@ -3410,12 +3345,12 @@ static void test_dabbrev_occur_registers_and_smart_tab(void) {
     bred_editor_load_pane_cursor(&ed);
     send_key_step(&eng, &ed, 's', KM_MOD_ALT);
     send_key_step(&eng, &ed, 'o', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_OCCUR, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "target");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
 
     BredBuffer* obuf = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_OCCUR, obuf->kind);
+    SUMMA_TEST_ASSERT_EQ_STR("*occur*", obuf->name);
     SUMMA_TEST_ASSERT(obuf->read_only);
     SCOPED_CSTR(otxt, bred_buffer_to_string(obuf, nullptr)) {
         SUMMA_TEST_ASSERT(strstr(otxt, "main.c:2: alpha target") != nullptr);
@@ -3433,7 +3368,7 @@ static void test_dabbrev_occur_registers_and_smart_tab(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'r', 0);
     send_key_step(&eng, &ed, ' ', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_REG_POINT, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "a");
     SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
 
@@ -3441,7 +3376,7 @@ static void test_dabbrev_occur_registers_and_smart_tab(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'r', 0);
     send_key_step(&eng, &ed, 'j', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_REG_JUMP, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "a");
     SUMMA_TEST_ASSERT(strcmp(bred_editor_active_buffer(&ed)->name, "main.c") == 0);
     SUMMA_TEST_ASSERT_EQ(1u, ed.panes[0].cursor_line);
@@ -3456,7 +3391,7 @@ static void test_dabbrev_occur_registers_and_smart_tab(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'r', 0);
     send_key_step(&eng, &ed, 's', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_REG_COPY, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "t");
 
     ed.panes[0].cursor_line = 0;
@@ -3465,7 +3400,7 @@ static void test_dabbrev_occur_registers_and_smart_tab(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'r', 0);
     send_key_step(&eng, &ed, 'i', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_REG_INSERT, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "t");
     SUMMA_TEST_ASSERT(strcmp(buf->lines[0].text, "alphaline one") == 0);
 
@@ -3558,12 +3493,12 @@ static void test_r7rs_large_bred_extras_commands(void) {
     send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
     send_text_step(&eng, &ed, "regex-occur");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_REGEX_OCCUR, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "TODO|FIXME");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
 
     BredBuffer* obuf = bred_editor_active_buffer(&ed);
-    SUMMA_TEST_ASSERT_EQ(BRED_BUF_OCCUR, obuf->kind);
+    SUMMA_TEST_ASSERT_EQ_STR("*occur*", obuf->name);
     SCOPED_CSTR(roccur, bred_buffer_to_string(obuf, nullptr)) {
         SUMMA_TEST_ASSERT(strstr(roccur, "extras.txt:2: TODO: fix") != nullptr);
         SUMMA_TEST_ASSERT(strstr(roccur, "extras.txt:4: FIXME: check") != nullptr);
@@ -4052,27 +3987,47 @@ static void test_scheme_repl_capture_and_nonblocking_shell(void) {
     send_text_step(&eng, &ed, "echo shell-stream-ok");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
     bool saw_shell = false;
-    for (int tries = 0; tries < 100; ++tries) {
-        bred_shell_poll(&ed);
+    for (int tries = 0; tries < 500 && !saw_shell; ++tries) {
+        bred_editor_update(&ed, &eng.input);
         SCOPED_CSTR(stxt, bred_buffer_to_string(sh, nullptr)) {
-            if (strstr(stxt, "shell-stream-ok") != nullptr && !bred_shell_is_running_for_buffer(&ed, 0)) {
-                saw_shell = true;
-            }
+            saw_shell = strstr(stxt, "\nshell-stream-ok\n$ ") != nullptr;
         }
-        if (saw_shell && sh->line_count > 2u && strcmp(sh->lines[sh->line_count - 1u].text, "$ ") == 0)
-            break;
         struct timespec ts = {0, 10000000L};
         nanosleep(&ts, nullptr);
     }
     SUMMA_TEST_ASSERT(saw_shell);
+    SUMMA_TEST_ASSERT(!sh->dirty);
+
+    /* M-p recalls the command; cd changes the directory of later commands */
+    send_key_step(&eng, &ed, 'p', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT_EQ_STR("$ echo shell-stream-ok", sh->lines[sh->line_count - 1u].text);
+    send_key_step(&eng, &ed, 'n', KM_MOD_ALT);
+    SUMMA_TEST_ASSERT_EQ_STR("$ ", sh->lines[sh->line_count - 1u].text);
+    send_key_step(&eng, &ed, KM_KEY_BACKSPACE, 0); /* cannot delete the prompt */
+    SUMMA_TEST_ASSERT_EQ_STR("$ ", sh->lines[sh->line_count - 1u].text);
+    send_long_text_step(&eng, &ed, "cd /no/such/dir");
+    send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
+    SUMMA_TEST_ASSERT_EQ_STR("cd: /no/such/dir: No such directory", sh->lines[sh->line_count - 2u].text);
 
     /* 3. Non-blocking async-shell-command + interrupt */
-    SUMMA_TEST_ASSERT(bred_shell_exec_async(&ed, "sleep 5", "*async-shell*", tmp_dir));
-    BredPane* ap   = bred_editor_active_pane(&ed);
-    size_t    abuf = ap ? ap->buffer_idx : 0u;
-    SUMMA_TEST_ASSERT(bred_shell_is_running_for_buffer(&ed, abuf));
+    SUMMA_TEST_ASSERT(
+        eval_is(&ed, "(begin (bred/async-shell-command! \"sleep 5\") (bred/buffer-name))", "\"*async-shell*\""));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(length (bred/process-list))", "1"));
     bred_editor_update(&ed, &eng.input); /* must return immediately while sleep runs */
-    SUMMA_TEST_ASSERT(bred_shell_interrupt(&ed));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "shell-interrupt"));
+    SUMMA_TEST_ASSERT_EQ_STR("Sent SIGINT to process group", ed.echo);
+    bool finished = false;
+    for (int tries = 0; tries < 500 && !finished; ++tries) {
+        bred_editor_update(&ed, &eng.input);
+        SCOPED_CSTR(atxt, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
+            finished = strstr(atxt, "[Async shell finished (exit ") != nullptr;
+        }
+        struct timespec ts = {0, 10000000L};
+        nanosleep(&ts, nullptr);
+    }
+    SUMMA_TEST_ASSERT(finished);
+    SUMMA_TEST_ASSERT(!bred_editor_exec_command(&ed, "shell-interrupt"));
+    SUMMA_TEST_ASSERT_EQ_STR("No active shell process in buffer", ed.echo);
 
     bred_editor_free(&ed);
     km_engine_free(&eng);
@@ -4564,16 +4519,6 @@ static void test_bred_embedded_terminal_clipboard_and_cross_platform_shortcuts(v
     }
 }
 
-static const BredMakeTarget* find_make_target(const BredMakeTargetList* list, const char* name) {
-    if (!list || !name)
-        return nullptr;
-    for (size_t i = 0; i < list->count; ++i) {
-        if (strcmp(list->items[i].name, name) == 0)
-            return &list->items[i];
-    }
-    return nullptr;
-}
-
 static void test_makefile_parser_discovery_and_vars(void) {
     /* Rich parser fixture modeled on summa's Makefile + Make edge cases */
     const char* fixture = "# Leading comment\n"
@@ -4646,118 +4591,98 @@ static void test_makefile_parser_discovery_and_vars(void) {
                           "help: ## Display help\n"
                           "\t@awk 'BEGIN {FS = \":.*##\"} {print}' $(MAKEFILE_LIST)\n";
 
-    SCOPED_MAKE_TARGETS_TEXT(parsed, fixture, strlen(fixture)) {
-        const BredMakeTarget* t_all   = find_make_target(&parsed, "all");
-        const BredMakeTarget* t_hooks = find_make_target(&parsed, "setup/hooks");
-        const BredMakeTarget* t_app   = find_make_target(&parsed, "build/app");
-        const BredMakeTarget* t_foo   = find_make_target(&parsed, "foo.o");
-        const BredMakeTarget* t_clean = find_make_target(&parsed, "clean");
-        const BredMakeTarget* t_help  = find_make_target(&parsed, "help");
-
-        SUMMA_TEST_ASSERT(t_all != nullptr && t_all->is_phony && t_all->line == 40u);
-        SUMMA_TEST_ASSERT(t_hooks != nullptr && t_hooks->is_phony && t_hooks->line == 44u);
-        SUMMA_TEST_ASSERT(t_app != nullptr && !t_app->is_phony && t_app->line == 47u);
-        SUMMA_TEST_ASSERT(t_foo != nullptr && !t_foo->is_phony && t_foo->line == 47u);
-        SUMMA_TEST_ASSERT(t_clean != nullptr && t_clean->is_phony && t_clean->line == 52u);
-        SUMMA_TEST_ASSERT(t_help != nullptr && t_help->is_phony && t_help->line == 68u);
-
-        /* Excluded rules, directives, variables, special targets, patterns, and recipe lines */
-        SUMMA_TEST_ASSERT_EQ(6u, parsed.count);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".PHONY") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".ONESHELL") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".DEFAULT_GOAL") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".SUFFIXES") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".PRECIOUS") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".SILENT") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".IGNORE") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".DELETE_ON_ERROR") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".NOTPARALLEL") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".POSIX") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, ".c.o") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, "%.o") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, "env-%") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, "fake_inside_define") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, "fake_inside_override_define") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, "not_a_target") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, "SHELL") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, "CONFIG") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, "REV") == nullptr);
-        SUMMA_TEST_ASSERT(find_make_target(&parsed, "OUT") == nullptr);
-    }
-
-    /* Optional smoke parse of repo root Makefile if present in cwd */
-    struct stat mst = {};
-    if (stat("Makefile", &mst) == 0 && S_ISREG(mst.st_mode)) {
-        SCOPED_MAKE_TARGETS_FILE(repo_mk, "Makefile") {
-            const BredMakeTarget* t_test = find_make_target(&repo_mk, "test");
-            SUMMA_TEST_ASSERT(t_test != nullptr && t_test->is_phony);
-            SUMMA_TEST_ASSERT(find_make_target(&repo_mk, "env-%") == nullptr);
-        }
-    }
-
-    /* Discovery precedence: GNUmakefile > makefile > Makefile */
-    char dir[128]   = {};
-    char mk1[192]   = {};
-    char mk2[192]   = {};
-    char mk3[192]   = {};
-    char found[256] = {};
-    char fdir[256]  = {};
-    snprintf(dir, sizeof(dir), "/tmp/bred_mkdisc_%ld", (long)getpid());
-    snprintf(mk1, sizeof(mk1), "%s/Makefile", dir);
-    snprintf(mk2, sizeof(mk2), "%s/makefile", dir);
-    snprintf(mk3, sizeof(mk3), "%s/GNUmakefile", dir);
-    mkdir(dir, 0755);
-    write_test_file(mk1, ".PHONY: a\na:\n\t@echo a\n", 23u);
-    SUMMA_TEST_ASSERT(bred_make_find_makefile(nullptr, dir, found, sizeof(found), fdir, sizeof(fdir)));
-    SUMMA_TEST_ASSERT(strcmp(found, mk1) == 0);
-    SUMMA_TEST_ASSERT(strcmp(fdir, dir) == 0);
-
-    /* Remove mk1 before creating mk2 so case-insensitive APFS preserves the new entry name. */
-    remove(mk1);
-    write_test_file(mk2, ".PHONY: b\nb:\n\t@echo b\n", 23u);
-    SUMMA_TEST_ASSERT(bred_make_find_makefile(nullptr, dir, found, sizeof(found), fdir, sizeof(fdir)));
-    SUMMA_TEST_ASSERT(strcmp(found, mk2) == 0);
-
-    write_test_file(mk3, ".PHONY: c\nc:\n\t@echo c\n", 23u);
-    SUMMA_TEST_ASSERT(bred_make_find_makefile(nullptr, dir, found, sizeof(found), fdir, sizeof(fdir)));
-    SUMMA_TEST_ASSERT(strcmp(found, mk3) == 0);
-
-    remove(mk3);
-    remove(mk2);
-    rmdir(dir);
-
-    /* Make variable formatting, shell quoting, toggling, unset, and clear */
     KmEngine eng = {0};
     SUMMA_TEST_ASSERT(km_engine_init(&eng, 800, 600, 1));
     BredEditor      ed   = {0};
     BredInitOptions opts = {.no_init = true};
     SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
 
-    char cmd[BRED_PATH_CAP] = {};
-    SUMMA_TEST_ASSERT(bred_make_format_command(&ed, "test", cmd, sizeof(cmd)));
-    SUMMA_TEST_ASSERT(strcmp(cmd, "make test") == 0);
+    /* Excludes directives, variables, special targets, patterns, defines, and recipe lines */
+    char dir[128]  = {};
+    char mk1[192]  = {};
+    char mk2[192]  = {};
+    char mk3[192]  = {};
+    char expr[512] = {};
+    char want[512] = {};
+    snprintf(dir, sizeof(dir), "/tmp/bred_mkdisc_%ld", (long)getpid());
+    snprintf(mk1, sizeof(mk1), "%s/Makefile", dir);
+    snprintf(mk2, sizeof(mk2), "%s/makefile", dir);
+    snprintf(mk3, sizeof(mk3), "%s/GNUmakefile", dir);
+    mkdir(dir, 0755);
+    write_test_file(mk1, fixture, strlen(fixture));
+    snprintf(expr,
+             sizeof(expr),
+             "(map (lambda (t) (list (cdr (assq 'name t)) (cdr (assq 'phony t)) (cdr (assq 'line t))))"
+             " (bred/make-targets \"all\" \"%s\"))",
+             dir);
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              expr,
+                              "((\"all\" #t 40) (\"setup/hooks\" #t 44) (\"build/app\" #f 47) (\"foo.o\" #f 47)"
+                              " (\"clean\" #t 52) (\"help\" #t 68))"));
+    snprintf(expr, sizeof(expr), "(length (bred/make-targets \"phony\" \"%s\"))", dir);
+    SUMMA_TEST_ASSERT(eval_is(&ed, expr, "4"));
+    snprintf(expr, sizeof(expr), "(length (bred/make-targets \"file\" \"%s\"))", dir);
+    SUMMA_TEST_ASSERT(eval_is(&ed, expr, "2"));
 
-    SUMMA_TEST_ASSERT(bred_make_set_var_expr(&ed, "CONFIG=release"));
-    SUMMA_TEST_ASSERT(bred_make_set_var_expr(&ed, "CFLAGS=-O2 -g"));
-    SUMMA_TEST_ASSERT(bred_make_set_var(&ed, "MSG", "it's ok"));
-    SUMMA_TEST_ASSERT(bred_make_format_command(&ed, "all", cmd, sizeof(cmd)));
-    SUMMA_TEST_ASSERT(strcmp(cmd, "make CONFIG=release 'CFLAGS=-O2 -g' 'MSG=it'\\''s ok' all") == 0);
+    /* Optional smoke parse of repo root Makefile if present in cwd */
+    struct stat mst = {};
+    if (stat("Makefile", &mst) == 0 && S_ISREG(mst.st_mode)) {
+        SUMMA_TEST_ASSERT(eval_is(&ed,
+                                  "(let ((t (assoc \"test\" (map (lambda (t) (cons (cdr (assq 'name t)) t))"
+                                  " (bred/make-targets \"all\" \".\"))))) (and t (cdr (assq 'phony (cdr t)))))",
+                                  "#t"));
+    }
 
-    SUMMA_TEST_ASSERT(bred_make_toggle_var(&ed, "MSG"));
-    SUMMA_TEST_ASSERT(bred_make_format_command(&ed, "all", cmd, sizeof(cmd)));
-    SUMMA_TEST_ASSERT(strcmp(cmd, "make CONFIG=release 'CFLAGS=-O2 -g' all") == 0);
+    /* Discovery precedence: GNUmakefile > makefile > Makefile */
+    snprintf(expr, sizeof(expr), "(bred/make-find-makefile \"%s\")", dir);
+    snprintf(want, sizeof(want), "\"%s\"", mk1);
+    SUMMA_TEST_ASSERT(eval_is(&ed, expr, want));
 
-    SUMMA_TEST_ASSERT(bred_make_set_var_expr(&ed, "CFLAGS="));
-    SUMMA_TEST_ASSERT(bred_make_format_command(&ed, "test", cmd, sizeof(cmd)));
-    SUMMA_TEST_ASSERT(strcmp(cmd, "make CONFIG=release test") == 0);
+    /* Remove mk1 before creating mk2 so case-insensitive APFS preserves the new entry name. */
+    remove(mk1);
+    write_test_file(mk2, ".PHONY: b\nb:\n\t@echo b\n", 23u);
+    snprintf(want, sizeof(want), "\"%s\"", mk2);
+    SUMMA_TEST_ASSERT(eval_is(&ed, expr, want));
 
-    SUMMA_TEST_ASSERT(!bred_make_set_var_expr(&ed, "NO_EQUALS"));
-    SUMMA_TEST_ASSERT(!bred_make_set_var_expr(&ed, "BAD NAME=1"));
+    write_test_file(mk3, ".PHONY: c\nc:\n\t@echo c\n", 23u);
+    snprintf(want, sizeof(want), "\"%s\"", mk3);
+    SUMMA_TEST_ASSERT(eval_is(&ed, expr, want));
 
-    bred_make_clear_vars(&ed);
-    SUMMA_TEST_ASSERT_EQ(0u, ed.make_var_count);
-    SUMMA_TEST_ASSERT(bred_make_format_command(&ed, "test", cmd, sizeof(cmd)));
-    SUMMA_TEST_ASSERT(strcmp(cmd, "make test") == 0);
+    /* A file names its directory */
+    snprintf(expr, sizeof(expr), "(bred/make-find-makefile \"%s\")", mk2);
+    SUMMA_TEST_ASSERT(eval_is(&ed, expr, want));
+
+    remove(mk3);
+    remove(mk2);
+    rmdir(dir);
+    snprintf(expr, sizeof(expr), "(bred/make-find-makefile \"%s\")", dir);
+    SUMMA_TEST_ASSERT(eval_is(&ed, expr, "#f"));
+
+    /* Make variable formatting, shell quoting, toggling, unset, and clear */
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-command \"test\")", "\"make test\""));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-set-var! \"CONFIG=release\")", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-set-var! \"CFLAGS=-O2 -g\")", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-set-var! \"MSG\" \"it's ok\")", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(
+        &ed, "(bred/make-command \"all\")", "\"make CONFIG=release 'CFLAGS=-O2 -g' 'MSG=it'\\\\''s ok' all\""));
+
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-toggle-var! \"MSG\")", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-command \"all\")", "\"make CONFIG=release 'CFLAGS=-O2 -g' all\""));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-toggle-var! \"NOPE\")", "#f"));
+
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-set-var! \"CFLAGS=\")", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-command \"test\")", "\"make CONFIG=release test\""));
+
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(begin (bred/make-set-var! \"NO_EQUALS\") (cdr (assq 'echo (bred/messages))))",
+                              "\"Expected VAR=value (or VAR= to unset)\""));
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(begin (bred/make-set-var! \"BAD NAME=1\") (cdr (assq 'echo (bred/messages))))",
+                              "\"Invalid Make variable name\""));
+
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-clear-vars!)", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-vars)", "()"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-command \"test\")", "\"make test\""));
 
     bred_editor_free(&ed);
     km_engine_free(&eng);
@@ -4803,8 +4728,8 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'm', 0);
     send_key_step(&eng, &ed, 'r', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_MAKE_TARGET, ed.mini_mode);
-    SUMMA_TEST_ASSERT_EQ(BRED_MAKE_FILTER_ALL, ed.make_picker_filter);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
+    SUMMA_TEST_ASSERT(strstr(ed.prompt.text, "[All]") != nullptr);
     SUMMA_TEST_ASSERT_EQ(5u, ed.mini_cand_count);
     bool saw_phony = false;
     bool saw_file  = false;
@@ -4824,21 +4749,21 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
 
     /* Cycle All -> Phony (C-t) -> Non-Phony (M-f) -> All (C-t) */
     send_key_step(&eng, &ed, 't', KM_MOD_CTRL);
-    SUMMA_TEST_ASSERT_EQ(BRED_MAKE_FILTER_PHONY, ed.make_picker_filter);
+    SUMMA_TEST_ASSERT(strstr(ed.prompt.text, "[Phony]") != nullptr);
     SUMMA_TEST_ASSERT_EQ(3u, ed.mini_cand_count);
     for (size_t i = 0; i < ed.mini_cand_count; ++i) {
         SUMMA_TEST_ASSERT(strstr(ed.mini_candidates[i], "[phony]") != nullptr);
     }
 
     send_key_step(&eng, &ed, 'f', KM_MOD_ALT);
-    SUMMA_TEST_ASSERT_EQ(BRED_MAKE_FILTER_NON_PHONY, ed.make_picker_filter);
+    SUMMA_TEST_ASSERT(strstr(ed.prompt.text, "[Non-Phony]") != nullptr);
     SUMMA_TEST_ASSERT_EQ(2u, ed.mini_cand_count);
     for (size_t i = 0; i < ed.mini_cand_count; ++i) {
         SUMMA_TEST_ASSERT(strstr(ed.mini_candidates[i], "[file]") != nullptr);
     }
 
     send_key_step(&eng, &ed, 't', KM_MOD_CTRL);
-    SUMMA_TEST_ASSERT_EQ(BRED_MAKE_FILTER_ALL, ed.make_picker_filter);
+    SUMMA_TEST_ASSERT(strstr(ed.prompt.text, "[All]") != nullptr);
     SUMMA_TEST_ASSERT_EQ(5u, ed.mini_cand_count);
 
     /* Fuzzy filter matches build/out.txt */
@@ -4850,12 +4775,12 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
 
     /* M-x make-run-phony and M-x make-run-non-phony set initial filter */
     SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "make-run-phony"));
-    SUMMA_TEST_ASSERT_EQ(BRED_MAKE_FILTER_PHONY, ed.make_picker_filter);
+    SUMMA_TEST_ASSERT(strstr(ed.prompt.text, "[Phony]") != nullptr);
     SUMMA_TEST_ASSERT_EQ(3u, ed.mini_cand_count);
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
 
     SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "make-run-non-phony"));
-    SUMMA_TEST_ASSERT_EQ(BRED_MAKE_FILTER_NON_PHONY, ed.make_picker_filter);
+    SUMMA_TEST_ASSERT(strstr(ed.prompt.text, "[Non-Phony]") != nullptr);
     SUMMA_TEST_ASSERT_EQ(2u, ed.mini_cand_count);
     send_key_step(&eng, &ed, 'g', KM_MOD_CTRL);
 
@@ -4863,7 +4788,7 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'm', 0);
     send_key_step(&eng, &ed, 'v', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_MAKE_VAR, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_text_step(&eng, &ed, "CONFIG=release");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
 
@@ -4920,8 +4845,8 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'm', 0);
     send_key_step(&eng, &ed, 'c', 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_MAKE_TARGET, ed.mini_mode);
-    SUMMA_TEST_ASSERT(ed.make_picker_set_compile);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
+    SUMMA_TEST_ASSERT(strstr(ed.prompt.text, "Make set-compile [All]") != nullptr);
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0); /* selects "all" */
     SUMMA_TEST_ASSERT(strcmp(ed.last_compile_cmd, "make CONFIG=release 'CFLAGS=-O2 -g' all") == 0);
     send_key_step(&eng, &ed, 'c', KM_MOD_CTRL);
@@ -4933,40 +4858,29 @@ static void test_make_picker_compile_integration_and_scheme_api(void) {
 
     /* 6. M-x make-clear-vars and Scheme API */
     SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "make-clear-vars"));
-    SUMMA_TEST_ASSERT_EQ(0u, ed.make_var_count);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-vars)", "()"));
 
-    char out[512] = {};
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(length (bred-make-targets))", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "5") == 0);
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(length (bred-make-targets 'phony))", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "3") == 0);
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(length (bred-make-targets \"non-phony\"))", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "2") == 0);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(length (bred/make-targets))", "5"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(length (bred/make-targets \"phony\"))", "3"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(length (bred/make-targets \"file\"))", "2"));
 
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-make-set-var! \"CONFIG=scm\")", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "#t") == 0);
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-make-set-var! \"CFLAGS\" \"-O3 -Wall\")", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "#t") == 0);
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(length (bred-make-vars))", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "2") == 0);
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-make-toggle-var! \"CFLAGS\" #f)", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "#t") == 0);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-set-var! \"CONFIG=scm\")", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-set-var! \"CFLAGS\" \"-O3 -Wall\")", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(length (bred/make-vars))", "2"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-toggle-var! \"CFLAGS\" #f)", "#t"));
 
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-make-set-compile! \"clean\")", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "#t") == 0);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-set-compile! \"clean\")", "#t"));
     SUMMA_TEST_ASSERT(strcmp(ed.last_compile_cmd, "make CONFIG=scm clean") == 0);
 
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-make-run! \"all\")", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "#t") == 0);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-run! \"all\")", "#t"));
     SUMMA_TEST_ASSERT(bred_project_compile_wait(&ed, 5000u));
     SUMMA_TEST_ASSERT(strcmp(ed.last_compile_cmd, "make CONFIG=scm clean") == 0);
     SCOPED_CSTR(comp_txt4, bred_buffer_to_string(bred_editor_active_buffer(&ed), nullptr)) {
         SUMMA_TEST_ASSERT(strstr(comp_txt4, "MK_ALL CONFIG=scm CFLAGS=-O0") != nullptr);
     }
 
-    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed, "(bred-make-clear-vars!)", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strcmp(out, "#t") == 0);
-    SUMMA_TEST_ASSERT_EQ(0u, ed.make_var_count);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-clear-vars!)", "#t"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-vars)", "()"));
 
     char out_txt[192]   = {};
     char build_dir[160] = {};
@@ -5026,8 +4940,7 @@ static void test_transient_project_dir_soft_association(void) {
     SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
 
     char detected[BRED_PATH_CAP] = {};
-    char mkfile[BRED_PATH_CAP]   = {};
-    char mk_dir[BRED_PATH_CAP]   = {};
+    char want[BRED_PATH_CAP + 4] = {};
 
     /* 1. Dired sets transient project dir; plain buffers softly inherit it, projB resolves to itself */
     SUMMA_TEST_ASSERT(bred_dired_open(&ed, plain) != BRED_INVALID_IDX);
@@ -5050,14 +4963,14 @@ static void test_transient_project_dir_soft_association(void) {
     SUMMA_TEST_ASSERT(strcmp(ed.buffers[b_idx].project_dir, proj_b) == 0);
     SUMMA_TEST_ASSERT(bred_project_detect_root(&ed, detected, sizeof(detected)));
     SUMMA_TEST_ASSERT(strcmp(detected, proj_b) == 0);
-    SUMMA_TEST_ASSERT(bred_make_find_makefile(&ed, nullptr, mkfile, sizeof(mkfile), mk_dir, sizeof(mk_dir)));
-    SUMMA_TEST_ASSERT(strcmp(mkfile, proj_b_mk) == 0);
+    snprintf(want, sizeof(want), "\"%s\"", proj_b_mk);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-find-makefile)", want));
 
     /* 2. M-x project-set-transient-dir sets projA; *scratch* inherits projA & finds projA/Makefile */
     send_key_step(&eng, &ed, 'x', KM_MOD_ALT);
     send_text_step(&eng, &ed, "project-set-transient-dir");
     send_key_step(&eng, &ed, KM_KEY_ENTER, 0);
-    SUMMA_TEST_ASSERT_EQ(BRED_MINI_PROJECT_TRANSIENT_DIR, ed.mini_mode);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_SCHEME, ed.mini_mode);
     send_key_step(&eng, &ed, 'a', KM_MOD_CTRL);
     send_key_step(&eng, &ed, 'k', KM_MOD_CTRL);
     send_long_text_step(&eng, &ed, proj_a);
@@ -5067,8 +4980,8 @@ static void test_transient_project_dir_soft_association(void) {
     SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(&ed, scratch_idx));
     SUMMA_TEST_ASSERT(bred_project_detect_root(&ed, detected, sizeof(detected)));
     SUMMA_TEST_ASSERT(strcmp(detected, proj_a) == 0);
-    SUMMA_TEST_ASSERT(bred_make_find_makefile(&ed, nullptr, mkfile, sizeof(mkfile), mk_dir, sizeof(mk_dir)));
-    SUMMA_TEST_ASSERT(strcmp(mkfile, proj_a_mk) == 0);
+    snprintf(want, sizeof(want), "\"%s\"", proj_a_mk);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/make-find-makefile)", want));
 
     /* projB buffer still resolves to projB */
     SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(&ed, b_idx));
@@ -5509,11 +5422,6 @@ static void syn_destroy_editor(BredEditor* ed) {
     free(ed);
 }
 
-typedef BredSymbolDef* ScopedSymDefPtr;
-static void            syn_free_sym_defs(ScopedSymDefPtr p) {
-    free(p);
-}
-
 static bool span_text_has_kind(const char* text, const BredSpanList* spans, const char* needle, BredTokKind kind) {
     size_t nlen = strlen(needle);
     for (size_t i = 0; i < spans->count; ++i) {
@@ -5799,16 +5707,11 @@ static void test_syntax_highlighting_extended_languages(void) {
         SUMMA_TEST_ASSERT(ml1_after != nullptr && span_has_kind(ml1_after, BRED_TOK_KEYWORD));
 
         /* xref markdown indexer skips YAML frontmatter comments */
-        const char*    md_doc = "---\ntitle: Doc\n# yaml comment\n---\n# Real Heading\n";
-        BredSymbolDef* defs   = nullptr;
-        size_t         dcnt = 0u, dcap = 0u;
-        bool           ix_ok =
-            bred_xref_index_text(BRED_MODE_MARKDOWN, md_doc, strlen(md_doc), "doc.md", "doc.md", &defs, &dcnt, &dcap);
-        SUMMA_TEST_SCOPED_VALUE(ScopedSymDefPtr, scoped_defs, defs, syn_free_sym_defs) {
-            SUMMA_TEST_ASSERT(ix_ok);
-            SUMMA_TEST_ASSERT_EQ(1u, dcnt);
-            SUMMA_TEST_ASSERT_EQ_STR("Real Heading", scoped_defs[0].name);
-        }
+        SUMMA_TEST_ASSERT(
+            eval_is(ed,
+                    "(map (lambda (d) (vector-ref d 0)) (bred/index-symbols \"Markdown\""
+                    " \"---\\ntitle: Doc\\n# yaml comment\\n---\\n# Real Heading\\n\" \"doc.md\" \"doc.md\"))",
+                    "(\"Real Heading\")"));
     }
 }
 
@@ -7043,6 +6946,83 @@ static void test_scheme_prompt_completion(void) {
     rmdir(dir);
 }
 
+static void test_scheme_ranges_bell_and_picker_prompts(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 640, 400, 1));
+    BredEditor      ed   = {0};
+    BredInitOptions opts = {.no_init = true};
+    SUMMA_TEST_ASSERT(bred_editor_init_with_options(&ed, &eng, &opts));
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(begin (bred/switch-buffer! \"r.txt\") (bred/set-buffer-text! \"h\u00e9llo\\nworld\")"
+                              " (bred/range-text 1 1 2 2))",
+                              "\"\u00e9llo\nwo\""));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/range-text 2 3 9 99)", "\"ld\""));
+
+    /* One undoable edit; columns are bytes */
+    SUMMA_TEST_ASSERT(
+        eval_is(&ed, "(begin (bred/replace-range! 1 3 2 1 \"-\") (bred/buffer-text))", "\"h\u00e9-orld\""));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "undo"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/buffer-text)", "\"h\u00e9llo\nworld\""));
+
+    /* Output appends leave the buffer clean and undo alone */
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(begin (bred/mark-clean!) (bred/append-to-buffer! \"r.txt\" \"!\\nmore\")"
+                              " (list (bred/line-count \"r.txt\") (bred/append-to-buffer! \"nope\" \"x\")))",
+                              "(3 #f)"));
+    SUMMA_TEST_ASSERT(!bred_editor_active_buffer(&ed)->dirty);
+
+    /* Mark at a position, ordered bounds */
+    SUMMA_TEST_ASSERT(
+        eval_is(&ed, "(begin (bred/set-point! 1 2) (bred/set-mark! #t 3 1) (bred/region-bounds))", "(1 2 3 1)"));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(begin (bred/set-mark! #f) (bred/region-bounds))", "#f"));
+
+    /* A command that rings the bell fails */
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/define-command! \"ring\" (lambda () (bred/bell! \"nope\")))", "#t"));
+    SUMMA_TEST_ASSERT(!bred_editor_exec_command(&ed, "ring"));
+    SUMMA_TEST_ASSERT_EQ_STR("nope", ed.echo);
+    SUMMA_TEST_ASSERT(
+        eval_is(&ed, "(bred/define-command! \"show-last\" (lambda () (bred/message! (bred/last-command))))", "#t"));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "beginning-of-buffer"));
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "show-last"));
+    SUMMA_TEST_ASSERT_EQ_STR("beginning-of-buffer", ed.echo);
+
+    /* read-char takes one printable key */
+    SUMMA_TEST_ASSERT(
+        eval_is(&ed, "(begin (define got #f) (bred/read-char \"Char: \" (lambda (c) (set! got c))))", "#t"));
+    send_text_step(&eng, &ed, "q");
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "got", "\"q\""));
+
+    /* Fuzzy pairs score the match text and keep the order with no input; #:keys run with the highlighted label */
+    SUMMA_TEST_ASSERT(eval_is(&ed,
+                              "(bred/completing-read \"Pick: \" '((\"one [x]\" . \"alpha\") (\"two [y]\" . \"beta\"))"
+                              " (lambda (label) (set! got label)) #:fuzzy #t"
+                              " #:keys (list (cons \"C-t\" (lambda (label input) (set! got (list label input))))))",
+                              "#t"));
+    SUMMA_TEST_ASSERT(bred_minibuffer_is_fuzzy(&ed));
+    SUMMA_TEST_ASSERT_EQ(2u, ed.mini_cand_count);
+    SUMMA_TEST_ASSERT_EQ_STR("one [x]", ed.mini_candidates[0]);
+    send_text_step(&eng, &ed, "bt");
+    SUMMA_TEST_ASSERT_EQ(1u, ed.mini_cand_count);
+    SUMMA_TEST_ASSERT_EQ_STR("two [y]", ed.mini_candidates[0]);
+    send_key_step(&eng, &ed, 't', KM_MOD_CTRL);
+    SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed.mini_mode);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "got", "(\"two [y]\" \"bt\")"));
+    SUMMA_TEST_ASSERT(
+        eval_is(&ed,
+                "(guard (e (#t (error-object-message e))) (bred/completing-read \"P: \" '((\"a\" . \"b\")) list))",
+                "\"bred/completing-read: (label . text) candidates need #:fuzzy #t\""));
+
+    /* Paths and buffers */
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/expand-file-name \"b/../c\" \"/tmp/a\")", "\"/tmp/a/c\""));
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(bred/directory-files \"/no/such/dir\")", "#f"));
+    SUMMA_TEST_ASSERT(
+        eval_is(&ed, "(list (bred/file-language \"x.c\") (bred/buffer-special? \"r.txt\"))", "(\"C\" #f)"));
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 static void test_scheme_prompt_answers(void) {
     SCOPED_BRED_ENG(eng, 640u, 400u)
     SCOPED_BRED_ED(ed, eng) {
@@ -7586,6 +7566,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_prompts);
     SUMMA_TEST_RUN(test_scheme_prompt_completion);
     SUMMA_TEST_RUN(test_scheme_prompt_answers);
+    SUMMA_TEST_RUN(test_scheme_ranges_bell_and_picker_prompts);
     SUMMA_TEST_RUN(test_dired_and_fuzzy_project_find_file);
     SUMMA_TEST_RUN(test_grep_compile_and_jump_to_error);
     SUMMA_TEST_RUN(test_compile_recompile_history_async_and_scheme_api);

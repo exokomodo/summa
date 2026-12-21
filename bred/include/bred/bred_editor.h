@@ -6,16 +6,13 @@
  */
 
 #include <bred/bred_buffer.h>
-#include <bred/bred_ergo.h>
 #include <bred/bred_face.h>
 #include <bred/bred_keymap.h>
 #include <bred/bred_macro.h>
-#include <bred/bred_make.h>
 #include <bred/bred_mode.h>
 #include <bred/bred_project.h>
 #include <bred/bred_split.h>
 #include <bred/bred_syntax.h>
-#include <bred/bred_xref.h>
 #include <komodo/km_cartridge.h>
 #include <komodo/km_engine.h>
 #include <stdbool.h>
@@ -46,8 +43,6 @@ typedef enum {
     BRED_MINI_QREPL_FROM,
     BRED_MINI_QREPL_TO,
     BRED_MINI_QREPL_ACT,
-    BRED_MINI_GOTO_LINE,
-    BRED_MINI_LOAD_FILE,
     BRED_MINI_EVAL_EXPR,
     BRED_MINI_DIRED,
     BRED_MINI_DIRED_MKDIR,
@@ -58,16 +53,6 @@ typedef enum {
     BRED_MINI_COMPILE,
     BRED_MINI_COMPILE_DIR,
     BRED_MINI_CONFIRM_COMPILE_SAVE,
-    BRED_MINI_ASYNC_SHELL,
-    BRED_MINI_STRING_RECTANGLE,
-    BRED_MINI_XREF_SELECT,
-    BRED_MINI_IMENU,
-    BRED_MINI_OCCUR,
-    BRED_MINI_REGEX_OCCUR,
-    BRED_MINI_REG_POINT,
-    BRED_MINI_REG_JUMP,
-    BRED_MINI_REG_COPY,
-    BRED_MINI_REG_INSERT,
     BRED_MINI_DBG_LAUNCH,
     BRED_MINI_DBG_ATTACH,
     BRED_MINI_DBG_BP_COND,
@@ -78,9 +63,6 @@ typedef enum {
     BRED_MINI_DBG_PAIR_ARRAY,
     BRED_MINI_DBG_GOTO_INDEX,
     BRED_MINI_DBG_PAGE_SIZE,
-    BRED_MINI_MAKE_TARGET,
-    BRED_MINI_MAKE_VAR,
-    BRED_MINI_PROJECT_TRANSIENT_DIR,
     BRED_MINI_BAGIT_CONFIRM_DISCARD,
     BRED_MINI_BAGIT_BRANCH_CHECKOUT,
     BRED_MINI_BAGIT_BRANCH_CREATE,
@@ -103,9 +85,6 @@ typedef enum {
     BRED_MINI_BIBLE_SEARCH,
     BRED_MINI_BIBLE_LOAD_LOCAL,
     BRED_MINI_SCHEME, /* any prompt opened from Scheme; see BredPrompt */
-    BRED_MINI_EXT_LOAD,
-    BRED_MINI_EXT_RELOAD,
-    BRED_MINI_EXT_UNLOAD,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -168,6 +147,7 @@ typedef enum {
     BRED_PROMPT_TEXT = 0,
     BRED_PROMPT_FILE,
     BRED_PROMPT_YES_NO,
+    BRED_PROMPT_CHAR,
 } BredPromptStyle;
 
 /* A prompt driven from Scheme. The procedures are owned references; on_accept is set while the prompt is open. */
@@ -175,10 +155,12 @@ typedef struct {
     BredPromptStyle style;
     char            text[128];
     char            history[64];
-    KmHostValue     candidates; /* list of strings, procedure from the input to such a list, or nil */
-    KmHostValue     on_accept;
-    KmHostValue     on_cancel; /* procedure or nil */
-    uint64_t        serial;
+    bool            fuzzy;  /* show the candidates that match as a list, updated as the user types */
+    KmHostValue candidates; /* list of strings, for a fuzzy prompt also of (label . match text); procedure; or nil */
+    KmHostValue keys;       /* alist from chord to procedure of the highlighted candidate and the input, or nil */
+    KmHostValue on_accept;
+    KmHostValue on_cancel; /* procedure or nil */
+    uint64_t    serial;
 } BredPrompt;
 
 typedef struct {
@@ -283,6 +265,8 @@ typedef struct BredEditor {
     size_t kill_ring_head;
     bool   last_cmd_was_kill;
     bool   prev_cmd_was_kill;
+    char   last_command[64]; /* running, or the last one that ran; empty after typing */
+    char   prev_command[64]; /* the one before it */
     bool   last_cmd_was_yank;
     bool   prev_cmd_was_yank;
     size_t yank_start_line;
@@ -339,7 +323,6 @@ typedef struct BredEditor {
     BredMiniHistory        repl_history;
     int                    repl_hist_pos;
     char                   repl_hist_draft[BRED_PATH_CAP];
-    struct BredShellState* shells;
     struct BredDbgState*   dbg;
     struct BredBagitState* bagit;
     struct BredBibleState* bible;
@@ -349,17 +332,6 @@ typedef struct BredEditor {
 
     char                    project_root[BRED_PATH_CAP];
     char                    transient_project_dir[BRED_PATH_CAP];
-    BredMakeVar*            make_vars;
-    size_t                  make_var_count;
-    size_t                  make_var_cap;
-    BredMakeTargetList      make_picker_targets;
-    size_t*                 make_picker_filtered;
-    size_t                  make_picker_filtered_count;
-    size_t                  make_picker_filtered_cap;
-    BredMakeFilterMode      make_picker_filter;
-    bool                    make_picker_set_compile;
-    char                    make_picker_dir[BRED_PATH_CAP];
-    char                    make_picker_file[BRED_PATH_CAP];
     char                    project_active_root[BRED_PATH_CAP];
     char**                  project_files;
     size_t                  project_file_count;
@@ -393,51 +365,6 @@ typedef struct BredEditor {
     size_t          kmacro_rec_cap;
     BredMacroEvent* kmacro_saved;
     size_t          kmacro_saved_len;
-
-    char** rect_kill_lines;
-    size_t rect_kill_count;
-    size_t rect_min_line;
-    size_t rect_max_line;
-    size_t rect_min_col;
-    size_t rect_max_col;
-
-    BredXrefMarker* xref_stack;
-    size_t          xref_stack_len;
-    size_t          xref_stack_cap;
-    BredSymbolDef*  xref_matches;
-    size_t          xref_match_count;
-    size_t          xref_match_cap;
-    size_t*         xref_filtered;
-    size_t          xref_filtered_count;
-    size_t          xref_filtered_cap;
-    BredSymbolDef*  imenu_items;
-    size_t          imenu_count;
-    size_t          imenu_cap;
-    size_t*         imenu_filtered;
-    size_t          imenu_filtered_count;
-    size_t          imenu_filtered_cap;
-
-    bool   last_cmd_was_dabbrev;
-    bool   prev_cmd_was_dabbrev;
-    bool   dabbrev_active;
-    size_t dabbrev_buf_idx;
-    size_t dabbrev_line;
-    size_t dabbrev_start_col;
-    size_t dabbrev_end_col;
-    char   dabbrev_prefix[128];
-    char** dabbrev_cands;
-    size_t dabbrev_cand_count;
-    size_t dabbrev_cand_cap;
-    size_t dabbrev_cand_idx;
-
-    char occur_source_name[BRED_NAME_CAP];
-    char occur_source_path[BRED_PATH_CAP];
-    char last_occur_query[BRED_PATH_CAP];
-    char last_regex_occur_query[BRED_PATH_CAP];
-
-    BredRegisterSlot* registers;
-    size_t            reg_count;
-    size_t            reg_cap;
 
     KmEngine*    engine;
     KmCartridge* scheme;
@@ -578,6 +505,8 @@ void bred_minibuffer_prompt(const BredEditor* ed, char* out, size_t cap, bool* o
 bool bred_minibuffer_waiting(const BredEditor* ed);
 /* Answers the open prompt as if `text` replaced its contents and RET was pressed. Single-key prompts take the first
  * character, describe-key takes a chord. False when nothing waits or `text` is too long for the minibuffer. */
+/* True while the prompt shows its matches as a list to pick from. */
+bool bred_minibuffer_is_fuzzy(const BredEditor* ed);
 bool bred_minibuffer_answer(BredEditor* ed, const char* text);
 /* Leaves the open prompt as Escape would, and never leaves another one open. */
 void bred_minibuffer_cancel(BredEditor* ed);

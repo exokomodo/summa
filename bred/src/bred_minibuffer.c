@@ -6,10 +6,8 @@
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_editor.h>
-#include <bred/bred_make.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
-#include <bred/bred_shell.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <stdint.h>
@@ -244,6 +242,7 @@ void bred_minibuffer_clear_candidates(BredEditor* ed) {
 
 static void bred_prompt_release(BredPrompt* p) {
     km_host_value_free(&p->candidates);
+    km_host_value_free(&p->keys);
     km_host_value_free(&p->on_accept);
     km_host_value_free(&p->on_cancel);
     *p = (BredPrompt){};
@@ -293,20 +292,60 @@ bool bred_minibuffer_push_candidate(BredEditor* ed, const char* s) {
     return true;
 }
 
-static bool bred_mini_is_fuzzy_popup(BredMinibufferMode mode) {
-    return mode == BRED_MINI_PROJECT_FIND_FILE || mode == BRED_MINI_XREF_SELECT || mode == BRED_MINI_IMENU ||
-           mode == BRED_MINI_MAKE_TARGET;
+bool bred_minibuffer_is_fuzzy(const BredEditor* ed) {
+    return ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE || (ed->mini_mode == BRED_MINI_SCHEME && ed->prompt.fuzzy);
+}
+
+typedef struct {
+    const char* label;
+    size_t      text_len;
+    size_t      index;
+    int         score;
+} BredPromptMatch;
+
+/* Best score first, then the shorter match text, then the caller's order. */
+static int bred_prompt_match_cmp(const void* a, const void* b) {
+    const BredPromptMatch* ma = a;
+    const BredPromptMatch* mb = b;
+    if (ma->score != mb->score)
+        return ma->score > mb->score ? -1 : 1;
+    if (ma->text_len != mb->text_len)
+        return ma->text_len < mb->text_len ? -1 : 1;
+    return ma->index < mb->index ? -1 : ma->index > mb->index;
+}
+
+static void bred_prompt_update_fuzzy(BredEditor* ed) {
+    enum {
+        LIMIT = 256
+    };
+    const KmHostValue* all = &ed->prompt.candidates;
+    bred_minibuffer_clear_candidates(ed);
+    if (all->kind != KM_HOST_LIST || all->as.list.count == 0u)
+        return;
+    BredPromptMatch* found = calloc(all->as.list.count, sizeof(*found));
+    size_t           count = 0u;
+    for (size_t i = 0; found && i < all->as.list.count; ++i) {
+        const KmHostValue* c     = &all->as.list.items[i];
+        const bool         pair  = c->kind == KM_HOST_PAIR;
+        const char*        label = pair ? c->as.pair.car->as.string : c->as.string;
+        const char*        text  = pair ? c->as.pair.cdr->as.string : label;
+        int                score = 0;
+        if (!ed->mini_input[0] || bred_fuzzy_score(ed->mini_input, text, &score))
+            found[count++] = (BredPromptMatch){.label = label, .text_len = strlen(text), .index = i, .score = score};
+    }
+    /* Without input the caller's order stands. */
+    if (count > 1u && ed->mini_input[0])
+        qsort(found, count, sizeof(*found), bred_prompt_match_cmp);
+    for (size_t i = 0; i < count && i < LIMIT; ++i)
+        bred_minibuffer_push_candidate(ed, found[i].label);
+    free(found);
 }
 
 static void bred_mb_on_input_edited(BredEditor* ed) {
     if (ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE) {
         bred_project_update_fuzzy_candidates(ed);
-    } else if (ed->mini_mode == BRED_MINI_XREF_SELECT) {
-        bred_xref_update_candidates(ed);
-    } else if (ed->mini_mode == BRED_MINI_IMENU) {
-        bred_imenu_update_candidates(ed);
-    } else if (ed->mini_mode == BRED_MINI_MAKE_TARGET) {
-        bred_make_picker_update_candidates(ed);
+    } else if (bred_minibuffer_is_fuzzy(ed)) {
+        bred_prompt_update_fuzzy(ed);
     } else {
         bred_minibuffer_clear_candidates(ed);
     }
@@ -384,10 +423,14 @@ static void bred_mb_history_move(BredEditor* ed, int dir) {
     bred_minibuffer_clear_candidates(ed);
 }
 
-static bool bred_prompt_call(
-    BredEditor* ed, const BredPrompt* p, const KmHostValue* proc, const KmHostValue* arg, KmHostValue* out) {
+static bool bred_prompt_call(BredEditor*        ed,
+                             const BredPrompt*  p,
+                             const KmHostValue* proc,
+                             size_t             argc,
+                             const KmHostValue* argv,
+                             KmHostValue*       out) {
     char err[256] = {0};
-    if (bred_scheme_call(ed, proc, arg ? 1u : 0u, arg, out, err, sizeof(err)))
+    if (bred_scheme_call(ed, proc, argc, argv, out, err, sizeof(err)))
         return true;
     snprintf(ed->echo, sizeof(ed->echo), "Prompt error (%.60s): %.170s", p->text, err);
     bred_editor_log(ed, ed->echo);
@@ -400,7 +443,7 @@ static bool bred_prompt_accept(BredEditor* ed, const KmHostValue* answer) {
     BredPrompt p    = ed->prompt;
     ed->prompt      = (BredPrompt){};
     ed->mini_mode   = BRED_MINI_NONE;
-    const bool done = bred_prompt_call(ed, &p, &p.on_accept, answer, nullptr);
+    const bool done = bred_prompt_call(ed, &p, &p.on_accept, 1u, answer, nullptr);
     bred_prompt_release(&p);
     return done;
 }
@@ -411,7 +454,7 @@ static void bred_prompt_canceled(BredEditor* ed) {
     if (ed->mini_mode == BRED_MINI_SCHEME)
         ed->mini_mode = BRED_MINI_NONE;
     if (p.on_cancel.kind == KM_HOST_PROC)
-        (void)bred_prompt_call(ed, &p, &p.on_cancel, nullptr, nullptr);
+        (void)bred_prompt_call(ed, &p, &p.on_cancel, 0u, nullptr, nullptr);
     bred_prompt_release(&p);
 }
 
@@ -429,6 +472,8 @@ void bred_prompt_open(BredEditor* ed, BredPrompt prompt, const char* initial) {
     bred_minibuffer_open(ed, BRED_MINI_SCHEME, initial);
     ed->prompt        = prompt;
     ed->prompt.serial = ++ed->prompt_serial;
+    if (prompt.fuzzy)
+        bred_prompt_update_fuzzy(ed);
 }
 
 void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* initial) {
@@ -545,7 +590,7 @@ static void bred_prompt_complete(BredEditor* ed) {
     const uint64_t serial = ed->prompt.serial;
     KmHostValue    input  = km_host_string_dup(ed->mini_input);
     KmHostValue    found  = km_host_nil();
-    const bool     ok     = bred_prompt_call(ed, &ed->prompt, &ed->prompt.candidates, &input, &found);
+    const bool     ok     = bred_prompt_call(ed, &ed->prompt, &ed->prompt.candidates, 1u, &input, &found);
     /* The procedure runs arbitrary code, which may have closed or replaced this prompt. */
     if (ok && ed->prompt.serial == serial && !bred_prompt_push_candidates(ed, &found, "")) {
         bred_minibuffer_clear_candidates(ed);
@@ -562,7 +607,7 @@ bool bred_minibuffer_complete(BredEditor* ed) {
         return false;
     ed->mini_select_all = false;
 
-    if (bred_mini_is_fuzzy_popup(ed->mini_mode)) {
+    if (bred_minibuffer_is_fuzzy(ed)) {
         if (ed->mini_cand_count == 0)
             return false;
         if (ed->mini_cand_cycled) {
@@ -597,17 +642,13 @@ bool bred_minibuffer_complete(BredEditor* ed) {
             }
         }
     } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE ||
-               ed->mini_mode == BRED_MINI_LOAD_FILE || ed->mini_mode == BRED_MINI_DIRED ||
-               ed->mini_mode == BRED_MINI_COMPILE_DIR || ed->mini_mode == BRED_MINI_PROJECT_TRANSIENT_DIR ||
+               ed->mini_mode == BRED_MINI_DIRED || ed->mini_mode == BRED_MINI_COMPILE_DIR ||
                ed->mini_mode == BRED_MINI_DBG_LAUNCH || ed->mini_mode == BRED_MINI_BIBLE_LOAD_LOCAL) {
         bred_mb_complete_paths(ed, pfx);
     } else if (bred_bible_is_minibuffer_mode(ed->mini_mode)) {
         bred_bible_minibuffer_complete(ed);
     } else if (ed->mini_mode == BRED_MINI_SCHEME) {
         bred_prompt_complete(ed);
-    } else if (ed->mini_mode == BRED_MINI_EXT_LOAD || ed->mini_mode == BRED_MINI_EXT_RELOAD ||
-               ed->mini_mode == BRED_MINI_EXT_UNLOAD) {
-        bred_ext_complete(ed, pfx);
     }
 
     if (ed->mini_cand_count == 0)
@@ -657,7 +698,7 @@ static void bred_mb_submit(BredEditor* ed) {
     snprintf(arg, sizeof(arg), "%.511s", ed->mini_input);
     size_t saved_cand_index      = ed->mini_cand_index;
     char   chosen[BRED_PATH_CAP] = {};
-    if (mode == BRED_MINI_PROJECT_FIND_FILE && ed->mini_cand_count > 0) {
+    if (bred_minibuffer_is_fuzzy(ed) && ed->mini_cand_count > 0) {
         size_t ci = saved_cand_index < ed->mini_cand_count ? saved_cand_index : 0u;
         snprintf(chosen, sizeof(chosen), "%.511s", ed->mini_candidates[ci]);
     }
@@ -674,27 +715,10 @@ static void bred_mb_submit(BredEditor* ed) {
     ed->mini_cursor     = 0;
     ed->mini_select_all = false;
 
-    if (mode == BRED_MINI_XREF_SELECT) {
-        bred_minibuffer_clear_candidates(ed);
-        bred_xref_select_current(ed);
-        return;
-    }
-    if (mode == BRED_MINI_IMENU) {
-        bred_minibuffer_clear_candidates(ed);
-        bred_imenu_select_current(ed);
-        return;
-    }
-    if (mode == BRED_MINI_MAKE_TARGET) {
-        bool set_compile = ed->make_picker_set_compile;
-        bred_minibuffer_clear_candidates(ed);
-        bred_make_picker_select_index(ed, saved_cand_index, set_compile);
-        return;
-    }
-
     bred_minibuffer_clear_candidates(ed);
 
     if (mode == BRED_MINI_SCHEME) {
-        (void)bred_prompt_accept_text(ed, arg);
+        (void)bred_prompt_accept_text(ed, chosen[0] ? chosen : arg);
     } else if (mode == BRED_MINI_MX) {
         ed->kmacro_from_mx = true;
         bred_editor_exec_command(ed, arg);
@@ -755,42 +779,10 @@ static void bred_mb_submit(BredEditor* ed) {
             return;
         }
         bred_project_compile_start(ed, arg, dir[0] ? dir : nullptr);
-    } else if (mode == BRED_MINI_MAKE_VAR) {
-        bred_make_set_var_expr(ed, arg);
-    } else if (mode == BRED_MINI_PROJECT_TRANSIENT_DIR) {
-        bred_project_set_transient_dir(ed, arg);
     } else if (bred_bagit_is_minibuffer_mode(mode)) {
         bred_bagit_minibuffer_submit(ed, mode, arg);
     } else if (bred_bible_is_minibuffer_mode(mode)) {
         bred_bible_minibuffer_submit(ed, mode, arg);
-    } else if (mode == BRED_MINI_ASYNC_SHELL) {
-        bred_shell_exec_async(ed, arg, "*async-shell*", nullptr);
-    } else if (mode == BRED_MINI_STRING_RECTANGLE) {
-        bred_rect_string_apply(ed, arg);
-    } else if (mode == BRED_MINI_OCCUR) {
-        snprintf(ed->last_occur_query, sizeof(ed->last_occur_query), "%.511s", arg);
-        bred_occur_run(ed, arg);
-    } else if (mode == BRED_MINI_REGEX_OCCUR) {
-        if (!arg[0]) {
-            snprintf(ed->echo, sizeof(ed->echo), "Regex occur pattern is empty");
-            ed->bell_triggered = true;
-            return;
-        }
-        snprintf(ed->last_regex_occur_query, sizeof(ed->last_regex_occur_query), "%.511s", arg);
-        char   expr[BRED_PATH_CAP * 2u + 64u] = {};
-        size_t pos                            = 0;
-        int    hdr                            = snprintf(expr, sizeof(expr), "(bred/regex-occur! \"");
-        if (hdr > 0)
-            pos = (size_t)hdr;
-        for (size_t i = 0; arg[i] && pos + 3u < sizeof(expr); ++i) {
-            if (arg[i] == '\\' || arg[i] == '"') {
-                expr[pos++] = '\\';
-            }
-            expr[pos++] = arg[i];
-        }
-        snprintf(expr + pos, sizeof(expr) - pos, "\")");
-        char out[256] = {};
-        bred_editor_eval_cstr(ed, expr, out, sizeof(out));
     } else if (mode == BRED_MINI_SWITCH_BUFFER && arg[0]) {
         size_t bi = bred_editor_find_or_create_buffer(ed, arg);
         if (bi != BRED_INVALID_IDX) {
@@ -799,28 +791,6 @@ static void bred_mb_submit(BredEditor* ed) {
         }
     } else if (mode == BRED_MINI_FIND_FILE && arg[0]) {
         bred_editor_open_file(ed, arg);
-    } else if (mode == BRED_MINI_LOAD_FILE && arg[0]) {
-        char err[256] = {0};
-        if (bred_scheme_load_file(ed, arg, err, sizeof(err))) {
-            snprintf(ed->echo, sizeof(ed->echo), "Loaded %.200s", arg);
-        } else {
-            ed->bell_triggered = true;
-        }
-    } else if ((mode == BRED_MINI_EXT_LOAD || mode == BRED_MINI_EXT_RELOAD || mode == BRED_MINI_EXT_UNLOAD) &&
-               arg[0]) {
-        char        err[256] = {0};
-        const bool  ok       = mode == BRED_MINI_EXT_LOAD     ? bred_ext_load(ed, arg, err, sizeof(err))
-                               : mode == BRED_MINI_EXT_RELOAD ? bred_ext_reload(ed, arg, err, sizeof(err))
-                                                              : bred_ext_unload(ed, arg, err, sizeof(err));
-        const char* verb     = mode == BRED_MINI_EXT_LOAD     ? "Loaded"
-                               : mode == BRED_MINI_EXT_RELOAD ? "Reloaded"
-                                                              : "Unloaded";
-        if (ok) {
-            snprintf(ed->echo, sizeof(ed->echo), "%s extension %.200s", verb, arg);
-        } else {
-            snprintf(ed->echo, sizeof(ed->echo), "Extension error: %.200s", err);
-            ed->bell_triggered = true;
-        }
     } else if (mode == BRED_MINI_EVAL_EXPR && arg[0]) {
         if (!bred_editor_eval_cstr(ed, arg, nullptr, 0u))
             ed->bell_triggered = true;
@@ -861,23 +831,6 @@ static void bred_mb_submit(BredEditor* ed) {
         char* txt = bred_help_build_apropos(arg, ed->cmds, ed->cmd_count, ed->binds, ed->bind_count);
         snprintf(ed->echo, sizeof(ed->echo), "Apropos: %.200s", arg);
         bred_show_help_text(ed, txt);
-    } else if (mode == BRED_MINI_GOTO_LINE && arg[0]) {
-        BredPane*   ap  = bred_editor_active_pane(ed);
-        BredBuffer* buf = bred_editor_active_buffer(ed);
-        if (ap && buf && buf->line_count > 0) {
-            size_t target = (size_t)strtoul(arg, nullptr, 10);
-            if (target > 0)
-                target--;
-            if (target >= buf->line_count)
-                target = buf->line_count - 1u;
-            ap->cursor_line           = target;
-            ap->cursor_col            = 0;
-            ap->goal_col              = 0;
-            ap->ensure_cursor_visible = true;
-            bred_editor_load_pane_cursor(ed);
-            if (!bred_project_echo_diagnostic_at_point(ed))
-                snprintf(ed->echo, sizeof(ed->echo), "Line %zu", target + 1u);
-        }
     } else if (mode == BRED_MINI_QREPL_FROM) {
         if (!arg[0]) {
             snprintf(ed->echo, sizeof(ed->echo), "Quit");
@@ -1405,8 +1358,6 @@ static void bred_mb_quit(BredEditor* ed) {
     bred_uarg_reset(ed);
     bred_minibuffer_clear_candidates(ed);
     bred_project_find_file_clear(ed);
-    bred_make_picker_clear(ed);
-    bred_xref_clear_selection(ed);
     if (ed->kmacro_replaying)
         ed->bell_triggered = true;
     snprintf(ed->echo, sizeof(ed->echo), "Quit");
@@ -1420,6 +1371,47 @@ static char bred_mb_yes_no(const KmInputState* input) {
         return c == 'y' || c == 'n' ? c : '\0';
     }
     return input->keys_pressed['y'] ? 'y' : input->keys_pressed['n'] ? 'n' : '\0';
+}
+
+/* The printable character typed, or 0. */
+static char bred_mb_char(const KmInputState* input) {
+    if (input->text_len > 0)
+        return input->text_input[0] >= 32 && input->text_input[0] < 127 ? input->text_input[0] : '\0';
+    for (int k = 32; k < 127; ++k) {
+        if (input->keys_pressed[k])
+            return (char)((input->mods & KM_MOD_SHIFT) != 0 ? toupper(k) : k);
+    }
+    return '\0';
+}
+
+/* Runs the procedure that the prompt's #:keys give the pressed key, with the prompt already closed. */
+static bool bred_prompt_handle_key(BredEditor* ed, const KmInputState* input) {
+    const KmHostValue* keys = &ed->prompt.keys;
+    for (size_t i = 0; ed->mini_mode == BRED_MINI_SCHEME && keys->kind == KM_HOST_LIST && i < keys->as.list.count;
+         ++i) {
+        const KmHostValue* entry = &keys->as.list.items[i];
+        BredKeyChord       chord = {0};
+        int                k     = 0;
+        (void)bred_key_parse_chord(entry->as.pair.car->as.string, &chord);
+        while (k < KM_KEY_COUNT &&
+               !(input->keys_pressed[k] && bred_key_stroke_matches(chord.strokes[0], k, input->mods)))
+            k++;
+        if (k == KM_KEY_COUNT)
+            continue;
+        const char* pick   = ed->mini_cand_count > 0u ? ed->mini_candidates[ed->mini_cand_index] : nullptr;
+        KmHostValue args[] = {pick ? km_host_string_dup(pick) : km_host_bool(false),
+                              km_host_string_dup(ed->mini_input)};
+        BredPrompt  p      = ed->prompt;
+        ed->prompt         = (BredPrompt){};
+        ed->mini_mode      = BRED_MINI_NONE;
+        bred_minibuffer_clear_candidates(ed);
+        (void)bred_prompt_call(ed, &p, entry->as.pair.cdr, 2u, args, nullptr);
+        bred_prompt_release(&p);
+        km_host_value_free(&args[0]);
+        km_host_value_free(&args[1]);
+        return true;
+    }
+    return false;
 }
 
 void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
@@ -1450,36 +1442,11 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         return;
     }
 
-    if (ed->mini_mode == BRED_MINI_REG_POINT || ed->mini_mode == BRED_MINI_REG_JUMP ||
-        ed->mini_mode == BRED_MINI_REG_COPY || ed->mini_mode == BRED_MINI_REG_INSERT) {
-        char reg_key = 0;
-        if (!ctrl && !alt && !gui && input->text_len > 0) {
-            unsigned char ch = (unsigned char)input->text_input[0];
-            if (ch >= 32 && ch < 127)
-                reg_key = (char)ch;
-        } else if (!ctrl && !alt && !gui) {
-            for (int k = 32; k < 127; ++k) {
-                if (input->keys_pressed[k]) {
-                    reg_key = (char)k;
-                    if ((input->mods & KM_MOD_SHIFT) != 0 && reg_key >= 'a' && reg_key <= 'z')
-                        reg_key = (char)(reg_key - 'a' + 'A');
-                    break;
-                }
-            }
-        }
-        if (reg_key != 0) {
-            BredMinibufferMode rmode = ed->mini_mode;
-            ed->mini_mode            = BRED_MINI_NONE;
-            ed->mini_input[0]        = '\0';
-            ed->mini_cursor          = 0;
-            if (rmode == BRED_MINI_REG_POINT)
-                bred_reg_point_to(ed, reg_key);
-            else if (rmode == BRED_MINI_REG_JUMP)
-                bred_reg_jump_to(ed, reg_key);
-            else if (rmode == BRED_MINI_REG_COPY)
-                bred_reg_copy_to(ed, reg_key);
-            else
-                bred_reg_insert(ed, reg_key);
+    if (ed->mini_mode == BRED_MINI_SCHEME && ed->prompt.style == BRED_PROMPT_CHAR) {
+        const char ch = bred_mb_char(input);
+        if (ch && !ctrl && !alt && !gui) {
+            const char text[2] = {ch, '\0'};
+            (void)bred_prompt_accept_text(ed, text);
         }
         return;
     }
@@ -1580,7 +1547,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         return;
     }
 
-    if (bred_mini_is_fuzzy_popup(ed->mini_mode)) {
+    if (bred_minibuffer_is_fuzzy(ed)) {
         if (input->keys_pressed[KM_KEY_UP] || (alt && input->keys_pressed['p']) ||
             (ctrl && input->keys_pressed['p'])) {
             if (ed->mini_cand_count > 0) {
@@ -1598,22 +1565,8 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         }
     }
 
-    if (ed->mini_mode == BRED_MINI_MAKE_TARGET) {
-        if ((ctrl && input->keys_pressed['t']) || (alt && input->keys_pressed['f'])) {
-            bred_make_picker_cycle_filter(ed);
-            return;
-        }
-        if (alt && input->keys_pressed[KM_KEY_ENTER]) {
-            size_t saved_cand_index = ed->mini_cand_index;
-            ed->mini_mode           = BRED_MINI_NONE;
-            ed->mini_input[0]       = '\0';
-            ed->mini_cursor         = 0;
-            ed->mini_select_all     = false;
-            bred_minibuffer_clear_candidates(ed);
-            bred_make_picker_select_index(ed, saved_cand_index, true);
-            return;
-        }
-    }
+    if (bred_prompt_handle_key(ed, input))
+        return;
 
     if (input->keys_pressed[KM_KEY_TAB]) {
         bred_minibuffer_complete(ed);
@@ -1710,12 +1663,8 @@ bool bred_minibuffer_waiting(const BredEditor* ed) {
 static bool bred_mini_is_single_key(const BredEditor* ed) {
     switch (ed->mini_mode) {
     case BRED_MINI_SCHEME:
-        return ed->prompt.style == BRED_PROMPT_YES_NO;
+        return ed->prompt.style == BRED_PROMPT_YES_NO || ed->prompt.style == BRED_PROMPT_CHAR;
     case BRED_MINI_QREPL_ACT:
-    case BRED_MINI_REG_POINT:
-    case BRED_MINI_REG_JUMP:
-    case BRED_MINI_REG_COPY:
-    case BRED_MINI_REG_INSERT:
     case BRED_MINI_CONFIRM_QUIT:
     case BRED_MINI_CONFIRM_KILL:
     case BRED_MINI_CONFIRM_DIRED_DELETE:
@@ -1773,7 +1722,7 @@ bool bred_minibuffer_answer(BredEditor* ed, const char* text) {
 
     bred_mb_on_input_edited(ed);
     /* project-find-file reports a miss itself; the other pickers would just close. */
-    const bool no_match = bred_mini_is_fuzzy_popup(ed->mini_mode) && ed->mini_cand_count == 0;
+    const bool no_match = bred_minibuffer_is_fuzzy(ed) && ed->mini_cand_count == 0;
     bred_mb_submit(ed);
     if (no_match && !bred_minibuffer_waiting(ed) && !ed->bell_triggered) {
         snprintf(ed->echo, sizeof(ed->echo), "No match for %.200s", text);

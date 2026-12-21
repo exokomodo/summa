@@ -8,7 +8,6 @@
 #include <bred/bred_popup.h>
 #include <bred/bred_process.h>
 #include <bred/bred_scheme.h>
-#include <bred/bred_shell.h>
 #include <bred/bred_timer.h>
 #include <math.h>
 #include <stdio.h>
@@ -671,7 +670,6 @@ static bool bred_minor_mode_claims(BredEditor* ed, const KmInputState* input) {
 void bred_editor_poll(BredEditor* ed) {
     if (!ed)
         return;
-    bred_shell_poll(ed);
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
@@ -770,8 +768,8 @@ static void bred_update_step(BredEditor* ed, const KmInputState* input) {
         bred_buffer_set_time_ms(buf, (uint64_t)(ed->engine->elapsed * 1000.0));
     }
     const bool claimed = bred_minor_mode_claims(ed, input);
-    if (!claimed && (bred_repl_handle_key(ed, input) || bred_shell_handle_key(ed, input) ||
-                     bred_dbg_sidebar_handle_key(ed, input) || bred_dbg_console_handle_key(ed, input)))
+    if (!claimed && (bred_repl_handle_key(ed, input) || bred_dbg_sidebar_handle_key(ed, input) ||
+                     bred_dbg_console_handle_key(ed, input)))
         return;
     if (!claimed && buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
         bool allow_bred = ed->has_prefix || (ctrl && input->keys_pressed['x']) || (alt && input->keys_pressed['x']) ||
@@ -934,10 +932,9 @@ static void bred_update_step(BredEditor* ed, const KmInputState* input) {
             bred_buffer_undo_end_group(buf);
         if (inserted) {
             bred_uarg_reset(ed);
-            ed->last_cmd_was_kill    = false;
-            ed->last_cmd_was_yank    = false;
-            ed->last_cmd_was_dabbrev = false;
-            bred_dabbrev_reset(ed);
+            ed->last_cmd_was_kill = false;
+            ed->last_cmd_was_yank = false;
+            ed->last_command[0]   = '\0';
             bred_editor_finish_edit_step(ed, pane_id, buf_idx, blines, bline, bcol, bllen);
         }
     }

@@ -4,7 +4,6 @@
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
-#include <bred/bred_make.h>
 #include <bred/bred_popup.h>
 #include <bred/bred_syntax.h>
 #include <ctype.h>
@@ -36,16 +35,6 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Modified buffers exist; exit anyway? (y/n) ";
     case BRED_MINI_CONFIRM_KILL:
         return "Buffer modified; kill anyway? (y/n) ";
-    case BRED_MINI_GOTO_LINE:
-        return "Goto line: ";
-    case BRED_MINI_LOAD_FILE:
-        return "Load Scheme file: ";
-    case BRED_MINI_EXT_LOAD:
-        return "Load extension: ";
-    case BRED_MINI_EXT_RELOAD:
-        return "Reload extension: ";
-    case BRED_MINI_EXT_UNLOAD:
-        return "Unload extension: ";
     case BRED_MINI_EVAL_EXPR:
         return "Eval: ";
     case BRED_MINI_DIRED:
@@ -64,22 +53,6 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Compile directory: ";
     case BRED_MINI_CONFIRM_COMPILE_SAVE:
         return "Save modified buffers before compiling? (y/n) ";
-    case BRED_MINI_MAKE_VAR:
-        return "Make var (VAR=value, or VAR= to unset): ";
-    case BRED_MINI_PROJECT_TRANSIENT_DIR:
-        return "Transient project dir: ";
-    case BRED_MINI_ASYNC_SHELL:
-        return "Async shell command: ";
-    case BRED_MINI_STRING_RECTANGLE:
-        return "String rectangle: ";
-    case BRED_MINI_XREF_SELECT:
-        return "Select definition: ";
-    case BRED_MINI_IMENU:
-        return "Imenu: ";
-    case BRED_MINI_OCCUR:
-        return "Occur: ";
-    case BRED_MINI_REGEX_OCCUR:
-        return "Regex occur: ";
     case BRED_MINI_QREPL_FROM:
         return ed->qrepl_regex ? "Query replace regexp: " : "Query replace: ";
     case BRED_MINI_DBG_LAUNCH:
@@ -165,40 +138,10 @@ void bred_minibuffer_prompt(const BredEditor* ed, char* out, size_t cap, bool* o
         else
             snprintf(out, cap, "Compile command: ");
         break;
-    case BRED_MINI_MAKE_TARGET:
-        if (ed->make_picker_set_compile) {
-            snprintf(out, cap, "Make set-compile [%s] (C-t filter): ", bred_make_filter_label(ed->make_picker_filter));
-        } else {
-            snprintf(out,
-                     cap,
-                     "Make target [%s] (C-t filter, M-RET compile): ",
-                     bred_make_filter_label(ed->make_picker_filter));
-        }
-        break;
     case BRED_MINI_CONFIRM_COMPILE_SAVE:
         if (out_show_cursor)
             *out_show_cursor = false;
         snprintf(out, cap, "Save modified buffers before compiling? (y/n) ");
-        break;
-    case BRED_MINI_REG_POINT:
-        if (out_show_cursor)
-            *out_show_cursor = false;
-        snprintf(out, cap, "Point to register: ");
-        break;
-    case BRED_MINI_REG_JUMP:
-        if (out_show_cursor)
-            *out_show_cursor = false;
-        snprintf(out, cap, "Jump to register: ");
-        break;
-    case BRED_MINI_REG_COPY:
-        if (out_show_cursor)
-            *out_show_cursor = false;
-        snprintf(out, cap, "Copy to register: ");
-        break;
-    case BRED_MINI_REG_INSERT:
-        if (out_show_cursor)
-            *out_show_cursor = false;
-        snprintf(out, cap, "Insert register: ");
         break;
     default:
         snprintf(out, cap, "%.127s", bred_mini_prompt(ed));
@@ -1501,9 +1444,7 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
     bred_dbg_toolbar_render(ed, dl, &th);
     bred_dbg_sidebar_render(ed, dl, &th);
 
-    if ((ed->mini_mode == BRED_MINI_PROJECT_FIND_FILE || ed->mini_mode == BRED_MINI_XREF_SELECT ||
-         ed->mini_mode == BRED_MINI_IMENU || ed->mini_mode == BRED_MINI_MAKE_TARGET) &&
-        ed->mini_cand_count > 0) {
+    if (bred_minibuffer_is_fuzzy(ed) && ed->mini_cand_count > 0) {
         size_t max_rows = 6u;
         size_t rows     = ed->mini_cand_count < max_rows ? ed->mini_cand_count : max_rows;
         size_t start    = 0;

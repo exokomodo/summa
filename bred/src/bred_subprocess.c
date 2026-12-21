@@ -112,6 +112,13 @@ static const char** bred_subprocess_build_env(const char* const* extra) {
     if (own_group)
         (void)setpgid(0, 0);
     (void)signal(SIGPIPE, SIG_DFL);
+    /* Ignored and blocked signals survive exec: a Bred started in the background (`bred &`) ignores these, and a
+       runner may block them, so the child would never see an interrupt. */
+    (void)signal(SIGINT, SIG_DFL);
+    (void)signal(SIGQUIT, SIG_DFL);
+    sigset_t none;
+    (void)sigemptyset(&none);
+    (void)pthread_sigmask(SIG_SETMASK, &none, nullptr);
     (void)dup2(in, STDIN_FILENO);
     (void)dup2(out, STDOUT_FILENO);
     (void)dup2(err, STDERR_FILENO);

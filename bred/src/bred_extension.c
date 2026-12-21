@@ -938,30 +938,6 @@ bool bred_ext_show_list(BredEditor* ed) {
     return bred_show_help_text(ed, text);
 }
 
-void bred_ext_complete(BredEditor* ed, const char* prefix) {
-    const size_t plen = strlen(prefix);
-    if (ed->mini_mode != BRED_MINI_EXT_LOAD) {
-        for (size_t i = 0; ed->ext && i < ed->ext->count; ++i) {
-            if (strncmp(ed->ext->items[i].name, prefix, plen) == 0)
-                bred_minibuffer_push_candidate(ed, ed->ext->items[i].name);
-        }
-        return;
-    }
-    char dir[BRED_PATH_CAP];
-    DIR* d = bred_ext_dir(dir, sizeof(dir)) ? opendir(dir) : nullptr;
-    for (const struct dirent* ent = d ? readdir(d) : nullptr; ent; ent = readdir(d)) {
-        char path[BRED_PATH_CAP];
-        char name[BRED_NAME_CAP];
-        if (!bred_ext_entry_path(dir, ent->d_name, path, sizeof(path)))
-            continue;
-        bred_ext_name_of(path, name, sizeof(name));
-        if (strncmp(name, prefix, plen) == 0)
-            bred_minibuffer_push_candidate(ed, name);
-    }
-    if (d)
-        closedir(d);
-}
-
 void bred_ext_free(BredEditor* ed) {
     BredExtState* st = ed->ext;
     if (!st)
