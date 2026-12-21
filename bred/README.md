@@ -164,6 +164,50 @@ Two procedures describe the running editor as association lists:
 
 `prompts` is true when a command may wait for input before it finishes.
 
+### Running Programs
+
+A program is a list of strings: the executable (looked up in `PATH`) and its arguments. No shell is
+involved, so nothing in the arguments is expanded.
+
+```scheme
+;; Wait for the result
+(define r (bred/process-run '("git" "status" "--short") #:cwd (bred/project-root)))
+(cdr (assq 'exit r))   ; 0, or 128 + signal number
+(cdr (assq 'stdout r)) ; string
+(cdr (assq 'stderr r)) ; string
+
+;; Keep editing while it runs
+(define p
+  (bred/process-start '("make" "test")
+    #:on-output (lambda (text) (bred/insert! text))
+    #:on-exit (lambda (code) (bred/message! (number->string code)))))
+```
+
+| Procedure                         | Result                                                              |
+| --------------------------------- | ------------------------------------------------------------------- |
+| `(bred/process-run argv ...)`     | `((exit . int) (stdout . string) (stderr . string))`                |
+| `(bred/process-start argv ...)`   | Process handle                                                      |
+| `(bred/process-send! p string)`   | `#t`, or `#f` when the process is gone or its input is closed       |
+| `(bred/process-close-stdin! p)`   | `#t` if input was open; closes it once everything sent is delivered |
+| `(bred/process-kill! p)`          | `#t` if signaled: `SIGTERM`, then `SIGKILL` after two seconds       |
+| `(bred/process-alive? p)`         | `#t` until `#:on-exit` is due                                       |
+| `(bred/process-list)`             | Handles of all live processes                                       |
+
+Both `bred/process-run` and `bred/process-start` accept these options:
+
+- `#:stdin string` is written to the program, then its input is closed. Without it,
+  `bred/process-run` gives the program empty input and `bred/process-start` leaves input open.
+- `#:cwd dir` sets the directory to run in.
+- `#:env alist` adds or replaces variables, for example `'(("LC_ALL" . "C"))`.
+- `#:binary #t` delivers output as bytevectors. In strings, a NUL byte is shown as `U+FFFD`.
+
+`bred/process-start` also accepts `#:on-output`, `#:on-stderr`, and `#:on-exit`. Without
+`#:on-stderr`, error output goes to `#:on-output` too. Callbacks run on the main thread during editor
+updates (in `bred --mcp`, at the start of each `bred/eval_scheme` call), and a chunk never ends in the
+middle of a UTF-8 character. A program that cannot be started raises an error that names it. Processes
+still running when the editor exits are killed, so use `bred/process-run` or `--frames N` with
+`--headless --eval`.
+
 ## Visual Debugger (GDB & LLDB)
 
 Bred includes a zero-dependency, cross-platform visual debugger inspired by

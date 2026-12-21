@@ -412,6 +412,7 @@ void bred_editor_tick(BredEditor* ed) {
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
+    bred_process_poll(ed);
 }
 
 bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {

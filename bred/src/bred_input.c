@@ -4,6 +4,7 @@
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_process.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
 #include <math.h>

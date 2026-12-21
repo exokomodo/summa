@@ -303,7 +303,11 @@ static void test_process_callbacks_may_use_the_process_api(void) {
                                "(bred/process-start '(\"echo\" \"hi\") #:on-output (lambda (s) (car s))"
                                " #:on-exit (lambda (c) (set! done #t)))"));
         SUMMA_TEST_ASSERT(update_until(env, "done"));
-        SUMMA_TEST_ASSERT(strstr(env->ed.echo, "Process callback error") != nullptr);
+        const size_t log = bred_editor_find_buffer(&env->ed, "*messages*");
+        SUMMA_TEST_ASSERT_NEQ(BRED_INVALID_IDX, log);
+        char* text = bred_buffer_to_string(&env->ed.buffers[log], nullptr);
+        SUMMA_TEST_ASSERT(text && strstr(text, "Process callback error"));
+        free(text);
     }
 }
 
