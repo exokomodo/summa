@@ -34,7 +34,8 @@ C23 R7RS-small Scheme runtime built on:
   (`a+bi`, `@`), exact/inexact contagion, exact-preserving round-trip floating
   formatting, radix and `#e`/`#i` prefixes, `#!fold-case`/`#!no-fold-case`, datum
   labels (`#n=`/`#n#`), and cycle-aware `write` / `write-shared` /
-  `write-simple` / `display`.
+  `write-simple` / `display`. As an extension, `#:name` reads as
+  `(quote #:name)`, so calls can label arguments: `(f x #:stdin "text")`.
 - **Mutable pairs & UTF-8 containers**: heap-allocated `cons` cells with
   `set-car!`/`set-cdr!`, full Unicode UTF-8 characters and strings (`char*`,
   `string*`, UTF-8 conversions), vectors, bytevectors, and cycle-aware

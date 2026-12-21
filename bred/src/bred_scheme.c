@@ -8,6 +8,7 @@
 #include <bred/bred_bible.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_make.h>
+#include <bred/bred_process.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_syntax.h>
@@ -2407,6 +2408,13 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/project-set-transient-dir!", bred_scm_project_set_transient_dir},
         {"bred-project-clear-transient-dir!", bred_scm_project_clear_transient_dir},
         {"bred/project-clear-transient-dir!", bred_scm_project_clear_transient_dir},
+        {"bred/process-run", bred_scm_process_run},
+        {"bred/process-start", bred_scm_process_start},
+        {"bred/process-send!", bred_scm_process_send},
+        {"bred/process-close-stdin!", bred_scm_process_close_stdin},
+        {"bred/process-kill!", bred_scm_process_kill},
+        {"bred/process-alive?", bred_scm_process_alive},
+        {"bred/process-list", bred_scm_process_list},
     };
     KmHostNativeEntry lib_entries[sizeof(NATIVES) / sizeof(NATIVES[0])] = {};
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {

@@ -767,6 +767,20 @@ void test_scheme_read_r7rs_datum_labels() {
 
 #pragma endregion round trips
 
+static void test_scheme_read_keyword_evaluates_to_its_own_symbol(void) {
+    SCOPED_GLOBAL_ENV(env) {
+        SummaSchemeValue out = {};
+        SUMMA_TEST_ASSERT(!summa_scheme_eval_cstr(env, "(cadr (list 1 #:on-exit 2))", &out).had);
+        SUMMA_TEST_ASSERT_EQ(SummaSchemeSymbolType, out.type);
+        if (out.type == SummaSchemeSymbolType)
+            SUMMA_TEST_ASSERT_EQ_STR("#:on-exit", out.value.symbol.value->value);
+        summa_scheme_value_free(&out);
+    }
+    SummaSchemeValue out = {};
+    SUMMA_TEST_ASSERT(read_one("#:", &out).had);
+    SUMMA_TEST_ASSERT(read_one("#nope", &out).had);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("scheme.read", argc, argv);
 
@@ -849,6 +863,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_read_r7rs_pipes_quotes_bytevectors);
     SUMMA_TEST_RUN(test_scheme_read_r7rs_booleans_chars_strings_numbers);
     SUMMA_TEST_RUN(test_scheme_read_r7rs_datum_labels);
+    SUMMA_TEST_RUN(test_scheme_read_keyword_evaluates_to_its_own_symbol);
 
     return summa_test_end();
 }

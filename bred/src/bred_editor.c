@@ -4,6 +4,7 @@
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_make.h>
+#include <bred/bred_process.h>
 #include <terminal/terminal_kernel.h>
 #include <bred/bred_scheme.h>
 #include <bred/bred_shell.h>
@@ -411,6 +412,7 @@ void bred_editor_tick(BredEditor* ed) {
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
+    bred_process_poll(ed);
 }
 
 bool bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx) {
@@ -2868,6 +2870,7 @@ bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_pat
 void bred_editor_free(BredEditor* ed) {
     if (!ed)
         return;
+    bred_process_free(ed);
     bred_shell_free(ed);
     bred_dbg_free(ed);
     bred_bagit_free(ed);

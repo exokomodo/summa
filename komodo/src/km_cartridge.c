@@ -1815,6 +1815,14 @@ static KmHostValue km_scm_to_host_val(SummaSchemeValue v) {
             }
             advance_slow = !advance_slow;
         }
+        if (cur->type != SummaSchemeNullType && cur->type != SummaSchemePairType) {
+            /* Dotted: keep the tail, so an alist entry such as ("NAME" . "value") arrives as a KM_HOST_PAIR. */
+            KmHostValue acc = km_scm_to_host_val(*cur);
+            for (size_t i = lv.as.list.count; i > 0; --i)
+                acc = km_host_pair_new(lv.as.list.items[i - 1], acc);
+            free(lv.as.list.items);
+            return acc;
+        }
         return lv;
     }
     case SummaSchemeVectorType: {
