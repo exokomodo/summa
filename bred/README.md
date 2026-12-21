@@ -121,6 +121,8 @@ R7RS libraries seamlessly:
   `delete-duplicate-lines`, `count-words`, and `regex-occur`.
 - `(bred panel)` (defined in `bred/lisp/bred/panel.sld`) — `bred/open-panel!` shows clickable entries in a
   docked side window; `buffer-panel` is built on it.
+- `(summa ...)` — every summa binding, such as `(summa json)`, `(summa http client)`, and `(summa regex)`. See
+  [Summa libraries](lisp/EXTENDING.md#summa-libraries).
 
 See [`lisp/EXTENDING.md`](lisp/EXTENDING.md) for how to write an extension: commands, key bindings, hooks,
 reloading, worked examples, and a reference for every `bred/*` and `dbg/*` primitive.

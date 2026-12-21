@@ -34,6 +34,8 @@ cc_library(
         "src/bred_project.c",
         "src/bred_render.c",
         "src/bred_scheme.c",
+        "src/bred_scheme_libs.c",
+        "src/bred_scheme_libs_impl.c",
         "src/bred_shell.c",
         "src/bred_split.c",
         "src/bred_subprocess.c",
@@ -177,6 +179,21 @@ cc_test(
         "lisp/EXTENDING.md",
         "//komodo:tests/data/test_mono.ttf",
     ],
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
+    name = "bred_scheme_libs_test",
+    srcs = ["tests/bred_scheme_libs.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]) + ["lisp/EXTENDING.md"],
     deps = [
         ":core",
         "//:summa",
