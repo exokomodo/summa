@@ -73,7 +73,7 @@ uint32_t bred_ext_current(const BredEditor* ed) {
 /* ── Ownership ─── */
 
 static void bred_ext_cmd_remove(BredCommand* items, size_t* count, size_t i) {
-    km_host_value_free(&items[i].action);
+    bred_cmd_release(&items[i]);
     memmove(&items[i], &items[i + 1u], (*count - i - 1u) * sizeof(*items));
     (*count)--;
 }
@@ -107,8 +107,13 @@ static void bred_ext_unshadow_bind(BredExtState* st, const BredKeyChord* chord, 
     }
 }
 
-bool bred_ext_register_command(
-    BredEditor* ed, const char* name, const KmHostValue* action, const char* doc, const char* category, bool prompts) {
+bool bred_ext_register_command(BredEditor*        ed,
+                               const char*        name,
+                               const KmHostValue* action,
+                               const char*        doc,
+                               const char*        category,
+                               bool               prompts,
+                               const char*        prompt_labels) {
     BredExtState*  st    = ed->ext;
     const uint32_t owner = bred_ext_current(ed);
     if (st) {
@@ -120,13 +125,12 @@ bool bred_ext_register_command(
             if (!grown)
                 return false;
             st->shadow_cmds                         = grown;
-            BredCommand saved                       = *live;
-            saved.action                            = km_host_value_clone(&live->action);
-            st->shadow_cmds[st->shadow_cmd_count++] = saved;
+            st->shadow_cmds[st->shadow_cmd_count++] = bred_cmd_clone(live);
         }
         bred_ext_unshadow_cmd(st, name, owner);
     }
-    if (!bred_cmd_register_scheme(&ed->cmds, &ed->cmd_count, &ed->cmd_cap, name, action, doc, category, prompts))
+    if (!bred_cmd_register_scheme(
+            &ed->cmds, &ed->cmd_count, &ed->cmd_cap, name, action, doc, category, prompts, prompt_labels))
         return false;
     for (size_t i = 0; i < ed->cmd_count; ++i) {
         if (strcmp(ed->cmds[i].name, name) == 0)
@@ -185,9 +189,9 @@ static void bred_ext_drop_owner(BredEditor* ed, uint32_t owner) {
             bred_ext_cmd_remove(ed->cmds, &ed->cmd_count, i);
             continue;
         }
-        km_host_value_free(&ed->cmds[i].action);
-        ed->cmds[i]                    = st->shadow_cmds[s - 1u];
-        st->shadow_cmds[s - 1u].action = km_host_nil(); /* moved */
+        bred_cmd_release(&ed->cmds[i]);
+        ed->cmds[i]             = st->shadow_cmds[s - 1u];
+        st->shadow_cmds[s - 1u] = (BredCommand){0}; /* moved */
         bred_ext_cmd_remove(st->shadow_cmds, &st->shadow_cmd_count, s - 1u);
     }
     for (size_t i = ed->bind_count; i-- > 0;) {
@@ -238,7 +242,7 @@ static void* bred_ext_copy_array(const void* items, size_t count, size_t item_si
 static BredCommand* bred_ext_copy_cmds(const BredCommand* items, size_t count, bool* ok) {
     BredCommand* copy = bred_ext_copy_array(items, count, sizeof(*items), ok);
     for (size_t i = 0; copy && i < count; ++i)
-        copy[i].action = km_host_value_clone(&items[i].action);
+        copy[i] = bred_cmd_clone(&items[i]);
     return copy;
 }
 

@@ -130,9 +130,9 @@ reloading, worked examples, and a reference for every `bred/*` and `dbg/*` primi
 ### Defining Commands & Hooks
 
 `bred/define-command!` takes a name, a procedure of no arguments, and optionally a doc string, a
-category, and whether the command prompts for input. The command shows up in `M-x`, `help-menu`,
-`describe-command`, and `apropos-command` like a built-in one, and defining the same name again
-replaces it in place.
+category, and either whether the command prompts for input or a list of its prompts. The command
+shows up in `M-x`, `help-menu`, `describe-command`, and `apropos-command` like a built-in one, and
+defining the same name again replaces it in place.
 
 ```scheme
 (let ((runs 0))
@@ -164,7 +164,8 @@ Two procedures describe the running editor as association lists:
 ;; => ((key . "C-f") (command . "forward-char"))
 ```
 
-`prompts` is true when a command may wait for input before it finishes.
+`prompts` is true when a command may wait for input before it finishes, or the list of prompts it
+declared. The guide covers [prompting for input](lisp/EXTENDING.md#prompts).
 
 ### Running Programs
 

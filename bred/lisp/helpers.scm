@@ -1,5 +1,7 @@
 ; Bred Scheme helper routines
 
+(import (only (bred helpers) bred/message))
+
 (define (bred/word-count!)
   (let* ((txt (bred/buffer-text))
          (len (string-length txt)))

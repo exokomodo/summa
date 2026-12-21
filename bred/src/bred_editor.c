@@ -2032,21 +2032,15 @@ static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     bred_kmacro_abort_recording(ed);
     if (ed->kmacro_replaying)
         ed->bell_triggered = true;
-    ed->mouse_dragging_text    = false;
-    ed->mouse_drag_divider     = nullptr;
-    ed->mini_mode              = BRED_MINI_NONE;
-    ed->mini_input[0]          = '\0';
-    ed->mini_cursor            = 0;
-    ed->mini_select_all        = false;
-    ed->compile_pending_cmd[0] = '\0';
-    ed->compile_pending_dir[0] = '\0';
-    bred_minibuffer_clear_candidates(ed);
-    BredPane* ap = bred_editor_active_pane(ed);
+    ed->mouse_dragging_text = false;
+    ed->mouse_drag_divider  = nullptr;
+    BredPane* ap            = bred_editor_active_pane(ed);
     if (ap) {
         ap->mark_active     = false;
         ap->mark_from_shift = false;
     }
     snprintf(ed->echo, sizeof(ed->echo), "Quit");
+    bred_minibuffer_cancel(ed);
     return true;
 }
 static bool bred_cmd_quit_window(BredEditor* ed) {
@@ -2693,10 +2687,8 @@ static void bred_register_builtins(BredEditor* ed) {
     };
     for (size_t p = 0; p < sizeof(PROMPTS) / sizeof(PROMPTS[0]); ++p) {
         for (size_t i = 0; i < ed->cmd_count; ++i) {
-            if (strcmp(ed->cmds[i].name, PROMPTS[p].name) == 0) {
-                ed->cmds[i].prompts       = true;
-                ed->cmds[i].prompt_labels = PROMPTS[p].labels;
-            }
+            if (strcmp(ed->cmds[i].name, PROMPTS[p].name) == 0)
+                bred_cmd_set_prompts(&ed->cmds[i], true, PROMPTS[p].labels);
         }
     }
 }

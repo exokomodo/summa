@@ -40,8 +40,13 @@ uint32_t bred_ext_current(const BredEditor* ed);
 /* While an extension loads, finds `name` next to its file. */
 bool bred_ext_sibling(const BredEditor* ed, const char* name, char* out, size_t cap);
 
-bool bred_ext_register_command(
-    BredEditor* ed, const char* name, const KmHostValue* action, const char* doc, const char* category, bool prompts);
+bool bred_ext_register_command(BredEditor*        ed,
+                               const char*        name,
+                               const KmHostValue* action,
+                               const char*        doc,
+                               const char*        category,
+                               bool               prompts,
+                               const char*        prompt_labels);
 bool bred_ext_bind_key(BredEditor* ed, const char* spec, const char* cmd_name);
 
 #endif /* BRED_BRED_EXTENSION_H */
