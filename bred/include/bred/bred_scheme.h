@@ -15,12 +15,16 @@ void bred_scheme_free(BredEditor* ed);
 bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override);
 bool bred_scheme_load_file(BredEditor* ed, const char* path, char* err_buf, size_t err_cap);
 bool bred_scheme_reload_init(BredEditor* ed);
+/* Finds a file the way bred/load-file does: ~, the .scm suffix, and the load path. */
+bool bred_scheme_resolve_path(const BredEditor* ed, const char* req, char* out, size_t cap);
 
 int bred_scheme_run_hooks(BredEditor* ed, BredHookKind kind);
 /* Hook and command actions are a procedure (KM_HOST_PROC) or a legacy expression string (KM_HOST_STRING). */
-bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action);
-bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action_or_null);
-bool bred_scheme_run_action(BredEditor* ed, const KmHostValue* action, char* err_buf, size_t err_cap);
+bool        bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action);
+bool        bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* action_or_null);
+const char* bred_scheme_hook_name(BredHookKind kind);
+void        bred_scheme_drop_owner_hooks(BredEditor* ed, uint32_t owner);
+bool        bred_scheme_run_action(BredEditor* ed, const KmHostValue* action, char* err_buf, size_t err_cap);
 
 /* Calls a procedure with zero or one argument. `out` may be null; otherwise the caller frees it. */
 bool bred_scheme_call(BredEditor*        ed,

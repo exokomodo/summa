@@ -7,6 +7,7 @@
 #include <bred/bred_bagit.h>
 #include <bred/bred_bible.h>
 #include <bred/bred_dbg_scheme.h>
+#include <bred/bred_extension.h>
 #include <bred/bred_make.h>
 #include <bred/bred_popup.h>
 #include <bred/bred_process.h>
@@ -258,7 +259,7 @@ static bool bred_scheme_resolve_lisp_dir(BredEditor* ed, const char* override) {
     return false;
 }
 
-static bool bred_resolve_scheme_path(const BredEditor* ed, const char* req, char* out, size_t cap) {
+bool bred_scheme_resolve_path(const BredEditor* ed, const char* req, char* out, size_t cap) {
     if (!req || !*req || !out || cap == 0)
         return false;
 
@@ -334,7 +335,8 @@ bool bred_scheme_load_file(BredEditor* ed, const char* path, char* err_buf, size
         return false;
     }
     char resolved[BRED_PATH_CAP] = {0};
-    if (!bred_resolve_scheme_path(ed, path, resolved, sizeof(resolved))) {
+    if (!bred_ext_sibling(ed, path, resolved, sizeof(resolved)) &&
+        !bred_scheme_resolve_path(ed, path, resolved, sizeof(resolved))) {
         char msg[320];
         snprintf(msg, sizeof(msg), "load-file: cannot find '%.200s'", path);
         snprintf(ed->echo, sizeof(ed->echo), "%.240s", msg);
@@ -430,6 +432,8 @@ bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override) {
     const bool outer = bred_scheme_begin_init(ed);
     const bool ok    = bred_scheme_load_runtime_files(ed, lisp_dir_override);
     ed->loading_init = false; /* reload-init does not re-run the project config */
+    if (ok)
+        bred_ext_load_all(ed, false);
     if (ok && !ed->no_user_init)
         (void)bred_dbg_load_project_config(ed);
     ed->loading_init = outer;
@@ -462,24 +466,29 @@ bool bred_scheme_reload_init(BredEditor* ed) {
         bred_hooks_drop_stale_init(ed);
         snprintf(ed->echo, sizeof(ed->echo), "Reloaded Bred Scheme init");
         bred_editor_log(ed, ed->echo);
+        bred_ext_load_all(ed, true); /* extensions apply on top of init, as at startup */
     }
     return ok;
+}
+
+static const char* const BRED_HOOK_NAMES[BRED_HOOK_COUNT] = {
+    [BRED_HOOK_AFTER_SAVE] = "after-save-hook",
+    [BRED_HOOK_FIND_FILE]  = "find-file-hook",
+    [BRED_HOOK_MODE]       = "mode-hook",
+};
+
+const char* bred_scheme_hook_name(BredHookKind kind) {
+    return (size_t)kind < BRED_HOOK_COUNT ? BRED_HOOK_NAMES[kind] : "";
 }
 
 static bool bred_parse_hook_name(const char* name, BredHookKind* out) {
     if (!name || !out)
         return false;
-    if (strcmp(name, "after-save-hook") == 0) {
-        *out = BRED_HOOK_AFTER_SAVE;
-        return true;
-    }
-    if (strcmp(name, "find-file-hook") == 0) {
-        *out = BRED_HOOK_FIND_FILE;
-        return true;
-    }
-    if (strcmp(name, "mode-hook") == 0) {
-        *out = BRED_HOOK_MODE;
-        return true;
+    for (size_t h = 0; h < BRED_HOOK_COUNT; ++h) {
+        if (strcmp(name, BRED_HOOK_NAMES[h]) == 0) {
+            *out = (BredHookKind)h;
+            return true;
+        }
     }
     return false;
 }
@@ -533,10 +542,11 @@ bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* 
         return false;
     if (action->kind != KM_HOST_PROC && (action->kind != KM_HOST_STRING || !action->as.string || !*action->as.string))
         return false;
-    const uint32_t gen  = ed->loading_init ? ed->init_gen : 0u;
-    BredHookList*  list = &ed->hooks[kind];
+    const uint32_t gen   = ed->loading_init ? ed->init_gen : 0u;
+    const uint32_t owner = bred_ext_current(ed);
+    BredHookList*  list  = &ed->hooks[kind];
     for (size_t i = 0; i < list->count; ++i) {
-        if (bred_action_same(&list->items[i].action, action)) {
+        if (list->items[i].owner == owner && bred_action_same(&list->items[i].action, action)) {
             if (list->items[i].init_gen != 0u)
                 list->items[i].init_gen = gen;
             return true;
@@ -553,7 +563,7 @@ bool bred_scheme_add_hook(BredEditor* ed, BredHookKind kind, const KmHostValue* 
     KmHostValue held = km_host_value_clone(action);
     if (held.kind == KM_HOST_NIL)
         return false;
-    list->items[list->count++] = (BredHook){.action = held, .init_gen = gen};
+    list->items[list->count++] = (BredHook){.action = held, .init_gen = gen, .owner = owner};
     return true;
 }
 
@@ -572,13 +582,24 @@ bool bred_scheme_remove_hook(BredEditor* ed, BredHookKind kind, const KmHostValu
             bred_hook_remove_at(list, list->count - 1u);
         return true;
     }
-    for (size_t i = 0; i < list->count; ++i) {
+    bool removed = false;
+    for (size_t i = list->count; i-- > 0;) { /* one entry per owner */
         if (bred_action_same(&list->items[i].action, action_or_null)) {
             bred_hook_remove_at(list, i);
-            return true;
+            removed = true;
         }
     }
-    return false;
+    return removed;
+}
+
+void bred_scheme_drop_owner_hooks(BredEditor* ed, uint32_t owner) {
+    for (size_t h = 0; h < BRED_HOOK_COUNT; ++h) {
+        BredHookList* list = &ed->hooks[h];
+        for (size_t i = list->count; i-- > 0;) {
+            if (list->items[i].owner == owner)
+                bred_hook_remove_at(list, i);
+        }
+    }
 }
 
 /* A lambda is a new object on every load, so reloading init would stack duplicates without this. */
@@ -1579,9 +1600,7 @@ bred_scm_define_command(size_t argc, const KmHostValue* argv, KmHostValue* out, 
         return false;
     }
     const bool prompts = argc >= 5 && bred_hv_truthy(&argv[4]);
-    const bool ok =
-        bred_cmd_register_scheme(&ed->cmds, &ed->cmd_count, &ed->cmd_cap, name, &argv[1], doc, cat, prompts);
-    *out = km_host_bool(ok);
+    *out               = km_host_bool(bred_ext_register_command(ed, name, &argv[1], doc, cat, prompts));
     return true;
 }
 
@@ -1651,7 +1670,7 @@ bred_scm_bind_key(size_t argc, const KmHostValue* argv, KmHostValue* out, char* 
         snprintf(err, err_cap, "bred/bind-key! expects (chord-spec cmd-name)");
         return false;
     }
-    bool ok = bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, spec, cmd);
+    bool ok = bred_ext_bind_key(ed, spec, cmd);
     *out    = km_host_bool(ok);
     return true;
 }
@@ -1667,7 +1686,7 @@ bred_scm_bind_cx(size_t argc, const KmHostValue* argv, KmHostValue* out, char* e
     }
     char spec[64];
     snprintf(spec, sizeof(spec), "C-x %.48s", key);
-    bool ok = bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, spec, cmd);
+    bool ok = bred_ext_bind_key(ed, spec, cmd);
     *out    = km_host_bool(ok);
     return true;
 }
@@ -1731,6 +1750,59 @@ bred_scm_reload_init(size_t argc, const KmHostValue* argv, KmHostValue* out, cha
     (void)err;
     (void)err_cap;
     *out = km_host_bool(bred_scheme_reload_init(ud));
+    return true;
+}
+
+static bool
+bred_scm_list_extensions(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    *out = bred_ext_list(ud);
+    return true;
+}
+
+static bool bred_scm_ext_call(const char* prim,
+                              bool (*fn)(BredEditor*, const char*, char*, size_t),
+                              size_t             argc,
+                              const KmHostValue* argv,
+                              KmHostValue*       out,
+                              char*              err,
+                              size_t             err_cap,
+                              void*              ud) {
+    const char* name = argc >= 1 ? bred_hv_cstr(&argv[0]) : nullptr;
+    if (!name || !*name) {
+        snprintf(err, err_cap, "%s expects an extension name", prim);
+        return false;
+    }
+    *out = km_host_bool(true);
+    return fn(ud, name, err, err_cap);
+}
+
+static bool
+bred_scm_load_extension(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    return bred_scm_ext_call("bred/load-extension!", bred_ext_load, argc, argv, out, err, err_cap, ud);
+}
+
+static bool bred_scm_reload_extension(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    return bred_scm_ext_call("bred/reload-extension!", bred_ext_reload, argc, argv, out, err, err_cap, ud);
+}
+
+static bool bred_scm_unload_extension(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    return bred_scm_ext_call("bred/unload-extension!", bred_ext_unload, argc, argv, out, err, err_cap, ud);
+}
+
+static bool bred_scm_set_extension_auto_reload(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    if (argc < 1) {
+        snprintf(err, err_cap, "bred/set-extension-auto-reload! expects #t or #f");
+        return false;
+    }
+    bred_ext_set_auto_reload(ud, bred_hv_truthy(&argv[0]));
+    *out = km_host_bool(true);
     return true;
 }
 
@@ -2529,8 +2601,7 @@ static bool bred_host_alloc_dispatch(
         KmHostValue action = km_host_string_dup(rest);
         if (doc && action.as.string)
             action.as.string[doc - rest] = '\0';
-        bred_cmd_register_scheme(
-            &ed->cmds, &ed->cmd_count, &ed->cmd_cap, cname, &action, doc ? doc + 1 : nullptr, nullptr, false);
+        bred_ext_register_command(ed, cname, &action, doc ? doc + 1 : nullptr, nullptr, false);
         km_host_value_free(&action);
         *out_owned = bred_scm_strdup("ok");
         return true;
@@ -2543,7 +2614,7 @@ static bool bred_host_alloc_dispatch(
         }
         char spec[16];
         snprintf(spec, sizeof(spec), "C-x %c", (unsigned char)arg[0]);
-        bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, spec, sep + 1);
+        bred_ext_bind_key(ed, spec, sep + 1);
         *out_owned = bred_scm_strdup("ok");
         return true;
     }
@@ -2629,6 +2700,11 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/load-path", bred_scm_load_path},
         {"bred/add-load-path!", bred_scm_add_load_path},
         {"bred/reload-init!", bred_scm_reload_init},
+        {"bred/list-extensions", bred_scm_list_extensions},
+        {"bred/load-extension!", bred_scm_load_extension},
+        {"bred/reload-extension!", bred_scm_reload_extension},
+        {"bred/unload-extension!", bred_scm_unload_extension},
+        {"bred/set-extension-auto-reload!", bred_scm_set_extension_auto_reload},
         {"bred/add-hook!", bred_scm_add_hook},
         {"bred/remove-hook!", bred_scm_remove_hook},
         {"bred/run-hooks!", bred_scm_run_hooks},

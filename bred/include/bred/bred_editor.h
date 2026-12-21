@@ -101,6 +101,9 @@ typedef enum {
     BRED_MINI_BIBLE_CONFIRM_DOWNLOAD,
     BRED_MINI_BIBLE_SEARCH,
     BRED_MINI_BIBLE_LOAD_LOCAL,
+    BRED_MINI_EXT_LOAD,
+    BRED_MINI_EXT_RELOAD,
+    BRED_MINI_EXT_UNLOAD,
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
 
@@ -114,6 +117,7 @@ typedef enum {
 typedef struct {
     KmHostValue action;   /* procedure, or legacy expression string */
     uint32_t    init_gen; /* init load that added the hook; 0 when added outside init */
+    uint32_t    owner;    /* extension that added the hook (bred_extension.h), or 0 */
 } BredHook;
 
 typedef struct {
@@ -292,6 +296,7 @@ typedef struct BredEditor {
     struct BredDbgState*   dbg;
     struct BredBagitState* bagit;
     struct BredBibleState* bible;
+    struct BredExtState*   ext;
     uint32_t               dbg_cond_bp_id;
     bool                   windmove_shift_arrows;
 
@@ -507,9 +512,19 @@ bool bred_minibuffer_complete(BredEditor* ed);
 void bred_minibuffer_clear_candidates(BredEditor* ed);
 void bred_minibuffer_free(BredEditor* ed);
 void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input);
+void bred_minibuffer_prompt(const BredEditor* ed, char* out, size_t cap, bool* out_show_cursor);
+/* True while a command waits for input: an open minibuffer, or describe-key waiting for a chord. */
+bool bred_minibuffer_waiting(const BredEditor* ed);
+/* Answers the open prompt as if `text` replaced its contents and RET was pressed. Single-key prompts take the first
+ * character, describe-key takes a chord. False when nothing waits or `text` is too long for the minibuffer. */
+bool bred_minibuffer_answer(BredEditor* ed, const char* text);
+/* Leaves the open prompt as Escape would. */
+void bred_minibuffer_cancel(BredEditor* ed);
 bool bred_search_find_on_line(const char* text, size_t len, const char* query, size_t start_col, size_t* out_col);
 
 bool bred_show_help_text(BredEditor* ed, char* owned_text);
+/* Advances shells, compiles, debuggers, terminals and downloads. bred_editor_update calls it every frame. */
+void bred_editor_poll(BredEditor* ed);
 void bred_editor_update(BredEditor* ed, const KmInputState* input);
 void bred_editor_render(BredEditor* ed, KmEngine* engine);
 

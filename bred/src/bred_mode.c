@@ -1,4 +1,5 @@
 #include <bred/bred_editor.h>
+#include <bred/bred_extension.h>
 #include <bred/bred_mode.h>
 #include <bred/bred_scheme.h>
 #include <ctype.h>
@@ -180,6 +181,16 @@ static void bred_mode_release(BredMode* m) {
     km_host_value_free(&m->on_exit);
     bred_strs_free(m->owned_patterns);
     bred_strs_free(m->owned_shebangs);
+    if (m->shadowed)
+        bred_mode_release(m->shadowed);
+    free(m->shadowed);
+}
+
+static void bred_mode_bury(BredMode* m) {
+    bred_mode_release(m);
+    BredMode grave = {.parent = BRED_MODE_NONE, .dead = true};
+    memcpy(grave.name, m->name, sizeof(grave.name));
+    *m = grave;
 }
 
 void bred_modes_free(BredModeRegistry* reg) {
@@ -192,6 +203,135 @@ void bred_modes_free(BredModeRegistry* reg) {
     *reg = (BredModeRegistry){0};
 }
 
+static bool bred_strs_dup(char* const* strs, char*** out) {
+    size_t count = 0;
+    while (strs && strs[count])
+        count++;
+    *out = strs ? calloc(count + 1u, sizeof(**out)) : nullptr;
+    for (size_t i = 0; *out && i < count; ++i) {
+        const size_t n = strlen(strs[i]) + 1u;
+        if (!((*out)[i] = malloc(n)))
+            return false;
+        memcpy((*out)[i], strs[i], n);
+    }
+    return !strs || *out;
+}
+
+/* Whatever the result, `out` can be released. */
+static bool bred_mode_copy(const BredMode* m, BredMode* out) {
+    *out          = *m;
+    out->on_enter = km_host_value_clone(&m->on_enter);
+    out->on_exit  = km_host_value_clone(&m->on_exit);
+    out->shadowed = nullptr;
+    bool ok       = bred_strs_dup(m->owned_patterns, &out->owned_patterns);
+    ok            = bred_strs_dup(m->owned_shebangs, &out->owned_shebangs) && ok;
+    if (m->owned_patterns)
+        out->patterns = (const char* const*)out->owned_patterns;
+    if (m->owned_shebangs)
+        out->shebangs = (const char* const*)out->owned_shebangs;
+    if (ok && m->shadowed) {
+        out->shadowed = calloc(1u, sizeof(*out->shadowed));
+        ok            = out->shadowed && bred_mode_copy(m->shadowed, out->shadowed);
+    }
+    return ok;
+}
+
+bool bred_modes_copy(const BredModeRegistry* reg, BredModeRegistry* out) {
+    *out = (BredModeRegistry){
+        .items   = calloc(reg->count, sizeof(*reg->items)),
+        .keymaps = calloc(reg->keymap_count + 1u, sizeof(*reg->keymaps)),
+    };
+    bool ok = out->items && out->keymaps;
+    while (ok && out->count < reg->count) {
+        ok = bred_mode_copy(&reg->items[out->count], &out->items[out->count]);
+        out->count++;
+    }
+    while (ok && out->keymap_count < reg->keymap_count) {
+        const BredKeymap* src = &reg->keymaps[out->keymap_count];
+        BredKeymap*       dst = &out->keymaps[out->keymap_count++];
+        if (src->count == 0u)
+            continue;
+        dst->binds = malloc(src->count * sizeof(*dst->binds));
+        ok         = dst->binds != nullptr;
+        if (ok) {
+            memcpy(dst->binds, src->binds, src->count * sizeof(*dst->binds));
+            dst->count = dst->cap = src->count;
+        }
+    }
+    if (!ok)
+        bred_modes_free(out);
+    return ok;
+}
+
+void bred_modes_restore(BredModeRegistry* reg, BredModeRegistry* copy) {
+    for (size_t i = 0; i < reg->count; ++i) {
+        if (i >= copy->count) {
+            bred_mode_bury(&reg->items[i]);
+            continue;
+        }
+        bred_mode_release(&reg->items[i]);
+        reg->items[i] = copy->items[i];
+    }
+    for (size_t i = 0; i < reg->keymap_count; ++i) {
+        free(reg->keymaps[i].binds);
+        reg->keymaps[i] = i < copy->keymap_count ? copy->keymaps[i] : (BredKeymap){0};
+    }
+    free(copy->items);
+    free(copy->keymaps);
+    *copy = (BredModeRegistry){0};
+}
+
+/* True when `mode` is `target` or one of its descendants, also through dead modes, which can come back. */
+static bool bred_mode_descends(const BredModeRegistry* reg, BredMajorMode mode, BredMajorMode target) {
+    while (mode < reg->count && mode != target)
+        mode = reg->items[mode].parent;
+    return mode == target;
+}
+
+static void bred_mode_unshadow(BredMode* top, uint32_t owner) {
+    for (BredMode** at = &top->shadowed; *at; at = &(*at)->shadowed) {
+        BredMode* m = *at;
+        if (m->owner != owner)
+            continue;
+        *at         = m->shadowed;
+        m->shadowed = nullptr;
+        bred_mode_release(m);
+        free(m);
+        return;
+    }
+}
+
+void bred_modes_drop_owner(BredModeRegistry* reg, uint32_t owner) {
+    for (size_t i = 0; i < reg->count; ++i) {
+        BredMode* top = &reg->items[i];
+        bred_mode_unshadow(top, owner);
+        if (top->dead || top->owner != owner)
+            continue;
+        BredMode* under = top->shadowed;
+        if (!under) {
+            bred_mode_bury(top);
+            continue;
+        }
+        top->shadowed = nullptr;
+        bred_mode_release(top);
+        *top = *under;
+        free(under);
+        /* Its parent may have come to inherit from it while it was covered. */
+        const BredMajorMode parent = top->parent;
+        top->parent                = BRED_MODE_NONE;
+        if (parent < reg->count && !bred_mode_descends(reg, parent, (BredMajorMode)i))
+            top->parent = parent;
+    }
+    for (size_t i = 0; i < reg->keymap_count; ++i) {
+        BredKeymap* km = &reg->keymaps[i];
+        bred_keymap_drop_owner(km->binds, &km->count, owner);
+        if (km->count == 0u) {
+            free(km->binds);
+            *km = (BredKeymap){0};
+        }
+    }
+}
+
 static size_t bred_mode_count(const BredModeRegistry* reg) {
     return reg ? reg->count : BRED_MODE_BUILTIN_COUNT;
 }
@@ -201,6 +341,17 @@ const BredMode* bred_mode_get(const BredModeRegistry* reg, BredMajorMode mode) {
     return &items[mode < bred_mode_count(reg) ? mode : BRED_MODE_FUNDAMENTAL];
 }
 
+static bool bred_mode_usable(const BredModeRegistry* reg, BredMajorMode mode, bool minor) {
+    return mode < bred_mode_count(reg) && !bred_mode_get(reg, mode)->dead && bred_mode_get(reg, mode)->minor == minor;
+}
+
+/* The parent, or BRED_MODE_NONE while no major mode has that name. */
+static BredMajorMode bred_mode_parent(const BredModeRegistry* reg, BredMajorMode mode) {
+    const BredMajorMode parent = bred_mode_get(reg, mode)->parent;
+    return bred_mode_usable(reg, parent, false) ? parent : BRED_MODE_NONE;
+}
+
+/* Also finds dead modes. */
 static bool bred_mode_find_named(const BredModeRegistry* reg, const char* name, BredMajorMode* out) {
     for (BredMajorMode i = 0; i < bred_mode_count(reg); ++i) {
         if (bred_mode_streq_ci(bred_mode_get(reg, i)->name, name)) {
@@ -215,7 +366,7 @@ bool bred_mode_find(const BredModeRegistry* reg, const char* name, BredMajorMode
     if (!name || !out)
         return false;
     if (bred_mode_find_named(reg, name, out))
-        return true;
+        return !bred_mode_get(reg, *out)->dead;
     for (BredMajorMode i = 0; i < bred_mode_count(reg); ++i) {
         const char* const* alias = bred_mode_get(reg, i)->aliases;
         while (alias && *alias && !bred_mode_streq_ci(*alias, name))
@@ -230,7 +381,7 @@ bool bred_mode_find(const BredModeRegistry* reg, const char* name, BredMajorMode
 
 BredMajorMode bred_mode_language(const BredModeRegistry* reg, BredMajorMode mode) {
     while (mode >= BRED_MODE_BUILTIN_COUNT && mode < bred_mode_count(reg))
-        mode = bred_mode_get(reg, mode)->parent;
+        mode = bred_mode_parent(reg, mode);
     return mode < BRED_MODE_BUILTIN_COUNT ? mode : BRED_MODE_FUNDAMENTAL;
 }
 
@@ -382,14 +533,14 @@ static bool bred_buffer_callback(BredEditor* ed, uint64_t id, const KmHostValue*
 static void bred_mode_enter_chain(BredEditor* ed, uint64_t id, BredMajorMode mode, BredMajorMode target) {
     if (mode >= ed->modes.count)
         return;
-    bred_mode_enter_chain(ed, id, ed->modes.items[mode].parent, target);
+    bred_mode_enter_chain(ed, id, bred_mode_parent(&ed->modes, mode), target);
     const BredBuffer* buf = bred_buffer_by_id(ed, id);
     if (buf && buf->mode == target)
         (void)bred_buffer_callback(ed, id, &ed->modes.items[mode].on_enter, "Mode");
 }
 
 static void bred_mode_exit_chain(BredEditor* ed, uint64_t id, BredMajorMode mode) {
-    for (; mode < ed->modes.count; mode = ed->modes.items[mode].parent)
+    for (; mode < ed->modes.count; mode = bred_mode_parent(&ed->modes, mode))
         (void)bred_buffer_callback(ed, id, &ed->modes.items[mode].on_exit, "Mode");
 }
 
@@ -444,6 +595,20 @@ void bred_editor_leave_modes(BredEditor* ed, uint64_t buffer_id) {
         bred_mode_exit_chain(ed, buffer_id, buf->mode);
 }
 
+void bred_editor_settle_modes(BredEditor* ed) {
+    for (size_t i = 0; i < ed->buffer_count; ++i) {
+        BredBuffer* buf = &ed->buffers[i];
+        if (!bred_mode_usable(&ed->modes, buf->mode, false))
+            buf->mode = BRED_MODE_FUNDAMENTAL;
+        size_t kept = 0;
+        for (size_t m = 0; m < buf->minor_count; ++m) {
+            if (bred_mode_usable(&ed->modes, buf->minors[m], true))
+                buf->minors[kept++] = buf->minors[m];
+        }
+        buf->minor_count = kept;
+    }
+}
+
 bool bred_editor_run_revert(BredEditor* ed, uint64_t buffer_id) {
     bred_editor_sync_buf_from_pane(ed);
     BredBuffer* buf = bred_buffer_by_id(ed, buffer_id);
@@ -485,7 +650,8 @@ bool bred_key_layer_at(const BredEditor* ed, const BredBuffer* buf, size_t index
         if (bred_key_layer_of(ed, buf->minors[i - 1u], out) && at++ == index)
             return true;
     }
-    for (BredMajorMode m = buf ? buf->mode : BRED_MODE_NONE; m < ed->modes.count; m = ed->modes.items[m].parent) {
+    for (BredMajorMode m = buf ? buf->mode : BRED_MODE_NONE; m < ed->modes.count;
+         m               = bred_mode_parent(&ed->modes, m)) {
         if (bred_key_layer_of(ed, m, out) && at++ == index)
             return true;
     }
@@ -520,8 +686,8 @@ static bool bred_mode_keymap_arg(const BredModeRegistry* reg, const KmHostValue*
     return v->kind == KM_HOST_INT && v->as.integer >= 1 && (uint64_t)v->as.integer <= reg->keymap_count;
 }
 
-/* ponytail: keymaps live until the editor exits, so each reload-init leaves its old ones behind. Give handles a
- * reference count if init files ever build enough of them to matter. */
+/* ponytail: a keymap lives until the editor exits, so each reload-init leaves its old ones behind, and each reload of
+ * an extension leaves an empty one. Give handles a reference count if that ever amounts to something. */
 bool bred_scm_make_keymap(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     (void)argc;
@@ -545,7 +711,7 @@ bool bred_scm_keymap_set(size_t argc, const KmHostValue* argv, KmHostValue* out,
         return false;
     }
     BredKeymap* km = &reg->keymaps[argv[0].as.integer - 1];
-    *out           = km_host_bool(bred_keymap_bind_str(&km->binds, &km->count, &km->cap, chord, cmd));
+    *out = km_host_bool(bred_keymap_bind_owned(&km->binds, &km->count, &km->cap, chord, cmd, bred_ext_current(ud)));
     return true;
 }
 
@@ -627,8 +793,10 @@ static bool bred_scm_define(
         }
     }
 
-    BredMajorMode idx = (BredMajorMode)reg->count;
-    if (bred_mode_find_named(reg, name, &idx) && reg->items[idx].minor != minor) {
+    BredMajorMode  idx   = (BredMajorMode)reg->count;
+    const uint32_t owner = bred_ext_current(ed);
+    const bool     known = bred_mode_find_named(reg, name, &idx) && !reg->items[idx].dead;
+    if (known && reg->items[idx].minor != minor) {
         snprintf(err, err_cap, "%s: %s is a %s mode", who, reg->items[idx].name, minor ? "major" : "minor");
         return false;
     }
@@ -636,19 +804,18 @@ static bool bred_scm_define(
     if (idx < BRED_MODE_BUILTIN_COUNT)
         next = BRED_BUILTIN_MODES[idx];
     else
-        snprintf(next.name, sizeof(next.name), "%s", idx < reg->count ? reg->items[idx].name : name);
+        snprintf(next.name, sizeof(next.name), "%s", known ? reg->items[idx].name : name);
     next.minor = minor;
+    next.owner = owner;
     if (opts[PARENT].value) {
         const char* parent = opts[PARENT].value->as.string;
         if (!bred_mode_find(reg, parent, &next.parent) || reg->items[next.parent].minor) {
             snprintf(err, err_cap, "%s: no major mode named %.64s", who, parent);
             return false;
         }
-        for (BredMajorMode p = next.parent; p < reg->count; p = reg->items[p].parent) {
-            if (p == idx) {
-                snprintf(err, err_cap, "%s: %s would inherit from itself", who, next.name);
-                return false;
-            }
+        if (bred_mode_descends(reg, next.parent, idx)) {
+            snprintf(err, err_cap, "%s: %s would inherit from itself", who, next.name);
+            return false;
         }
     }
     if (opts[KEYMAP].value)
@@ -664,15 +831,27 @@ static bool bred_scm_define(
         ok            = bred_strs_copy(opts[SHEBANGS].value, &next.owned_shebangs);
         next.shebangs = (const char* const*)next.owned_shebangs;
     }
+    BredMode* under = nullptr;
+    if (ok && known && reg->items[idx].owner != owner) {
+        under = malloc(sizeof(*under));
+        ok    = under != nullptr;
+    }
     if (!ok) {
         bred_mode_release(&next);
         snprintf(err, err_cap, "out of memory");
         return false;
     }
-    if (idx < reg->count)
+    if (under) {
+        *under        = reg->items[idx];
+        next.shadowed = under;
+        bred_mode_unshadow(&next, owner);
+    } else if (idx < reg->count) {
+        next.shadowed            = reg->items[idx].shadowed;
+        reg->items[idx].shadowed = nullptr;
         bred_mode_release(&reg->items[idx]);
-    else
+    } else {
         reg->count++;
+    }
     reg->items[idx] = next;
     *out            = km_host_bool(true);
     return true;

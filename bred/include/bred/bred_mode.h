@@ -19,8 +19,9 @@ enum {
     BRED_MODE_NAME_CAP = 64,
 };
 
-/* One registry entry. String lists end with a null pointer, and may be null themselves. */
-typedef struct {
+/* One registry entry. It carries the extension that defined it, and keeps the definition it replaced from a different
+ * owner, as bred_extension.h describes. String lists end with a null pointer, and may be null themselves. */
+typedef struct BredMode {
     char               name[BRED_MODE_NAME_CAP];
     const char* const* aliases;
     const char* const* patterns; /* "*.ext" ignores case; anything else is a glob on the file name */
@@ -33,6 +34,9 @@ typedef struct {
     KmHostValue        on_exit;
     char**             owned_patterns;
     char**             owned_shebangs;
+    uint32_t           owner;    /* extension that defined it, or 0 */
+    struct BredMode*   shadowed; /* owned; at most one definition per owner */
+    bool               dead;     /* only the name is left, until a mode of that name is defined again */
 } BredMode;
 
 typedef struct {
@@ -41,8 +45,9 @@ typedef struct {
     size_t          cap;
 } BredKeymap;
 
-/* Starts out holding the built-in modes at their BRED_MODE_* index. Entries are never removed, so an index stays
- * valid. Every `const BredModeRegistry*` parameter also accepts null, meaning the built-in modes alone. */
+/* Starts out holding the built-in modes at their BRED_MODE_* index. Removing a mode only marks its entry dead, so an
+ * index stays valid, and a reload that defines the mode again finds its buffers still in it. Every `const
+ * BredModeRegistry*` parameter also accepts null, meaning the built-in modes alone. */
 typedef struct BredModeRegistry {
     BredMode*   items;
     size_t      count;
@@ -59,6 +64,13 @@ typedef struct {
 
 bool bred_modes_init(BredModeRegistry* reg);
 void bred_modes_free(BredModeRegistry* reg);
+bool bred_modes_copy(const BredModeRegistry* reg, BredModeRegistry* out);
+/* Puts back a copy, consuming it. What was added since stays as dead modes and empty keymaps. */
+void bred_modes_restore(BredModeRegistry* reg, BredModeRegistry* copy);
+/* Removes the modes and the keymap entries of an extension, uncovering what they replaced. */
+void bred_modes_drop_owner(BredModeRegistry* reg, uint32_t owner);
+/* Takes every buffer out of modes that no longer exist, without running callbacks. */
+void bred_editor_settle_modes(struct BredEditor* ed);
 
 /* Never null: an index out of range gives Fundamental. */
 const BredMode* bred_mode_get(const BredModeRegistry* reg, BredMajorMode mode);

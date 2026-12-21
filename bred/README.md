@@ -104,7 +104,7 @@ workspace root), registers `bred/lisp/` (with runfiles fallbacks) and `$HOME/.br
 library search paths via `km_cartridge_add_library_path`, and loads `init.scm`. `init.scm` modularly
 loads `helpers.scm`, `theme.scm`, `modes.scm`, `commands.scm`, `keybindings.scm`, and `scratch.scm` via
 `(bred/load-file ...)`. User configuration is loaded automatically from `~/.config/bred/init.scm` or
-`~/.bred.scm` unless `-q` is passed.
+`~/.bred.scm` unless `-q` is passed, followed by the [extensions](#extensions) directory.
 
 ### R7RS `.sld` Modules (`(bred core)`, `(bred helpers)`, `(bred extras)`, `(bred panel)`)
 
@@ -176,6 +176,11 @@ fills and `M-x revert-buffer` refreshes. See "Modes" in [`lisp/EXTENDING.md`](li
 `bred/process-run` runs a program and waits for its result; `bred/process-start` runs one in the
 background and hands its output to Scheme callbacks. Both take a list of strings and use no shell. See
 "Processes" in [`lisp/EXTENDING.md`](lisp/EXTENDING.md).
+
+### Extensions
+
+Every `NAME.scm` and `NAME/main.scm` in `~/.config/bred/extensions/` is loaded at startup and reloaded when it changes on
+disk. See [Extensions](lisp/EXTENDING.md#extensions) in the guide.
 
 ## Visual Debugger (GDB & LLDB)
 
@@ -269,22 +274,50 @@ auto-loaded on startup when `-q` is not passed).
 
 When embedded inside `studio/`, Bred renders the toolbar and sidebar within its pane
 bounds, appends `| dbg:<state>` to the pane status line, persists breakpoints/watches/
-source maps/sidebar layout in DRON `BredSession`, and registers 16 MCP tools (also served standalone by
-`bred --mcp`):
+source maps/sidebar layout in DRON `BredSession`, and registers 10 MCP tools. `bred --mcp` serves the same 10 and
+nothing else:
 
-- `bred/list_buffers`
-- `bred/open_file` (`path`)
-- `bred/get_text` (optional `buffer`)
-- `bred/set_text` (`text`, optional `buffer`)
-- `bred/save` (optional `path`)
-- `bred/eval_scheme` (`expr`)
-- `bred/diagnostics`
-- `bred/open_term`
-- `bred/dbg_launch` (`program`, optional `args`, `backend`, `cwd`, `stop_on_entry`)
-- `bred/dbg_stop`
-- `bred/dbg_step` (`mode`: `"over"`, `"into"`, or `"out"`)
-- `bred/dbg_continue`
-- `bred/dbg_toggle_breakpoint` (`file`, `line`)
-- `bred/dbg_locals`
-- `bred/dbg_stack`
-- `bred/dbg_watch_eval` (`expr`, optional `scheme`)
+| Tool                    | Arguments                                         | Purpose                                         |
+| ----------------------- | ------------------------------------------------- | ----------------------------------------------- |
+| `bred/list_commands`    | optional `filter`                                 | Name, doc, category, keys, prompts per command  |
+| `bred/run_command`      | `name`, optional `inputs`                         | Run any command as `M-x` would                  |
+| `bred/describe_command` | `name`                                            | One command's full doc                          |
+| `bred/list_buffers`     |                                                   | Open buffers with line counts                   |
+| `bred/open_file`        | `path`                                            | Open a file                                     |
+| `bred/get_text`         | optional `buffer`, `start_line`, `line_count`     | Read a buffer, or a range of its lines          |
+| `bred/set_text`         | `text`, optional `buffer`                         | Replace a buffer's text                         |
+| `bred/save`             | optional `path`                                   | Save the active buffer                          |
+| `bred/eval_scheme`      | `expr`                                            | Evaluate Scheme in the editor                   |
+| `bred/diagnostics`      |                                                   | Count diagnostics                               |
+
+There is no tool per command. Built-in and Scheme-defined commands all run through `bred/run_command`, and anything
+that returns data goes through `bred/eval_scheme`.
+
+`filter` keeps commands whose name or category contains the text, ignoring case. When a response fills up, `omitted`
+says how many matches were left out.
+
+`inputs` answers the command's prompts in order. Each entry replaces the prompt's default text and submits it; yes/no
+and register prompts read its first character, and `describe-key` takes a chord such as `"C-x C-f"`:
+
+```json
+{ "name": "query-replace", "inputs": ["foo", "bar", "!"] }
+```
+
+The result is JSON with the echo area `message`, the `buffer`, and point as a 1-based `line` and 0-based `column` in
+bytes. It adds `error` on failure, and `unused_inputs` when the command asked for less than it was given. A command
+that asks for more is canceled, with the prompt it stopped at in `unanswered_prompt`. An unknown name returns the
+closest matches.
+
+The debugger has no tools of its own:
+
+| To                    | Use                                                                           |
+| --------------------- | ----------------------------------------------------------------------------- |
+| Open a terminal       | `run_command` `term`                                                          |
+| Launch                | `(dbg/launch! program [args [backend [cwd [stop-on-entry?]]]])`               |
+| See why it failed     | `(dbg/last-error)`                                                            |
+| Step, continue, stop  | `run_command` `dbg-step-over`, `-into`, `-out`, `dbg-continue`, `dbg-stop`    |
+| Toggle a breakpoint   | `(dbg/toggle-breakpoint! file line)`                                          |
+| Read locals and stack | `(dbg/describe-locals)`, `(dbg/stack)`                                        |
+| Evaluate in the frame | `(dbg/eval "count * 2")`, `(dbg/eval-scheme "(* vx vy)")`                     |
+
+Expressions in this table run through `bred/eval_scheme`.

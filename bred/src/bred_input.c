@@ -4,6 +4,7 @@
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
+#include <bred/bred_extension.h>
 #include <bred/bred_popup.h>
 #include <bred/bred_process.h>
 #include <bred/bred_scheme.h>
@@ -670,20 +671,27 @@ static bool bred_minor_mode_claims(BredEditor* ed, const KmInputState* input) {
     return bred_key_resolve(ed, seq, (uint8_t)(pending + 1u), &cmd, &layer) != BRED_KEY_UNBOUND && layer.minor;
 }
 
-void bred_editor_update(BredEditor* ed, const KmInputState* input) {
-    if (!ed || !input)
+void bred_editor_poll(BredEditor* ed) {
+    if (!ed)
         return;
-    ed->update_tick++;
     bred_shell_poll(ed);
     bred_project_compile_poll(ed);
     bred_bagit_poll(ed);
     bred_bible_poll(ed);
     bred_process_poll(ed);
     bred_dbg_poll(ed);
+    bred_ext_poll(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)
             terminal_kernel_pump(ed->buffers[i].term);
     }
+}
+
+void bred_editor_update(BredEditor* ed, const KmInputState* input) {
+    if (!ed || !input)
+        return;
+    ed->update_tick++;
+    bred_editor_poll(ed);
     bred_editor_ensure_layout(ed);
     bred_kmacro_record_input(ed, input);
 

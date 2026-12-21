@@ -26,7 +26,7 @@ static bool bred_streq_ci(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
-static bool bred_strstr_ci(const char* hay, const char* needle) {
+bool bred_strstr_ci(const char* hay, const char* needle) {
     if (!needle || !*needle)
         return true;
     if (!hay)
@@ -408,6 +408,76 @@ const BredCommand* bred_cmd_find(const BredCommand* cmds, size_t count, const ch
     return nullptr;
 }
 
+static size_t bred_edit_distance(const char* a, const char* b) {
+    enum {
+        NAME_MAX_LEN = sizeof(((BredCommand*)nullptr)->name)
+    };
+    const size_t alen = strlen(a);
+    const size_t blen = strlen(b);
+    if (alen >= NAME_MAX_LEN || blen >= NAME_MAX_LEN)
+        return SIZE_MAX;
+    size_t row[NAME_MAX_LEN];
+    for (size_t j = 0; j <= blen; ++j)
+        row[j] = j;
+    for (size_t i = 1; i <= alen; ++i) {
+        size_t diag = row[0];
+        row[0]      = i;
+        for (size_t j = 1; j <= blen; ++j) {
+            const size_t subst = diag + (a[i - 1u] != b[j - 1u] ? 1u : 0u);
+            const size_t gap   = (row[j] < row[j - 1u] ? row[j] : row[j - 1u]) + 1u;
+            diag               = row[j];
+            row[j]             = subst < gap ? subst : gap;
+        }
+    }
+    return row[blen];
+}
+
+void bred_cmd_suggest(const BredCommand* cmds, size_t count, const char* name, char* out, size_t cap) {
+    enum {
+        SUGGEST_MAX = 5
+    };
+    if (!out || cap == 0)
+        return;
+    out[0] = '\0';
+    if (!cmds || !name || !*name)
+        return;
+    const size_t typo_max           = strlen(name) / 4u + 1u;
+    const char*  best[SUGGEST_MAX]  = {};
+    size_t       score[SUGGEST_MAX] = {};
+    size_t       kept               = 0;
+    for (size_t i = 0; i < count; ++i) {
+        /* Typos rank by distance, ahead of commands that merely contain the name. */
+        size_t s = bred_edit_distance(name, cmds[i].name);
+        if (s > typo_max) {
+            if (!bred_strstr_ci(cmds[i].name, name))
+                continue;
+            s = typo_max + 1u;
+        }
+        size_t at = kept;
+        while (at > 0 && score[at - 1u] > s)
+            at--;
+        if (at == SUGGEST_MAX)
+            continue;
+        if (kept < SUGGEST_MAX)
+            kept++;
+        for (size_t j = kept - 1u; j > at; --j) {
+            best[j]  = best[j - 1u];
+            score[j] = score[j - 1u];
+        }
+        best[at]  = cmds[i].name;
+        score[at] = s;
+    }
+    size_t pos = 0;
+    for (size_t i = 0; i < kept; ++i) {
+        const int n = snprintf(out + pos, cap - pos, "%s%s", i > 0 ? ", " : "", best[i]);
+        if (n < 0 || pos + (size_t)n >= cap) {
+            out[pos] = '\0';
+            return;
+        }
+        pos += (size_t)n;
+    }
+}
+
 void bred_cmds_free(BredCommand* cmds, size_t count) {
     if (!cmds)
         return;
@@ -446,8 +516,50 @@ bool bred_keymap_bind(BredKeyBinding** binds, size_t* count, size_t* cap, BredKe
     }
     BredKeyBinding* slot = &(*binds)[(*count)++];
     slot->chord          = chord;
+    slot->owner          = 0u;
     snprintf(slot->cmd_name, sizeof(slot->cmd_name), "%.63s", cmd_name);
     return true;
+}
+
+bool bred_keymap_bind_owned(
+    BredKeyBinding** binds, size_t* count, size_t* cap, const char* spec, const char* cmd_name, uint32_t owner) {
+    BredKeyChord chord = {0};
+    if (!bred_key_parse_chord(spec, &chord))
+        return false;
+    size_t top = 0;
+    while (top < *count && !bred_chords_equal((*binds)[top].chord, chord))
+        top++;
+    if (top == *count || (*binds)[top].owner == owner) {
+        if (!bred_keymap_bind(binds, count, cap, chord, cmd_name))
+            return false;
+        (*binds)[top].owner = owner;
+        return true;
+    }
+    BredKeyBinding* grown = realloc(*binds, (*count + 1u) * sizeof(*grown));
+    if (!grown)
+        return false;
+    *binds = grown;
+    *cap   = *count + 1u;
+    memmove(&grown[1], grown, *count * sizeof(*grown));
+    (*count)++;
+    grown[0] = (BredKeyBinding){.chord = chord, .owner = owner};
+    snprintf(grown[0].cmd_name, sizeof(grown[0].cmd_name), "%.63s", cmd_name);
+    for (size_t i = *count; i-- > 1u;) {
+        if (grown[i].owner == owner && bred_chords_equal(grown[i].chord, chord)) {
+            memmove(&grown[i], &grown[i + 1u], (*count - i - 1u) * sizeof(*grown));
+            (*count)--;
+        }
+    }
+    return true;
+}
+
+void bred_keymap_drop_owner(BredKeyBinding* binds, size_t* count, uint32_t owner) {
+    size_t kept = 0;
+    for (size_t i = 0; i < *count; ++i) {
+        if (binds[i].owner != owner)
+            binds[kept++] = binds[i];
+    }
+    *count = kept;
 }
 
 bool bred_keymap_bind_str(BredKeyBinding** binds, size_t* count, size_t* cap, const char* spec, const char* cmd_name) {
@@ -623,7 +735,12 @@ char* bred_help_build_bindings(const BredCommand*  cmds,
             bred_tb_appendf(&tb, "\nGlobal\n");
         for (size_t i = 0; i < layer->count; ++i) {
             const BredKeyBinding* bind = &layer->binds[i];
-            char                  cstr[64];
+            size_t                over = 0;
+            while (over < i && !bred_chords_equal(layer->binds[over].chord, bind->chord))
+                over++;
+            if (over < i)
+                continue; /* covered by the binding of another owner */
+            char cstr[64];
             bred_key_format_chord(bind->chord, cstr, sizeof(cstr));
             const BredCommand* cmd = bred_cmd_find(cmds, cmd_count, bind->cmd_name);
             bred_tb_appendf(&tb, "%-20s %-28s %s\n", cstr, bind->cmd_name, cmd ? cmd->doc : "");
@@ -646,6 +763,16 @@ char* bred_help_build_command(const BredCommand* cmd, const BredKeyBinding* bind
     bred_tb_appendf(&tb, "Category : %s\n", cmd->category);
     bred_tb_appendf(&tb, "Bindings : %s\n", kbuf);
     bred_tb_appendf(&tb, "Summary  : %s\n", cmd->doc[0] ? cmd->doc : "(no documentation)");
+    if (cmd->prompts) {
+        bred_tb_appendf(&tb, "Prompts  : ");
+        for (const char* p = cmd->prompt_labels ? cmd->prompt_labels : "(unspecified)"; *p; ++p) {
+            if (*p == '|')
+                bred_tb_appendf(&tb, ", then ");
+            else
+                bred_tb_appendf(&tb, "%c", *p);
+        }
+        bred_tb_appendf(&tb, "\n");
+    }
     if (cmd->is_scheme)
         bred_tb_appendf(
             &tb, "Scheme   : %s\n", cmd->action.kind == KM_HOST_STRING ? cmd->action.as.string : "#<procedure>");
