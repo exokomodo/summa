@@ -607,19 +607,27 @@ char* bred_help_build_menu(const BredCommand* cmds, size_t cmd_count, const Bred
     return tb.buf;
 }
 
-char* bred_help_build_bindings(const BredCommand*    cmds,
-                               size_t                cmd_count,
-                               const BredKeyBinding* binds,
-                               size_t                bind_count) {
+char* bred_help_build_bindings(const BredCommand*  cmds,
+                               size_t              cmd_count,
+                               const BredKeyLayer* layers,
+                               size_t              layer_count) {
     BredTextBuilder tb = {0};
     bred_tb_appendf(&tb, "; *help* - Active Keybindings (press 'q' to close)\n\n");
     bred_tb_appendf(&tb, "%-20s %-28s %s\n", "Key Chord", "Command", "Description");
     bred_tb_appendf(&tb, "%-20s %-28s %s\n", "---------", "-------", "-----------");
-    for (size_t i = 0; i < bind_count; ++i) {
-        char cstr[64];
-        bred_key_format_chord(binds[i].chord, cstr, sizeof(cstr));
-        const BredCommand* cmd = bred_cmd_find(cmds, cmd_count, binds[i].cmd_name);
-        bred_tb_appendf(&tb, "%-20s %-28s %s\n", cstr, binds[i].cmd_name, cmd ? cmd->doc : "");
+    for (size_t l = 0; l < layer_count; ++l) {
+        const BredKeyLayer* layer = &layers[l];
+        if (layer->mode)
+            bred_tb_appendf(&tb, "\n%s mode %s\n", layer->minor ? "Minor" : "Major", layer->mode);
+        else if (layer_count > 1u)
+            bred_tb_appendf(&tb, "\nGlobal\n");
+        for (size_t i = 0; i < layer->count; ++i) {
+            const BredKeyBinding* bind = &layer->binds[i];
+            char                  cstr[64];
+            bred_key_format_chord(bind->chord, cstr, sizeof(cstr));
+            const BredCommand* cmd = bred_cmd_find(cmds, cmd_count, bind->cmd_name);
+            bred_tb_appendf(&tb, "%-20s %-28s %s\n", cstr, bind->cmd_name, cmd ? cmd->doc : "");
+        }
     }
     if (!tb.buf)
         return bred_km_strdup("");

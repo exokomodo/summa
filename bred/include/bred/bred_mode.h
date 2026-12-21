@@ -1,0 +1,125 @@
+#ifndef BRED_BRED_MODE_H
+#define BRED_BRED_MODE_H
+
+/*
+ * bred/bred_mode.h — registry of major and minor modes, keymaps, per-buffer locals, and special buffers.
+ */
+
+#include <bred/bred_keymap.h>
+#include <bred/bred_syntax.h>
+#include <komodo/km_cartridge.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct BredEditor;
+struct BredBuffer;
+
+enum {
+    BRED_MODE_NAME_CAP = 64,
+};
+
+/* One registry entry. String lists end with a null pointer, and may be null themselves. */
+typedef struct {
+    char               name[BRED_MODE_NAME_CAP];
+    const char* const* aliases;
+    const char* const* patterns; /* "*.ext" ignores case; anything else is a glob on the file name */
+    const char* const* shebangs; /* interpreter names */
+    const char*        comment;  /* opener of a line comment; built-in modes only */
+    BredMajorMode      parent;
+    bool               minor;
+    size_t             keymap; /* handle, or 0 for none */
+    KmHostValue        on_enter;
+    KmHostValue        on_exit;
+    char**             owned_patterns;
+    char**             owned_shebangs;
+} BredMode;
+
+typedef struct {
+    BredKeyBinding* binds;
+    size_t          count;
+    size_t          cap;
+} BredKeymap;
+
+/* Starts out holding the built-in modes at their BRED_MODE_* index. Entries are never removed, so an index stays
+ * valid. Every `const BredModeRegistry*` parameter also accepts null, meaning the built-in modes alone. */
+typedef struct BredModeRegistry {
+    BredMode*   items;
+    size_t      count;
+    size_t      cap;
+    BredKeymap* keymaps; /* handle is index + 1 */
+    size_t      keymap_count;
+    size_t      keymap_cap;
+} BredModeRegistry;
+
+typedef struct {
+    char*       name;
+    KmHostValue value;
+} BredLocal;
+
+bool bred_modes_init(BredModeRegistry* reg);
+void bred_modes_free(BredModeRegistry* reg);
+
+/* Never null: an index out of range gives Fundamental. */
+const BredMode* bred_mode_get(const BredModeRegistry* reg, BredMajorMode mode);
+/* Finds a major or minor mode by name, ignoring case, or by an alias of a built-in one. */
+bool bred_mode_find(const BredModeRegistry* reg, const char* name, BredMajorMode* out);
+/* The nearest built-in mode among a mode and its parents. It decides highlighting, indentation and comments. */
+BredMajorMode bred_mode_language(const BredModeRegistry* reg, BredMajorMode mode);
+BredMajorMode bred_buffer_language(const struct BredBuffer* buf);
+/* File name patterns first, then the shebang line. Later definitions win, so Scheme modes precede built-in ones. */
+BredMajorMode bred_modes_detect(
+    const BredModeRegistry* reg, const char* name, const char* path, const char* first_line, size_t first_line_len);
+
+/* The same, for the built-in modes. */
+BredMajorMode bred_mode_detect(const char* name, const char* path);
+BredMajorMode
+bred_mode_detect_content(const char* name, const char* path, const char* first_line, size_t first_line_len);
+const char* bred_mode_name(BredMajorMode mode);
+bool        bred_mode_from_name(const char* name, BredMajorMode* out);
+const char* bred_mode_line_comment(BredMajorMode mode);
+
+/* Runs on-enter procedures, parents first, in the given buffer. Does nothing when no mode in the chain has one. */
+void bred_editor_enter_mode(struct BredEditor* ed, uint64_t buffer_id);
+/* Leaves the buffer's major mode, sets `mode` and enters it. The buffer may be gone, or in yet another mode, after. */
+void bred_editor_change_mode(struct BredEditor* ed, uint64_t buffer_id, BredMajorMode mode);
+/* Runs every on-exit procedure of a buffer that is about to be killed. */
+void bred_editor_leave_modes(struct BredEditor* ed, uint64_t buffer_id);
+/* Runs the buffer's revert procedure with the buffer writable, then makes it read-only and clean again. */
+bool bred_editor_run_revert(struct BredEditor* ed, uint64_t buffer_id);
+
+/* The keymaps that apply to a buffer, by precedence: minor modes, latest first; the major mode; its parents; global.
+ */
+bool bred_key_layer_at(const struct BredEditor* ed, const struct BredBuffer* buf, size_t index, BredKeyLayer* out);
+
+typedef enum {
+    BRED_KEY_UNBOUND = 0,
+    BRED_KEY_PREFIX,
+    BRED_KEY_COMMAND,
+} BredKeyMatch;
+
+/* Looks a key sequence up in the active buffer's layers. `out_cmd` and `out_layer` are set when it is bound. */
+BredKeyMatch bred_key_resolve(
+    struct BredEditor* ed, const BredKeyStroke* strokes, uint8_t len, const char** out_cmd, BredKeyLayer* out_layer);
+
+bool bred_scm_make_keymap(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_keymap_set(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_define_mode(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_define_minor_mode(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_toggle_minor_mode(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_buffer_minor_modes(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_mode_comment_prefix(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_create_special_buffer(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_revert_buffer(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_buffer_local_ref(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_buffer_local_set(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+
+#endif /* BRED_BRED_MODE_H */

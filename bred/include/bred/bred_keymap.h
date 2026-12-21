@@ -44,6 +44,14 @@ typedef struct {
     char         cmd_name[64];
 } BredKeyBinding;
 
+/* One keymap among those that apply to a buffer. */
+typedef struct {
+    const char*           mode; /* name of the mode it belongs to; null for the global keymap */
+    bool                  minor;
+    const BredKeyBinding* binds;
+    size_t                count;
+} BredKeyLayer;
+
 bool bred_key_parse_stroke(const char* spec, BredKeyStroke* out);
 bool bred_key_parse_chord(const char* spec, BredKeyChord* out);
 void bred_key_format_stroke(BredKeyStroke st, char* out, size_t cap);
@@ -81,10 +89,10 @@ void bred_keymap_format_bindings_for_cmd(
     const BredKeyBinding* binds, size_t count, const char* cmd_name, char* out, size_t cap);
 
 char* bred_help_build_menu(const BredCommand* cmds, size_t cmd_count, const BredKeyBinding* binds, size_t bind_count);
-char* bred_help_build_bindings(const BredCommand*    cmds,
-                               size_t                cmd_count,
-                               const BredKeyBinding* binds,
-                               size_t                bind_count);
+char* bred_help_build_bindings(const BredCommand*  cmds,
+                               size_t              cmd_count,
+                               const BredKeyLayer* layers,
+                               size_t              layer_count);
 char* bred_help_build_command(const BredCommand* cmd, const BredKeyBinding* binds, size_t bind_count);
 char* bred_help_build_key(
     BredKeyChord chord, const char* cmd_name, const BredCommand* cmd, const BredKeyBinding* binds, size_t bind_count);

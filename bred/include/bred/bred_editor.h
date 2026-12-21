@@ -10,6 +10,7 @@
 #include <bred/bred_keymap.h>
 #include <bred/bred_macro.h>
 #include <bred/bred_make.h>
+#include <bred/bred_mode.h>
 #include <bred/bred_project.h>
 #include <bred/bred_split.h>
 #include <bred/bred_syntax.h>
@@ -155,6 +156,7 @@ typedef struct BredEditor {
     BredBuffer*    buffers;
     size_t         buffer_count;
     size_t         buffer_cap;
+    uint64_t       last_buffer_id;
     BredPane*      panes;
     size_t         pane_count;
     size_t         pane_cap;
@@ -264,9 +266,11 @@ typedef struct BredEditor {
     BredCommand*    cmds;
     size_t          cmd_count;
     size_t          cmd_cap;
-    BredKeyBinding* binds;
+    BredKeyBinding* binds; /* global keymap */
     size_t          bind_count;
     size_t          bind_cap;
+
+    BredModeRegistry modes;
 
     char**                 load_paths;
     size_t                 load_path_count;
@@ -396,11 +400,17 @@ bool bred_editor_init_with_options(BredEditor* ed, KmEngine* engine, const BredI
 void bred_editor_free(BredEditor* ed);
 bool bred_editor_load_font(BredEditor* ed, KmEngine* engine, const char* ttf_path, float pixel_height);
 
-size_t      bred_editor_open_file(BredEditor* ed, const char* path);
-size_t      bred_editor_find_or_create_buffer(BredEditor* ed, const char* name);
-size_t      bred_editor_find_buffer(const BredEditor* ed, const char* name);
-bool        bred_editor_kill_buffer(BredEditor* ed, size_t idx);
-bool        bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx);
+size_t bred_editor_open_file(BredEditor* ed, const char* path);
+size_t bred_editor_find_or_create_buffer(BredEditor* ed, const char* name);
+size_t bred_editor_find_buffer(const BredEditor* ed, const char* name);
+bool   bred_editor_kill_buffer(BredEditor* ed, size_t idx);
+bool   bred_editor_switch_to_buffer_idx(BredEditor* ed, size_t idx);
+size_t bred_editor_buffer_index(const BredEditor* ed, uint64_t buffer_id);
+
+/* Calls a procedure of no arguments with the given buffer active. The selected window shows it meanwhile, then goes
+ * back to what it had unless the procedure moved it on. */
+bool bred_editor_run_in_buffer(BredEditor* ed, uint64_t buffer_id, const KmHostValue* proc, char* err, size_t err_cap);
+
 float       bred_tab_bar_height(const BredEditor* ed);
 bool        bred_tab_bar_rect(const BredEditor* ed, KmRect* out_rect);
 bool        bred_tab_bar_item_rect(const BredEditor* ed, size_t buf_idx, BredTabRect* out_tab);

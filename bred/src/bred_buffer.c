@@ -545,6 +545,13 @@ void bred_buffer_free(BredBuffer* buf) {
     bred_buffer_clear_buttons(buf);
     free(buf->mode_line);
     free(buf->header_line);
+    free(buf->minors);
+    for (size_t i = 0; i < buf->local_count; ++i) {
+        free(buf->locals[i].name);
+        km_host_value_free(&buf->locals[i].value);
+    }
+    free(buf->locals);
+    km_host_value_free(&buf->revert);
     memset(buf, 0, sizeof(*buf));
 }
 
@@ -639,10 +646,11 @@ bool bred_buffer_load_file(BredBuffer* buf, const char* path) {
         snprintf(buf->path, sizeof(buf->path), "%.511s", path);
         const char* base = strrchr(path, '/');
         snprintf(buf->name, sizeof(buf->name), "%.63s", base ? base + 1 : path);
-        buf->mode = bred_mode_detect_content(buf->name,
-                                             buf->path,
-                                             buf->line_count > 0 ? buf->lines[0].text : "",
-                                             buf->line_count > 0 ? buf->lines[0].len : 0u);
+        buf->mode = bred_modes_detect(buf->modes,
+                                      buf->name,
+                                      buf->path,
+                                      buf->line_count > 0 ? buf->lines[0].text : "",
+                                      buf->line_count > 0 ? buf->lines[0].len : 0u);
     }
     return ok;
 }
@@ -670,10 +678,11 @@ bool bred_buffer_save_file(BredBuffer* buf, const char* path_override) {
             snprintf(buf->path, sizeof(buf->path), "%.511s", path_override);
             const char* base = strrchr(path_override, '/');
             snprintf(buf->name, sizeof(buf->name), "%.63s", base ? base + 1 : path_override);
-            buf->mode = bred_mode_detect_content(buf->name,
-                                                 buf->path,
-                                                 buf->line_count > 0 ? buf->lines[0].text : "",
-                                                 buf->line_count > 0 ? buf->lines[0].len : 0u);
+            buf->mode = bred_modes_detect(buf->modes,
+                                          buf->name,
+                                          buf->path,
+                                          buf->line_count > 0 ? buf->lines[0].text : "",
+                                          buf->line_count > 0 ? buf->lines[0].len : 0u);
         }
         buf->saved_revision    = buf->revision;
         buf->dirty             = false;

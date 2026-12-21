@@ -794,6 +794,43 @@ static void test_scheme_instanced_and_new_ui_ffi(void) {
     km_engine_free(&eng);
 }
 
+static bool host_keep(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)err;
+    (void)err_cap;
+    KmHostValue* kept = ud;
+    if (argc == 2u) {
+        km_host_value_free(kept);
+        *kept = km_host_value_clone(&argv[1]);
+    }
+    *out = km_host_value_clone(kept);
+    return argc > 0 && argv[0].kind == KM_HOST_STRING;
+}
+
+static void test_native_args_by_reference(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 16, 16, 1));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+    KmHostValue kept     = {0};
+    char        out[64]  = {0};
+    char        err[256] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_define_native(cart, "keep", host_keep, &kept));
+    SUMMA_TEST_ASSERT(km_cartridge_keep_native_args(cart, "keep", 1u));
+    SUMMA_TEST_ASSERT(!km_cartridge_keep_native_args(cart, "missing", 1u));
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart,
+                                        "(begin (define v (vector 'a \"b\")) (keep 'x v) (vector-set! v 0 'c)"
+                                        " (list (eq? v (keep 'x)) (eq? 'sym (keep 'x 'sym))))",
+                                        out,
+                                        sizeof(out),
+                                        err,
+                                        sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("(#t #t)", out);
+    SUMMA_TEST_ASSERT_EQ(KM_HOST_VALUE, kept.kind);
+    km_host_value_free(&kept);
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_scheme", argc, argv);
     SUMMA_TEST_RUN(test_deterministic_seeded_replay);
@@ -808,5 +845,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_ui_theming_and_ellipsis);
     SUMMA_TEST_RUN(test_ui_ttf_font_id_measurement_and_ellipsis);
     SUMMA_TEST_RUN(test_scheme_instanced_and_new_ui_ffi);
+    SUMMA_TEST_RUN(test_native_args_by_reference);
     return summa_test_end();
 }

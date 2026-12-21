@@ -966,7 +966,8 @@ draw_modeline:;
     KmRect ml = {rect.x, rect.y + rect.h - modeline_h, rect.w, modeline_h};
     km_draw_push_clip(dl, ml);
     km_draw_rect(dl, ml, active ? th->modeline_active_bg : th->modeline_inactive_bg);
-    char status[256];
+    const char* mode_name = bred_mode_get(buf->modes, buf->mode)->name;
+    char        status[256];
     snprintf(status,
              sizeof(status),
              "-uu-%s- %.64s  L%zu C%zu  (%s)%s",
@@ -982,8 +983,7 @@ draw_modeline:;
                                ? "Bagit-Commit"
                                : (buf->kind == BRED_BUF_BAGIT_VIEW
                                       ? "Bagit-View"
-                                      : (buf->kind == BRED_BUF_BIBLE_SEARCH ? "Bible-Search"
-                                                                            : bred_mode_name(buf->mode))))),
+                                      : (buf->kind == BRED_BUF_BIBLE_SEARCH ? "Bible-Search" : mode_name)))),
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, buf->mode_line ? buf->mode_line : status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
     km_draw_pop_clip(dl);

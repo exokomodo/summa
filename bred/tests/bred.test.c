@@ -5918,6 +5918,12 @@ static void test_extension_guide_examples_evaluate(void) {
     SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "my-sort-lines"));
     SUMMA_TEST_ASSERT_EQ_STR("a", bred_editor_active_buffer(&ed)->lines[0].text);
 
+    SUMMA_TEST_ASSERT(bred_editor_exec_command(&ed, "my-todo"));
+    tab_test_send_key(&ed, 'n', 0);
+    tab_test_send_key(&ed, 'n', 0);
+    tab_test_send_key(&ed, 'd', 0);
+    SUMMA_TEST_ASSERT(eval_is(&ed, "(list (bred/buffer-mode) (bred/current-line))", "(\"Todo\" \"- Item 2\")"));
+
     bred_editor_free(&ed);
     km_engine_free(&eng);
 }
@@ -6043,6 +6049,352 @@ static void test_multibyte_editing(void) {
     }
 }
 
+static bool eval_fails(BredEditor* ed, const char* expr, const char* needle) {
+    char out[256] = {0};
+    return !bred_editor_eval_cstr(ed, expr, out, sizeof(out)) && strstr(out, needle) != nullptr;
+}
+
+/* The modes most tests below share: "Todo", its child "Todo Child", and the minor mode "Extra". */
+static void define_todo_modes(BredEditor* ed) {
+    SUMMA_TEST_ASSERT(
+        eval_is(ed,
+                "(begin (define ran '()) (define (note x) (set! ran (cons x ran)))"
+                " (define (cmd name) (bred/define-command! name (lambda () (note name))))"
+                " (for-each cmd '(\"major\" \"minor\" \"parent\" \"global\" \"chord\"))"
+                " (define km (bred/make-keymap)) (define child-km (bred/make-keymap))"
+                " (define minor-km (bred/make-keymap))"
+                " (bred/bind-key! \"F5\" \"global\") (bred/bind-key! \"C-c z\" \"global\")"
+                " (bred/keymap-set! km \"n\" \"parent\") (bred/keymap-set! km \"p\" \"parent\")"
+                " (bred/keymap-set! km \"S\" \"parent\") (bred/keymap-set! km \"F5\" \"parent\")"
+                " (bred/keymap-set! km \"C-c C-c\" \"chord\") (bred/keymap-set! child-km \"n\" \"major\")"
+                " (bred/keymap-set! minor-km \"n\" \"minor\") (bred/keymap-set! minor-km \"C-c x\" \"minor\")"
+                " (bred/define-mode! \"Todo\" #:keymap km"
+                "  #:on-enter (lambda () (note 'enter)) #:on-exit (lambda () (note 'exit)))"
+                " (bred/define-mode! \"Todo Child\" #:parent \"todo\" #:keymap child-km"
+                "  #:on-enter (lambda () (note 'enter-child)) #:on-exit (lambda () (note 'exit-child)))"
+                " (bred/define-minor-mode! \"Extra\" #:keymap minor-km"
+                "  #:on-enter (lambda () (note 'extra-on)) #:on-exit (lambda () (note 'extra-off))))",
+                "#t"));
+}
+
+static bool ran_is(BredEditor* ed, const char* want) {
+    return eval_is(ed, "(let ((r (reverse ran))) (set! ran '()) r)", want);
+}
+
+static void test_scheme_mode_keymaps(void) {
+    SCOPED_BRED_TAB_ENV(env, 800u, 600u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        define_todo_modes(ed);
+        summa_scheme_collect_cycles();
+
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/create-special-buffer! \"*todo*\" \"Todo\")"
+                                  " (list (bred/buffer-name) (bred/switch-buffer! \"*todo*\") (bred/buffer-mode)))",
+                                  "(\"*scratch*\" #t \"Todo\")"));
+        SUMMA_TEST_ASSERT(ran_is(ed, "(enter)"));
+
+        /* The mode's keys run there, plain letters included, and the global ones elsewhere. */
+        tab_test_send_key(ed, 'n', 0);
+        tab_test_send_key(ed, 's', KM_MOD_SHIFT);
+        tab_test_send_key(ed, KM_KEY_F1 + 4, 0);
+        tab_test_send_key(ed, 'c', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(ed->has_prefix);
+        tab_test_send_key(ed, 'c', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(!ed->has_prefix);
+        /* A prefix the mode uses still reaches the global bindings under it. */
+        tab_test_send_key(ed, 'c', KM_MOD_CTRL);
+        tab_test_send_key(ed, 'z', 0);
+        SUMMA_TEST_ASSERT(ran_is(ed, "(\"parent\" \"parent\" \"parent\" \"chord\" \"global\")"));
+        /* So does a key that arrives as text alone. */
+        KmInputState text = {.text_input = "S", .text_len = 1u};
+        bred_editor_update(ed, &text);
+        SUMMA_TEST_ASSERT(ran_is(ed, "(\"parent\")"));
+
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(begin (bred/switch-buffer! \"*scratch*\") (bred/set-buffer-text! \"\"))", "#t"));
+        tab_test_send_key(ed, KM_KEY_F1 + 4, 0);
+        KmInputState typed      = {.text_input = "n", .text_len = 1u};
+        typed.keys_pressed['n'] = true;
+        bred_editor_update(ed, &typed);
+        SUMMA_TEST_ASSERT(ran_is(ed, "(\"global\")"));
+        SUMMA_TEST_ASSERT_EQ_STR("n", bred_editor_active_buffer(ed)->lines[0].text);
+
+        /* Minor modes come first, then the mode, its parent, and the global bindings. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/set-buffer-mode! \"Todo Child\")", "#t"));
+        tab_test_send_key(ed, 'n', 0);
+        tab_test_send_key(ed, 'p', 0);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/toggle-minor-mode! \"extra\")", "#t"));
+        tab_test_send_key(ed, 'n', 0);
+        tab_test_send_key(ed, 'c', KM_MOD_CTRL);
+        tab_test_send_key(ed, 'x', 0);
+        tab_test_send_key(ed, 'c', KM_MOD_CTRL);
+        tab_test_send_key(ed, 'c', KM_MOD_CTRL);
+        SUMMA_TEST_ASSERT(
+            ran_is(ed, "(enter enter-child \"major\" \"parent\" extra-on \"minor\" \"minor\" \"chord\")"));
+        SUMMA_TEST_ASSERT_EQ_STR("n", bred_editor_active_buffer(ed)->lines[0].text);
+
+        /* Help knows about all of them. */
+        tab_test_send_key(ed, 'h', KM_MOD_CTRL);
+        tab_test_send_key(ed, 'b', 0);
+        SCOPED_CSTR(help, bred_buffer_to_string(bred_editor_active_buffer(ed), nullptr)) {
+            const char* minor  = strstr(help, "Minor mode Extra");
+            const char* child  = strstr(help, "Major mode Todo Child");
+            const char* parent = strstr(help, "Major mode Todo\n");
+            const char* global = strstr(help, "Global");
+            SUMMA_TEST_ASSERT(minor && child && parent && global && minor < child && child < parent &&
+                              parent < global);
+            const char* chord = strstr(help, "C-c C-c");
+            SUMMA_TEST_ASSERT(chord && chord > parent && chord < global);
+        }
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/switch-buffer! \"*scratch*\")", "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "describe-key"));
+        tab_test_send_key(ed, 'c', KM_MOD_CTRL);
+        tab_test_send_key(ed, 'c', KM_MOD_CTRL);
+        SCOPED_CSTR(help, bred_buffer_to_string(bred_editor_active_buffer(ed), nullptr)) {
+            SUMMA_TEST_ASSERT(strstr(help, "C-c C-c runs the command chord") != nullptr);
+            SUMMA_TEST_ASSERT(strstr(help, "Bindings : C-c C-c") != nullptr);
+        }
+
+        /* A minor mode also comes before the keys of a built-in special buffer, which otherwise keeps them. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/exec-command! \"list-buffers\")", "#t"));
+        const size_t line = ed->panes[0].cursor_line;
+        tab_test_send_key(ed, 'n', 0);
+        SUMMA_TEST_ASSERT_EQ(line + 1u, ed->panes[0].cursor_line);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/toggle-minor-mode! \"Extra\")", "#t"));
+        tab_test_send_key(ed, 'n', 0);
+        SUMMA_TEST_ASSERT(ran_is(ed, "(extra-on \"minor\")"));
+        SUMMA_TEST_ASSERT_EQ(line + 1u, ed->panes[0].cursor_line);
+
+        /* q still closes a read-only buffer unless the mode binds it. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/switch-buffer! \"*todo*\")", "#t"));
+        tab_test_send_key(ed, 'q', 0);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(equal? (bred/buffer-name) \"*todo*\")", "#f"));
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(begin (bred/switch-buffer! \"*todo*\") (bred/keymap-set! km \"q\" \"parent\"))", "#t"));
+        tab_test_send_key(ed, 'q', 0);
+        SUMMA_TEST_ASSERT(ran_is(ed, "(\"parent\")"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/buffer-name)", "\"*todo*\""));
+    }
+}
+
+static void test_scheme_mode_lifecycle(void) {
+    SCOPED_BRED_TAB_ENV(env, 800u, 600u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        define_todo_modes(ed);
+
+        /* Parents enter first and leave last; the callbacks see the buffer as active. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/set-buffer-mode! \"TODO CHILD\")", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/set-buffer-mode! \"c\")", "#t"));
+        SUMMA_TEST_ASSERT(ran_is(ed, "(enter enter-child exit-child exit)"));
+        SUMMA_TEST_ASSERT(
+            eval_is(ed,
+                    "(begin (bred/define-mode! \"Where\""
+                    "  #:on-enter (lambda () (note (bred/buffer-name)) (bred/buffer-local-set! 'k 1))"
+                    "  #:on-exit (lambda () (note (cons (bred/buffer-name) (bred/buffer-local-ref 'k)))))"
+                    " (bred/create-special-buffer! \"*where*\" \"Where\") (bred/kill-buffer! \"*where*\")"
+                    " (bred/buffer-name))",
+                    "\"*scratch*\""));
+        SUMMA_TEST_ASSERT(ran_is(ed, "(\"*where*\" (\"*where*\" . 1))"));
+
+        /* Minor modes toggle per buffer, can be forced, and leave when the buffer dies. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/toggle-minor-mode! \"Extra\")", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/toggle-minor-mode! \"Extra\" #t)", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/buffer-minor-modes)", "(\"Extra\")"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/switch-buffer! \"other\") (bred/buffer-minor-modes))", "()"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/toggle-minor-mode! \"Extra\" #f)", "#f"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/toggle-minor-mode! \"Extra\")", "#t"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/toggle-minor-mode! \"Extra\")", "#f"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/toggle-minor-mode! \"Extra\") (bred/kill-buffer!))", "#t"));
+        SUMMA_TEST_ASSERT(ran_is(ed, "(extra-on extra-on extra-off extra-on extra-off)"));
+
+        /* A callback may kill its own buffer, change the mode, or fail. */
+        SUMMA_TEST_ASSERT(
+            eval_is(ed,
+                    "(begin (bred/define-mode! \"Hop\" #:on-enter (lambda () (bred/set-buffer-mode! \"Go\")))"
+                    " (bred/define-mode! \"Die\" #:on-exit (lambda () (bred/kill-buffer!)))"
+                    " (bred/define-mode! \"Loop\" #:on-enter (lambda () (bred/set-buffer-mode! \"Loop\")))"
+                    " (bred/define-mode! \"Bad\" #:on-enter (lambda () (error \"mode-boom\")))"
+                    " (bred/switch-buffer! \"victim\") (bred/set-buffer-mode! \"Hop\") (bred/buffer-mode))",
+                    "\"Go\""));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/set-buffer-mode! \"Loop\") (bred/buffer-mode))", "\"Loop\""));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/set-buffer-mode! \"Die\") (bred/kill-buffer!)"
+                                  " (bred/switch-buffer! \"victim\") (bred/set-buffer-mode! \"Die\")"
+                                  " (bred/set-buffer-mode! \"C\") (member \"victim\" (bred/buffer-list)))",
+                                  "#f"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/set-buffer-mode! \"Bad\") (bred/buffer-mode))", "\"Bad\""));
+        SCOPED_CSTR(log, bred_buffer_to_string(&ed->buffers[1], nullptr)) {
+            SUMMA_TEST_ASSERT(strstr(log, "mode-boom") != nullptr);
+        }
+
+        /* Redefinition reaches buffers already in the mode and drops what it leaves out. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/set-buffer-mode! \"Todo\") (set! ran '())"
+                                  " (define km2 (bred/make-keymap)) (bred/keymap-set! km2 \"p\" \"major\")"
+                                  " (bred/define-mode! \"todo\" #:keymap km2) (bred/buffer-mode))",
+                                  "\"Todo\""));
+        tab_test_send_key(ed, 'p', 0);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/set-buffer-mode! \"Fundamental\")", "#t"));
+        SUMMA_TEST_ASSERT(ran_is(ed, "(\"major\")"));
+
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-mode! \"\")", "name"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-mode! 'x #:parent \"No Such\")", "No Such"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-mode! \"x\" #:parent \"Extra\")", "Extra"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-mode! \"Todo\" #:parent \"Todo Child\")", "itself"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-mode! \"x\" #:keymap 9999)", "#:keymap"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-mode! \"x\" #:on-enter 3)", "#:on-enter"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-mode! \"x\" #:file-patterns '(1))", "#:file-patterns"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-mode! \"x\" #:shebangs \"sh\")", "#:shebangs"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-mode! \"Extra\")", "minor"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-minor-mode! \"Todo\")", "major"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/define-minor-mode! \"x\" #:parent \"C\")", "#:parent"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/set-buffer-mode! \"x\")", "unknown mode"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/set-buffer-mode! \"Extra\")", "unknown mode"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/toggle-minor-mode! \"Todo\")", "Todo"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/keymap-set! 9999 \"n\" \"major\")", "keymap"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/keymap-set! km \"a b c d e\" \"major\")", "#f"));
+    }
+}
+
+static void test_scheme_mode_detection(void) {
+    char dir[96] = {0}, foo[128] = {0}, tool[128] = {0}, over[128] = {0};
+    snprintf(dir, sizeof(dir), "/tmp/bred_modes_%d", (int)getpid());
+    snprintf(foo, sizeof(foo), "%s/a.FOO", dir);
+    snprintf(tool, sizeof(tool), "%s/tool", dir);
+    snprintf(over, sizeof(over), "%s/x.special.c", dir);
+    mkdir(dir, 0755);
+    static const char SRC[]  = "int main(void) {\n";
+    static const char BANG[] = "#!/usr/bin/env -S foosh -x\n";
+    write_test_file(foo, SRC, sizeof(SRC) - 1u);
+    write_test_file(tool, BANG, sizeof(BANG) - 1u);
+    write_test_file(over, SRC, sizeof(SRC) - 1u);
+
+    SCOPED_BRED_TAB_ENV(env, 800u, 600u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define opened '())"
+                                  " (bred/define-mode! \"Foo\" #:parent \"C\" #:shebangs '(\"foosh\")"
+                                  "  #:file-patterns '(\"*.foo\" \"*.special.*\" \"Foofile\")"
+                                  "  #:on-enter (lambda () (set! opened (cons (bred/buffer-name) opened)))))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_open_file(ed, foo) != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(list (bred/buffer-mode) (bred/mode-comment-prefix))", "(\"Foo\" \"// \")"));
+        /* The parent's highlighting comes along. */
+        BredBuffer*         buf   = bred_editor_active_buffer(ed);
+        const BredSpanList* spans = bred_syntax_cache_get_line(buf, 0u);
+        SUMMA_TEST_ASSERT(spans && spans->count > 0u && spans->items[0].kind == BRED_TOK_TYPE);
+
+        SUMMA_TEST_ASSERT(bred_editor_open_file(ed, tool) != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/buffer-mode)", "\"Foo\""));
+        /* A Scheme pattern beats a built-in one. */
+        SUMMA_TEST_ASSERT(bred_editor_open_file(ed, over) != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/buffer-mode)", "\"Foo\""));
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(begin (bred/create-buffer! \"Foofile\") (bred/buffer-name))", "\"x.special.c\""));
+        SUMMA_TEST_ASSERT(eval_is(ed, "opened", "(\"Foofile\" \"x.special.c\" \"tool\" \"a.FOO\")"));
+        /* revert-buffer keeps the mode and does not enter it again. */
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/exec-command! \"revert-buffer\") (length opened))", "4"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/buffer-mode)", "\"Foo\""));
+
+        /* Built-in modes are entries in the same registry: they take a keymap and keep the rest. */
+        SUMMA_TEST_ASSERT(
+            eval_is(ed,
+                    "(begin (define go-km (bred/make-keymap)) (bred/keymap-set! go-km \"C-c g\" \"go!\")"
+                    " (bred/define-command! \"go!\" (lambda () (bred/message! \"went\")))"
+                    " (bred/define-mode! \"go\" #:keymap go-km)"
+                    " (bred/switch-buffer! \"main.go\") (list (bred/buffer-mode) (bred/mode-comment-prefix)))",
+                    "(\"Go\" \"// \")"));
+        tab_test_send_key(ed, 'c', KM_MOD_CTRL);
+        tab_test_send_key(ed, 'g', 0);
+        SUMMA_TEST_ASSERT_EQ_STR("went", ed->echo);
+    }
+    remove(foo);
+    remove(tool);
+    remove(over);
+    rmdir(dir);
+}
+
+static void test_scheme_special_buffers(void) {
+    SCOPED_BRED_TAB_ENV(env, 800u, 600u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed = &env->ed;
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (define items '(\"one\" \"two\")) (bred/define-mode! \"List\")"
+                                  " (define (render) (bred/set-buffer-text! \"\")"
+                                  "  (for-each (lambda (s) (bred/insert! (string-append s \"\\n\"))) items)"
+                                  "  (bred/buffer-local-set! 'count (length items)))"
+                                  " (bred/create-special-buffer! \"*list*\" \"List\" #:revert render))",
+                                  "#t"));
+        summa_scheme_collect_cycles();
+        SUMMA_TEST_ASSERT(
+            eval_is(ed, "(list (bred/buffer-name) (bred/buffer-local-ref 'count))", "(\"*scratch*\" #f)"));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/switch-buffer! \"*list*\")"
+                                  " (list (bred/buffer-text) (bred/point-line) (bred/buffer-local-ref 'count)))",
+                                  "(\"one\ntwo\n\" 1 2)"));
+        const BredBuffer* buf = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(buf->read_only && !buf->dirty);
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/insert! \"x\")", "read-only"));
+
+        /* revert-buffer runs the procedure and keeps point on its line; it works for hidden buffers by name. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/set-point! 2 1) (set! items '(\"a\" \"bee\" \"c\"))"
+                                  " (bred/exec-command! \"revert-buffer\")"
+                                  " (list (bred/current-line) (bred/point-col) (bred/buffer-local-ref 'count)))",
+                                  "(\"bee\" 1 3)"));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/switch-buffer! \"*scratch*\") (set! items '(\"z\"))"
+                                  " (list (bred/revert-buffer! \"*list*\") (bred/buffer-name)))",
+                                  "(#t \"*scratch*\")"));
+        SUMMA_TEST_ASSERT(eval_is(ed, "(begin (bred/switch-buffer! \"*list*\") (bred/buffer-text))", "\"z\n\""));
+        SUMMA_TEST_ASSERT(bred_editor_active_buffer(ed)->read_only);
+
+        /* Creating it again refreshes it; other buffers are not taken over. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/create-special-buffer! \"*list*\" \"List\""
+                                  "  #:revert (lambda () (bred/set-buffer-text! \"new\") (error \"half\")))"
+                                  " (bred/buffer-text))",
+                                  "\"new\""));
+        SUMMA_TEST_ASSERT(bred_editor_active_buffer(ed)->read_only);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(bred/revert-buffer!)", "#f"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/create-special-buffer! \"*messages*\" \"List\")", "*messages*"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/create-special-buffer! \"*x*\" \"Nope\")", "Nope"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/create-special-buffer! \"*x*\" \"List\" #:revert 1)", "#:revert"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/revert-buffer! \"no such\")", "no such"));
+
+        /* A revert procedure may kill its own buffer. */
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/create-special-buffer! \"*gone*\" \"List\""
+                                  "  #:revert (lambda () (bred/kill-buffer!)))"
+                                  " (list (bred/buffer-name) (member \"*gone*\" (bred/buffer-list))))",
+                                  "(\"*list*\" #f)"));
+
+        /* Locals belong to one buffer, hold any value by reference, and go with the buffer. */
+        SUMMA_TEST_ASSERT(
+            eval_is(ed,
+                    "(begin (define v (vector 1 2)) (bred/buffer-local-set! 'v v)"
+                    " (bred/buffer-local-set! 'sym 'open) (bred/buffer-local-set! \"proc\" (lambda () v))"
+                    " (vector-set! v 0 'changed)"
+                    " (list (eq? v (bred/buffer-local-ref 'v)) (eq? 'open (bred/buffer-local-ref 'sym))"
+                    "  (eq? v ((bred/buffer-local-ref 'proc))) (bred/buffer-local-ref 'none 'default)))",
+                    "(#t #t #t default)"));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/buffer-local-set! 'sym 'closed) (bred/switch-buffer! \"*scratch*\")"
+                                  " (bred/buffer-local-ref 'sym \"unset\"))",
+                                  "\"unset\""));
+        SUMMA_TEST_ASSERT(eval_is(ed,
+                                  "(begin (bred/switch-buffer! \"*list*\") (define was (bred/buffer-local-ref 'sym))"
+                                  " (bred/kill-buffer!) (bred/create-special-buffer! \"*list*\" \"List\")"
+                                  " (bred/switch-buffer! \"*list*\") (list was (bred/buffer-local-ref 'sym)))",
+                                  "(closed #f)"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/buffer-local-ref 5)", "bred/buffer-local-ref"));
+        SUMMA_TEST_ASSERT(eval_fails(ed, "(bred/buffer-local-set! 'x)", "bred/buffer-local-set!"));
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_test", argc, argv);
     SUMMA_TEST_RUN(test_buffer_insert_kill_yank_and_undo);
@@ -6095,5 +6447,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_popup);
     SUMMA_TEST_RUN(test_scheme_buttons_and_status_lines);
     SUMMA_TEST_RUN(test_scheme_side_panel_example);
+    SUMMA_TEST_RUN(test_scheme_mode_keymaps);
+    SUMMA_TEST_RUN(test_scheme_mode_lifecycle);
+    SUMMA_TEST_RUN(test_scheme_mode_detection);
+    SUMMA_TEST_RUN(test_scheme_special_buffers);
     return summa_test_end();
 }

@@ -75,8 +75,21 @@ Defining a command again under the same name replaces it, including built-in com
 
 A chord is one to four strokes separated by spaces, such as `"C-c u"` or `"C-x r k"`. Modifiers are `C-`, `M-`, `S-`,
 and `Cmd-`. Named keys are `SPC`, `TAB`, `RET`, `ESC`, `BACKSPACE`, `DELETE`, `LEFT`, `RIGHT`, `UP`, `DOWN`, `HOME`,
-`END`, `PGUP`, `PGDN`, and `F1` to `F12`. An uppercase letter implies `S-`. Bindings are global and the last one wins;
-`bred/bind-key!` does not check that the command exists. `C-h b` lists what is already bound.
+`END`, `PGUP`, `PGDN`, and `F1` to `F12`. An uppercase letter implies `S-`. `bred/bind-key!` binds globally, the last
+binding wins, and nothing checks that the command exists. `C-h b` lists the keys that apply to the active buffer,
+grouped by the mode they come from.
+
+To bind keys in some buffers only, put them in the keymap of a [mode](#modes). A key is looked up in:
+
+1. the buffer's minor modes, the latest enabled first
+2. its major mode
+3. the parents of that mode, nearest first
+4. the global bindings
+
+The first keymap that knows the key decides, also when the key only starts a longer chord there: if a mode binds
+`C-c C-c` and the global keymap binds `C-c` itself, `C-c` waits for a second key. Different chords with the same start
+combine, so `C-c z` still reaches the global binding. A mode can bind plain letters. The global keymap can too, but
+those letters insert themselves instead.
 
 ## Hooks
 
@@ -98,6 +111,7 @@ string; read the state you need from the active buffer.
 
 Adding the same procedure (`eq?`) or string twice keeps one copy. `reload-init` replaces the hooks that init files added
 earlier and keeps the others.
+A mode's own `#:on-enter` runs before `find-file-hook` and `mode-hook`.
 An error in a hook goes to `*messages*` and the remaining hooks still run.
 
 ## Evaluate and reload
@@ -113,8 +127,8 @@ An error in a hook goes to `*messages*` and the remaining hooks still run.
 | `--eval EXPR`          | Evaluate at startup; combine with `--headless` for scripts |
 | MCP `bred/eval_scheme` | Evaluate `expr` in the running editor                      |
 
-- Reloading re-evaluates into the same environment. Removed definitions, commands, and bindings stay until
-  restart.
+- Reloading re-evaluates into the same environment. Removed definitions, commands, bindings, and modes stay until
+  restart. A mode defined again is replaced in place, and buffers already in it use the new keymap at once.
 - An imported `.sld` library is cached. Editing the file and importing it again has no effect until Bred restarts, so
   develop in a `.scm` file and move it into a library once it settles.
 - Loading stops at the first error, and definitions before it remain. Load, eval, and hook errors are logged to
@@ -127,7 +141,8 @@ An error in a hook goes to `*messages*` and the remaining hooks still run.
 ## Conventions
 
 - Lines count from 1 and columns from 0. **Columns are byte offsets**, while `string-length` counts characters.
-- "Active" means the focused window and its buffer. No primitive takes a buffer argument; switch to the buffer first.
+- "Active" means the focused window and its buffer. Apart from `bred/revert-buffer!`, no
+  primitive edits another buffer by name; switch to it first.
 - Entries marked "→ ok" return `#t` on success and `#f` when the action could not be done.
 - A wrong argument type raises an error, as does editing a read-only buffer. Catch either with `guard`.
 - Older `bred-foo` spellings exist for the `bred/foo` primitives under fonts, compile, make, project, bagit, and bible.
@@ -212,16 +227,66 @@ Bagit status and Bible reader buffers draw their own status lines and ignore the
 ### Modes
 
 - `(bred/buffer-mode)` → display name of the major mode, such as `"C"`.
-- `(bred/set-buffer-mode! name)` → ok. Case-insensitive; raises for an unknown name; runs `mode-hook`.
+- `(bred/set-buffer-mode! name)` → ok. Case-insensitive; raises for an unknown name or a minor mode; runs `mode-hook`.
+- `(bred/mode-comment-prefix)` → comment opener for the active mode, such as `"// "`.
+- `(bred/define-mode! name [option value]...)` → `#t`. Defines a major mode, or replaces the one with that name.
+- `(bred/define-minor-mode! name [option value]...)` → `#t`. The same for a minor mode.
+- `(bred/toggle-minor-mode! name [on?])` → whether the mode is now on in the active buffer. Without `on?` it flips;
+  asking for the state it already has runs nothing.
+- `(bred/buffer-minor-modes)` → list of the minor modes on in the active buffer, the latest enabled first.
+- `(bred/make-keymap)` → a new, empty keymap. It is an integer handle that stays valid until Bred exits.
+- `(bred/keymap-set! keymap chord command)` → ok. `command` is a command name; `#f` when the chord does not parse.
+  Modes that use the keymap see the change at once.
 
-The 19 modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `Bazel`, `Clojure`, `Rust`, `Go`,
+Options for both kinds of mode. `#f` is the same as leaving one out:
+
+- `#:keymap keymap` holds the mode's keys.
+- `#:on-enter proc` and `#:on-exit proc` are called with no arguments and with the buffer active, when it enters or
+  leaves the mode. Setting the mode a buffer already has leaves it and enters it again. Killing a buffer runs
+  `#:on-exit`; quitting Bred does not. An error is shown and logged to `*messages*`, and the mode change stands.
+
+Options for `bred/define-mode!` only:
+
+- `#:parent name` is a major mode to inherit from. Its keys apply after the mode's own, its `#:on-enter` runs first,
+  and its `#:on-exit` runs last. Highlighting, indentation, and comments come from the nearest built-in ancestor, or
+  `Fundamental` without one.
+- `#:file-patterns list` selects the mode for files by name, without the directory. `"*.ext"` ignores case. Other
+  patterns are globs (`*`, `?`, `[a-z]`, `{a,b}`).
+- `#:shebangs list` names interpreters, such as `"python3"`, for files whose name matches no pattern. `env` is seen
+  through.
+
+The mode defined last wins when several match, so yours come before the built-in ones. Files already open keep their
+mode. Defining a built-in mode again keeps its highlighting, and also its patterns and shebangs unless you give new
+ones. That is how to add keys to it: `(bred/define-mode! "C" #:keymap my-c-keys)`. A mode of your own loses whatever the
+new definition leaves out.
+
+The 19 built-in modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `Bazel`, `Clojure`, `Rust`, `Go`,
 `TypeScript`, `JavaScript`, `HTML`, `CSS`, `JSON`, `YAML`, `TOML`, `Shell`, and `Makefile`.
+
+### Special buffers
+
+A special buffer is a read-only view that a procedure fills, such as a list or a report.
+
+- `(bred/create-special-buffer! name mode [#:revert proc])` → ok. Creates the buffer in that major mode without
+  switching to it, then calls `proc` to fill it. Calling it again replaces `proc` and refreshes the buffer. Raises when
+  an ordinary buffer has the name. `#f` when `proc` failed.
+- `(bred/revert-buffer! [name])` → ok. Without `name`, the same as `M-x revert-buffer`: calls the active buffer's revert
+  procedure, or rereads its file. With `name`, calls that special buffer's procedure without switching to it.
+- `(bred/buffer-local-ref name [default])` → value of a variable of the active buffer, or `default` (`#f` when left
+  out). `name` is a symbol.
+- `(bred/buffer-local-set! name value)` → `#t`. Any value works and is kept as is, not copied. Variables survive a
+  change of mode and go away with the buffer.
+
+A revert procedure takes no arguments and runs with its buffer active and writable. Afterwards the buffer is read-only
+and unmodified again, and point is back on the line it was on. `q` leaves a read-only buffer unless its mode binds `q`.
+Special buffers written in C, such as Bagit status, handle their own keys before a major mode's keymap, but after those
+of minor modes.
 
 ### Commands, keys, and messages
 
 - `(bred/define-command! name proc [doc [category [prompts?]]])` → ok. `proc` can also be an expression string.
 - `(bred/list-commands)` → list of alists with `name`, `doc`, `category`, `keys`, `prompts`, and `scheme`.
-- `(bred/list-bindings)` → list of alists with `key` and `command`.
+- `(bred/list-bindings)` → list of alists with `key` and `command`. Global bindings only, as are the `keys` above.
 - `(bred/exec-command! name)` → ok. Runs any command, as `M-x` would.
 - `(bred/bind-key! chord command)` → ok. `#f` when the chord does not parse.
 - `(bred/bind-cx! key command)` → ok. Same as binding `"C-x key"`.
@@ -423,10 +488,6 @@ Source maps and Daybreak:
 
 These are written in Scheme, so their source doubles as sample code.
 
-From `bred/lisp/*.scm`, defined globally:
-
-- `(bred/mode-comment-prefix)` → comment opener for the active mode, such as `"// "`.
-
 From `(bred helpers)`:
 
 - `(bred/bind-keys! pairs)` → unspecified. Binds a list of `(chord command)` entries.
@@ -515,6 +576,62 @@ Condensed from `bred/extras.sld`: work on the region if there is one, otherwise 
             (cons "Messages" (lambda () (bred/switch-buffer! "*messages*")))))))
 ```
 
+### Write a small application
+
+A list with its own mode: `n` adds an item, `d` deletes the one at point, and `g` refreshes. The items live in the
+buffer, so they go away with it.
+
+```scheme
+(define my/todo-keys (bred/make-keymap))
+(bred/keymap-set! my/todo-keys "n" "my-todo-add")
+(bred/keymap-set! my/todo-keys "d" "my-todo-delete")
+(bred/keymap-set! my/todo-keys "g" "revert-buffer")
+
+(bred/define-mode! "Todo" #:keymap my/todo-keys)
+
+(define (my/todo-render!)
+  (bred/set-buffer-text!
+    (apply string-append
+           (map (lambda (item) (string-append "- " item "\n"))
+                (bred/buffer-local-ref 'items '())))))
+
+(define (my/todo-update! items)
+  (bred/buffer-local-set! 'items items)
+  (bred/revert-buffer!))
+
+(bred/define-command! "my-todo-add"
+  (lambda ()
+    (let ((items (bred/buffer-local-ref 'items '())))
+      (my/todo-update!
+        (append items (list (string-append "Item " (number->string (+ 1 (length items))))))))))
+
+(bred/define-command! "my-todo-delete"
+  (lambda ()
+    (let loop ((items (bred/buffer-local-ref 'items '())) (line 1) (kept '()))
+      (cond ((null? items) (my/todo-update! (reverse kept)))
+            ((= line (bred/point-line)) (loop (cdr items) (+ line 1) kept))
+            (else (loop (cdr items) (+ line 1) (cons (car items) kept)))))))
+
+(bred/define-command! "my-todo"
+  (lambda ()
+    (bred/create-special-buffer! "*my-todo*" "Todo" #:revert my/todo-render!)
+    (bred/switch-buffer! "*my-todo*"))
+  "Show the todo list")
+```
+
+A mode for files needs no buffer of its own. This one highlights as Shell and adds a key:
+
+```scheme
+(define my/just-keys (bred/make-keymap))
+(bred/keymap-set! my/just-keys "C-c C-c" "recompile")
+
+(bred/define-mode! "Just"
+  #:parent "Shell"
+  #:keymap my/just-keys
+  #:file-patterns '("justfile" "*.just")
+  #:shebangs '("just"))
+```
+
 ## Not possible yet
 
 These need C support that does not exist. Do not try to work around them; follow the ticket. All of them are part of
@@ -524,7 +641,6 @@ These need C support that does not exist. Do not try to work around them; follow
 | --------------------------------------------------------------------------- | ----------------------------------------------------- |
 | Timers, idle callbacks, and hooks for edits, commands, or exit              | [#363](https://github.com/exokomodo/summa/issues/363) |
 | Prompting for input or offering completions                                 | [#364](https://github.com/exokomodo/summa/issues/364) |
-| New major or minor modes, per-mode keys, read-only application buffers      | [#365](https://github.com/exokomodo/summa/issues/365) |
 | Coloring text, text properties, overlays, new syntax highlighters           | [#366](https://github.com/exokomodo/summa/issues/366) |
 | `(summa ...)` libraries such as JSON, HTTP, and URL                         | [#368](https://github.com/exokomodo/summa/issues/368) |
 | Async HTTPS requests and streaming                                          | [#369](https://github.com/exokomodo/summa/issues/369) |

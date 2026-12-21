@@ -30,6 +30,21 @@ bool bred_scheme_call(BredEditor*        ed,
                       char*              err_buf,
                       size_t             err_cap);
 
+typedef struct {
+    const char*        name;
+    const KmHostValue* value; /* null when the call left it out */
+} BredScmOption;
+
+/* Reads the #:name value pairs from argv[first] on. Keywords arrive as strings. */
+bool bred_scm_options(const char*        who,
+                      size_t             first,
+                      size_t             argc,
+                      const KmHostValue* argv,
+                      BredScmOption*     opts,
+                      size_t             opt_count,
+                      char*              err,
+                      size_t             err_cap);
+
 bool bred_repl_open(BredEditor* ed);
 bool bred_scheme_repl_open(BredEditor* ed);
 bool bred_repl_handle_key(BredEditor* ed, const KmInputState* input);
