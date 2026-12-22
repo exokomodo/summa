@@ -285,6 +285,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_profile_file_is_data_not_code);
     char cleanup[300];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", TMP_DIR);
-    (void)system(cleanup);
+    if (system(cleanup) != 0)
+        fprintf(stderr, "could not remove %s\n", TMP_DIR);
     return summa_test_end();
 }
