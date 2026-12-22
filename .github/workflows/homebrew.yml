@@ -1,0 +1,36 @@
+name: Homebrew
+
+on:
+  push:
+    branches:
+    - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  formulas:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    name: homebrew (${{ matrix.os }})
+    timeout-minutes: 240
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@main
+
+      - name: Cache Bazel downloads and outputs
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/Library/Caches/Homebrew/summa-bazel-*
+            ~/.cache/Homebrew/summa-bazel-*
+          key: homebrew-bazel-${{ matrix.os }}-${{ hashFiles('MODULE.bazel.lock', '.bazelversion') }}
+          restore-keys: homebrew-bazel-${{ matrix.os }}-
+
+      - name: Build, test and audit every formula
+        run: scripts/brew_check.sh

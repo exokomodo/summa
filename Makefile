@@ -59,6 +59,10 @@ benchmark: ## Build and run the scheme evaluator benchmark (BENCHMARK_ARGS="--he
 	fi
 	bazel run --config=$(CONFIG) //benchmarks:scheme -- $(BENCHMARK_ARGS)
 
+.PHONY: brew/check
+brew/check: ## Build, test & audit the Homebrew formulas from this checkout (BREW_APPS="bred daw" for a subset)
+	./scripts/brew_check.sh $(BREW_APPS)
+
 .PHONY: build
 build: ## Build all targets (library is header-only; builds tests, examples and benchmarks)
 	bazel build --config=$(CONFIG) //...
