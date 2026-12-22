@@ -45,6 +45,16 @@ static BredSplitNode* bred_split_find_leaf(BredSplitNode* node, size_t pane_id) 
     return bred_split_find_leaf(node->second, pane_id);
 }
 
+BredSplitNode* bred_split_parent(BredSplitNode* node, size_t pane_id) {
+    if (!node || node->dir == BRED_SPLIT_LEAF)
+        return nullptr;
+    if (bred_split_find_leaf(node->first, pane_id) == node->first ||
+        bred_split_find_leaf(node->second, pane_id) == node->second)
+        return node;
+    BredSplitNode* found = bred_split_parent(node->first, pane_id);
+    return found ? found : bred_split_parent(node->second, pane_id);
+}
+
 static bool bred_split_contains(const BredSplitNode* node, size_t pane_id) {
     if (!node)
         return false;

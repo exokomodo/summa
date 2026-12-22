@@ -1905,6 +1905,59 @@ static bool bred_scm_set_window_start(
     return true;
 }
 
+static KmHostValue bred_scm_split_tree(const BredSplitNode* node) {
+    static const char* const SIDES[] = {[BRED_SIDE_LEFT]   = "left",
+                                        [BRED_SIDE_RIGHT]  = "right",
+                                        [BRED_SIDE_TOP]    = "top",
+                                        [BRED_SIDE_BOTTOM] = "bottom"};
+    if (node->dir == BRED_SPLIT_LEAF)
+        return km_host_int((int64_t)node->pane_id);
+    const bool  dock      = node->dock != BRED_SIDE_NONE;
+    const bool  dock_main = dock && (node->dock == BRED_SIDE_RIGHT || node->dock == BRED_SIDE_BOTTOM);
+    KmHostValue out       = km_host_list_new(5u);
+    km_host_list_push(&out, km_host_symbol_dup(dock ? "dock" : "split"));
+    km_host_list_push(&out,
+                      km_host_symbol_dup(dock                            ? SIDES[node->dock]
+                                         : node->dir == BRED_SPLIT_RIGHT ? "right"
+                                                                         : "below"));
+    km_host_list_push(&out, km_host_float((double)node->ratio));
+    /* A docked window comes before the main area it wraps, whichever side it is on. */
+    km_host_list_push(&out, bred_scm_split_tree(dock_main ? node->second : node->first));
+    km_host_list_push(&out, bred_scm_split_tree(dock_main ? node->first : node->second));
+    return out;
+}
+
+static bool
+bred_scm_window_tree(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredEditor* ed = ud;
+    *out                 = ed->split_root ? bred_scm_split_tree(ed->split_root) : km_host_bool(false);
+    return true;
+}
+
+static bool bred_scm_set_window_ratio(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredEditor* ed  = ud;
+    size_t      idx = 0;
+    if (argc != 2 || !(argv[1].kind == KM_HOST_FLOAT || argv[1].kind == KM_HOST_INT)) {
+        snprintf(err, err_cap, "bred/set-window-ratio! expects (window ratio)");
+        return false;
+    }
+    if (!bred_scm_window_arg(ed, &argv[0], "bred/set-window-ratio!", &idx, err, err_cap))
+        return false;
+    const double   ratio = argv[1].kind == KM_HOST_FLOAT ? argv[1].as.floating : (double)argv[1].as.integer;
+    BredSplitNode* split = ratio > 0.0 && ratio < 1.0 ? bred_split_parent(ed->split_root, ed->panes[idx].id) : nullptr;
+    if (split) {
+        split->ratio = (float)ratio;
+        bred_editor_ensure_layout(ed);
+    }
+    *out = km_host_bool(split != nullptr);
+    return true;
+}
+
 static int bred_scm_name_cmp(const void* a, const void* b) {
     return strcmp(*(char* const*)a, *(char* const*)b);
 }
@@ -2959,6 +3012,8 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/window-size", bred_scm_window_size},
         {"bred/window-start", bred_scm_window_start},
         {"bred/set-window-start!", bred_scm_set_window_start},
+        {"bred/window-tree", bred_scm_window_tree},
+        {"bred/set-window-ratio!", bred_scm_set_window_ratio},
         {"bred/directory-files", bred_scm_directory_files},
         {"bred/make-directory!", bred_scm_make_directory},
         {"bred/kill-new!", bred_scm_kill_new},

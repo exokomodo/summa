@@ -7,11 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static void print_usage(void) {
-    printf("Usage: bred [options] [file ...]\n");
+    printf("Usage: bred [options] [file-or-directory ...]\n");
     printf("  -h, --help       Show this help message and exit\n");
-    printf("  -q, --no-init    Skip user init (~/.config/bred/init.scm or ~/.bred.scm) and extensions\n");
+    printf("  -q, --no-init    Skip user init (~/.config/bred/init.scm or ~/.bred.scm), extensions, and profiles\n");
     printf("  --init PATH      Load PATH as user init Scheme file\n");
     printf("  --lisp-dir DIR   Override runtime bred/lisp/ directory\n");
     printf("  --headless       Run without opening an SDL3 window\n");
@@ -160,8 +161,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    /* A directory argument names the workspace whose profile to restore; files open on top of the restored layout. */
+    const char* profile_dir = nullptr;
+    struct stat st;
+    for (size_t i = 0; i < file_count && !profile_dir; ++i) {
+        if (stat(files[i], &st) == 0 && S_ISDIR(st.st_mode))
+            profile_dir = files[i];
+    }
+    const bool profile_loaded = bred_editor_load_startup_profile(&ed, profile_dir);
+
     size_t first_idx = BRED_INVALID_IDX;
     for (size_t i = 0; i < file_count; ++i) {
+        if (profile_loaded && files[i] == profile_dir)
+            continue;
         size_t opened = bred_editor_open_file(&ed, files[i]);
         if (first_idx == BRED_INVALID_IDX)
             first_idx = opened;

@@ -67,6 +67,8 @@ bool            bred_split_dock(BredSplitNode** root_ptr, BredSide side, size_t 
 BredSplitNode*  bred_split_dock_node(BredSplitNode* root, BredSide side);
 BredSplitNode** bred_split_main(BredSplitNode** root_ptr);
 size_t          bred_split_count_leaves(const BredSplitNode* node);
+/* The split whose direct child is that pane's leaf, or null when the pane is the root or absent. */
+BredSplitNode* bred_split_parent(BredSplitNode* node, size_t pane_id);
 
 void           bred_split_layout(BredSplitNode* node, KmRect area, BredPane* panes, size_t pane_count);
 size_t         bred_split_collect_order(const BredSplitNode* node, size_t* out_ids, size_t cap);
