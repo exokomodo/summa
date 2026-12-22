@@ -849,6 +849,22 @@ faces, modes, and `C-x g`). Keys and buttons call procedures by their global nam
 - `(bagit/flag name)` and `(bagit/set-flag! name on?)` read and set menu switches such as `'commit-signoff`.
 - `(bagit/run args)` → `(ok stdout stderr exit)` for `git` with the list `args` in the repository root.
 
+### File tree
+
+`M-x file-tree` toggles `*file-tree*`, a file explorer docked to the left, written in Scheme in
+`bred/lisp/file-tree.scm`. It is rooted at the project root, or the working directory without one, and keeps which
+directories are expanded across refreshes and toggles. Dotfiles, `.git`, and entries the root's `.gitignore` matches
+are hidden until `.` or `H`. Its keys: `n`/`p` move, `RET`/`TAB`/click fold a directory or open a file in the last
+ordinary window, `l`/`Right` and `h`/`Left` expand and collapse, `|` and `-` open a file in a split, `R` reveals the
+current buffer's file, `a` creates a file, `A`/`+` a directory, `r` renames, `d` deletes after asking, `g` refreshes,
+`C` changes the root, and `^` moves it up. Set `file-tree/side` (`'left`), `file-tree/width` (32), or `file-tree/icons`
+(`'ascii`, or `'nerd` for Nerd Font glyphs) from an init file. Procedures for scripts:
+
+- `(file-tree! [dir])` → ok. Shows and selects the sidebar, rooted at `dir` if given.
+- `(file-tree/toggle!)` → ok. Closes the sidebar when it is shown, else opens it; this is `M-x file-tree`.
+- `(file-tree/reveal! path)` → ok. Expands the directories above `path` and moves to it.
+- `(file-tree/path-at-point)` → the absolute path on the line of point in `*file-tree*`, or `#f`.
+
 ### Bible reader
 
 `(import (bible reader))` provides these; `commands.scm` imports it, so init files see them too. The reader is
