@@ -5636,6 +5636,154 @@ static void test_multi_buffer_tab_bar_and_navigation(void) {
     }
 }
 
+static void tab_test_mouse(BredEditor* ed, float x, float y, bool pressed, bool down) {
+    KmInputState in                 = {0};
+    in.mouse_x                      = x;
+    in.mouse_y                      = y;
+    in.mouse_pressed[KM_MOUSE_LEFT] = pressed;
+    in.mouse_down[KM_MOUSE_LEFT]    = down;
+    in.mouse_clicks[KM_MOUSE_LEFT]  = pressed ? 1u : 0u;
+    bred_editor_update(ed, &in);
+}
+
+/* Presses the named buffer's tab, drags it to (x, y), and leaves the button held. */
+static void tab_test_drag_to(BredEditor* ed, const char* name, float x, float y) {
+    BredTabRect tr = {0};
+    SUMMA_TEST_ASSERT(bred_tab_bar_item_rect(ed, bred_editor_find_buffer(ed, name), &tr));
+    const float tx = tr.rect.x + 16.0f;
+    const float ty = tr.rect.y + tr.rect.h * 0.5f;
+    tab_test_mouse(ed, tx, ty, true, true);
+    tab_test_mouse(ed, tx + 2.0f, ty + 1.0f, false, true);
+    SUMMA_TEST_ASSERT(!ed->tab_drag_active); /* under the threshold it is still a click */
+    tab_test_mouse(ed, x, y, false, true);
+}
+
+static const BredPane* tab_test_pane_by_id(const BredEditor* ed, size_t id) {
+    for (size_t i = 0u; i < ed->pane_count; ++i) {
+        if (ed->panes[i].id == id)
+            return &ed->panes[i];
+    }
+    return nullptr;
+}
+
+static bool tab_test_has_translucent_rect(const KmDrawList* dl, KmRect r) {
+    for (size_t i = 0u; i < dl->count; ++i) {
+        const KmDrawCmd* c = &dl->cmds[i];
+        if (c->kind == KM_CMD_RECT && c->color.a > 0u && c->color.a < 255u && c->as.rect.rect.x == r.x &&
+            c->as.rect.rect.y == r.y && c->as.rect.rect.w == r.w && c->as.rect.rect.h == r.h)
+            return true;
+    }
+    return false;
+}
+
+static void test_tab_drag_splits_panes(void) {
+    SCOPED_BRED_TAB_ENV(env, 600u, 400u) {
+        SUMMA_TEST_ASSERT(env && env->ok);
+        BredEditor* ed          = &env->ed;
+        ed->has_viewport_bounds = true;
+        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 600.0f, 400.0f};
+        SUMMA_TEST_ASSERT(bred_editor_find_or_create_buffer(ed, "beta.c") != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(bred_editor_find_or_create_buffer(ed, "gamma.c") != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, 0u));
+        bred_editor_ensure_layout(ed);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->pane_count);
+        const BredPane p0    = ed->panes[0];
+        const float    mid_y = p0.rect.y + p0.rect.h * 0.5f;
+
+        /* A plain click on a tab still switches and starts no drag */
+        BredTabRect beta_tr = {0};
+        SUMMA_TEST_ASSERT(bred_tab_bar_item_rect(ed, bred_editor_find_buffer(ed, "beta.c"), &beta_tr));
+        tab_test_mouse(ed, beta_tr.rect.x + 16.0f, beta_tr.rect.y + 4.0f, true, true);
+        tab_test_mouse(ed, beta_tr.rect.x + 16.0f, beta_tr.rect.y + 4.0f, false, false);
+        SUMMA_TEST_ASSERT_EQ_STR("beta.c", bred_editor_active_buffer(ed)->name);
+        SUMMA_TEST_ASSERT(!ed->tab_drag_active);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->pane_count);
+        SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, 0u));
+
+        /* Each edge strip and the center are recognized, and the highlight covers that part of the pane */
+        tab_test_drag_to(ed, "gamma.c", p0.rect.x + 8.0f, mid_y);
+        SUMMA_TEST_ASSERT(ed->tab_drag_active);
+        SUMMA_TEST_ASSERT_EQ(p0.id, ed->tab_drop_pane_id);
+        SUMMA_TEST_ASSERT_EQ(BRED_DROP_LEFT, ed->tab_drop_zone);
+        KmRect hl = {0};
+        SUMMA_TEST_ASSERT(bred_editor_tab_drop_rect(ed, &hl));
+        SUMMA_TEST_ASSERT(hl.x == p0.rect.x && hl.w == p0.rect.w * 0.5f && hl.h == p0.rect.h);
+        SCOPED_BRED_DRAW_LIST(dl) {
+            bred_editor_render_to_list(ed, &env->eng, dl, ed->viewport_bounds);
+            SUMMA_TEST_ASSERT(bred_editor_tab_drop_rect(ed, &hl));
+            SUMMA_TEST_ASSERT(tab_test_has_translucent_rect(dl, hl));
+        }
+        tab_test_mouse(ed, p0.rect.x + p0.rect.w - 8.0f, mid_y, false, true);
+        SUMMA_TEST_ASSERT_EQ(BRED_DROP_RIGHT, ed->tab_drop_zone);
+        SUMMA_TEST_ASSERT(bred_editor_tab_drop_rect(ed, &hl));
+        SUMMA_TEST_ASSERT(hl.x == p0.rect.x + p0.rect.w * 0.5f);
+        tab_test_mouse(ed, p0.rect.x + p0.rect.w * 0.5f, p0.rect.y + 6.0f, false, true);
+        SUMMA_TEST_ASSERT_EQ(BRED_DROP_TOP, ed->tab_drop_zone);
+        tab_test_mouse(ed, p0.rect.x + p0.rect.w * 0.5f, p0.rect.y + p0.rect.h - 6.0f, false, true);
+        SUMMA_TEST_ASSERT_EQ(BRED_DROP_BOTTOM, ed->tab_drop_zone);
+        tab_test_mouse(ed, p0.rect.x + p0.rect.w * 0.5f, mid_y, false, true);
+        SUMMA_TEST_ASSERT_EQ(BRED_DROP_CENTER, ed->tab_drop_zone);
+        SUMMA_TEST_ASSERT(bred_editor_tab_drop_rect(ed, &hl));
+        SUMMA_TEST_ASSERT(hl.x == p0.rect.x && hl.y == p0.rect.y && hl.w == p0.rect.w && hl.h == p0.rect.h);
+
+        /* ESC cancels: nothing changes on release */
+        tab_test_send_key(ed, KM_KEY_ESCAPE, 0u);
+        SUMMA_TEST_ASSERT(!ed->tab_drag_active);
+        SUMMA_TEST_ASSERT(!bred_editor_tab_drop_rect(ed, &hl));
+        tab_test_mouse(ed, p0.rect.x + p0.rect.w - 8.0f, mid_y, false, false);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->pane_count);
+
+        /* Dropping outside every pane (back on the tab bar) cancels */
+        KmRect bar = {0};
+        SUMMA_TEST_ASSERT(bred_tab_bar_rect(ed, &bar));
+        tab_test_drag_to(ed, "gamma.c", bar.x + bar.w - 20.0f, bar.y + bar.h * 0.5f);
+        SUMMA_TEST_ASSERT_EQ(BRED_DROP_NONE, ed->tab_drop_zone);
+        tab_test_mouse(ed, bar.x + bar.w - 20.0f, bar.y + bar.h * 0.5f, false, false);
+        SUMMA_TEST_ASSERT_EQ(1u, ed->pane_count);
+        SUMMA_TEST_ASSERT(!ed->tab_drag_active);
+
+        /* Right drop splits side by side with the dragged buffer on the right */
+        tab_test_drag_to(ed, "gamma.c", p0.rect.x + p0.rect.w - 8.0f, mid_y);
+        tab_test_mouse(ed, p0.rect.x + p0.rect.w - 8.0f, mid_y, false, false);
+        SUMMA_TEST_ASSERT_EQ(2u, ed->pane_count);
+        SUMMA_TEST_ASSERT(!ed->tab_drag_active);
+        bred_editor_ensure_layout(ed);
+        const BredPane* left  = tab_test_pane_by_id(ed, p0.id);
+        const BredPane* right = bred_editor_active_pane(ed);
+        SUMMA_TEST_ASSERT(left && right && right->id != p0.id);
+        SUMMA_TEST_ASSERT_EQ_STR("gamma.c", ed->buffers[right->buffer_idx].name);
+        SUMMA_TEST_ASSERT_EQ_STR("*scratch*", ed->buffers[left->buffer_idx].name); /* the drag undid the press */
+        SUMMA_TEST_ASSERT(right->rect.x > left->rect.x);
+        SUMMA_TEST_ASSERT(right->rect.y == left->rect.y);
+        const size_t right_id = right->id;
+
+        /* Top drop on the right pane stacks the dragged buffer above it */
+        const KmRect rr = right->rect;
+        tab_test_drag_to(ed, "beta.c", rr.x + rr.w * 0.5f, rr.y + 6.0f);
+        SUMMA_TEST_ASSERT_EQ(right_id, ed->tab_drop_pane_id);
+        tab_test_mouse(ed, rr.x + rr.w * 0.5f, rr.y + 6.0f, false, false);
+        SUMMA_TEST_ASSERT_EQ(3u, ed->pane_count);
+        bred_editor_ensure_layout(ed);
+        const BredPane* top    = bred_editor_active_pane(ed);
+        const BredPane* bottom = tab_test_pane_by_id(ed, right_id);
+        SUMMA_TEST_ASSERT(top && bottom);
+        SUMMA_TEST_ASSERT_EQ_STR("beta.c", ed->buffers[top->buffer_idx].name);
+        SUMMA_TEST_ASSERT_EQ_STR("gamma.c", ed->buffers[bottom->buffer_idx].name);
+        SUMMA_TEST_ASSERT(top->rect.y < bottom->rect.y);
+        SUMMA_TEST_ASSERT(top->rect.x == bottom->rect.x);
+
+        /* Center drop on the bottom pane switches its buffer without splitting */
+        const KmRect br = bottom->rect;
+        tab_test_drag_to(ed, "*scratch*", br.x + br.w * 0.5f, br.y + br.h * 0.5f);
+        tab_test_mouse(ed, br.x + br.w * 0.5f, br.y + br.h * 0.5f, false, false);
+        SUMMA_TEST_ASSERT_EQ(3u, ed->pane_count);
+        bottom = tab_test_pane_by_id(ed, right_id);
+        SUMMA_TEST_ASSERT_EQ_STR("*scratch*", ed->buffers[bottom->buffer_idx].name);
+        SUMMA_TEST_ASSERT_EQ_STR("beta.c", ed->buffers[top->buffer_idx].name);
+        SUMMA_TEST_ASSERT_EQ(right_id, bred_editor_active_pane(ed)->id);
+    }
+}
+
 static void test_bred_fallback_font_preserved_across_zoom_and_scheme_api(void) {
     SCOPED_BRED_ENG(eng, 800u, 600u)
     SCOPED_BRED_ED(ed, eng) {
@@ -7883,6 +8031,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_bred_embedded_terminal);
     SUMMA_TEST_RUN(test_bred_embedded_terminal_clipboard_and_cross_platform_shortcuts);
     SUMMA_TEST_RUN(test_multi_buffer_tab_bar_and_navigation);
+    SUMMA_TEST_RUN(test_tab_drag_splits_panes);
     SUMMA_TEST_RUN(test_bred_fallback_font_preserved_across_zoom_and_scheme_api);
     SUMMA_TEST_RUN(test_shift_tab_dedent);
     SUMMA_TEST_RUN(test_extension_guide_matches_registered_primitives);
