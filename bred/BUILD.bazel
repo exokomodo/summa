@@ -153,6 +153,21 @@ cc_test(
 )
 
 cc_test(
+    name = "bred_agent_test",
+    srcs = ["tests/bred_agent.test.c"],
+    copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]),
+    deps = [
+        ":core",
+        "//:summa",
+        "//komodo:core",
+    ],
+)
+
+cc_test(
     name = "bred_http_test",
     srcs = ["tests/bred_http.test.c"],
     copts = SUMMA_COPTS,

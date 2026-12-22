@@ -112,3 +112,7 @@
 
 ; The Bible reader: M-x bible and the other bible-* commands.
 (import (bible reader))
+
+; M-x agent and friends, from bred/lisp/agent/.
+(import (agent provider) (agent window))
+(agent-install! (interaction-environment))

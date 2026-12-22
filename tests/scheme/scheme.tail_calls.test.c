@@ -108,6 +108,17 @@ static void assert_program_fails_with(const char* program, const char* fragment)
  * own -- a form whose own tail position regressed is still the only thing that
  * can fail its case, since `if` failing would fail every case at once. */
 
+/* A tail call to a procedure with a rest parameter, from a caller whose registers end where the rest list goes and
+ * that has fewer registers than the callee. The rest list must arrive as (), not as whatever the stack held there. */
+void test_scheme_tail_calls_empty_rest_list_past_the_callers_registers() {
+    assert_program_yields_integer("(define (g a b . rest)"
+                                  "  (let* ((c (+ a b)) (d (* c 2)) (e (- d 1)) (f (+ e c)) (h (* f d)) (i (+ h e)))"
+                                  "    (if (null? rest) (+ a b c d e f h i) -1)))"
+                                  "(define (f) (g 1 2))"
+                                  "(f) (f) (f)",
+                                  1 + 2 + 3 + 6 + 5 + 8 + 48 + 53);
+}
+
 void test_scheme_tail_calls_if_consequent() {
     assert_program_yields_integer("(define (spin n) (if (> n 0) (spin (- n 1)) n))"
                                   "(spin " TAIL_DEPTH ")",
@@ -338,6 +349,7 @@ void test_scheme_tail_calls_non_tail_runaway_is_an_error_not_a_crash() {
 int main(int argc, char** argv) {
     summa_test_begin("scheme.tail_calls", argc, argv);
 
+    SUMMA_TEST_RUN(test_scheme_tail_calls_empty_rest_list_past_the_callers_registers);
     SUMMA_TEST_RUN(test_scheme_tail_calls_if_consequent);
     SUMMA_TEST_RUN(test_scheme_tail_calls_if_alternate);
     SUMMA_TEST_RUN(test_scheme_tail_calls_procedure_body_last_expression);
