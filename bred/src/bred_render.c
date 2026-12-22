@@ -949,6 +949,7 @@ draw_modeline:;
              buf->name,
              pane->cursor_line + 1u,
              pane->cursor_col,
+             buf->kind == BRED_BUF_TERM ? "Term" : mode_name,
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, buf->mode_line ? buf->mode_line : status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
     km_draw_pop_clip(dl);
