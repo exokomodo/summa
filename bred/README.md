@@ -31,6 +31,11 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
   `C-x r s`, `C-x r i`).
 - Binary split-tree window management (`C-x 2`, `C-x 3`, `C-x 0`, `C-x 1`, `C-x o`, `C-x ^/{/}/+`)
   with per-pane cursors and outline inactive cursors.
+- Workspace profiles: save the open buffers and window layout for a directory (`M-x profile-save-for-directory`)
+  and Bred restores them when started there, or save named profiles (`profile-save`, `profile-load`,
+  `profile-delete`, `profile-list`) and pick a global default for directories without one (`profile-set-default`,
+  `profile-clear-default`). Stored as plain data in `~/.config/bred/profiles/`; see
+  [Workspace profiles](lisp/EXTENDING.md#workspace-profiles).
 - 19 built-in major modes (Fundamental, Scheme, C/C23, Daybreak, DRON, Markdown, Bazel, Clojure, Rust, Go, TypeScript,
   JavaScript, HTML, CSS, JSON, YAML, TOML, Shell, Makefile) with stateful multi-line syntax highlighting defined in
   Scheme (one file per language in [`lisp/modes/`](lisp/modes/)),
@@ -63,7 +68,10 @@ bazel run //bred:bred -- file.scm other.c
 bazel run //bred:bred -- --font /System/Library/Fonts/Supplemental/Andale\ Mono.ttf --font-size 18
 bazel run //bred:bred -- --bitmap-font
 
-# Skip user init or load a custom init file
+# Restore the profile saved for a directory, then open a file on top of it
+bazel run //bred:bred -- ~/src/app ~/src/app/main.c
+
+# Skip user init (and profiles) or load a custom init file
 bazel run //bred:bred -- -q --headless --split-right --eval "(fact 6)" --capture /tmp/bred.png
 bazel run //bred:bred -- --init ~/.config/bred/init.scm file.scm
 
@@ -118,7 +126,8 @@ workspace root), registers `bred/lisp/` (with runfiles fallbacks) and `$HOME/.br
 library search paths via `km_cartridge_add_library_path`, and loads `init.scm`. `init.scm` modularly
 loads `helpers.scm`, `theme.scm`, `modes.scm`, the built-in language modes in `modes/<lang>.scm`, `commands.scm`,
 `keybindings.scm`, and `scratch.scm` via `(bred/load-file ...)`. User configuration is loaded automatically from
-`~/.config/bred/init.scm` or `~/.bred.scm` unless `-q` is passed, followed by the [extensions](#extensions) directory.
+`~/.config/bred/init.scm` or `~/.bred.scm` unless `-q` is passed, followed by the [extensions](#extensions) directory
+and the [workspace profile](lisp/EXTENDING.md#workspace-profiles) for the directory.
 
 ### R7RS `.sld` Modules (`(bred core)`, `(bred helpers)`, `(bred extras)`, `(bred panel)`)
 

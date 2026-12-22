@@ -28,14 +28,16 @@ Everything shares one global environment, so prefix your own names (`my/...`) an
 Startup order:
 
 1. The runtime `init.scm` in `bred/lisp/`, which loads `helpers.scm`, `theme.scm`, `modes.scm`, `commands.scm`,
-   `keybindings.scm`, `scratch.scm`, and `bagit/main.scm`. The directory comes from `--lisp-dir`, then
+   `keybindings.scm`, `scratch.scm`, `bagit/main.scm`, and `profile.scm`. The directory comes from `--lisp-dir`, then
    `BRED_LISP_DIR`, then the Bazel runfiles or a path relative to the executable, then `bred/lisp` in the workspace.
 2. One user init file: the `--init PATH` file if given, otherwise `~/.config/bred/init.scm`, otherwise `~/.bred.scm`.
    Only the first that exists is loaded.
 3. Every [extension](#extensions) in `~/.config/bred/extensions/`.
 4. Debugger config: `.bred-debug.scm` in the project root and working directory, then `~/.config/bred/debug.scm`.
 
-`-q` skips steps 2 to 4.
+5. The [workspace profile](#workspace-profiles) for the working directory, or the default profile.
+
+`-q` skips steps 2 to 5.
 
 `(import (my tools))` looks for `my/tools.sld` in `bred/lisp/`, then `~/.bred/lib/`, then any directory added with
 `bred/add-load-path!`. `bred/load-file` searches `(bred/load-path)`, which starts as just `bred/lisp/`, and then the
@@ -458,6 +460,11 @@ handle raises. Sizes count text columns and lines.
 - `(bred/window-size [window])` → pair `(columns . lines)`.
 - `(bred/window-start [window])` → the line shown at its top.
 - `(bred/set-window-start! window line)` → ok. Scrolls so `line` is at the top, without moving point.
+- `(bred/window-tree)` → the layout: a window, `(split dir ratio first second)` with `dir` `right` or `below`, or
+  `(dock side ratio window main)` for a side window docked around the `main` layout. `ratio` is the first child's share.
+  [Profiles](#workspace-profiles) save this.
+- `(bred/set-window-ratio! window ratio)` → ok. Sets the ratio of the split or dock that `window` is a direct child of,
+  as in `(bred/window-tree)`; `#f` for the only window or a ratio outside 0 to 1.
 - `(bred/display-buffer name [#:side side] [#:size n])` → the side window, without selecting it. `side` is `'right`
   (the default), `'left`, `'top`, or `'bottom`. Each side holds one window, and a second call reuses it; `#:size`
   applies only when the window is new or changes buffer, so showing the same buffer again keeps a size the user dragged.
@@ -865,6 +872,41 @@ current buffer's file, `a` creates a file, `A`/`+` a directory, `r` renames, `d`
 - `(file-tree/toggle!)` → ok. Closes the sidebar when it is shown, else opens it; this is `M-x file-tree`.
 - `(file-tree/reveal! path)` → ok. Expands the directories above `path` and moves to it.
 - `(file-tree/path-at-point)` → the absolute path on the line of point in `*file-tree*`, or `#f`.
+
+### Workspace profiles
+
+A profile is the open file buffers and the window layout: splits and their ratios, side windows, which buffer each
+window shows with its point and scroll, and the selected window. `bred/lisp/profile.scm` saves and restores them.
+
+On startup, unless `-q` is given, Bred loads the profile saved for the working directory, or for a directory argument
+(`bred ~/src/app`), or for the nearest directory above it; failing that, the global default profile. File arguments
+then open on top of the restored layout.
+
+Commands: `profile-save-for-directory` (defaults to the project root, else the working directory), `profile-save`,
+`profile-load`, `profile-set-default`, `profile-clear-default`, `profile-delete`, and `profile-list`.
+
+Files live in `~/.config/bred/profiles/` (`$BRED_PROFILE_DIR` overrides it): `named/NAME.scm`,
+`directories/DIR.scm` with `NAME` and `DIR` percent-encoded, and `default.scm` holding the default's name. Each is one
+datum that Bred only `read`s, never evaluates:
+
+```text
+(bred-profile (version 1)
+              (buffers "/src/app/main.c" "/src/app/util.c")
+              (layout (split right 0.3 (window (buffer "main.c") (file "/src/app/main.c") (point 12 0) (start 1))
+                                       (window (buffer "*shell*") (file #f) (point 1 0) (start 1))))
+              (selected 0))
+```
+
+A file that no longer exists is skipped with a message and its window shows `*scratch*`. A special buffer that does
+not exist is recreated by the command `profile/recreate-commands` names for it (`*shell*`, `*terminal*`, `*agent*`,
+`*bagit*`, `*buffers-panel*`, `*file-tree*`); add pairs to that alist for your own.
+
+- `(profile/save! name)`, `(profile/load! name)`, `(profile/delete! name)` → ok.
+- `(profile/names)` and `(profile/directory-profiles)` → sorted names and directories that have a profile.
+- `(profile/default)` → the default profile's name, or `#f`. `(profile/set-default! name)` and
+  `(profile/clear-default!)` change it.
+- `(profile/save-for-directory! [dir])` → ok.
+- `(profile/auto-load! [dir])` → `#t` when the startup lookup above found and loaded a profile.
 
 ### Bible reader
 

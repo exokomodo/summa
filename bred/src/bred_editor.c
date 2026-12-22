@@ -2830,6 +2830,22 @@ bool bred_editor_eval_cstr(BredEditor* ed, const char* expr, char* out_buf, size
     return true;
 }
 
+bool bred_editor_load_startup_profile(BredEditor* ed, const char* dir) {
+    if (!ed || !ed->scheme || ed->no_user_init)
+        return false;
+    KmHostBinding arg      = {.name = "__bred_dir__", .value = dir ? km_host_string_dup(dir) : km_host_bool(false)};
+    KmHostValue   result   = km_host_nil();
+    char          err[256] = {0};
+    const bool    ok       = km_cartridge_eval_with_bindings_value(
+        ed->scheme, &arg, 1u, "(profile/auto-load! __bred_dir__)", &result, nullptr, 0u, err, sizeof(err));
+    if (!ok)
+        bred_scheme_report(ed, err);
+    const bool loaded = ok && result.kind == KM_HOST_BOOL && result.as.boolean;
+    km_host_value_free(&result);
+    km_host_value_free(&arg.value); /* the binding is ours to free */
+    return loaded;
+}
+
 bool bred_editor_eval_before_point(BredEditor* ed) {
     bred_sync_buf_from_active_pane(ed);
     BredBuffer* buf = bred_editor_active_buffer(ed);
