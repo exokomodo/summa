@@ -581,7 +581,7 @@ bool bred_buffer_init(BredBuffer* buf, const char* name) {
         return false;
     memset(buf, 0, sizeof(*buf));
     snprintf(buf->name, sizeof(buf->name), "%s", (name && *name) ? name : "*scratch*");
-    buf->mode = bred_mode_detect(buf->name, "");
+    buf->mode = bred_modes_detect(nullptr, buf->name, nullptr, nullptr, 0u);
     if (!bred_lines_ensure_cap(buf, 4u))
         return false;
     if (!bred_line_init_n(&buf->lines[0], "", 0)) {

@@ -52,7 +52,7 @@ typedef struct {
 } BredFaceDef;
 
 /* A face id stays valid for the life of the editor, even while nothing defines the face. The first ones are the token
- * kinds of the tokenizers. The last definition of a face wins, and dropping it uncovers the one before. */
+ * kinds, BredTokKind. The last definition of a face wins, and dropping it uncovers the one before. */
 typedef struct {
     char**       names; /* of the faces after the built-in ones */
     size_t       name_count;

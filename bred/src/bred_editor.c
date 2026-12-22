@@ -1205,7 +1205,7 @@ static bool bred_cmd_comment_dwim(BredEditor* ed) {
             l1--;
     }
 
-    const char* cmt     = bred_mode_line_comment(bred_buffer_language(buf));
+    const char* cmt     = bred_modes_line_comment(buf->modes, buf->mode);
     size_t      cmt_len = strlen(cmt);
     char        tok[16] = {0};
     size_t      tok_len = cmt_len;

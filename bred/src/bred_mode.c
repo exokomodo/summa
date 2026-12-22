@@ -14,100 +14,31 @@
 
 #define BRED_STRS(...) ((const char* const[]){__VA_ARGS__, nullptr})
 
+/* Names, aliases and parents only: the file patterns, shebangs, comments and highlighters of the languages come from
+ * bred/lisp/modes/<lang>.scm. The index of a built-in mode still picks its indentation, xref and dabbrev rules. */
 static const BredMode BRED_BUILTIN_MODES[BRED_MODE_BUILTIN_COUNT] = {
     [BRED_MODE_FUNDAMENTAL] = {.name    = "Fundamental",
                                .aliases = BRED_STRS("text"),
                                .comment = "; ",
                                .parent  = BRED_MODE_NONE},
-    [BRED_MODE_SCHEME]      = {.name     = "Scheme",
-                               .aliases  = BRED_STRS("lisp"),
-                               .patterns = BRED_STRS("*.scm", "*.ss", "*.sld"),
-                               .shebangs = BRED_STRS("scheme", "guile", "gosh", "chibi-scheme"),
-                               .comment  = "; ",
-                               .parent   = BRED_MODE_NONE},
-    [BRED_MODE_C]           = {.name     = "C",
-                               .aliases  = BRED_STRS("c23", "cpp"),
-                               .patterns = BRED_STRS("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx"),
-                               .comment  = "// ",
-                               .parent   = BRED_MODE_NONE},
-    [BRED_MODE_DAYBREAK]    = {.name     = "Daybreak",
-                               .patterns = BRED_STRS("*.day"),
-                               .comment  = "? ",
-                               .parent   = BRED_MODE_NONE},
-    [BRED_MODE_DRON] = {.name = "DRON", .patterns = BRED_STRS("*.dron"), .comment = "; ", .parent = BRED_MODE_NONE},
-    [BRED_MODE_MARKDOWN]   = {.name     = "Markdown",
-                              .aliases  = BRED_STRS("md"),
-                              .patterns = BRED_STRS("*.md", "*.markdown"),
-                              .comment  = "<!-- ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_BAZEL]      = {.name     = "Bazel",
-                              .aliases  = BRED_STRS("starlark"),
-                              .patterns = BRED_STRS(
-                                  "BUILD", "BUILD.bazel", "MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel", "*.bzl"),
-                              .comment = "# ",
-                              .parent  = BRED_MODE_NONE},
-    [BRED_MODE_CLOJURE]    = {.name     = "Clojure",
-                              .aliases  = BRED_STRS("clj", "cljs", "edn"),
-                              .patterns = BRED_STRS("*.clj", "*.cljs", "*.cljc", "*.edn", "*.bb"),
-                              .shebangs = BRED_STRS("bb", "clojure"),
-                              .comment  = "; ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_RUST]       = {.name     = "Rust",
-                              .aliases  = BRED_STRS("rs"),
-                              .patterns = BRED_STRS("*.rs"),
-                              .comment  = "// ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_GO]         = {.name     = "Go",
-                              .aliases  = BRED_STRS("golang"),
-                              .patterns = BRED_STRS("*.go"),
-                              .comment  = "// ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_TYPESCRIPT] = {.name     = "TypeScript",
-                              .aliases  = BRED_STRS("ts", "tsx"),
-                              .patterns = BRED_STRS("*.ts", "*.tsx", "*.mts", "*.cts"),
-                              .shebangs = BRED_STRS("ts-node", "tsx"),
-                              .comment  = "// ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_JAVASCRIPT] = {.name     = "JavaScript",
-                              .aliases  = BRED_STRS("js", "jsx"),
-                              .patterns = BRED_STRS("*.js", "*.jsx", "*.mjs", "*.cjs"),
-                              .shebangs = BRED_STRS("node", "deno", "bun"),
-                              .comment  = "// ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_HTML]       = {.name     = "HTML",
-                              .aliases  = BRED_STRS("xml", "svg"),
-                              .patterns = BRED_STRS("*.html", "*.htm", "*.xml", "*.svg"),
-                              .comment  = "<!-- ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_CSS]        = {.name     = "CSS",
-                              .aliases  = BRED_STRS("scss"),
-                              .patterns = BRED_STRS("*.css", "*.scss"),
-                              .comment  = "// ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_JSON]       = {.name     = "JSON",
-                              .aliases  = BRED_STRS("jsonl", "jsonc"),
-                              .patterns = BRED_STRS("*.json", "*.jsonl", "*.jsonc"),
-                              .comment  = "// ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_YAML]       = {.name     = "YAML",
-                              .aliases  = BRED_STRS("yml"),
-                              .patterns = BRED_STRS("*.yml", "*.yaml"),
-                              .comment  = "# ",
-                              .parent   = BRED_MODE_NONE},
-    [BRED_MODE_TOML]  = {.name = "TOML", .patterns = BRED_STRS("*.toml"), .comment = "# ", .parent = BRED_MODE_NONE},
-    [BRED_MODE_SHELL] = {.name     = "Shell",
-                         .aliases  = BRED_STRS("sh", "bash", "zsh"),
-                         .patterns = BRED_STRS(
-                             ".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile", "*.sh", "*.bash", "*.zsh"),
-                         .shebangs = BRED_STRS("sh", "bash", "zsh", "dash", "ksh", "ash"),
-                         .comment  = "# ",
-                         .parent   = BRED_MODE_NONE},
-    [BRED_MODE_MAKEFILE] = {.name     = "Makefile",
-                            .aliases  = BRED_STRS("make"),
-                            .patterns = BRED_STRS("Makefile", "makefile", "GNUmakefile", "*.mk", "*.mak"),
-                            .shebangs = BRED_STRS("make", "gmake"),
-                            .comment  = "# ",
-                            .parent   = BRED_MODE_NONE},
+    [BRED_MODE_SCHEME]      = {.name = "Scheme", .aliases = BRED_STRS("lisp"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_C]           = {.name = "C", .aliases = BRED_STRS("c23", "cpp"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_DAYBREAK]    = {.name = "Daybreak", .parent = BRED_MODE_NONE},
+    [BRED_MODE_DRON]        = {.name = "DRON", .parent = BRED_MODE_NONE},
+    [BRED_MODE_MARKDOWN]    = {.name = "Markdown", .aliases = BRED_STRS("md"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_BAZEL]       = {.name = "Bazel", .aliases = BRED_STRS("starlark"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_CLOJURE]    = {.name = "Clojure", .aliases = BRED_STRS("clj", "cljs", "edn"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_RUST]       = {.name = "Rust", .aliases = BRED_STRS("rs"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_GO]         = {.name = "Go", .aliases = BRED_STRS("golang"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_TYPESCRIPT] = {.name = "TypeScript", .aliases = BRED_STRS("ts", "tsx"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_JAVASCRIPT] = {.name = "JavaScript", .aliases = BRED_STRS("js", "jsx"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_HTML]       = {.name = "HTML", .aliases = BRED_STRS("xml", "svg"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_CSS]        = {.name = "CSS", .aliases = BRED_STRS("scss"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_JSON]       = {.name = "JSON", .aliases = BRED_STRS("jsonl", "jsonc"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_YAML]       = {.name = "YAML", .aliases = BRED_STRS("yml"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_TOML]       = {.name = "TOML", .parent = BRED_MODE_NONE},
+    [BRED_MODE_SHELL]      = {.name = "Shell", .aliases = BRED_STRS("sh", "bash", "zsh"), .parent = BRED_MODE_NONE},
+    [BRED_MODE_MAKEFILE]   = {.name = "Makefile", .aliases = BRED_STRS("make"), .parent = BRED_MODE_NONE},
 };
 
 static bool bred_mode_streq_ci(const char* a, const char* b) {
@@ -181,6 +112,7 @@ static void bred_mode_release(BredMode* m) {
     km_host_value_free(&m->on_exit);
     bred_strs_free(m->owned_patterns);
     bred_strs_free(m->owned_shebangs);
+    free(m->owned_comment);
     if (m->shadowed)
         bred_mode_release(m->shadowed);
     free(m->shadowed);
@@ -202,6 +134,12 @@ void bred_modes_free(BredModeRegistry* reg) {
     free(reg->keymaps);
     bred_highlighters_free(reg);
     *reg = (BredModeRegistry){0};
+}
+
+static char* bred_str_dup(const char* s) {
+    const size_t n    = strlen(s) + 1u;
+    char*        copy = malloc(n);
+    return copy ? memcpy(copy, s, n) : nullptr;
 }
 
 static bool bred_strs_dup(char* const* strs, char*** out) {
@@ -230,6 +168,10 @@ static bool bred_mode_copy(const BredMode* m, BredMode* out) {
         out->patterns = (const char* const*)out->owned_patterns;
     if (m->owned_shebangs)
         out->shebangs = (const char* const*)out->owned_shebangs;
+    out->owned_comment = m->owned_comment ? bred_str_dup(m->owned_comment) : nullptr;
+    ok                 = ok && (!m->owned_comment || out->owned_comment);
+    if (m->owned_comment)
+        out->comment = out->owned_comment;
     if (ok && m->shadowed) {
         out->shadowed = calloc(1u, sizeof(*out->shadowed));
         ok            = out->shadowed && bred_mode_copy(m->shadowed, out->shadowed);
@@ -403,8 +345,12 @@ bool bred_mode_from_name(const char* name, BredMajorMode* out) {
     return bred_mode_find(nullptr, name, out);
 }
 
-const char* bred_mode_line_comment(BredMajorMode mode) {
-    return bred_mode_get(nullptr, mode)->comment;
+const char* bred_modes_line_comment(const BredModeRegistry* reg, BredMajorMode mode) {
+    for (BredMajorMode m = mode; m < bred_mode_count(reg); m = bred_mode_parent(reg, m)) {
+        if (bred_mode_get(reg, m)->comment)
+            return bred_mode_get(reg, m)->comment;
+    }
+    return BRED_BUILTIN_MODES[BRED_MODE_FUNDAMENTAL].comment;
 }
 
 /* ── Detection ──────────────────────────────────────────────────────────────── */
@@ -499,15 +445,6 @@ BredMajorMode bred_modes_detect(
         }
     }
     return BRED_MODE_FUNDAMENTAL;
-}
-
-BredMajorMode bred_mode_detect(const char* name, const char* path) {
-    return bred_modes_detect(nullptr, name, path, nullptr, 0u);
-}
-
-BredMajorMode
-bred_mode_detect_content(const char* name, const char* path, const char* first_line, size_t first_line_len) {
-    return bred_modes_detect(nullptr, name, path, first_line, first_line_len);
 }
 
 /* ── Entering and leaving ───────────────────────────────────────────────────── */
@@ -753,6 +690,7 @@ static bool bred_scm_define(
         PARENT = MINOR_OPTIONS,
         PATTERNS,
         SHEBANGS,
+        COMMENT,
         OPTIONS
     };
     const char*       who           = minor ? "bred/define-minor-mode!" : "bred/define-mode!";
@@ -765,6 +703,7 @@ static bool bred_scm_define(
         [PARENT]   = {.name = "#:parent"},
         [PATTERNS] = {.name = "#:file-patterns"},
         [SHEBANGS] = {.name = "#:shebangs"},
+        [COMMENT]  = {.name = "#:comment"},
     };
     if (!name || strlen(name) >= BRED_MODE_NAME_CAP) {
         snprintf(err, err_cap, "%s expects a name of 1 to %d bytes", who, BRED_MODE_NAME_CAP - 1);
@@ -789,6 +728,9 @@ static bool bred_scm_define(
         } else if (o == PARENT) {
             ok   = v->kind == KM_HOST_STRING;
             want = "the name of a major mode";
+        } else if (o == COMMENT) {
+            ok   = v->kind == KM_HOST_STRING && v->as.string;
+            want = "a string";
         } else {
             ok = v->kind == KM_HOST_LIST;
             for (size_t i = 0; ok && i < v->as.list.count; ++i)
@@ -830,13 +772,24 @@ static bool bred_scm_define(
     next.on_enter = km_host_value_clone(opts[ON_ENTER].value);
     next.on_exit  = km_host_value_clone(opts[ON_EXIT].value);
     bool ok       = bred_mode_reserve((void**)&reg->items, &reg->cap, (size_t)idx + 1u, sizeof(*reg->items));
-    if (ok && opts[PATTERNS].value) {
-        ok            = bred_strs_copy(opts[PATTERNS].value, &next.owned_patterns);
-        next.patterns = (const char* const*)next.owned_patterns;
-    }
-    if (ok && opts[SHEBANGS].value) {
-        ok            = bred_strs_copy(opts[SHEBANGS].value, &next.owned_shebangs);
-        next.shebangs = (const char* const*)next.owned_shebangs;
+    /* A built-in mode keeps the file patterns, shebangs and comment that bred/lisp/modes gave it, unless told
+     * otherwise. */
+    const BredMode* was = known && idx < BRED_MODE_BUILTIN_COUNT ? &reg->items[idx] : nullptr;
+    if (ok && opts[PATTERNS].value)
+        ok = bred_strs_copy(opts[PATTERNS].value, &next.owned_patterns);
+    else if (ok && was)
+        ok = bred_strs_dup((char* const*)was->patterns, &next.owned_patterns);
+    next.patterns = (const char* const*)next.owned_patterns;
+    if (ok && opts[SHEBANGS].value)
+        ok = bred_strs_copy(opts[SHEBANGS].value, &next.owned_shebangs);
+    else if (ok && was)
+        ok = bred_strs_dup((char* const*)was->shebangs, &next.owned_shebangs);
+    next.shebangs       = (const char* const*)next.owned_shebangs;
+    const char* comment = opts[COMMENT].value ? opts[COMMENT].value->as.string : was ? was->owned_comment : nullptr;
+    if (ok && comment) {
+        next.owned_comment = bred_str_dup(comment);
+        next.comment       = next.owned_comment;
+        ok                 = next.owned_comment != nullptr;
     }
     BredMode* under = nullptr;
     if (ok && known && reg->items[idx].owner != owner) {
@@ -921,7 +874,7 @@ bool bred_scm_mode_comment_prefix(
     (void)err;
     (void)err_cap;
     const BredBuffer* buf = bred_editor_active_buffer(ud);
-    *out = km_host_string_dup(bred_mode_line_comment(buf ? bred_buffer_language(buf) : BRED_MODE_FUNDAMENTAL));
+    *out = km_host_string_dup(bred_modes_line_comment(buf ? buf->modes : nullptr, buf ? buf->mode : BRED_MODE_NONE));
     return true;
 }
 

@@ -551,21 +551,26 @@ Options for both kinds of mode. `#f` is the same as leaving one out:
 Options for `bred/define-mode!` only:
 
 - `#:parent name` is a major mode to inherit from. Its keys apply after the mode's own, its `#:on-enter` runs first,
-  and its `#:on-exit` runs last. Its highlighter applies unless the mode has its own. Without any highlighter,
-  highlighting comes from the nearest built-in ancestor, or `Fundamental` without one. Indentation and comments always
-  do.
+  and its `#:on-exit` runs last. Its highlighter applies unless the mode has its own; without any, the text is plain.
+  Indentation comes from the nearest built-in ancestor, or `Fundamental` without one.
 - `#:file-patterns list` selects the mode for files by name, without the directory. `"*.ext"` ignores case. Other
   patterns are globs (`*`, `?`, `[a-z]`, `{a,b}`).
 - `#:shebangs list` names interpreters, such as `"python3"`, for files whose name matches no pattern. `env` is seen
   through.
+- `#:comment string` is the opener of a line comment, such as `"-- "`, for `M-;` and `bred/mode-comment-prefix`.
+  Without one, a mode uses its parent's, or `Fundamental`'s `"; "`.
 
 The mode defined last wins when several match, so yours come before the built-in ones. Files already open keep their
-mode. Defining a built-in mode again keeps its highlighting, and also its patterns and shebangs unless you give new
-ones. That is how to add keys to it: `(bred/define-mode! "C" #:keymap my-c-keys)`. A mode of your own loses whatever the
-new definition leaves out.
+mode. Defining a built-in mode again keeps its highlighting, and also its patterns, shebangs, and comment unless you
+give new ones. That is how to add keys to it: `(bred/define-mode! "C" #:keymap my-c-keys)`. A mode of your own loses
+whatever the new definition leaves out.
 
 The 19 built-in modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Markdown`, `Bazel`, `Clojure`, `Rust`, `Go`,
-`TypeScript`, `JavaScript`, `HTML`, `CSS`, `JSON`, `YAML`, `TOML`, `Shell`, and `Makefile`.
+`TypeScript`, `JavaScript`, `HTML`, `CSS`, `JSON`, `YAML`, `TOML`, `Shell`, and `Makefile`. Apart from `Fundamental`,
+each one is ordinary Scheme in `bred/lisp/modes/<lang>.scm`: a `bred/define-mode!` with its patterns and comment, and
+a `bred/define-highlighter!`, so any of them is a starting point to copy. `init.scm` loads them before your init file
+and extensions, which can redefine them. Adding a language takes no C: drop one `.scm` file with its mode and
+highlighter in `~/.config/bred/extensions/`.
 
 ### Highlighters
 
@@ -585,6 +590,23 @@ The 19 built-in modes are `Fundamental`, `Scheme`, `C`, `Daybreak`, `DRON`, `Mar
 - `#:escape regex` is text inside the construct that cannot end it, such as `"\\\\."` for a backslash and what follows.
 - `#:nested #t` counts starts inside the construct, which then needs as many ends.
 - `#:end "$"` ends it with the line.
+- `#:inner what` highlights the text between the match and its end with something else, while the two matches keep
+  `face`. `what` is the name of a major mode, whose highlighter (or its nearest parent's) applies, with no highlighting
+  when it has none; or a list of rules of its own, which cannot use `#:inner` again. Not with `#:nested`. With
+  `#:escape`, an escape match inside the region cannot end it, such as a quoted `>` in an HTML tag
+  (`#:escape "\"[^\"]*\"?"`), and a region of the inner rules still open from the line before counts as one up to its
+  end.
+  Regions inside a mode that is itself embedded are colored with one face. For example, YAML front matter in Markdown:
+  `("^---$" preproc #:end "^(---|\\.\\.\\.)$" #:inner "YAML" #:first-line #t)`, and a code fence whose lines are all
+  strings: ``("^```.*" comment #:end "^```.*" #:inner ((".+" string)))``.
+
+Options for any rule:
+
+- `#:first-line #t` lets the rule match on the first line of the buffer only, such as a shebang.
+- `#:words ((face "word" ...) ...)` colors a match that is exactly one of the words, case and all, with that word's
+  face, and any other match with the rule's own. Only for a rule of one face without `#:end`. The face `default` leaves
+  other matches uncolored, so `("[a-z!?*<>=-]+" default #:words ((keyword "if" "define")))` colors whole Scheme
+  identifiers, where `\\b(if|define)\\b` would also catch the `if` in `if-ready?`.
 
 For what regexes cannot express, pass a procedure instead of rules. It is called with a line and an integer state, and
 returns a list of `(start end face)` in order, counted in characters. The list may begin with an integer: that is the

@@ -9,6 +9,12 @@
 #include <summa/regex/regex.h>
 
 typedef struct {
+    const char* text; /* not terminated */
+    size_t      len;
+    unsigned    face;
+} BredHighlightWord;
+
+typedef struct {
     SummaRegex* match;
     SummaRegex* end;    /* set when the rule starts a construct that can span lines */
     SummaRegex* escape; /* text inside it that cannot end it */
@@ -16,6 +22,14 @@ typedef struct {
     unsigned*   faces; /* one face, or one for each capture group when `grouped` */
     size_t      face_count;
     bool        grouped;
+    bool        first_line; /* takes part on the first line of the buffer only */
+    /* #:words: sorted, so a match that is one of them takes its face */
+    BredHighlightWord* words;
+    size_t             word_count;
+    char*              word_text; /* owns the text of all words */
+    /* #:inner: what highlights the body of the region; a mode by name, or rules of its own */
+    char*                   inner_mode;
+    struct BredHighlighter* inner;
 } BredHighlightRule;
 
 /* Shared by the registry and the snapshots of it. */
@@ -30,6 +44,7 @@ struct BredHighlighter {
     KmHostValue        proc; /* replaces the rules when it is a procedure */
     bool               failed;
     BredEditor*        ed;
+    BredSpanList       scratch; /* the spans of an #:inner highlighter */
 };
 
 static void bred_highlighter_release(BredHighlighter* hl) {
@@ -40,7 +55,12 @@ static void bred_highlighter_release(BredHighlighter* hl) {
         summa_regex_free(hl->rules[i].end);
         summa_regex_free(hl->rules[i].escape);
         free(hl->rules[i].faces);
+        free(hl->rules[i].words);
+        free(hl->rules[i].word_text);
+        free(hl->rules[i].inner_mode);
+        bred_highlighter_release(hl->rules[i].inner);
     }
+    free(hl->scratch.items);
     free(hl->rules);
     free(hl->next);
     km_host_value_free(&hl->proc);
@@ -50,10 +70,13 @@ static void bred_highlighter_release(BredHighlighter* hl) {
 /* ── Registry ───────────────────────────────────────────────────────────────── */
 
 BredHighlighter* bred_buffer_highlighter(const BredBuffer* buf) {
-    const BredModeRegistry* reg = buf->modes;
+    return bred_mode_highlighter(buf->modes, buf->mode);
+}
+
+BredHighlighter* bred_mode_highlighter(const BredModeRegistry* reg, BredMajorMode mode) {
     if (!reg || reg->highlighter_count == 0u)
         return nullptr;
-    for (BredMajorMode mode = buf->mode; mode < reg->count; mode = bred_mode_parent(reg, mode)) {
+    for (; mode < reg->count; mode = bred_mode_parent(reg, mode)) {
         for (size_t i = reg->highlighter_count; i > 0; --i) {
             if (reg->highlighters[i - 1u]->mode == mode)
                 return reg->highlighters[i - 1u];
@@ -152,7 +175,7 @@ static size_t bred_region_line(const BredHighlightRule* rule,
                 if (end.end == end.start) /* an empty end closes one level per line */
                     break;
             } else {
-                *state = (BredLexState){0};
+                *state = (BredLexState){.past_first_line = state->past_first_line};
             }
         } else {
             break;
@@ -164,19 +187,116 @@ static size_t bred_region_line(const BredHighlightRule* rule,
     return pos;
 }
 
-static void
-bred_rules_line(const BredHighlighter* hl, const char* text, size_t len, BredLexState* state, BredSpanList* out) {
-    size_t pos = 0;
-    if (state->highlighter_state > 0 && (size_t)state->highlighter_state <= hl->rule_count)
-        pos = bred_region_line(&hl->rules[state->highlighter_state - 1], text, len, 0u, 0u, state, out);
+static void bred_highlight_line(
+    BredHighlighter* hl, const char* text, size_t len, BredLexState* state, BredSpanList* out, bool embedded);
+
+static int bred_word_cmp(const void* a, const void* b) {
+    const BredHighlightWord* x = a;
+    const BredHighlightWord* y = b;
+    const int                c = memcmp(x->text, y->text, x->len < y->len ? x->len : y->len);
+    return c != 0 ? c : (x->len > y->len) - (x->len < y->len);
+}
+
+/* The face of a plain rule's match: the face of the word it is, if any. */
+static unsigned bred_rule_face(const BredHighlightRule* rule, const char* text, const SummaRegexMatch* m) {
+    if (rule->word_count == 0u)
+        return rule->faces[0];
+    const BredHighlightWord  key = {.text = text + m->start, .len = m->end - m->start};
+    const BredHighlightWord* hit = bsearch(&key, rule->words, rule->word_count, sizeof(key), bred_word_cmp);
+    return hit ? hit->face : rule->faces[0];
+}
+
+static bool bred_rule_has_inner(const BredHighlightRule* rule) {
+    return rule->inner || rule->inner_mode;
+}
+
+/* The body of an #:inner region from `pos` on, highlighted by its inner highlighter, then its end. Returns where it
+ * ends, or `len` with the state still open. */
+static size_t bred_inner_line(BredHighlighter*         hl,
+                              const BredHighlightRule* rule,
+                              const char*              text,
+                              size_t                   len,
+                              size_t                   pos,
+                              BredLexState*            state,
+                              BredSpanList*            out) {
+    BredHighlighter* inner = rule->inner;
+    BredMajorMode    mode  = BRED_MODE_NONE;
+    if (!inner && bred_mode_find(&hl->ed->modes, rule->inner_mode, &mode))
+        inner = bred_mode_highlighter(&hl->ed->modes, mode);
+    SummaRegexMatch end    = {0};
+    SummaRegexMatch escape = {0};
+    size_t          at     = pos;
+    /* With #:escape, a region of the inner highlighter still open from the line before (a quoted string, say) counts
+     * as an escape match up to its end. */
+    if (rule->escape && inner && inner->proc.kind != KM_HOST_PROC && state->inner_state > 0 &&
+        (size_t)state->inner_state <= inner->rule_count) {
+        const SummaRegex* open = inner->rules[state->inner_state - 1].end;
+        at = open && summa_regex_find_at(open, text, len, pos, nullptr, 0u, &escape) ? escape.end : len;
+    }
+    /* An #:escape match cannot end the region: it is skipped over. */
+    for (;;) {
+        end.matched = summa_regex_find_at(rule->end, text, len, at, nullptr, 0u, &end); /* may be empty */
+        bred_next_match(rule->escape, text, len, at, &escape);
+        if (!escape.matched || (end.matched && end.start < escape.start))
+            break;
+        at = escape.end;
+    }
+    const size_t body = end.matched ? end.start : len;
+    /* A procedure gets a string of its own, so the slice needs its terminator. */
+    char*       copy  = inner && inner->proc.kind == KM_HOST_PROC ? malloc(body - pos + 1u) : nullptr;
+    const char* slice = copy ? copy : text + pos;
+    if (copy) {
+        memcpy(copy, text + pos, body - pos);
+        copy[body - pos] = '\0';
+    }
+    if (inner && (inner->proc.kind != KM_HOST_PROC || copy) && (body > pos || !end.matched)) {
+        BredLexState st = {.highlighter_state   = state->inner_state,
+                           .block_comment_depth = state->inner_depth,
+                           .past_first_line     = state->past_first_line};
+        bred_highlight_line(inner, slice, body - pos, &st, &hl->scratch, true);
+        for (size_t i = 0; i < hl->scratch.count; ++i)
+            bred_span_push(out, pos + hl->scratch.items[i].start, hl->scratch.items[i].len, hl->scratch.items[i].kind);
+        state->inner_state = st.highlighter_state;
+        state->inner_depth = st.block_comment_depth;
+    } else {
+        bred_span_push(out, pos, body - pos, BRED_TOK_DEFAULT);
+    }
+    free(copy);
+    if (!end.matched)
+        return len;
+    bred_span_push(out, end.start, end.end - end.start, rule->faces[0]);
+    *state = (BredLexState){.past_first_line = state->past_first_line};
+    return end.end;
+}
+
+static const SummaRegex* bred_rule_start(const BredHighlightRule* rule, bool past_first_line) {
+    return rule->first_line && past_first_line ? nullptr : rule->match;
+}
+
+static void bred_rules_scan(BredHighlighter* hl, const char* text, size_t len, size_t pos, bool past) {
     for (size_t i = 0; pos < len && i < hl->rule_count; ++i)
-        bred_next_match(hl->rules[i].match, text, len, pos, &hl->next[i]);
+        bred_next_match(bred_rule_start(&hl->rules[i], past), text, len, pos, &hl->next[i]);
+}
+
+/* `embedded` when it highlights the body of an #:inner region: its own #:inner regions are then plain ones.
+ * ponytail: one level of embedding, since BredLexState has room for one inner state; a stack of them if a language
+ * ever needs a region inside a region inside a region. */
+static void bred_rules_line(
+    BredHighlighter* hl, const char* text, size_t len, BredLexState* state, BredSpanList* out, bool embedded) {
+    const bool past = state->past_first_line;
+    size_t     pos  = 0;
+    if (state->highlighter_state > 0 && (size_t)state->highlighter_state <= hl->rule_count) {
+        const BredHighlightRule* rule = &hl->rules[state->highlighter_state - 1];
+        pos = !embedded && bred_rule_has_inner(rule) ? bred_inner_line(hl, rule, text, len, 0u, state, out)
+                                                     : bred_region_line(rule, text, len, 0u, 0u, state, out);
+    }
+    bred_rules_scan(hl, text, len, pos, past);
     while (pos < len) {
         size_t best = hl->rule_count;
         for (size_t i = 0; i < hl->rule_count; ++i) {
             SummaRegexMatch* m = &hl->next[i];
             if (m->matched && m->start < pos)
-                bred_next_match(hl->rules[i].match, text, len, pos, m);
+                bred_next_match(bred_rule_start(&hl->rules[i], past), text, len, pos, m);
             if (m->matched && (best == hl->rule_count || m->start < hl->next[best].start))
                 best = i;
         }
@@ -187,8 +307,17 @@ bred_rules_line(const BredHighlighter* hl, const char* text, size_t len, BredLex
         bred_span_push(out, pos, m->start - pos, BRED_TOK_DEFAULT);
         pos = m->start;
         if (rule->end) {
-            *state = (BredLexState){.highlighter_state = (int64_t)best + 1, .block_comment_depth = 1u};
-            pos    = bred_region_line(rule, text, len, m->start, m->end, state, out);
+            *state = (BredLexState){.highlighter_state   = (int64_t)best + 1,
+                                    .block_comment_depth = 1u,
+                                    .past_first_line     = state->past_first_line};
+            if (!embedded && bred_rule_has_inner(rule)) {
+                const size_t body = m->end;
+                bred_span_push(out, pos, body - pos, rule->faces[0]);
+                pos = bred_inner_line(hl, rule, text, len, body, state, out);
+                bred_rules_scan(hl, text, len, pos, past); /* the inner highlighter may be this one */
+            } else {
+                pos = bred_region_line(rule, text, len, m->start, m->end, state, out);
+            }
             continue;
         }
         for (size_t g = 0; rule->grouped && g < rule->face_count; ++g) {
@@ -199,7 +328,7 @@ bred_rules_line(const BredHighlighter* hl, const char* text, size_t len, BredLex
             bred_span_push(out, cap->start, cap->end - cap->start, rule->faces[g]);
             pos = cap->end;
         }
-        bred_span_push(out, pos, m->end - pos, rule->grouped ? BRED_TOK_DEFAULT : rule->faces[0]);
+        bred_span_push(out, pos, m->end - pos, rule->grouped ? BRED_TOK_DEFAULT : bred_rule_face(rule, text, m));
         pos = m->end;
     }
     bred_span_push(out, pos, len - pos, BRED_TOK_DEFAULT);
@@ -278,7 +407,7 @@ static void bred_proc_line(BredHighlighter* hl, const char* text, size_t len, Br
     km_cartridge_lock_host(scheme, was);
     km_host_value_free(&line);
     km_host_value_free(&result);
-    *state = (BredLexState){.highlighter_state = new_state};
+    *state = (BredLexState){.highlighter_state = new_state, .past_first_line = state->past_first_line};
     if (ok)
         return;
     hl->failed = true;
@@ -294,14 +423,20 @@ static void bred_proc_line(BredHighlighter* hl, const char* text, size_t len, Br
     snprintf(hl->ed->echo, sizeof(hl->ed->echo), "%.240s", msg);
 }
 
-void bred_highlighter_line(BredHighlighter* hl, const char* text, size_t len, BredLexState* state, BredSpanList* out) {
+static void bred_highlight_line(
+    BredHighlighter* hl, const char* text, size_t len, BredLexState* state, BredSpanList* out, bool embedded) {
     out->count = 0u;
     if (hl->proc.kind != KM_HOST_PROC)
-        bred_rules_line(hl, text, len, state, out);
+        bred_rules_line(hl, text, len, state, out, embedded);
     else if (!hl->failed)
         bred_proc_line(hl, text, len, state, out);
     else
         bred_span_push(out, 0u, len, BRED_TOK_DEFAULT);
+    state->past_first_line = true;
+}
+
+void bred_highlighter_line(BredHighlighter* hl, const char* text, size_t len, BredLexState* state, BredSpanList* out) {
+    bred_highlight_line(hl, text, len, state, out, false);
 }
 
 /* ── Definition ─────────────────────────────────────────────────────────────── */
@@ -330,28 +465,105 @@ static KmHostValue bred_rule_item(const KmHostValue* v) {
     return quoted ? v->as.list.items[1] : *v;
 }
 
-/* (regex face-or-list-of-faces [#:end regex] [#:escape regex] [#:nested #t]) */
 static bool
-bred_rule_read(const BredFaces* faces, const KmHostValue* spec, BredHighlightRule* rule, char* err, size_t err_cap) {
-    static const char* const WHO      = "rule";
-    KmHostValue              items[8] = {0}; /* borrowed */
-    const size_t             count    = spec->kind == KM_HOST_LIST ? spec->as.list.count : 0u;
+bred_rule_words(const BredFaces* faces, const KmHostValue* v, BredHighlightRule* rule, char* err, size_t err_cap) {
+    size_t count = 0;
+    size_t bytes = 0;
+    bool   ok    = v->kind == KM_HOST_LIST;
+    for (size_t g = 0; ok && g < v->as.list.count; ++g) {
+        const KmHostValue* group = &v->as.list.items[g];
+        ok                       = group->kind == KM_HOST_LIST && group->as.list.count >= 1u;
+        for (size_t w = 1; ok && w < group->as.list.count; ++w) {
+            ok = bred_rule_str(&group->as.list.items[w]) != nullptr;
+            if (ok) {
+                bytes += strlen(group->as.list.items[w].as.string);
+                count++;
+            }
+        }
+    }
+    if (!ok) {
+        snprintf(err, err_cap, "#:words must be a list of (face \"word\" ...)");
+        return false;
+    }
+    rule->words     = calloc(count + 1u, sizeof(*rule->words));
+    rule->word_text = malloc(bytes + 1u);
+    if (!rule->words || !rule->word_text) {
+        snprintf(err, err_cap, "out of memory");
+        return false;
+    }
+    char* at = rule->word_text;
+    for (size_t g = 0; g < v->as.list.count; ++g) {
+        const KmHostValue* group = &v->as.list.items[g];
+        unsigned           face  = BRED_TOK_DEFAULT;
+        if (!bred_face_arg(faces, "#:words", &group->as.list.items[0], &face, err, err_cap))
+            return false;
+        for (size_t w = 1; w < group->as.list.count; ++w) {
+            const char*  word = group->as.list.items[w].as.string;
+            const size_t n    = strlen(word);
+            memcpy(at, word, n);
+            rule->words[rule->word_count++] = (BredHighlightWord){.text = at, .len = n, .face = face};
+            at += n;
+        }
+    }
+    qsort(rule->words, rule->word_count, sizeof(*rule->words), bred_word_cmp);
+    return true;
+}
+
+static BredHighlighter*
+bred_highlighter_make(BredEditor* ed, const KmHostValue* def, bool allow_inner, char* err, size_t err_cap);
+
+static bool bred_truthy(const KmHostValue* v) {
+    return v && !(v->kind == KM_HOST_BOOL && !v->as.boolean);
+}
+
+/* (regex face-or-list-of-faces [#:end regex] [#:escape regex] [#:nested #t] [#:words groups] [#:inner what]
+ *  [#:first-line #t]) */
+static bool bred_rule_read(
+    BredEditor* ed, const KmHostValue* spec, BredHighlightRule* rule, bool allow_inner, char* err, size_t err_cap) {
+    static const char* const WHO       = "rule";
+    KmHostValue              items[16] = {0}; /* borrowed */
+    const size_t             count     = spec->kind == KM_HOST_LIST ? spec->as.list.count : 0u;
     if (count < 2u || count > sizeof(items) / sizeof(items[0])) {
-        snprintf(err, err_cap, "expected (regex face [#:end regex] [#:escape regex] [#:nested #t])");
+        snprintf(err, err_cap, "expected (regex face [#:end regex] [option value] ...)");
         return false;
     }
     for (size_t i = 0; i < count; ++i)
         items[i] = bred_rule_item(&spec->as.list.items[i]);
-    BredScmOption opts[] = {{.name = "#:end"}, {.name = "#:escape"}, {.name = "#:nested"}};
-    if (!bred_scm_options(WHO, 2u, count, items, opts, 3u, err, err_cap) ||
+    enum {
+        END,
+        ESCAPE,
+        NESTED,
+        WORDS,
+        INNER,
+        FIRST_LINE,
+        OPTIONS
+    };
+    BredScmOption opts[OPTIONS] = {
+        [END]        = {.name = "#:end"},
+        [ESCAPE]     = {.name = "#:escape"},
+        [NESTED]     = {.name = "#:nested"},
+        [WORDS]      = {.name = "#:words"},
+        [INNER]      = {.name = "#:inner"},
+        [FIRST_LINE] = {.name = "#:first-line"},
+    };
+    if (!bred_scm_options(WHO, 2u, count, items, opts, OPTIONS, err, err_cap) ||
         !bred_rule_regex("the regex", &items[0], &rule->match, err, err_cap) ||
-        (opts[0].value && !bred_rule_regex("#:end", opts[0].value, &rule->end, err, err_cap)) ||
-        (opts[1].value && !bred_rule_regex("#:escape", opts[1].value, &rule->escape, err, err_cap)))
+        (opts[END].value && !bred_rule_regex("#:end", opts[END].value, &rule->end, err, err_cap)) ||
+        (opts[ESCAPE].value && !bred_rule_regex("#:escape", opts[ESCAPE].value, &rule->escape, err, err_cap)))
         return false;
-    rule->nested  = opts[2].value && !(opts[2].value->kind == KM_HOST_BOOL && !opts[2].value->as.boolean);
-    rule->grouped = items[1].kind == KM_HOST_LIST;
+    rule->nested     = bred_truthy(opts[NESTED].value);
+    rule->first_line = bred_truthy(opts[FIRST_LINE].value);
+    rule->grouped    = items[1].kind == KM_HOST_LIST;
     if (!rule->end && (rule->escape || rule->nested)) {
         snprintf(err, err_cap, "#:escape and #:nested need #:end");
+        return false;
+    }
+    if (opts[WORDS].value && (rule->end || rule->grouped)) {
+        snprintf(err, err_cap, "#:words needs a rule of one face and no #:end");
+        return false;
+    }
+    if (opts[INNER].value && (!rule->end || rule->nested || rule->grouped)) {
+        snprintf(err, err_cap, "#:inner needs #:end and one face, and no #:nested");
         return false;
     }
     const KmHostValue* names = rule->grouped ? items[1].as.list.items : &items[1];
@@ -370,10 +582,69 @@ bred_rule_read(const BredFaces* faces, const KmHostValue* spec, BredHighlightRul
         const bool skip = rule->grouped && names[i].kind == KM_HOST_BOOL && !names[i].as.boolean;
         if (skip)
             rule->faces[i] = BRED_TOK_DEFAULT;
-        else if (!bred_face_arg(faces, WHO, &names[i], &rule->faces[i], err, err_cap))
+        else if (!bred_face_arg(&ed->faces, WHO, &names[i], &rule->faces[i], err, err_cap))
             return false;
     }
-    return true;
+    if (opts[WORDS].value && !bred_rule_words(&ed->faces, opts[WORDS].value, rule, err, err_cap))
+        return false;
+    const KmHostValue* inner = opts[INNER].value;
+    if (!inner)
+        return true;
+    if (inner->kind == KM_HOST_STRING) {
+        const size_t n   = strlen(inner->as.string) + 1u;
+        rule->inner_mode = malloc(n);
+        if (!rule->inner_mode) {
+            snprintf(err, err_cap, "out of memory");
+            return false;
+        }
+        memcpy(rule->inner_mode, inner->as.string, n);
+        return true;
+    }
+    if (inner->kind != KM_HOST_LIST || !allow_inner) {
+        snprintf(err,
+                 err_cap,
+                 "%s",
+                 allow_inner ? "#:inner must be the name of a major mode or a list of rules"
+                             : "a rule inside #:inner cannot have #:inner itself");
+        return false;
+    }
+    char why[200] = {0};
+    rule->inner   = bred_highlighter_make(ed, inner, false, why, sizeof(why));
+    if (!rule->inner)
+        snprintf(err, err_cap, "#:inner: %.150s", why);
+    return rule->inner != nullptr;
+}
+
+/* Compiles a list of rules, or holds a procedure. */
+static BredHighlighter*
+bred_highlighter_make(BredEditor* ed, const KmHostValue* def, bool allow_inner, char* err, size_t err_cap) {
+    const size_t     count = def->kind == KM_HOST_LIST ? def->as.list.count : 0u;
+    BredHighlighter* hl    = calloc(1u, sizeof(*hl));
+    if (hl) {
+        *hl = (BredHighlighter){.refs  = 1u,
+                                .rules = calloc(count + 1u, sizeof(*hl->rules)),
+                                .next  = calloc(count + 1u, sizeof(*hl->next)),
+                                .ed    = ed};
+        if (def->kind == KM_HOST_PROC)
+            hl->proc = km_host_value_clone(def);
+    }
+    if (!hl || !hl->rules || !hl->next) {
+        bred_highlighter_release(hl);
+        snprintf(err, err_cap, "out of memory");
+        return nullptr;
+    }
+    while (hl->rule_count < count) {
+        char       why[200] = {0};
+        const bool ok       = bred_rule_read(
+            ed, &def->as.list.items[hl->rule_count], &hl->rules[hl->rule_count], allow_inner, why, sizeof(why));
+        hl->rule_count++;
+        if (!ok) {
+            snprintf(err, err_cap, "rule %zu: %s", hl->rule_count, why);
+            bred_highlighter_release(hl);
+            return nullptr;
+        }
+    }
+    return hl;
 }
 
 bool bred_scm_define_highlighter(
@@ -409,35 +680,15 @@ bool bred_scm_define_highlighter(
         reg->highlighters    = grown;
         reg->highlighter_cap = next;
     }
-    const size_t     count = argv[1].kind == KM_HOST_LIST ? argv[1].as.list.count : 0u;
-    BredHighlighter* hl    = calloc(1u, sizeof(*hl));
-    if (hl) {
-        *hl = (BredHighlighter){.refs  = 1u,
-                                .id    = ++last_id,
-                                .owner = owner,
-                                .mode  = mode,
-                                .rules = calloc(count + 1u, sizeof(*hl->rules)),
-                                .next  = calloc(count + 1u, sizeof(*hl->next)),
-                                .ed    = ed};
-        if (argv[1].kind == KM_HOST_PROC)
-            hl->proc = km_host_value_clone(&argv[1]);
-    }
-    if (!hl || !hl->rules || !hl->next) {
-        bred_highlighter_release(hl);
-        snprintf(err, err_cap, "out of memory");
+    char             why[400] = {0};
+    BredHighlighter* hl       = bred_highlighter_make(ed, &argv[1], true, why, sizeof(why));
+    if (!hl) {
+        snprintf(err, err_cap, "%s: %s", WHO, why);
         return false;
     }
-    while (hl->rule_count < count) {
-        char       why[200] = {0};
-        const bool ok       = bred_rule_read(
-            &ed->faces, &argv[1].as.list.items[hl->rule_count], &hl->rules[hl->rule_count], why, sizeof(why));
-        hl->rule_count++;
-        if (!ok) {
-            snprintf(err, err_cap, "%s: rule %zu: %s", WHO, hl->rule_count, why);
-            bred_highlighter_release(hl);
-            return false;
-        }
-    }
+    hl->id    = ++last_id;
+    hl->owner = owner;
+    hl->mode  = mode;
     bred_highlighters_drop(reg, owner, false, mode);
     reg->highlighters[reg->highlighter_count++] = hl;
     return true;

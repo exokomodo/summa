@@ -668,7 +668,11 @@ static void test_highlighter_modes_and_errors(void) {
         SUMMA_TEST_ASSERT_EQ_STR("kk..", faces_of(env, 0u));
         SUMMA_TEST_ASSERT(eval_is(env, "(bred/define-highlighter! \"C\" '((\"i\" string)))", "#t"));
         SUMMA_TEST_ASSERT_EQ_STR("s...", faces_of(env, 0u));
+        /* The built-in C highlighter was defined by init too, so it went with the redefinition; loading
+         * modes/c.scm again brings it back. */
         SUMMA_TEST_ASSERT(eval_is(env, "(bred/define-highlighter! \"C\" #f)", "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("....", faces_of(env, 0u));
+        SUMMA_TEST_ASSERT(eval_is(env, "(bred/load-file \"modes/c.scm\")", "#t"));
         SUMMA_TEST_ASSERT_EQ_STR("kk..", faces_of(env, 0u));
 
         /* Matches that are empty, or that start with one another, still make progress. */
@@ -779,6 +783,204 @@ static void test_extension_owns_faces_and_highlighters(void) {
     remove(path);
 }
 
+static void test_highlighter_words(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(
+            eval_is(env,
+                    "(begin (bred/define-mode! \"W\") (bred/set-buffer-mode! \"W\")"
+                    " (bred/define-highlighter! \"W\""
+                    "  '((\"[a-z!?-]+\" default #:words ((keyword \"if\" \"define\") (builtin \"set-car!\")))"
+                    "    (\"[A-Z]\\\\w*\" type #:words ((constant \"NULL\" \"EOF\")))"
+                    "    (\"[0-9]+\" number)))"
+                    " (bred/set-buffer-text! \"if iffy define-x set-car! 12 define\\nFoo NULL EOFx EOF\"))",
+                    "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("kk...............bbbbbbbb.nn.kkkkkk", faces_of(env, 0u));
+        SUMMA_TEST_ASSERT_EQ_STR("ttt.cccc.tttt.ccc", faces_of(env, 1u));
+
+        SUMMA_TEST_ASSERT(
+            eval_fails(env,
+                       "(bred/define-highlighter! \"W\" '((\"a\" string #:end \"b\" #:words ((keyword \"a\")))))",
+                       "#:words"));
+        SUMMA_TEST_ASSERT(eval_fails(
+            env, "(bred/define-highlighter! \"W\" '((\"(a)\" (string) #:words ((keyword \"a\")))))", "#:words"));
+        SUMMA_TEST_ASSERT(eval_fails(env, "(bred/define-highlighter! \"W\" '((\"a\" string #:words 3)))", "#:words"));
+        SUMMA_TEST_ASSERT(
+            eval_fails(env, "(bred/define-highlighter! \"W\" '((\"a\" string #:words ((keyword 3)))))", "#:words"));
+        SUMMA_TEST_ASSERT(
+            eval_fails(env, "(bred/define-highlighter! \"W\" '((\"a\" string #:words ((nope \"a\")))))", "nope"));
+        SUMMA_TEST_ASSERT_EQ_STR("ttt.cccc.tttt.ccc", faces_of(env, 1u));
+    }
+}
+
+static void test_highlighter_first_line(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(eval_is(env,
+                                  "(begin (bred/define-mode! \"W\") (bred/set-buffer-mode! \"W\")"
+                                  " (bred/define-highlighter! \"W\""
+                                  "  '((\"^#!.*\" preproc #:first-line #t) (\"#.*\" comment)"
+                                  "    (\"\\\"\" string #:end \"\\\"\")))"
+                                  " (bred/set-buffer-text! \"#!/bin/sh\\n#!x\\n\\\"a\\nb\\\"\\n#!y\"))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("ppppppppp", faces_of(env, 0u));
+        SUMMA_TEST_ASSERT_EQ_STR("ccc", faces_of(env, 1u));
+        SUMMA_TEST_ASSERT_EQ_STR("ss", faces_of(env, 2u));
+        SUMMA_TEST_ASSERT_EQ_STR("ss", faces_of(env, 3u));
+        SUMMA_TEST_ASSERT_EQ_STR("ccc", faces_of(env, 4u)); /* past the first line even after a region closed */
+        BredBuffer* buf = active(env);
+        SUMMA_TEST_ASSERT(bred_buffer_replace_range(buf, 0u, 0u, 0u, 0u, "\n", 1u, true));
+        SUMMA_TEST_ASSERT_EQ_STR("ccccccccc", faces_of(env, 1u));
+        SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+        SUMMA_TEST_ASSERT_EQ_STR("ppppppppp", faces_of(env, 0u));
+        SUMMA_TEST_ASSERT_EQ_STR("ccc", faces_of(env, 1u));
+    }
+}
+
+static const char* const EMBED = "(begin (bred/define-mode! \"Yamlish\")"
+                                 " (bred/define-highlighter! \"Yamlish\" '((\"^\\\\w+:\" keyword)"
+                                 "   (\"\\\"\" string #:end \"\\\"\") (\"^---\" type)))"
+                                 " (bred/define-mode! \"Yamlish Kid\" #:parent \"Yamlish\")"
+                                 " (bred/define-mode! \"Md\") (bred/set-buffer-mode! \"Md\")"
+                                 " (bred/define-highlighter! \"Md\""
+                                 "  '((\"^---[ \\t\\r]*$\" preproc #:end \"^(---|\\\\.\\\\.\\\\.)[ \\t\\r]*$\""
+                                 "     #:inner \"Yamlish Kid\" #:first-line #t)"
+                                 "    (\"^```.*\" comment #:end \"^```.*\" #:inner ((\".+\" string)))"
+                                 "    (\"\\\\*\\\\w+\\\\*\" type)))"
+                                 " (bred/set-buffer-text! \"---\\nkey: \\\"multi\\nline\\\" x\\n---\\n*em* key:\\n"
+                                 "```c\\nint *x*\\n\\n```\\n*em*\\n---\\nkey:\"))";
+
+static void test_highlighter_inner(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(eval_is(env, EMBED, "#t"));
+        static const char* const WANT[] = {
+            "ppp",
+            "kkkk.ssssss",
+            "sssss..",
+            "ppp",
+            "tttt.....",
+            "cccc",
+            "sssssss",
+            "",
+            "ccc",
+            "tttt",
+            "...",
+            "....",
+        };
+        for (size_t i = 0; i < sizeof(WANT) / sizeof(WANT[0]); ++i)
+            SUMMA_TEST_ASSERT_EQ_STR(WANT[i], faces_of(env, i));
+        SUMMA_TEST_ASSERT(bred_mode_highlighter(&env->ed.modes, active(env)->mode) ==
+                          bred_buffer_highlighter(active(env)));
+
+        /* Opening the inner string recolors the frontmatter below it. */
+        BredBuffer* buf = active(env);
+        SUMMA_TEST_ASSERT(bred_buffer_replace_range(buf, 2u, 4u, 2u, 5u, "", 0u, true));
+        SUMMA_TEST_ASSERT_EQ_STR("ssssss", faces_of(env, 2u));
+        SUMMA_TEST_ASSERT_EQ_STR("ppp", faces_of(env, 3u));
+        SUMMA_TEST_ASSERT(bred_buffer_undo(buf));
+        SUMMA_TEST_ASSERT_EQ_STR("sssss..", faces_of(env, 2u));
+
+        /* A mode without a highlighter leaves the body plain. */
+        SUMMA_TEST_ASSERT(eval_is(env,
+                                  "(bred/define-highlighter! \"Md\" '((\"^---$\" preproc #:end \"^---$\""
+                                  " #:inner \"Fundamental\")))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("ppp", faces_of(env, 0u));
+        SUMMA_TEST_ASSERT_EQ_STR("...........", faces_of(env, 1u));
+        SUMMA_TEST_ASSERT_EQ_STR("ppp", faces_of(env, 3u));
+
+        /* One level only: a mode embedding itself sees its own inner regions as plain ones. */
+        SUMMA_TEST_ASSERT(
+            eval_is(env,
+                    "(begin (bred/define-highlighter! \"Md\" '((\"<\" keyword #:end \">\" #:inner \"Md\")))"
+                    " (bred/set-buffer-text! \"<a<b>c>\"))",
+                    "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("k.kkk..", faces_of(env, 0u));
+
+        /* #:escape with #:inner: an escape match inside the region cannot end it, here a quoted > in a tag. A quote
+         * left open runs to the end of the line, and an inner region still open from the line before counts as an
+         * escape match up to its end. */
+        SUMMA_TEST_ASSERT(eval_is(env,
+                                  "(begin (bred/define-highlighter! \"Md\" '((\"<\" keyword #:end \">\""
+                                  " #:escape \"\\\"[^\\\"]*\\\"?\" #:inner ((\"\\\"\" string #:end \"\\\"\")))))"
+                                  " (bred/set-buffer-text! \"<a \\\"x>y\\\" b>c\\n<b \\\"open>\\nz>w\\nq\\\" r>t\"))",
+                                  "#t"));
+        SUMMA_TEST_ASSERT_EQ_STR("k..sssss..k.", faces_of(env, 0u));
+        SUMMA_TEST_ASSERT_EQ_STR("k..ssssss", faces_of(env, 1u));
+        SUMMA_TEST_ASSERT_EQ_STR("sss", faces_of(env, 2u)); /* still in the quote from the line before */
+        SUMMA_TEST_ASSERT_EQ_STR("ss..k.", faces_of(env, 3u));
+        SUMMA_TEST_ASSERT(
+            eval_is(env,
+                    "(begin (bred/define-highlighter! \"Md\" '((\"<\" keyword #:end \">\" #:inner \"Md\")))"
+                    " (bred/set-buffer-text! \"<a<b>c>\"))",
+                    "#t"));
+
+        SUMMA_TEST_ASSERT(
+            eval_fails(env, "(bred/define-highlighter! \"Md\" '((\"a\" string #:inner \"Md\")))", "#:inner"));
+        SUMMA_TEST_ASSERT(
+            eval_fails(env,
+                       "(bred/define-highlighter! \"Md\" '((\"a\" string #:end \"b\" #:nested #t #:inner \"Md\")))",
+                       "#:inner"));
+        SUMMA_TEST_ASSERT(
+            eval_fails(env, "(bred/define-highlighter! \"Md\" '((\"a\" string #:end \"b\" #:inner 3)))", "#:inner"));
+        SUMMA_TEST_ASSERT(eval_fails(env,
+                                     "(bred/define-highlighter! \"Md\" '((\"a\" string #:end \"b\""
+                                     " #:inner ((\"x\" type #:end \"y\" #:inner ((\"z\" string)))))))",
+                                     "#:inner"));
+        SUMMA_TEST_ASSERT(
+            eval_fails(env,
+                       "(bred/define-highlighter! \"Md\" '((\"a\" string #:end \"b\" #:inner ((\"(\" string)))))",
+                       "rule 1"));
+        SUMMA_TEST_ASSERT_EQ_STR("k.kkk..", faces_of(env, 0u));
+    }
+}
+
+static void test_mode_line_comment(void) {
+    char path[128];
+    char expr[256];
+    snprintf(path, sizeof(path), "/tmp/bred_face_cmt_%d.scm", (int)getpid());
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(eval_is(env,
+                                  "(begin (bred/define-mode! \"Cmt\" #:comment \"-- \")"
+                                  " (bred/define-mode! \"Cmt Kid\" #:parent \"Cmt\")"
+                                  " (bred/define-mode! \"Plain\") (bred/set-buffer-mode! \"Cmt Kid\")"
+                                  " (bred/mode-comment-prefix))",
+                                  "\"-- \""));
+        BredMajorMode kid = BRED_MODE_NONE;
+        SUMMA_TEST_ASSERT(bred_mode_find(&env->ed.modes, "Cmt Kid", &kid));
+        SUMMA_TEST_ASSERT_EQ_STR("-- ", bred_modes_line_comment(&env->ed.modes, kid));
+        SUMMA_TEST_ASSERT_EQ_STR("// ", bred_modes_line_comment(&env->ed.modes, BRED_MODE_RUST));
+        SUMMA_TEST_ASSERT(
+            eval_is(env, "(begin (bred/set-buffer-mode! \"Plain\") (bred/mode-comment-prefix))", "\"; \""));
+        SUMMA_TEST_ASSERT(
+            eval_is(env,
+                    "(begin (bred/define-mode! \"Rust\" #:comment \"## \") (bred/set-buffer-mode! \"Rust\")"
+                    " (bred/mode-comment-prefix))",
+                    "\"## \""));
+        SUMMA_TEST_ASSERT(eval_fails(env, "(bred/define-mode! \"Cmt\" #:comment 3)", "#:comment"));
+
+        /* comment-dwim uses it. */
+        SUMMA_TEST_ASSERT(
+            eval_is(env, "(begin (bred/set-buffer-mode! \"Cmt Kid\") (bred/set-buffer-text! \"x\"))", "#t"));
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(&env->ed, "comment-dwim"));
+        SUMMA_TEST_ASSERT(eval_is(env, "(bred/buffer-text)", "\"-- x\""));
+
+        /* It survives a failed reload, and unloading uncovers the one it shadowed. */
+        write_file(path, "(bred/define-mode! \"Cmt\" #:comment \"!! \")\n");
+        snprintf(expr, sizeof(expr), "(bred/load-extension! \"%s\")", path);
+        SUMMA_TEST_ASSERT(eval_is(env, expr, "#t"));
+        SUMMA_TEST_ASSERT(eval_is(env, "(bred/mode-comment-prefix)", "\"!! \""));
+        write_file(path, "(bred/define-mode! \"Cmt\" #:comment \"?? \")\n(car 1)\n");
+        char* const slash = strrchr(path, '/');
+        snprintf(expr, sizeof(expr), "(bred/reload-extension! \"%.*s\")", (int)strlen(slash + 1) - 4, slash + 1);
+        char out[256];
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(&env->ed, expr, out, sizeof(out)));
+        SUMMA_TEST_ASSERT(eval_is(env, "(bred/mode-comment-prefix)", "\"!! \""));
+        snprintf(expr, sizeof(expr), "(bred/unload-extension! \"%.*s\")", (int)strlen(slash + 1) - 4, slash + 1);
+        SUMMA_TEST_ASSERT(eval_is(env, expr, "#t"));
+        SUMMA_TEST_ASSERT(eval_is(env, "(bred/mode-comment-prefix)", "\"-- \""));
+    }
+    remove(path);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_face", argc, argv);
     SUMMA_TEST_RUN(test_faces_define_inherit_and_draw);
@@ -795,5 +997,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_highlighter_modes_and_errors);
     SUMMA_TEST_RUN(test_highlighter_procedure);
     SUMMA_TEST_RUN(test_extension_owns_faces_and_highlighters);
+    SUMMA_TEST_RUN(test_highlighter_words);
+    SUMMA_TEST_RUN(test_highlighter_first_line);
+    SUMMA_TEST_RUN(test_highlighter_inner);
+    SUMMA_TEST_RUN(test_mode_line_comment);
     return summa_test_end();
 }

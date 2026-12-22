@@ -2,7 +2,7 @@
 #define BRED_BRED_SYNTAX_H
 
 /*
- * bred/bred_syntax.h — language modes, stateful per-line tokenizers, theme tokens, and paren matching.
+ * bred/bred_syntax.h — mode indices, token faces, the per-line highlighting cache, the theme, and paren matching.
  */
 
 #include <komodo/km_types.h>
@@ -66,17 +66,11 @@ typedef struct {
 } BredSpanList;
 
 typedef struct {
-    uint16_t block_comment_depth;
-    bool     in_string;
-    char     string_delim;
-    bool     in_triple_quote;
-    bool     in_code_fence;
-    bool     in_preproc_cont;
-    bool     in_raw_string;
-    uint8_t  raw_delim_hashes;
-    bool     in_tag;
-    uint8_t  frontmatter_state;
-    int64_t  highlighter_state; /* see bred_highlight.h */
+    uint16_t block_comment_depth; /* nesting of the open #:nested region */
+    int64_t  highlighter_state;   /* see bred_highlight.h */
+    int64_t  inner_state;         /* highlighter_state of the highlighter inside an #:inner region */
+    uint16_t inner_depth;         /* its block_comment_depth */
+    bool     past_first_line;     /* set by highlighters after any line, for #:first-line */
 } BredLexState;
 
 typedef struct {
@@ -150,8 +144,6 @@ typedef struct {
 
 void bred_span_list_free(BredSpanList* list);
 void bred_span_push(BredSpanList* out, size_t start, size_t len, unsigned kind);
-void bred_syntax_tokenize_line(
-    BredMajorMode mode, const char* text, size_t len, BredLexState* state, BredSpanList* out);
 void bred_syntax_cache_free(BredSyntaxCache* cache);
 void bred_syntax_cache_invalidate(BredBuffer* buf, size_t from_line, size_t to_line, ptrdiff_t line_delta);
 void bred_syntax_cache_prepare(BredBuffer* buf, size_t up_to_line);

@@ -27,7 +27,8 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
 - Binary split-tree window management (`C-x 2`, `C-x 3`, `C-x 0`, `C-x 1`, `C-x o`, `C-x ^/{/}/+`)
   with per-pane cursors and outline inactive cursors.
 - 19 built-in major modes (Fundamental, Scheme, C/C23, Daybreak, DRON, Markdown, Bazel, Clojure, Rust, Go, TypeScript,
-  JavaScript, HTML, CSS, JSON, YAML, TOML, Shell, Makefile) with stateful multi-line syntax highlighting,
+  JavaScript, HTML, CSS, JSON, YAML, TOML, Shell, Makefile) with stateful multi-line syntax highlighting defined in
+  Scheme (one file per language in [`lisp/modes/`](lisp/modes/)),
   `show-paren-mode`, smart mode-aware `TAB` indentation (`indent-for-tab-command`), and dark/light themes
   (`M-x theme-toggle`). Extensions add modes with their own highlighters, faces, text properties, and overlays from
   Scheme; see [EXTENDING.md](lisp/EXTENDING.md).
@@ -109,9 +110,9 @@ bazel test //bred/...
 On startup, Bred resolves `bred/lisp/` on disk (`BRED_LISP_DIR`, runfiles, executable-relative, or
 workspace root), registers `bred/lisp/` (with runfiles fallbacks) and `$HOME/.bred/lib` as R7RS `.sld`
 library search paths via `km_cartridge_add_library_path`, and loads `init.scm`. `init.scm` modularly
-loads `helpers.scm`, `theme.scm`, `modes.scm`, `commands.scm`, `keybindings.scm`, and `scratch.scm` via
-`(bred/load-file ...)`. User configuration is loaded automatically from `~/.config/bred/init.scm` or
-`~/.bred.scm` unless `-q` is passed, followed by the [extensions](#extensions) directory.
+loads `helpers.scm`, `theme.scm`, `modes.scm`, the built-in language modes in `modes/<lang>.scm`, `commands.scm`,
+`keybindings.scm`, and `scratch.scm` via `(bred/load-file ...)`. User configuration is loaded automatically from
+`~/.config/bred/init.scm` or `~/.bred.scm` unless `-q` is passed, followed by the [extensions](#extensions) directory.
 
 ### R7RS `.sld` Modules (`(bred core)`, `(bred helpers)`, `(bred extras)`, `(bred panel)`)
 
