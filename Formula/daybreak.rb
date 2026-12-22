@@ -9,10 +9,12 @@ class Daybreak < Formula
   def install
     # Outside buildpath: Bazel refuses caches inside the main repo.
     bazel = ["bazelisk", "--output_user_root=#{buildpath.parent}/bazel"]
-    system(*bazel, "build", "--config=release",
-           "--disk_cache=#{HOMEBREW_CACHE}/summa-bazel-disk",
-           "--repository_cache=#{HOMEBREW_CACHE}/summa-bazel-repo",
-           "//daybreak:daybreak")
+    args = ["--config=release",
+            "--disk_cache=#{HOMEBREW_CACHE}/summa-bazel-disk",
+            "--repository_cache=#{HOMEBREW_CACHE}/summa-bazel-repo"]
+    # Bazel's sandbox strips the environment Homebrew's Linux compiler shims need.
+    args << "--repo_env=CC=#{which(ENV.cc, ORIGINAL_PATHS)}" if OS.linux?
+    system(*bazel, "build", *args, "//daybreak:daybreak")
     bin.install "bazel-bin/daybreak/daybreak"
     system(*bazel, "shutdown")
   end
