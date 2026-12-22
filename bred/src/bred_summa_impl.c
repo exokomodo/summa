@@ -9,7 +9,7 @@
 #endif
 
 /*
- * Single-TU implementation host for Summa headers used by bred/bible that are
+ * Single-TU implementation host for Summa headers that bred uses and that are
  * not already instantiated inside komodo/src/km_summa_impl.c.
  *
  * WORKER_POOL, ARENA, JSON, REGEX, DEFLATE, PNG, ZIP, TTF, and IMAGE live in

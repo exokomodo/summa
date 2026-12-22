@@ -1,5 +1,4 @@
 #include <bred/bred_bagit.h>
-#include <bred/bred_bible.h>
 #include <bred/bred_extension.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_ui.h>
@@ -538,7 +537,6 @@ void bred_editor_tick(BredEditor* ed) {
     if (!ed)
         return;
     bred_bagit_poll(ed);
-    bred_bible_poll(ed);
     bred_process_poll(ed);
     bred_ext_poll(ed);
 }
@@ -713,7 +711,6 @@ bool bred_editor_kill_buffer(BredEditor* ed, size_t idx) {
             bred_editor_delete_window_id(ed, ed->panes[i - 1u].id);
     }
     bred_bagit_on_buffer_killed(ed, idx);
-    bred_bible_on_buffer_killed(ed, idx);
     bred_buffer_free(&ed->buffers[idx]);
     if (idx + 1u < ed->buffer_count) {
         memmove(&ed->buffers[idx], &ed->buffers[idx + 1u], (ed->buffer_count - idx - 1u) * sizeof(BredBuffer));
@@ -1839,40 +1836,6 @@ static bool bred_cmd_bagit_log(BredEditor* ed) {
 static bool bred_cmd_bagit_diff(BredEditor* ed) {
     return bred_bagit_show_diff(ed, "unstaged");
 }
-static bool bred_cmd_bible(BredEditor* ed) {
-    return bred_bible_open(ed, "bsb");
-}
-static bool bred_cmd_bible_goto(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_BIBLE_GOTO, "");
-    return true;
-}
-static bool bred_cmd_bible_translation(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_BIBLE_TRANSLATION, "");
-    return true;
-}
-static bool bred_cmd_bible_add_translation(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_BIBLE_ADD_TRANSLATION, "");
-    return true;
-}
-static bool bred_cmd_bible_link(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_BIBLE_LINK, "");
-    return true;
-}
-static bool bred_cmd_bible_unlink(BredEditor* ed) {
-    return bred_bible_unlink(ed);
-}
-static bool bred_cmd_bible_download(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_BIBLE_DOWNLOAD, "");
-    return true;
-}
-static bool bred_cmd_bible_search(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_BIBLE_SEARCH, "");
-    return true;
-}
-static bool bred_cmd_bible_load_local(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_BIBLE_LOAD_LOCAL, "");
-    return true;
-}
 static bool bred_cmd_bagit_process(BredEditor* ed) {
     return bred_bagit_open_process_log(ed);
 }
@@ -2366,21 +2329,6 @@ static void bred_register_builtins(BredEditor* ed) {
         {"bagit-log", "Git", "Show Git log in *bagit-log*", bred_cmd_bagit_log},
         {"bagit-diff", "Git", "Show unstaged Git diff in *bagit-diff*", bred_cmd_bagit_diff},
         {"bagit-process", "Git", "Open *bagit-process* command log buffer", bred_cmd_bagit_process},
-        {"bible", "Bible", "Open interactive USFM Bible reader (*bible:bsb*)", bred_cmd_bible},
-        {"bible-goto", "Bible", "Jump to a Bible reference (e.g. Gen 1, Psalm 23:1-6)", bred_cmd_bible_goto},
-        {"bible-translation", "Bible", "Switch active Bible pane translation", bred_cmd_bible_translation},
-        {"bible-add-translation",
-         "Bible",
-         "Open a side-by-side Bible translation pane",
-         bred_cmd_bible_add_translation},
-        {"bible-link", "Bible", "Assign active Bible pane to a link group (A-Z)", bred_cmd_bible_link},
-        {"bible-unlink", "Bible", "Unlink active Bible pane for independent browsing", bred_cmd_bible_unlink},
-        {"bible-download", "Bible", "Download a catalog Bible translation (prompts first)", bred_cmd_bible_download},
-        {"bible-search", "Bible", "Full-text search the active Bible translation", bred_cmd_bible_search},
-        {"bible-load-local",
-         "Bible",
-         "Load a local USFM directory, .zip archive, or VPL file",
-         bred_cmd_bible_load_local},
         {"keyboard-quit", "Help", "Cancel current prefix or minibuffer action", bred_cmd_keyboard_quit},
     };
     for (size_t i = 0; i < sizeof(REGS) / sizeof(REGS[0]); ++i) {
@@ -2420,14 +2368,6 @@ static void bred_register_builtins(BredEditor* ed) {
         {"dbg-mem-view", "Address expression"},
         {"dbg-pair-array", "Pointer and length expressions"},
         {"dbg-set-page-size", "Array page size (4-256)"},
-        {"bible", "Download the translation? (y/n, only if missing)"},
-        {"bible-goto", "Reference"},
-        {"bible-translation", "Translation"},
-        {"bible-add-translation", "Translation"},
-        {"bible-link", "Pane link"},
-        {"bible-download", "Translation|Download it? (y/n)"},
-        {"bible-search", "Search text"},
-        {"bible-load-local", "File or directory path"},
     };
     for (size_t p = 0; p < sizeof(PROMPTS) / sizeof(PROMPTS[0]); ++p) {
         for (size_t i = 0; i < ed->cmd_count; ++i) {
@@ -2721,7 +2661,6 @@ void bred_editor_free(BredEditor* ed) {
     bred_process_free(ed);
     bred_dbg_free(ed);
     bred_bagit_free(ed);
-    bred_bible_free(ed);
     bred_ext_free(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         bred_buffer_free(&ed->buffers[i]);

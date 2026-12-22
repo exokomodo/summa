@@ -109,3 +109,6 @@
     ("sh-mode" "Shell" "Enable Shell major mode")
     ("makefile-mode" "Makefile" "Enable Makefile major mode")
     ("fundamental-mode" "Fundamental" "Enable plain Fundamental mode")))
+
+; The Bible reader: M-x bible and the other bible-* commands.
+(import (bible reader))

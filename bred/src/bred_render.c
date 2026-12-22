@@ -1,5 +1,4 @@
 #include <bred/bred_bagit.h>
-#include <bred/bred_bible.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
@@ -69,10 +68,6 @@ void bred_minibuffer_prompt(const BredEditor* ed, char* out, size_t cap, bool* o
         *out_show_cursor = true;
     if (bred_bagit_is_minibuffer_mode(ed->mini_mode)) {
         bred_bagit_minibuffer_prompt(ed, out, cap, out_show_cursor);
-        return;
-    }
-    if (bred_bible_is_minibuffer_mode(ed->mini_mode)) {
-        bred_bible_minibuffer_prompt(ed, out, cap, out_show_cursor);
         return;
     }
     switch (ed->mini_mode) {
@@ -229,7 +224,7 @@ static float bred_col_x(const BredEditor* ed,
 
 float bred_pane_top_inset(const BredEditor* ed, const BredPane* pane, const BredBuffer* buf) {
     const float bar = bred_bagit_top_bar_height(ed, buf);
-    if (!buf || !buf->header_line || buf->kind == BRED_BUF_BAGIT || buf->kind == BRED_BUF_BIBLE)
+    if (!buf || !buf->header_line || buf->kind == BRED_BUF_BAGIT)
         return bar;
     const BredGutterMetrics gm = bred_editor_gutter_metrics(ed, buf);
     return pane->rect.h > bar + 2.0f * gm.modeline_h + gm.line_h ? bar + gm.modeline_h : bar;
@@ -604,10 +599,6 @@ static void bred_render_pane(
 
     if (buf->kind == BRED_BUF_BAGIT) {
         bred_bagit_render_pane(ed, dl, th, pane_idx, rect);
-        return;
-    }
-    if (buf->kind == BRED_BUF_BIBLE) {
-        bred_bible_render_pane(ed, dl, th, pane_idx, rect);
         return;
     }
 
@@ -1024,13 +1015,10 @@ draw_modeline:;
              buf->name,
              pane->cursor_line + 1u,
              pane->cursor_col,
-             buf->kind == BRED_BUF_TERM
-                 ? "Term"
-                 : (buf->kind == BRED_BUF_BAGIT_COMMIT
-                        ? "Bagit-Commit"
-                        : (buf->kind == BRED_BUF_BAGIT_VIEW
-                               ? "Bagit-View"
-                               : (buf->kind == BRED_BUF_BIBLE_SEARCH ? "Bible-Search" : mode_name))),
+             buf->kind == BRED_BUF_TERM ? "Term"
+                                        : (buf->kind == BRED_BUF_BAGIT_COMMIT
+                                               ? "Bagit-Commit"
+                                               : (buf->kind == BRED_BUF_BAGIT_VIEW ? "Bagit-View" : mode_name)),
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, buf->mode_line ? buf->mode_line : status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
     km_draw_pop_clip(dl);

@@ -7,8 +7,6 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <summa/test/test.h>
 
-#include <bred/bred_bible.h>
-#include <bred/bred_bible.h> /* verify include guard */
 #include <bred/bred_editor.h>
 #include <komodo/km_engine.h>
 #include <stdio.h>
@@ -128,18 +126,98 @@ static void send_char_key(BibleTestEnv* env, char ch) {
     km_engine_end_step(&env->eng, false);
 }
 
-static void click_point(BibleTestEnv* env, float x, float y) {
-    KmInputState in                 = {0};
-    in.mouse_x                      = x;
-    in.mouse_y                      = y;
-    in.mouse_pressed[KM_MOUSE_LEFT] = true;
-    in.mouse_down[KM_MOUSE_LEFT]    = true;
-    bred_editor_update(&env->ed, &in);
-}
-
 static void sleep_ms(int ms) {
     struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, nullptr);
+}
+
+/* The reader is Scheme: (bible reader) in bred/lisp/bible/. These drive it the way a user or an init file would. */
+
+static bool eval_out(BibleTestEnv* env, const char* expr, char* out, size_t cap) {
+    const bool ok = bred_editor_eval_cstr(&env->ed, expr, out, cap);
+    if (!ok)
+        fprintf(stderr, "eval failed: %s\n  %s\n", expr, out);
+    return ok;
+}
+
+/* Whether `expr` evaluates to #t. */
+static bool is_true(BibleTestEnv* env, const char* expr) {
+    char out[512] = {0};
+    return eval_out(env, expr, out, sizeof(out)) && strcmp(out, "#t") == 0;
+}
+
+static void eval_ok(BibleTestEnv* env, const char* expr) {
+    char out[512] = {0};
+    SUMMA_TEST_ASSERT_MSG(eval_out(env, expr, out, sizeof(out)), expr);
+}
+
+static bool state_has(BibleTestEnv* env, const char* needle) {
+    char       out[256] = {0};
+    const bool ok       = eval_out(env, "(bred/bible-state)", out, sizeof(out)) && strstr(out, needle) != nullptr;
+    if (!ok)
+        fprintf(stderr, "(bred/bible-state) = %s, expected %s\n", out, needle);
+    return ok;
+}
+
+/* Whether the index-th reader opened shows that book and chapter. */
+static bool view_at(BibleTestEnv* env, size_t index, const char* book, int chapter) {
+    char expr[256];
+    snprintf(expr,
+             sizeof(expr),
+             "(let ((v (list-ref (bred/bible-views) %zu)))"
+             "  (and (equal? \"%s\" (cdr (assq 'book v))) (= %d (cdr (assq 'chapter v)))))",
+             index,
+             book,
+             chapter);
+    if (is_true(env, expr))
+        return true;
+    char out[512] = {0};
+    snprintf(expr, sizeof(expr), "(list-ref (bred/bible-views) %zu)", index);
+    (void)eval_out(env, expr, out, sizeof(out));
+    fprintf(stderr, "view %zu is %s, expected %s %d\n", index, out, book, chapter);
+    return false;
+}
+
+static bool view_field_is(BibleTestEnv* env, size_t index, const char* field, const char* value) {
+    char expr[256];
+    snprintf(
+        expr, sizeof(expr), "(equal? %s (cdr (assq '%s (list-ref (bred/bible-views) %zu))))", value, field, index);
+    return is_true(env, expr);
+}
+
+static void import_reader(BibleTestEnv* env) {
+    eval_ok(env, "(import (bible reader))");
+}
+
+/* The reader's own calls, with a path quoted as a Scheme string. Paths here never hold quotes. */
+static bool load_local(BibleTestEnv* env, const char* id, const char* path, const char* name) {
+    char expr[1024];
+    snprintf(expr, sizeof(expr), "(bred/bible-load-local! \"%s\" \"%s\" \"%s\")", id, path, name);
+    return is_true(env, expr);
+}
+
+static bool bible_goto(BibleTestEnv* env, const char* ref) {
+    char expr[256];
+    snprintf(expr, sizeof(expr), "(bred/bible-goto! \"%s\")", ref);
+    return is_true(env, expr);
+}
+
+static void select_pane(BibleTestEnv* env, size_t pane) {
+    env->ed.active_pane = pane;
+    bred_editor_load_pane_cursor(&env->ed);
+}
+
+/* RET on one of the buttons in the reader's first line. */
+static void press_pill(BibleTestEnv* env, const char* label) {
+    const BredBuffer* buf = bred_editor_active_buffer(&env->ed);
+    const char*       at  = buf && buf->line_count > 0 ? strstr(buf->lines[0].text, label) : nullptr;
+    SUMMA_TEST_ASSERT_MSG(at != nullptr, label);
+    if (!at)
+        return;
+    char expr[64];
+    snprintf(expr, sizeof(expr), "(bred/set-point! 1 %d)", (int)(at - buf->lines[0].text) + 1);
+    eval_ok(env, expr);
+    send_key(env, KM_KEY_ENTER, 0u);
 }
 
 /* ── Sample USFM Zip Fixtures ───────────────────────────────────────────────── */
@@ -270,40 +348,46 @@ static void test_bible_prompt_before_download_and_async_http_zip_cache(void) {
             cfg.thread_count          = 2u;
             cfg.handler               = mock_http_handler;
             cfg.handler_userdata      = &ctx;
+            char setup[1024];
             SUMMA_TEST_SCOPED_VALUE(HttpServerPtr, srv, summa_http_server_create(&cfg), free_http_server) {
                 SUMMA_TEST_ASSERT(srv != nullptr);
                 SUMMA_TEST_ASSERT(summa_http_server_start(srv));
-                char url[128];
-                snprintf(url, sizeof(url), "http://127.0.0.1:%u/bsb.zip", (unsigned)summa_http_server_port(srv));
+                snprintf(setup,
+                         sizeof(setup),
+                         "(begin (bred/bible-set-data-dir! \"%s\")"
+                         "       (bred/bible-set-url! \"bsb\" \"http://127.0.0.1:%u/bsb.zip\"))",
+                         data_dir,
+                         (unsigned)summa_http_server_port(srv));
 
                 SCOPED_ENV(env) {
                     SUMMA_TEST_ASSERT(env != nullptr && env->eng_ok && env->ed_ok);
-                    bred_bible_set_data_dir(&env->ed, data_dir);
-                    bred_bible_set_catalog_url_override(&env->ed, "bsb", url);
+                    import_reader(env);
+                    eval_ok(env, setup);
 
                     /* Must prompt — never download silently */
-                    SUMMA_TEST_ASSERT(bred_bible_open(&env->ed, "bsb"));
-                    SUMMA_TEST_ASSERT_EQ((int)BRED_MINI_BIBLE_CONFIRM_DOWNLOAD, (int)env->ed.mini_mode);
-                    SUMMA_TEST_ASSERT(!bred_bible_is_installed(&env->ed, "bsb"));
+                    SUMMA_TEST_ASSERT(is_true(env, "(bred/bible! \"bsb\")"));
+                    SUMMA_TEST_ASSERT_EQ((int)BRED_MINI_SCHEME, (int)env->ed.mini_mode);
+                    SUMMA_TEST_ASSERT(is_true(env, "(not (bred/bible-installed? \"bsb\"))"));
 
                     /* Answering 'n' cancels cleanly */
                     send_char_key(env, 'n');
                     SUMMA_TEST_ASSERT_EQ((int)BRED_MINI_NONE, (int)env->ed.mini_mode);
-                    SUMMA_TEST_ASSERT(!bred_bible_is_installed(&env->ed, "bsb"));
+                    SUMMA_TEST_ASSERT(
+                        is_true(env, "(not (or (bred/bible-installed? \"bsb\") (bred/bible-downloading?)))"));
 
                     /* Re-prompt and answer 'y' -> async download + zip extract + manifest */
-                    SUMMA_TEST_ASSERT(bred_bible_open(&env->ed, "bsb"));
-                    SUMMA_TEST_ASSERT_EQ((int)BRED_MINI_BIBLE_CONFIRM_DOWNLOAD, (int)env->ed.mini_mode);
+                    SUMMA_TEST_ASSERT(is_true(env, "(bred/bible! \"bsb\")"));
+                    SUMMA_TEST_ASSERT_EQ((int)BRED_MINI_SCHEME, (int)env->ed.mini_mode);
                     send_char_key(env, 'y');
+                    SUMMA_TEST_ASSERT(is_true(env, "(bred/bible-downloading?)"));
 
                     bool installed = false;
-                    for (int i = 0; i < 400; ++i) {
+                    for (int i = 0; i < 400 && !installed; ++i) {
                         bred_editor_tick(&env->ed);
-                        if (!bred_bible_is_downloading(&env->ed) && bred_bible_is_installed(&env->ed, "bsb")) {
-                            installed = true;
-                            break;
-                        }
-                        sleep_ms(10);
+                        installed =
+                            is_true(env, "(and (not (bred/bible-downloading?)) (bred/bible-installed? \"bsb\"))");
+                        if (!installed)
+                            sleep_ms(10);
                     }
                     SUMMA_TEST_ASSERT(installed);
 
@@ -317,28 +401,30 @@ static void test_bible_prompt_before_download_and_async_http_zip_cache(void) {
                         size_t mn         = fread(mtxt, 1u, sizeof(mtxt) - 1u, fp);
                         fclose(fp);
                         SUMMA_TEST_ASSERT(mn > 0u);
-                        SUMMA_TEST_ASSERT(strstr(mtxt, "\"zip_sha256\"") != nullptr);
+                        const char* sha = strstr(mtxt, "\"zip_sha256\"");
+                        SUMMA_TEST_ASSERT(sha != nullptr);
+                        const char* q = sha ? strchr(sha + 12, '"') : nullptr;
+                        SUMMA_TEST_ASSERT(q != nullptr && strspn(q + 1, "0123456789abcdef") == 64u);
                     }
+                    char gen_path[640];
+                    snprintf(gen_path, sizeof(gen_path), "%s/bsb/usfm/02-GENengbsb.usfm", data_dir);
+                    SUMMA_TEST_ASSERT(access(gen_path, R_OK) == 0);
 
                     /* Buffer opened automatically on Genesis 1 */
-                    BredBibleView* v = bred_bible_active_view(&env->ed);
-                    SUMMA_TEST_ASSERT(v != nullptr);
-                    SUMMA_TEST_ASSERT_EQ_STR("GEN", v->book_code);
-                    SUMMA_TEST_ASSERT_EQ(1u, v->chapter);
+                    SUMMA_TEST_ASSERT(state_has(env, "(bsb GEN 1:"));
+                    SUMMA_TEST_ASSERT_EQ_STR("*bible:bsb*", bred_editor_active_buffer(&env->ed)->name);
                 }
             }
 
             /* Server is now stopped — verify offline cache load works with zero network */
             SCOPED_ENV(env2) {
                 SUMMA_TEST_ASSERT(env2 != nullptr && env2->eng_ok && env2->ed_ok);
-                bred_bible_set_data_dir(&env2->ed, data_dir);
-                SUMMA_TEST_ASSERT(bred_bible_is_installed(&env2->ed, "bsb"));
-                SUMMA_TEST_ASSERT(bred_bible_open(&env2->ed, "bsb"));
+                import_reader(env2);
+                eval_ok(env2, setup);
+                SUMMA_TEST_ASSERT(is_true(env2, "(bred/bible-installed? \"bsb\")"));
+                SUMMA_TEST_ASSERT(is_true(env2, "(bred/bible! \"bsb\")"));
                 SUMMA_TEST_ASSERT_EQ((int)BRED_MINI_NONE, (int)env2->ed.mini_mode);
-                BredBibleView* v = bred_bible_active_view(&env2->ed);
-                SUMMA_TEST_ASSERT(v != nullptr);
-                SUMMA_TEST_ASSERT_EQ_STR("bsb", v->translation_id);
-                SUMMA_TEST_ASSERT_EQ_STR("GEN", v->book_code);
+                SUMMA_TEST_ASSERT(state_has(env2, "(bsb GEN 1:"));
             }
         }
     }
@@ -366,17 +452,20 @@ static void test_bible_local_dir_zip_and_vpl_loading(void) {
             write_file(zip_path, kjv_zip.data, kjv_zip.len);
             SCOPED_ENV(env) {
                 SUMMA_TEST_ASSERT(env != nullptr && env->eng_ok && env->ed_ok);
-                SUMMA_TEST_ASSERT(bred_bible_load_local(&env->ed, "ldir", usfm_dir, "Local Dir"));
-                SUMMA_TEST_ASSERT_EQ_STR("ldir", bred_bible_active_view(&env->ed)->translation_id);
+                import_reader(env);
+                SUMMA_TEST_ASSERT(load_local(env, "ldir", usfm_dir, "Local Dir"));
+                SUMMA_TEST_ASSERT(state_has(env, "(ldir GEN 1:1"));
 
-                SUMMA_TEST_ASSERT(bred_bible_load_local(&env->ed, "lzip", zip_path, "Local Zip"));
-                SUMMA_TEST_ASSERT_EQ_STR("lzip", bred_bible_active_view(&env->ed)->translation_id);
+                SUMMA_TEST_ASSERT(load_local(env, "lzip", zip_path, "Local Zip"));
+                SUMMA_TEST_ASSERT(state_has(env, "(lzip GEN 1:1"));
 
-                SUMMA_TEST_ASSERT(bred_bible_load_local(&env->ed, "lvpl", vpl_path, "Local VPL"));
-                SUMMA_TEST_ASSERT_EQ_STR("lvpl", bred_bible_active_view(&env->ed)->translation_id);
-                SUMMA_TEST_ASSERT(bred_bible_goto(&env->ed, "Psalm 23:1"));
-                SUMMA_TEST_ASSERT_EQ_STR("PSA", bred_bible_active_view(&env->ed)->book_code);
-                SUMMA_TEST_ASSERT_EQ(23u, bred_bible_active_view(&env->ed)->chapter);
+                SUMMA_TEST_ASSERT(load_local(env, "lvpl", vpl_path, "Local VPL"));
+                SUMMA_TEST_ASSERT(state_has(env, "(lvpl GEN 1:1"));
+                SUMMA_TEST_ASSERT(bible_goto(env, "Psalm 23:1"));
+                SUMMA_TEST_ASSERT(state_has(env, "(lvpl PSA 23:1"));
+
+                SUMMA_TEST_ASSERT(!load_local(env, "nope", "/no/such/bible", "Nope"));
+                SUMMA_TEST_ASSERT(is_true(env, "(= 3 (length (bred/bible-views)))"));
             }
         }
     }
@@ -398,51 +487,44 @@ static void test_bible_parallel_panes_link_groups_and_versification(void) {
 
             SCOPED_ENV(env) {
                 SUMMA_TEST_ASSERT(env != nullptr && env->eng_ok && env->ed_ok);
-                SUMMA_TEST_ASSERT(bred_bible_load_local(&env->ed, "bsb", bsb_zip_p, "BSB"));
-                SUMMA_TEST_ASSERT(bred_bible_load_local(&env->ed, "kjv", kjv_zip_p, "KJV"));
-                SUMMA_TEST_ASSERT(bred_bible_load_local(&env->ed, "brenton", lxx_zip_p, "Brenton LXX"));
-                SUMMA_TEST_ASSERT_EQ(3u, env->ed.bible->view_count);
-
-                BredBibleView* v_bsb = &env->ed.bible->views[0];
-                BredBibleView* v_kjv = &env->ed.bible->views[1];
-                BredBibleView* v_lxx = &env->ed.bible->views[2];
+                import_reader(env);
+                SUMMA_TEST_ASSERT(load_local(env, "bsb", bsb_zip_p, "BSB"));
+                SUMMA_TEST_ASSERT(load_local(env, "kjv", kjv_zip_p, "KJV"));
+                SUMMA_TEST_ASSERT(load_local(env, "brenton", lxx_zip_p, "Brenton LXX"));
+                SUMMA_TEST_ASSERT(is_true(env, "(= 3 (length (bred/bible-views)))"));
+                SUMMA_TEST_ASSERT_EQ(3u, env->ed.pane_count);
 
                 /* Active pane is brenton; switch to bsb pane and jump */
-                env->ed.active_pane = 0u;
-                bred_editor_load_pane_cursor(&env->ed);
+                select_pane(env, 0u);
+                SUMMA_TEST_ASSERT(state_has(env, "(bsb "));
 
                 /* Psalm 23:1 -> BSB/KJV PSA 23:1, Brenton LXX PSA 22:1 */
-                SUMMA_TEST_ASSERT(bred_bible_goto(&env->ed, "Psalm 23:1"));
-                SUMMA_TEST_ASSERT_EQ_STR("PSA", v_bsb->book_code);
-                SUMMA_TEST_ASSERT_EQ(23u, v_bsb->chapter);
-                SUMMA_TEST_ASSERT_EQ_STR("PSA", v_kjv->book_code);
-                SUMMA_TEST_ASSERT_EQ(23u, v_kjv->chapter);
-                SUMMA_TEST_ASSERT_EQ_STR("PSA", v_lxx->book_code);
-                SUMMA_TEST_ASSERT_EQ(22u, v_lxx->chapter);
+                SUMMA_TEST_ASSERT(bible_goto(env, "Psalm 23:1"));
+                SUMMA_TEST_ASSERT(view_at(env, 0u, "PSA", 23));
+                SUMMA_TEST_ASSERT(view_at(env, 1u, "PSA", 23));
+                SUMMA_TEST_ASSERT(view_at(env, 2u, "PSA", 22));
 
                 /* Nehemiah 1:1 -> BSB/KJV NEH 1:1, Brenton combined EZR 11:1 */
-                SUMMA_TEST_ASSERT(bred_bible_goto(&env->ed, "Nehemiah 1:1"));
-                SUMMA_TEST_ASSERT_EQ_STR("NEH", v_bsb->book_code);
-                SUMMA_TEST_ASSERT_EQ(1u, v_bsb->chapter);
-                SUMMA_TEST_ASSERT_EQ_STR("EZR", v_lxx->book_code);
-                SUMMA_TEST_ASSERT_EQ(11u, v_lxx->chapter);
+                SUMMA_TEST_ASSERT(bible_goto(env, "Nehemiah 1:1"));
+                SUMMA_TEST_ASSERT(view_at(env, 0u, "NEH", 1));
+                SUMMA_TEST_ASSERT(view_at(env, 2u, "EZR", 11));
 
                 /* John 3:16 -> BSB/KJV JHN 3:16, Brenton shows missing notice gracefully */
-                SUMMA_TEST_ASSERT(bred_bible_goto(&env->ed, "John 3:16"));
-                SUMMA_TEST_ASSERT_EQ_STR("JHN", v_bsb->book_code);
-                SUMMA_TEST_ASSERT_EQ_STR("JHN", v_kjv->book_code);
-                SUMMA_TEST_ASSERT(v_lxx->book_missing);
+                SUMMA_TEST_ASSERT(bible_goto(env, "John 3:16"));
+                SUMMA_TEST_ASSERT(view_at(env, 0u, "JHN", 3));
+                SUMMA_TEST_ASSERT(view_at(env, 1u, "JHN", 3));
+                SUMMA_TEST_ASSERT(is_true(env, "(string? (cdr (assq 'missing (list-ref (bred/bible-views) 2))))"));
+                SUMMA_TEST_ASSERT(strstr(env->ed.buffers[env->ed.panes[2].buffer_idx].lines[2].text,
+                                         "is not present in Brenton LXX") != nullptr);
 
                 /* Jumping back to Genesis 1:1 snaps Brenton right back! */
-                SUMMA_TEST_ASSERT(bred_bible_goto(&env->ed, "Genesis 1:1"));
-                SUMMA_TEST_ASSERT(!v_lxx->book_missing);
-                SUMMA_TEST_ASSERT_EQ_STR("GEN", v_lxx->book_code);
-                SUMMA_TEST_ASSERT_EQ(1u, v_lxx->chapter);
+                SUMMA_TEST_ASSERT(bible_goto(env, "Genesis 1:1"));
+                SUMMA_TEST_ASSERT(view_field_is(env, 2u, "missing", "#f"));
+                SUMMA_TEST_ASSERT(view_at(env, 2u, "GEN", 1));
 
                 /* Unlink Brenton and verify wheel scroll + chapter stepping keep it independent */
-                env->ed.active_pane = 2u;
-                bred_editor_load_pane_cursor(&env->ed);
-                SUMMA_TEST_ASSERT(bred_bible_unlink(&env->ed));
+                select_pane(env, 2u);
+                SUMMA_TEST_ASSERT(is_true(env, "(bred/bible-unlink!)"));
 
                 SCOPED_DRAW_LIST(dl_par) {
                     bred_editor_render_to_list(&env->ed, &env->eng, &dl_par, (KmRect){0.0f, 0.0f, 1280.0f, 800.0f});
@@ -458,39 +540,30 @@ static void test_bible_parallel_panes_link_groups_and_versification(void) {
                 SUMMA_TEST_ASSERT(env->ed.panes[1].scroll_line > kjv_scr0);
                 SUMMA_TEST_ASSERT_EQ(lxx_scr0, env->ed.panes[2].scroll_line);
 
-                env->ed.active_pane = 0u;
-                bred_editor_load_pane_cursor(&env->ed);
-                SUMMA_TEST_ASSERT(bred_bible_step_chapter(&env->ed, 1));
-                SUMMA_TEST_ASSERT_EQ(2u, v_bsb->chapter);
-                SUMMA_TEST_ASSERT_EQ(2u, v_kjv->chapter);
-                SUMMA_TEST_ASSERT_EQ(1u, v_lxx->chapter);
+                select_pane(env, 0u);
+                SUMMA_TEST_ASSERT(is_true(env, "(bred/bible-step-chapter! 1)"));
+                SUMMA_TEST_ASSERT(view_at(env, 0u, "GEN", 2));
+                SUMMA_TEST_ASSERT(view_at(env, 1u, "GEN", 2));
+                SUMMA_TEST_ASSERT(view_at(env, 2u, "GEN", 1));
 
-                /* Two independent link groups: move Brenton to Group B alongside a 4th pane,
-                 * and open a 5th pane to exercise bs->views[] realloc safely. */
-                env->ed.active_pane = 2u;
-                bred_editor_load_pane_cursor(&env->ed);
-                SUMMA_TEST_ASSERT(bred_bible_set_link_group(&env->ed, 2u)); /* B */
-                SUMMA_TEST_ASSERT(bred_bible_add_translation(&env->ed, "kjv"));
-                SUMMA_TEST_ASSERT(bred_bible_add_translation(&env->ed, "bsb"));
-                SUMMA_TEST_ASSERT_EQ(5u, env->ed.bible->view_count);
+                /* Two independent link groups: move Brenton to Group B alongside a 4th and 5th pane. */
+                select_pane(env, 2u);
+                SUMMA_TEST_ASSERT(is_true(env, "(bred/bible-link! \"B\")"));
+                SUMMA_TEST_ASSERT(is_true(env, "(bred/bible-add-translation! \"kjv\")"));
+                SUMMA_TEST_ASSERT(is_true(env, "(bred/bible-add-translation! \"bsb\")"));
+                SUMMA_TEST_ASSERT(is_true(env, "(= 5 (length (bred/bible-views)))"));
+                SUMMA_TEST_ASSERT_EQ(5u, env->ed.pane_count);
+                SUMMA_TEST_ASSERT(view_field_is(env, 3u, "group", "\"B\""));
+                SUMMA_TEST_ASSERT(view_field_is(env, 4u, "group", "\"B\""));
+                SUMMA_TEST_ASSERT(view_field_is(env, 4u, "buffer", "\"*bible:bsb*<2>\""));
 
-                /* Re-fetch view pointers after potential realloc of views[] */
-                v_bsb                 = &env->ed.bible->views[0];
-                v_lxx                 = &env->ed.bible->views[2];
-                BredBibleView* v_kjv2 = &env->ed.bible->views[3];
-                BredBibleView* v_bsb2 = &env->ed.bible->views[4];
-                SUMMA_TEST_ASSERT_EQ(2u, v_kjv2->link_group);
-                SUMMA_TEST_ASSERT_EQ(2u, v_bsb2->link_group);
-                SUMMA_TEST_ASSERT(bred_bible_goto(&env->ed, "Psalm 10:1"));
+                SUMMA_TEST_ASSERT(bible_goto(env, "Psalm 10:1"));
                 /* Group B moved to Ps 10 (LXX Ps 9); Group A stayed on Gen 2! */
-                SUMMA_TEST_ASSERT_EQ_STR("PSA", v_bsb2->book_code);
-                SUMMA_TEST_ASSERT_EQ(10u, v_bsb2->chapter);
-                SUMMA_TEST_ASSERT_EQ_STR("PSA", v_kjv2->book_code);
-                SUMMA_TEST_ASSERT_EQ(10u, v_kjv2->chapter);
-                SUMMA_TEST_ASSERT_EQ_STR("PSA", v_lxx->book_code);
-                SUMMA_TEST_ASSERT_EQ(9u, v_lxx->chapter);
-                SUMMA_TEST_ASSERT_EQ_STR("GEN", v_bsb->book_code);
-                SUMMA_TEST_ASSERT_EQ(2u, v_bsb->chapter);
+                SUMMA_TEST_ASSERT(view_at(env, 4u, "PSA", 10));
+                SUMMA_TEST_ASSERT(view_at(env, 3u, "PSA", 10));
+                SUMMA_TEST_ASSERT(view_at(env, 2u, "PSA", 9));
+                SUMMA_TEST_ASSERT(view_at(env, 0u, "GEN", 2));
+                SUMMA_TEST_ASSERT(view_at(env, 1u, "GEN", 2));
             }
         }
     }
@@ -504,77 +577,84 @@ static void test_bible_reader_ui_pills_search_yank_toggles_and_scheme(void) {
             write_file(bsb_zip_p, zbsb.data, zbsb.len);
             SCOPED_ENV(env) {
                 SUMMA_TEST_ASSERT(env != nullptr && env->eng_ok && env->ed_ok);
-                SUMMA_TEST_ASSERT(bred_bible_load_local(&env->ed, "bsb", bsb_zip_p, "BSB"));
+                import_reader(env);
+                SUMMA_TEST_ASSERT(load_local(env, "bsb", bsb_zip_p, "BSB"));
 
                 SCOPED_DRAW_LIST(dl) {
                     bred_editor_render_to_list(&env->ed, &env->eng, &dl, (KmRect){0.0f, 0.0f, 1280.0f, 800.0f});
                 }
-                BredBibleView* v = bred_bible_active_view(&env->ed);
-                SUMMA_TEST_ASSERT(v != nullptr);
-                SUMMA_TEST_ASSERT(v->pill_visible[BRED_BIBLE_PILL_NEXT_CH]);
-                SUMMA_TEST_ASSERT(v->pill_visible[BRED_BIBLE_PILL_TOGGLE_FN]);
-                SUMMA_TEST_ASSERT(v->pill_visible[BRED_BIBLE_PILL_TOGGLE_WJ]);
-                SUMMA_TEST_ASSERT(v->pill_visible[BRED_BIBLE_PILL_TOGGLE_VNUM]);
-                SUMMA_TEST_ASSERT(v->pill_visible[BRED_BIBLE_PILL_LINK]);
+                const BredBuffer* buf = bred_editor_active_buffer(&env->ed);
+                SUMMA_TEST_ASSERT(buf->read_only);
+                SUMMA_TEST_ASSERT(is_true(env, "(equal? \"Bible\" (bred/buffer-mode))"));
+                SUMMA_TEST_ASSERT_EQ_STR("[BSB] [Genesis] [<] [Ch 1] [>] [Link: A] [+Split] [fn] [#] [WJ]",
+                                         buf->lines[0].text);
+                SUMMA_TEST_ASSERT_EQ(10u, buf->button_count);
+                SUMMA_TEST_ASSERT(is_true(env, "(eq? 'bible-pill-on (bred/get-text-property 1 1 'face))"));
+                SUMMA_TEST_ASSERT_EQ_STR("Genesis 1", buf->lines[2].text);
+                SUMMA_TEST_ASSERT(is_true(env, "(eq? 'bible-heading (bred/get-text-property 3 0 'face))"));
 
-                /* Click [>] pill to step to Genesis 2 */
-                KmRect rnext = v->pill_rects[BRED_BIBLE_PILL_NEXT_CH];
-                click_point(env, rnext.x + rnext.w * 0.5f, rnext.y + rnext.h * 0.5f);
-                SUMMA_TEST_ASSERT_EQ(2u, v->chapter);
+                /* The words of Jesus and the verse numbers are styled text. */
+                size_t wj_line = 0u;
+                for (size_t i = 0u; i < buf->line_count && !wj_line; ++i) {
+                    if (strstr(buf->lines[i].text, "Let there be light"))
+                        wj_line = i + 1u;
+                }
+                SUMMA_TEST_ASSERT(wj_line > 0u);
+                char expr[256];
+                snprintf(expr,
+                         sizeof(expr),
+                         "(and (eq? 'bible-verse (bred/get-text-property %zu 0 'face))"
+                         "     (eq? 'bible-wj (bred/get-text-property %zu %d 'face)))",
+                         wj_line,
+                         wj_line,
+                         (int)(strstr(buf->lines[wj_line - 1u].text, "Let") - buf->lines[wj_line - 1u].text));
+                SUMMA_TEST_ASSERT(is_true(env, expr));
 
-                /* Click [<] pill back to Genesis 1 */
-                KmRect rprev = v->pill_rects[BRED_BIBLE_PILL_PREV_CH];
-                click_point(env, rprev.x + rprev.w * 0.5f, rprev.y + rprev.h * 0.5f);
-                SUMMA_TEST_ASSERT_EQ(1u, v->chapter);
+                /* RET on [>] steps to Genesis 2, and [<] back to Genesis 1 */
+                press_pill(env, "[>]");
+                SUMMA_TEST_ASSERT(view_at(env, 0u, "GEN", 2));
+                press_pill(env, "[<]");
+                SUMMA_TEST_ASSERT(view_at(env, 0u, "GEN", 1));
 
                 /* Toggle fn, #, WJ via header pills */
-                bool fn0 = v->show_footnotes;
-                bool vn0 = v->show_verse_numbers;
-                bool wj0 = v->highlight_wj;
-                click_point(env,
-                            v->pill_rects[BRED_BIBLE_PILL_TOGGLE_FN].x + 4.0f,
-                            v->pill_rects[BRED_BIBLE_PILL_TOGGLE_FN].y + 4.0f);
-                click_point(env,
-                            v->pill_rects[BRED_BIBLE_PILL_TOGGLE_VNUM].x + 4.0f,
-                            v->pill_rects[BRED_BIBLE_PILL_TOGGLE_VNUM].y + 4.0f);
-                click_point(env,
-                            v->pill_rects[BRED_BIBLE_PILL_TOGGLE_WJ].x + 4.0f,
-                            v->pill_rects[BRED_BIBLE_PILL_TOGGLE_WJ].y + 4.0f);
-                SUMMA_TEST_ASSERT_EQ(!fn0, v->show_footnotes);
-                SUMMA_TEST_ASSERT_EQ(!vn0, v->show_verse_numbers);
-                SUMMA_TEST_ASSERT_EQ(!wj0, v->highlight_wj);
+                press_pill(env, "[fn]");
+                press_pill(env, "[#]");
+                press_pill(env, "[WJ]");
+                SUMMA_TEST_ASSERT(view_field_is(env, 0u, "footnotes", "#f"));
+                SUMMA_TEST_ASSERT(view_field_is(env, 0u, "verse-numbers", "#f"));
+                SUMMA_TEST_ASSERT(view_field_is(env, 0u, "words-of-jesus", "#f"));
+                SUMMA_TEST_ASSERT(is_true(env, "(eq? 'bible-pill (bred/get-text-property 1 50 'face))"));
 
                 /* Yank verse with citation */
-                SUMMA_TEST_ASSERT(bred_bible_yank_verse(&env->ed));
+                SUMMA_TEST_ASSERT(is_true(env, "(bred/bible-yank-verse!)"));
                 const char* newest = bred_editor_kill_newest(&env->ed);
                 SUMMA_TEST_ASSERT(newest != nullptr);
-                SUMMA_TEST_ASSERT(strstr(newest, "beginning") != nullptr);
-                SUMMA_TEST_ASSERT(strstr(newest, "Genesis 1:1 (BSB)") != nullptr);
+                SUMMA_TEST_ASSERT(newest && strstr(newest, "beginning") != nullptr);
+                SUMMA_TEST_ASSERT(newest && strstr(newest, "Genesis 1:1 (BSB)") != nullptr);
 
                 /* Full-text search and jump back */
-                SUMMA_TEST_ASSERT(bred_bible_search(&env->ed, "loved the world"));
-                SUMMA_TEST_ASSERT_EQ((int)BRED_BUF_BIBLE_SEARCH, (int)bred_editor_active_buffer(&env->ed)->kind);
+                SUMMA_TEST_ASSERT(is_true(env, "(bred/bible-search \"loved the world\")"));
+                SUMMA_TEST_ASSERT_EQ_STR("*bible-search*", bred_editor_active_buffer(&env->ed)->name);
+                SUMMA_TEST_ASSERT(strstr(bred_editor_active_buffer(&env->ed)->lines[1].text, "John 3:16") != nullptr);
                 send_key(env, KM_KEY_ENTER, 0u);
-                v = bred_bible_active_view(&env->ed);
-                SUMMA_TEST_ASSERT(v != nullptr);
-                SUMMA_TEST_ASSERT_EQ_STR("JHN", v->book_code);
-                SUMMA_TEST_ASSERT_EQ(3u, v->chapter);
-                SUMMA_TEST_ASSERT_EQ(16u, v->active_verse);
+                SUMMA_TEST_ASSERT(state_has(env, "(bsb JHN 3:16 "));
 
                 /* Scheme API */
                 char sout[256] = {0};
-                SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&env->ed, "(bred/bible-link! \"C\")", sout, sizeof(sout)));
+                SUMMA_TEST_ASSERT(eval_out(env, "(bred/bible-link! \"C\")", sout, sizeof(sout)));
                 SUMMA_TEST_ASSERT(strstr(sout, "#t") != nullptr);
-                SUMMA_TEST_ASSERT_EQ(3u, v->link_group);
-                SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&env->ed, "(bred/bible-state)", sout, sizeof(sout)));
-                SUMMA_TEST_ASSERT(strstr(sout, "JHN 3:16 C") != nullptr);
-                SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&env->ed, "(bred/bible-unlink!)", sout, sizeof(sout)));
-                SUMMA_TEST_ASSERT_EQ(0u, v->link_group);
+                SUMMA_TEST_ASSERT(view_field_is(env, 0u, "group", "\"C\""));
+                SUMMA_TEST_ASSERT(state_has(env, "JHN 3:16 C"));
+                SUMMA_TEST_ASSERT(is_true(env, "(bred/bible-unlink!)"));
+                SUMMA_TEST_ASSERT(view_field_is(env, 0u, "group", "#f"));
+                SUMMA_TEST_ASSERT(state_has(env, "JHN 3:16 unlinked"));
 
                 /* Buffer kill cleanup */
-                size_t bidx = v->buf_idx;
+                size_t bidx = bred_editor_find_buffer(&env->ed, "*bible:bsb*");
+                SUMMA_TEST_ASSERT(bidx != BRED_INVALID_IDX);
                 SUMMA_TEST_ASSERT(bred_editor_kill_buffer(&env->ed, bidx));
-                SUMMA_TEST_ASSERT_EQ(0u, env->ed.bible->view_count);
+                SUMMA_TEST_ASSERT(is_true(env, "(null? (bred/bible-views))"));
+                SUMMA_TEST_ASSERT(is_true(env, "(not (bred/bible-state))"));
             }
         }
     }

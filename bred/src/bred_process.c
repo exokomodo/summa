@@ -409,11 +409,13 @@ fail:
 /* (method url headers body timeout-ms on-output on-stderr on-exit). (bred http) checks the values and is the only
  * intended caller. */
 bool bred_scm_http_start(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    if (argc != 8u || !bred_process_str(&argv[0]) || !bred_process_str(&argv[1]) || argv[4].kind != KM_HOST_INT) {
-        snprintf(err,
-                 err_cap,
-                 "bred/http-start expects (method url headers body timeout-ms on-output on-stderr on-exit); use "
-                 "http-request or http-stream from (bred http) instead");
+    if ((argc != 8u && argc != 9u) || !bred_process_str(&argv[0]) || !bred_process_str(&argv[1]) ||
+        argv[4].kind != KM_HOST_INT) {
+        snprintf(
+            err,
+            err_cap,
+            "bred/http-start expects (method url headers body timeout-ms on-output on-stderr on-exit [binary?]); use "
+            "http-request or http-stream from (bred http) instead");
         return false;
     }
     int                 out_fd = -1;
@@ -437,6 +439,7 @@ bool bred_scm_http_start(size_t argc, const KmHostValue* argv, KmHostValue* out,
     p->out     = (BredProcessStream){.fd = out_fd, .callback = km_host_value_clone(&argv[5])};
     p->err     = (BredProcessStream){.fd = err_fd, .callback = km_host_value_clone(&argv[6])};
     p->on_exit = km_host_value_clone(&argv[7]);
+    p->binary  = argc == 9u && !(argv[8].kind == KM_HOST_BOOL && !argv[8].as.boolean);
     *out       = bred_process_add(ud, p);
     return true;
 }

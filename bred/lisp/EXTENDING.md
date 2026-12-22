@@ -54,6 +54,7 @@ Init files, `*scratch*`, and the REPL see the primitives below without importing
 | `(bred text)`, `(bred edit)`, `(bred occur)`      | See [Editor features in Scheme](#editor-features-in-scheme)    |
 | `(bred xref)`, `(bred make)`, `(bred shell)`      | See [Editor features in Scheme](#editor-features-in-scheme)    |
 | `(bred debug)`                                    | Every `dbg/*` procedure; the C-registered ones are also global |
+| `(bible reader)`                                  | See [Bible reader](#bible-reader)                              |
 | `(scheme ...)`                                    | All of R7RS-small, and the R7RS-large libraries below          |
 
 R7RS-large: `list`, `vector`, `sort`, `set`, `charset`, `hash-table`, `ilist`, `rlist`, `ideque`, `text`, `generator`,
@@ -114,13 +115,15 @@ documents its procedures.
 | `(summa toml)`        | TOML                                                                       |
 | `(summa trie)`        | Prefix lookup and multi-pattern search                                     |
 | `(summa url)`         | URL parsing, building, and escaping                                        |
+| `(summa usfm)`        | USFM and VPL Bible text: books, chapters, references, and versification    |
 | `(summa uuid)`        | UUIDs and ULIDs                                                            |
 | `(summa worker-pool)` | Background threads and futures                                             |
 | `(summa xml)`         | XML                                                                        |
 | `(summa yaml)`        | YAML                                                                       |
+| `(summa zip)`         | ZIP archive listing and extraction                                         |
 
 For strings, use `(scheme base)` and `(scheme char)`. For files, use `(scheme file)` with
-`(summa path)`. No binding covers listing a directory yet.
+`(summa path)`, and `bred/directory-files` to list a directory.
 
 `(summa base)` and `(summa crypto)` both export `base64-encode` and `base64-decode`. Import one of
 them with `prefix` or `only` when you need both.
@@ -233,6 +236,7 @@ A hook takes a procedure that accepts the arguments listed here. Lines count fro
 | `buffer-switch-hook` | `name`                   | After another buffer became the active one                                           |
 | `kill-buffer-hook`   | `name`                   | Before a buffer is killed                                                            |
 | `window-change-hook` | none                     | After a window opened, closed, moved, resized, was selected, or shows another buffer |
+| `window-scroll-hook` | none                     | After a window scrolled to another first line                                        |
 | `exit-hook`          | none                     | Before Bred exits; nothing can cancel the exit                                       |
 
 ```scheme
@@ -369,7 +373,7 @@ server does not load the directory at startup, so load what you need by name.
   primitive edits another buffer by name; switch to it first.
 - Entries marked "→ ok" return `#t` on success and `#f` when the action could not be done.
 - A wrong argument type raises an error, as does editing a read-only buffer. Catch either with `guard`.
-- Older `bred-foo` spellings exist for the `bred/foo` primitives under fonts, make, project, bagit, and bible.
+- Older `bred-foo` spellings exist for the `bred/foo` primitives under fonts, make, project, and bagit.
   Use the `bred/` names.
 - `[x]` is optional. For an optional directory, `#f` means the default.
 
@@ -417,8 +421,6 @@ server does not load the directory at startup, so load what you need by name.
 - `(bred/buffer-read-only? [name])` → `#t` when edits are refused.
 - `(bred/expand-file-name path [dir])` → absolute, normalized path. A relative `path` is taken from `dir`, else the
   working directory; `~` is expanded.
-- `(bred/directory-files dir)` → names in `dir`, without `.` and `..`, in no particular order; `#f` when it is not a
-  directory.
 - `(bred/project-files [dir])` → paths of the project's files relative to `dir`, the project root by default. Skips
   version control, build output, and ignored directories.
 - `(bred/jump-to-location! text [dir])` → `#t` after opening the `file:line[:col]` location found in `text`. A
@@ -434,6 +436,8 @@ server does not load the directory at startup, so load what you need by name.
 - `(bred/find-file! path)` → ok. Opens or switches to a file; a directory opens in dired (`bred/dired`).
 - `(bred/save-buffer! [path])` → ok. `#f` when the buffer has no path and none is given.
 - `(bred/mark-clean!)` → ok. Marks the active buffer unmodified.
+- `(bred/directory-files dir)` → sorted list of the names in `dir`, without `.` and `..`, or `#f` when it cannot be read.
+- `(bred/kill-new! text)` → ok. Puts `text` on the kill ring, as if it was cut.
 - `(bred/split! direction)` → ok. `"right"` or `"below"`; any other string closes the other windows.
 
 ### Windows
@@ -449,6 +453,8 @@ handle raises. Sizes count text columns and lines.
 - `(bred/delete-window! [window])` → ok. `#f` for the last ordinary window.
 - `(bred/delete-other-windows! [window])` → ok. Keeps side windows; `#f` when `window` is one.
 - `(bred/window-size [window])` → pair `(columns . lines)`.
+- `(bred/window-start [window])` → the line shown at its top.
+- `(bred/set-window-start! window line)` → ok. Scrolls so `line` is at the top, without moving point.
 - `(bred/display-buffer name [#:side side] [#:size n])` → the side window, without selecting it. `side` is `'right`
   (the default), `'left`, `'top`, or `'bottom`. Each side holds one window, and a second call reuses it.
 
@@ -468,7 +474,7 @@ read-only, closes it. A side window keeps its share of the frame when the frame 
 - `(bred/set-mode-line! text)` → `#t`. Replaces the active buffer's status line; `#f` restores it.
 - `(bred/set-header-line! text)` → `#t`. Shows a line above the active buffer's text; `#f` removes it.
 
-Bagit status and Bible reader buffers draw their own status lines and ignore the last two.
+The Bagit status buffer draws its own status line and ignores the last two.
 
 ### Faces
 
@@ -765,6 +771,7 @@ Options for both:
 
 - `#:headers alist` of strings: `'(("Accept" . "application/json"))`.
 - `#:body string` is sent as it is. Set a `Content-Type` header to go with it.
+- `#:binary #t`, for `http-request` only, makes the response `body` a bytevector, for downloads such as ZIP files.
 - `#:timeout seconds` limits the whole request, streaming included. The default is 60 for `http-request` and `#f`, no
   limit, for `http-stream`. Connecting is always limited to 15 seconds.
 - `#:on-error proc` receives `((kind . symbol) (message . string))` when no complete response arrived. `kind` is
@@ -780,7 +787,6 @@ is not 2xx there are no events, and the response `body` holds what the server sa
 
 `https://` needs the `curl` program in `PATH`; without it, the call raises an error that says how to install it. The URL,
 headers, and body go to curl through its standard input, so secrets do not show up in `ps`. `~/.curlrc` is not read.
-Bodies are text: use `bred/process-start` with `curl -o` to download binary files.
 
 Callbacks run at the same times as [process](#processes) callbacks, and an error in one goes to `*messages*` without
 stopping the request.
@@ -801,8 +807,9 @@ stopping the request.
 
 `(bred http)` is built on this primitive for `http://` URLs. Prefer the library:
 
-- `(bred/http-start method url headers body timeout-ms on-output on-stderr on-exit)` → a process handle. Runs the request
-  on a background thread and delivers what `curl --include` would print. The exit code is 28 after a timeout.
+- `(bred/http-start method url headers body timeout-ms on-output on-stderr on-exit [binary?])` → a process handle. Runs
+  the request on a background thread and delivers what `curl --include` would print, as bytevectors when `binary?` is
+  true. The exit code is 28 after a timeout.
 
 ### Git (bagit)
 
@@ -816,16 +823,32 @@ stopping the request.
 
 ### Bible reader
 
-- `(bred/bible! [id])` → ok. Opens a translation (default `"bsb"`), or prompts to download it.
-- `(bred/bible-goto! reference)` → ok. For example `"John 3:16"`; needs an active reader.
+`(import (bible reader))` provides these; `commands.scm` imports it, so init files see them too. The reader is
+written in Scheme on `(summa usfm)` and `(summa zip)`, in `bred/lisp/bible/`. `M-x bible` opens it.
+
+- `(bred/bible! [id])` → ok. Opens a translation (default `"bsb"`), or asks before downloading it.
+- `(bred/bible-goto! reference)` → ok. For example `"John 3:16"`; needs an active reader. Linked readers follow.
 - `(bred/bible-translation! id)` → ok. Changes the active reader's translation.
-- `(bred/bible-add-translation! id)` → ok. Opens another translation in a split.
-- `(bred/bible-link! [group])` → ok. Links scrolling with group `"A"` to `"Z"` (default `"A"`).
+- `(bred/bible-add-translation! id)` → ok. Opens another translation in a split, in the same link group.
+- `(bred/bible-link! [group])` → ok. Links the reader to group `"A"` to `"Z"` (default `"A"`).
 - `(bred/bible-unlink!)` → ok.
-- `(bred/bible-download! id)` → ok. Opens the download confirmation.
-- `(bred/bible-load-local! id path [name])` → ok. Loads local USFM or VPL text.
-- `(bred/bible-search query)` → ok. Shows matches in a search buffer.
+- `(bred/bible-download! id)` → ok. Asks, then downloads the ZIP into the data directory.
+- `(bred/bible-load-local! id path [name])` → ok. Loads a USFM directory, a ZIP of USFM, one USFM file, or VPL text.
+- `(bred/bible-search query)` → ok. Shows matches in `*bible-search*`; `RET` on one jumps to it.
 - `(bred/bible-state)` → a string such as `"(bsb JHN 3:16 A)"`, or `#f` outside a reader.
+- `(bred/bible-views)` → list of alists, one per open reader, with `buffer`, `translation`, `book`, `chapter`, `verse`,
+  `group`, `missing`, `footnotes`, `verse-numbers`, and `words-of-jesus`.
+- `(bred/bible-step-chapter! delta)` → ok. Moves the active reader by `delta` chapters.
+- `(bred/bible-yank-verse!)` → ok. Puts the verse at point on the kill ring, followed by a citation like
+  `"Genesis 1:1 (BSB)"`.
+- `(bred/bible-set-data-dir! dir)` → ok. Overrides the data directory. It defaults to `BRED_BIBLE_DATA_DIR`, then
+  `$XDG_DATA_HOME/exokomodo/bred/bible`, then `~/.local/share/exokomodo/bred/bible`.
+- `(bred/bible-set-url! id url)` → ok. Overrides where a translation downloads from.
+- `(bred/bible-installed? id)` → whether the translation is loaded or in the data directory.
+- `(bred/bible-downloading?)` → whether a download is running.
+
+A download is saved under `ID/usfm/` with an `ID/manifest.json` that records each file's SHA-256 and the ZIP's in
+`zip_sha256`. Later sessions load it from there without the network.
 
 ### Debugger
 

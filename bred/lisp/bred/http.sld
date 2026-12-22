@@ -42,6 +42,7 @@
                                     (or (null? hs) (and (header? (car hs)) (loop (cdr hs)))))))
         ((eq? key #:body) (or (not value) (string? value)))
         ((eq? key #:timeout) (or (not value) (and (real? value) (> value 0))))
+        ((eq? key #:binary) (boolean? value))
         (else (procedure? value))))
 
     ; Only the message of an error is shown to the user, so the details belong in it.
@@ -93,7 +94,7 @@
         (if (and body (not (has-header? "content-type"))) (line "header" "Content-Type:") "")))
 
     ; The command line is visible to every user of the machine, so everything goes through stdin.
-    (define (start-curl method url headers body timeout on-output on-stderr on-exit)
+    (define (start-curl method url headers body timeout binary? on-output on-stderr on-exit)
       (guard (e (#t (error
                       (string-append
                         "https:// requests need the curl program, which could not be started. Install it with "
@@ -102,14 +103,15 @@
                       (if (error-object? e) (error-object-message e) e))))
         (bred/process-start '("curl" "-q" "--config" "-")
           #:stdin (curl-config method url headers body timeout)
+          #:binary binary?
           #:on-output on-output
           #:on-stderr on-stderr
           #:on-exit on-exit)))
 
-    (define (start-native method url headers body timeout on-output on-stderr on-exit)
+    (define (start-native method url headers body timeout binary? on-output on-stderr on-exit)
       (bred/http-start method url headers body
                        (if timeout (max 1 (exact (round (* 1000 timeout)))) 0)
-                       on-output on-stderr on-exit))
+                       on-output on-stderr on-exit binary?))
 
     ; ── Response parsing ──
 
@@ -146,6 +148,28 @@
                  (else
                   (let ((h (parse-header line)))
                     (loop (read-line in) (if h (cons h headers) headers)))))))))
+
+    ; Index just past the blank line that ends a response head, or #f.
+    (define (head-end bv start)
+      (let ((n (bytevector-length bv)))
+        (let loop ((i start))
+          (cond
+            ((> (+ i 4) n) #f)
+            ((and (= (bytevector-u8-ref bv i) 13) (= (bytevector-u8-ref bv (+ i 1)) 10)
+                  (= (bytevector-u8-ref bv (+ i 2)) 13) (= (bytevector-u8-ref bv (+ i 3)) 10))
+             (+ i 4))
+            (else (loop (+ i 1)))))))
+
+    ; The whole output of a binary request as (status headers . body-bytevector), or #f.
+    (define (parse-binary bv start)
+      (let ((end (head-end bv start)))
+        (and end
+             (let* ((text (utf8->string bv start end))
+                    (parsed (parse-head text)))
+               (cond
+                 (parsed (cons (car parsed) (cons (cadr parsed) (bytevector-copy bv end))))
+                 ((regex-find "^HTTP/[0-9.]+ 1[0-9][0-9]" text) (parse-binary bv end))
+                 (else #f))))))
 
     ; Returns a procedure that takes text in any chunks and calls `emit` with each event.
     ; ponytail: a stream that ends its lines with a lone CR gets each event one chunk late; nobody sends those.
@@ -204,6 +228,8 @@
              (head-text "")
              (head #f)
              (problem '())
+             (binary? (option #:binary))
+             (raw '())
              (body (or (option #:body) (and (member method '("POST" "PUT" "PATCH")) "")))
              (run (if (char=? (string-ref url 4) #\:) start-native start-curl)))
 
@@ -227,6 +253,7 @@
         (define (on-output text)
           (cond
             ((handle-cancelled? handle) #f)
+            (binary? (set! raw (cons text raw)))
             (head (on-body call (car head) text))
             (else
              (set! head-text (string-append head-text text))
@@ -238,6 +265,13 @@
                      (on-body call (car head) (cddr head))))))))
 
         (define (on-exit code)
+          (if (and binary? (= code 0) (not (handle-cancelled? handle)))
+              (let ((parsed (parse-binary (apply bytevector-append (reverse raw)) 0)))
+                (set! raw '())
+                (if parsed
+                    (begin
+                      (set! head parsed)
+                      (on-body call (car head) (cddr head))))))
           (cond
             ((= code 28)
              (fail 'timeout "the request timed out"))
@@ -260,20 +294,25 @@
                (or (option #:headers) '())
                body
                (option #:timeout)
+               binary?
                on-output
-               (lambda (text) (set! problem (cons text problem)))
+               (lambda (text) (set! problem (cons (if (bytevector? text) (utf8->string text) text) problem)))
                on-exit))
         handle))
 
     (define (http-request method url . opts)
       (let ((option (parse-options "http-request"
-                                   (list #:headers #:body #:timeout #:on-response #:on-error)
+                                   (list #:headers #:body #:timeout #:binary #:on-response #:on-error)
                                    (list (cons #:timeout 60))
                                    opts))
             (chunks '()))
         (start "http-request" method url option
                (lambda (call status text) (set! chunks (cons text chunks)))
-               (lambda (call response) (call (option #:on-response) (response (join-reversed chunks)))))))
+               (lambda (call response)
+                 (call (option #:on-response)
+                       (response (if (option #:binary)
+                                     (apply bytevector-append (reverse chunks))
+                                     (join-reversed chunks))))))))
 
     (define (http-stream method url . opts)
       (let* ((option (parse-options "http-stream"
