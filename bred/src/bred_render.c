@@ -1,4 +1,3 @@
-#include <bred/bred_bagit.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
@@ -66,10 +65,6 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
 void bred_minibuffer_prompt(const BredEditor* ed, char* out, size_t cap, bool* out_show_cursor) {
     if (out_show_cursor)
         *out_show_cursor = true;
-    if (bred_bagit_is_minibuffer_mode(ed->mini_mode)) {
-        bred_bagit_minibuffer_prompt(ed, out, cap, out_show_cursor);
-        return;
-    }
     switch (ed->mini_mode) {
     case BRED_MINI_ISEARCH_FWD:
     case BRED_MINI_ISEARCH_BWD: {
@@ -223,11 +218,10 @@ static float bred_col_x(const BredEditor* ed,
 }
 
 float bred_pane_top_inset(const BredEditor* ed, const BredPane* pane, const BredBuffer* buf) {
-    const float bar = bred_bagit_top_bar_height(ed, buf);
-    if (!buf || !buf->header_line || buf->kind == BRED_BUF_BAGIT)
-        return bar;
+    if (!buf || !buf->header_line)
+        return 0.0f;
     const BredGutterMetrics gm = bred_editor_gutter_metrics(ed, buf);
-    return pane->rect.h > bar + 2.0f * gm.modeline_h + gm.line_h ? bar + gm.modeline_h : bar;
+    return pane->rect.h > 2.0f * gm.modeline_h + gm.line_h ? gm.modeline_h : 0.0f;
 }
 
 KmRect bred_pane_point_rect(const BredEditor* ed, const BredPane* pane) {
@@ -597,11 +591,6 @@ static void bred_render_pane(
     bool              active  = (pane_idx == ed->active_pane);
     bred_pane_clamp_cursor(buf, pane);
 
-    if (buf->kind == BRED_BUF_BAGIT) {
-        bred_bagit_render_pane(ed, dl, th, pane_idx, rect);
-        return;
-    }
-
     const BredGutterMetrics gm         = bred_editor_gutter_metrics(ed, buf);
     const float             scale      = gm.scale;
     const float             char_w     = gm.char_w;
@@ -616,15 +605,7 @@ static void bred_render_pane(
     if (text_area.h < line_h)
         text_area.h = line_h;
 
-    if (buf->kind == BRED_BUF_BAGIT_COMMIT) {
-        float top_h = bred_bagit_top_bar_height(ed, buf);
-        if (top_h > 0.0f && text_area.h > top_h + line_h) {
-            bred_bagit_render_commit_bar(ed, dl, th, pane, (KmRect){text_area.x, text_area.y, text_area.w, top_h});
-            text_area.y += top_h;
-            text_area.h -= top_h;
-        }
-    }
-    if (buf->header_line && bred_pane_top_inset(ed, pane, buf) > bred_bagit_top_bar_height(ed, buf)) {
+    if (buf->header_line && bred_pane_top_inset(ed, pane, buf) > 0.0f) {
         const KmRect hl = {text_area.x, text_area.y, text_area.w, modeline_h};
         km_draw_push_clip(dl, hl);
         km_draw_rect(dl, hl, th->modeline_inactive_bg);
@@ -797,30 +778,6 @@ static void bred_render_pane(
             size_t col_end      = bred_buffer_visible_col(buf, line_idx, col_start, visible_cols) + 1u;
             bool   draw_cursor =
                 (line_idx == pane->cursor_line && pane->cursor_col >= col_start && pane->cursor_col < col_end);
-            if (buf->kind == BRED_BUF_BAGIT_VIEW) {
-                KmColor vfg     = th->fg;
-                KmColor vbg     = th->bg;
-                bool    has_vbg = false;
-                bred_bagit_view_line_color(th, line->text, line->len, &vfg, &has_vbg, &vbg);
-                if (has_vbg && !(active && line_idx == pane->cursor_line)) {
-                    km_draw_rect(
-                        dl, (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h}, vbg);
-                }
-                size_t vs = col_start < line->len ? col_start : line->len;
-                size_t ve = col_end < line->len ? col_end : line->len;
-                if (ve > vs)
-                    bred_draw_str_n(ed, dl, line->text + vs, ve - vs, text_x, ly, scale, vfg);
-                if (draw_cursor) {
-                    float  cx       = bred_col_x(ed, buf, line_idx, col_start, pane->cursor_col, text_x, char_w);
-                    KmRect cursor_r = {cx, ly - 1.0f, char_w, glyph_h + 2.0f};
-                    if (active && !ed->pane_unfocused)
-                        km_draw_rect(dl, cursor_r, th->cursor_bg);
-                    else
-                        km_draw_rect_lines(dl, cursor_r, 1.5f, th->cursor_bg);
-                }
-                vis_row++;
-                continue;
-            }
             bred_draw_line_slice(ed,
                                  dl,
                                  th,
@@ -918,32 +875,6 @@ static void bred_render_pane(
                 bool   is_last      = (ch + 1u == chunks);
                 bool   draw_cursor  = (line_idx == pane->cursor_line && pane->cursor_col >= col_start &&
                                        (pane->cursor_col < col_end || (is_last && pane->cursor_col == col_end)));
-                if (buf->kind == BRED_BUF_BAGIT_VIEW) {
-                    KmColor vfg     = th->fg;
-                    KmColor vbg     = th->bg;
-                    bool    has_vbg = false;
-                    bred_bagit_view_line_color(th, line->text, line->len, &vfg, &has_vbg, &vbg);
-                    if (has_vbg && !(active && line_idx == pane->cursor_line)) {
-                        km_draw_rect(
-                            dl,
-                            (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
-                            vbg);
-                    }
-                    size_t vs = col_start < line->len ? col_start : line->len;
-                    size_t ve = col_end < line->len ? col_end : line->len;
-                    if (ve > vs)
-                        bred_draw_str_n(ed, dl, line->text + vs, ve - vs, text_x, ly, scale, vfg);
-                    if (draw_cursor) {
-                        float  cx       = bred_col_x(ed, buf, line_idx, col_start, pane->cursor_col, text_x, char_w);
-                        KmRect cursor_r = {cx, ly - 1.0f, char_w, glyph_h + 2.0f};
-                        if (active && !ed->pane_unfocused)
-                            km_draw_rect(dl, cursor_r, th->cursor_bg);
-                        else
-                            km_draw_rect_lines(dl, cursor_r, 1.5f, th->cursor_bg);
-                    }
-                    vis_row++;
-                    continue;
-                }
                 bred_draw_line_slice(ed,
                                      dl,
                                      th,
@@ -1015,10 +946,7 @@ draw_modeline:;
              buf->name,
              pane->cursor_line + 1u,
              pane->cursor_col,
-             buf->kind == BRED_BUF_TERM ? "Term"
-                                        : (buf->kind == BRED_BUF_BAGIT_COMMIT
-                                               ? "Bagit-Commit"
-                                               : (buf->kind == BRED_BUF_BAGIT_VIEW ? "Bagit-View" : mode_name)),
+             buf->kind == BRED_BUF_TERM ? "Term" : mode_name,
              ed->kmacro_recording ? " [Def]" : "");
     bred_draw_str(ed, dl, buf->mode_line ? buf->mode_line : status, ml.x + 8.0f, ml.y + 4.0f, 2.0f, th->modeline_fg);
     km_draw_pop_clip(dl);
@@ -1455,9 +1383,6 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
         bred_draw_str(ed, dl, cbar, x0 + 8.0f, cand_r.y + 4.0f, 2.0f, th.fg);
     }
 
-    if (bred_bagit_popup_active(ed)) {
-        bred_bagit_render_popup(ed, dl, &th, bounds, echo_h);
-    }
     bred_popup_render(ed, dl, &th);
 
     KmRect echo_r = {x0, y0 + h - echo_h, w, echo_h};

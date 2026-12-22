@@ -1,6 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include <bred/bred_bagit.h>
 #include <bred/bred_extension.h>
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_scheme.h>
@@ -485,8 +484,6 @@ void bred_minibuffer_open(BredEditor* ed, BredMinibufferMode mode, const char* i
     snprintf(ed->mini_input, sizeof(ed->mini_input), "%.511s", initial ? initial : "");
     ed->mini_cursor     = strlen(ed->mini_input);
     ed->mini_select_all = false;
-    if (bred_bagit_is_minibuffer_mode(mode))
-        bred_bagit_minibuffer_populate_candidates(ed);
 }
 
 static void bred_mb_complete_paths(BredEditor* ed, const char* prefix) {
@@ -715,8 +712,6 @@ static void bred_mb_submit(BredEditor* ed) {
         ed->kmacro_from_mx = true;
         bred_editor_exec_command(ed, arg);
         ed->kmacro_from_mx = false;
-    } else if (bred_bagit_is_minibuffer_mode(mode)) {
-        bred_bagit_minibuffer_submit(ed, mode, arg);
     } else if (mode == BRED_MINI_SWITCH_BUFFER && arg[0]) {
         size_t bi = bred_editor_find_or_create_buffer(ed, arg);
         if (bi != BRED_INVALID_IDX) {
@@ -1382,16 +1377,13 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         return;
     }
 
-    if (ed->mini_mode == BRED_MINI_CONFIRM_QUIT || ed->mini_mode == BRED_MINI_CONFIRM_KILL ||
-        ed->mini_mode == BRED_MINI_BAGIT_CONFIRM_DISCARD) {
+    if (ed->mini_mode == BRED_MINI_CONFIRM_QUIT || ed->mini_mode == BRED_MINI_CONFIRM_KILL) {
         const char ans = bred_mb_yes_no(input);
         if (ans == 'y') {
             BredMinibufferMode mode = ed->mini_mode;
             ed->mini_mode           = BRED_MINI_NONE;
             if (mode == BRED_MINI_CONFIRM_QUIT) {
                 ed->quit_requested = true;
-            } else if (mode == BRED_MINI_BAGIT_CONFIRM_DISCARD) {
-                (void)bred_bagit_confirm_discard(ed);
             } else if (ed->confirm_buf_idx < ed->buffer_count) {
                 char kname[BRED_NAME_CAP];
                 snprintf(kname, sizeof(kname), "%.63s", ed->buffers[ed->confirm_buf_idx].name);
@@ -1568,7 +1560,6 @@ static bool bred_mini_is_single_key(const BredEditor* ed) {
     case BRED_MINI_QREPL_ACT:
     case BRED_MINI_CONFIRM_QUIT:
     case BRED_MINI_CONFIRM_KILL:
-    case BRED_MINI_BAGIT_CONFIRM_DISCARD:
         return true;
     default:
         return false;

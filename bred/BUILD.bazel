@@ -4,8 +4,6 @@ load("//:defs.bzl", "SUMMA_COPTS")
 cc_library(
     name = "core",
     srcs = [
-        "src/bred_bagit.c",
-        "src/bred_bagit_ui.c",
         "src/bred_buffer.c",
         "src/bred_dbg.c",
         "src/bred_dbg_dap.c",
@@ -43,7 +41,6 @@ cc_library(
         "src/bred_timer.c",
     ],
     hdrs = [
-        "include/bred/bred_bagit.h",
         "include/bred/bred_buffer.h",
         "include/bred/bred_dbg.h",
         "include/bred/bred_dbg_backends.h",

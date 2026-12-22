@@ -54,19 +54,6 @@ typedef enum {
     BRED_MINI_DBG_PAIR_ARRAY,
     BRED_MINI_DBG_GOTO_INDEX,
     BRED_MINI_DBG_PAGE_SIZE,
-    BRED_MINI_BAGIT_CONFIRM_DISCARD,
-    BRED_MINI_BAGIT_BRANCH_CHECKOUT,
-    BRED_MINI_BAGIT_BRANCH_CREATE,
-    BRED_MINI_BAGIT_BRANCH_NEW,
-    BRED_MINI_BAGIT_BRANCH_DELETE,
-    BRED_MINI_BAGIT_BRANCH_RENAME,
-    BRED_MINI_BAGIT_STASH_PUSH,
-    BRED_MINI_BAGIT_DIFF_RANGE,
-    BRED_MINI_BAGIT_REBASE,
-    BRED_MINI_BAGIT_MERGE,
-    BRED_MINI_BAGIT_RESET,
-    BRED_MINI_BAGIT_CHERRY_PICK,
-    BRED_MINI_BAGIT_REMOTE_BRANCH,
     BRED_MINI_SCHEME, /* any prompt opened from Scheme; see BredPrompt */
     BRED_MINI_MODE_COUNT,
 } BredMinibufferMode;
@@ -283,36 +270,35 @@ typedef struct BredEditor {
     BredModeRegistry modes;
     BredFaces        faces;
 
-    char**                 load_paths;
-    size_t                 load_path_count;
-    size_t                 load_path_cap;
-    char                   lisp_dir[BRED_PATH_CAP];
-    char                   user_init_path[BRED_PATH_CAP];
-    bool                   no_user_init;
-    BredTheme              custom_dark;
-    BredTheme              custom_light;
-    bool                   has_custom_theme;
-    BredHookList           hooks[BRED_HOOK_COUNT];
-    int                    hook_depth;
-    int                    command_depth;
-    char                   hook_report[BRED_ECHO_CAP]; /* callback error to show again once the step is over */
-    uint64_t               seen_buffer_id;             /* active buffer and window layout when their hooks last ran */
-    uint64_t               seen_windows;
-    uint64_t               seen_scrolls;
-    struct BredTimer*      timers;
-    int64_t                last_timer_id;
-    double                 last_input_s;
-    double                 test_clock_s; /* when positive, timers read this instead of the system clock */
-    uint32_t               init_gen;
-    bool                   loading_init;
-    BredMiniHistory        repl_history;
-    int                    repl_hist_pos;
-    char                   repl_hist_draft[BRED_PATH_CAP];
-    struct BredDbgState*   dbg;
-    struct BredBagitState* bagit;
-    struct BredExtState*   ext;
-    uint32_t               dbg_cond_bp_id;
-    bool                   windmove_shift_arrows;
+    char**               load_paths;
+    size_t               load_path_count;
+    size_t               load_path_cap;
+    char                 lisp_dir[BRED_PATH_CAP];
+    char                 user_init_path[BRED_PATH_CAP];
+    bool                 no_user_init;
+    BredTheme            custom_dark;
+    BredTheme            custom_light;
+    bool                 has_custom_theme;
+    BredHookList         hooks[BRED_HOOK_COUNT];
+    int                  hook_depth;
+    int                  command_depth;
+    char                 hook_report[BRED_ECHO_CAP]; /* callback error to show again once the step is over */
+    uint64_t             seen_buffer_id;             /* active buffer and window layout when their hooks last ran */
+    uint64_t             seen_windows;
+    uint64_t             seen_scrolls;
+    struct BredTimer*    timers;
+    int64_t              last_timer_id;
+    double               last_input_s;
+    double               test_clock_s; /* when positive, timers read this instead of the system clock */
+    uint32_t             init_gen;
+    bool                 loading_init;
+    BredMiniHistory      repl_history;
+    int                  repl_hist_pos;
+    char                 repl_hist_draft[BRED_PATH_CAP];
+    struct BredDbgState* dbg;
+    struct BredExtState* ext;
+    uint32_t             dbg_cond_bp_id;
+    bool                 windmove_shift_arrows;
 
     char                project_root[BRED_PATH_CAP];
     char                transient_project_dir[BRED_PATH_CAP];
