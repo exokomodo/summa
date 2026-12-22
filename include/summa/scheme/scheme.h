@@ -11936,6 +11936,17 @@ static SummaSchemeError summa_scheme_builtin_square([[maybe_unused]] const Summa
     if (err.had) {
         return err;
     }
+    if (!summa_scheme_args_have_complex(args)) {
+        SummaSchemeReal x = {};
+        summa_scheme_real_init_from_value(&x, &args->value[0]);
+        err = summa_scheme_real_mul("square", &x, &x, &x);
+        if (err.had) {
+            summa_scheme_real_dispose(&x);
+            return err;
+        }
+        *out = summa_scheme_value_from_real_move(&x);
+        return summa_success();
+    }
     SummaSchemeReal re = {}, im = {}, ore = {}, oim = {};
     summa_scheme_value_to_complex(&args->value[0], &re, &im);
     err = summa_scheme_complex_mul("square", &re, &im, &re, &im, &ore, &oim);
