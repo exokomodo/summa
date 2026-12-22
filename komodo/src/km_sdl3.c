@@ -63,9 +63,8 @@ enum {
     KM_DEFAULT_FONT_CACHE_CAP = 16,
 };
 
-enum {
-    KM_GPU_TEX_DEFAULT_BASE = 0x80000000u,
-};
+/* A macro, not an enum: ISO C before C23 caps enumerators at INT_MAX. */
+#define KM_GPU_TEX_DEFAULT_BASE ((KmTextureId)0x80000000u)
 
 typedef struct {
     bool            in_use;
