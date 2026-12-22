@@ -1821,7 +1821,6 @@ static bool bred_cmd_quit_editor(BredEditor* ed) {
     ed->quit_requested = true;
     return true;
 }
-}
 static bool bred_cmd_keyboard_quit(BredEditor* ed) {
     ed->describe_key_mode = false;
     ed->has_prefix        = false;

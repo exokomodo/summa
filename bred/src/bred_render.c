@@ -65,8 +65,6 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
 void bred_minibuffer_prompt(const BredEditor* ed, char* out, size_t cap, bool* out_show_cursor) {
     if (out_show_cursor)
         *out_show_cursor = true;
-        return;
-    }
     switch (ed->mini_mode) {
     case BRED_MINI_ISEARCH_FWD:
     case BRED_MINI_ISEARCH_BWD: {
@@ -220,6 +218,8 @@ static float bred_col_x(const BredEditor* ed,
 }
 
 float bred_pane_top_inset(const BredEditor* ed, const BredPane* pane, const BredBuffer* buf) {
+    if (!buf || !buf->header_line)
+        return 0.0f;
     const BredGutterMetrics gm = bred_editor_gutter_metrics(ed, buf);
     return pane->rect.h > 2.0f * gm.modeline_h + gm.line_h ? gm.modeline_h : 0.0f;
 }
@@ -590,9 +590,6 @@ static void bred_render_pane(
     const BredBuffer* buf     = &ed->buffers[buf_idx];
     bool              active  = (pane_idx == ed->active_pane);
     bred_pane_clamp_cursor(buf, pane);
-
-        return;
-    }
 
     const BredGutterMetrics gm         = bred_editor_gutter_metrics(ed, buf);
     const float             scale      = gm.scale;

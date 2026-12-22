@@ -265,7 +265,6 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
         return true;
     if (bred_tab_bar_handle_mouse(ed, input))
         return true;
-        return true;
 
     if (ed->mouse_dragging_scrollbar) {
         if (input->mouse_down[KM_MOUSE_LEFT]) {
@@ -787,6 +786,7 @@ static void bred_update_step(BredEditor* ed, const KmInputState* input) {
             return;
         }
     }
+    if (!claimed && bred_project_handle_special_key(ed, input))
         return;
 
     size_t blines        = buf->line_count;

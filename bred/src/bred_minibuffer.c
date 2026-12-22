@@ -1377,7 +1377,7 @@ void bred_minibuffer_handle(BredEditor* ed, const KmInputState* input) {
         return;
     }
 
-    if (ed->mini_mode == BRED_MINI_CONFIRM_QUIT || ed->mini_mode == BRED_MINI_CONFIRM_KILL ||
+    if (ed->mini_mode == BRED_MINI_CONFIRM_QUIT || ed->mini_mode == BRED_MINI_CONFIRM_KILL) {
         const char ans = bred_mb_yes_no(input);
         if (ans == 'y') {
             BredMinibufferMode mode = ed->mini_mode;
