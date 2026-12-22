@@ -48,6 +48,7 @@
 
     ; The request in flight, and what it has produced so far.
     (define handle #f)
+    (define cancel-fn #f)
     (define reply '())    ; chunks, newest first
     (define pending "")   ; the message being answered
     (define reply-line 1) ; where the reply starts
@@ -131,10 +132,12 @@
           (string-append
             "No provider is registered, so there is nobody to talk to yet.\n\n"
             "Run M-x agent-register-provider, or put lines like these in ~/.config/bred/init.scm:\n\n"
-            "  (agent-register-provider! \"claude\" #:style 'anthropic #:model \"claude-sonnet-5-5\"\n"
+            "  (agent-register-provider! \"claude\" #:style 'claude-cli)\n"
+            "  (agent-register-provider! \"claude-api\" #:style 'anthropic #:model \"claude-sonnet-5-5\"\n"
             "                            #:api-key-env \"ANTHROPIC_API_KEY\")\n"
             "  (agent-register-provider! \"ollama\" #:style 'openai #:model \"llama3.2\"\n"
             "                            #:endpoint \"http://localhost:11434/v1/chat/completions\")\n\n"
+            "'claude-cli uses your terminal login (`claude auth login`) without an API key.\n"
             "A key comes from the environment variable named by #:api-key-env, or from #:api-key in\n"
             (agent-config-file) ", which only you can read.")
           "Type below the line. Click a ``` line, or put point in a code block and press C-c C-a, to apply it."))
@@ -220,6 +223,7 @@
 
     (define (fail! message)
       (set! handle #f)
+      (set! cancel-fn #f)
       (set! waiting #f)
       (append! (string-append "\n[error] " message "\n"))
       (in-agent (lambda () (input-start!) (bred/insert! pending)))
@@ -249,6 +253,7 @@
     (define (finish!)
       (let ((text (join reply)))
         (set! handle #f)
+        (set! cancel-fn #f)
         (set! texts (cons text texts))
         (record-turn!)
         (in-agent (lambda () (add-code-buttons! text reply-line)))))
@@ -295,6 +300,69 @@
              (send-round! p))))))
 
     (define (send-round! p)
+      (if (agent-provider-cli? p)
+          (send-cli-turn! p)
+          (send-http-round! p)))
+
+    (define (send-cli-turn! p)
+      (let ((my turn)
+            (round-had-tool? #f))
+        (set! reply-line tail-line)
+        (set! reply '())
+        (set! calls '())
+        (guard (e (#t (fail! (error-text e))))
+          (let ((h (agent-start-cli-request
+                     p (conversation-system!) (agent-tool-specs) (request-messages)
+                     #:on-round (lambda () (when (= my turn) (set! round-had-tool? #f)))
+                     #:on-text (lambda (chunk)
+                                 (when (= my turn)
+                                   (set! reply (cons chunk reply))
+                                   (append! chunk)))
+                     #:on-tool-call
+                     (lambda (name args reply!)
+                       (when (= my turn)
+                         (when (pair? reply)
+                           (let ((t (join reply)))
+                             (set! texts (cons t texts))
+                             (in-agent (lambda () (add-code-buttons! t reply-line)))
+                             (set! reply '())))
+                         (cond
+                           ((and (not round-had-tool?) (>= rounds max-rounds))
+                            (let ((cancel cancel-fn))
+                              (set! handle #f)
+                              (set! cancel-fn #f)
+                              (set! waiting #f)
+                              (when cancel (cancel)))
+                            (record-turn!)
+                            (append! (string-append "\n[stopped] after " (number->string rounds)
+                                                    " tool rounds in a row, the most allowed "
+                                                    "(agent-set-max-tool-rounds!). "
+                                                    "Send a message to let it go on.\n")))
+                           (else
+                            (when (not round-had-tool?)
+                              (set! round-had-tool? #t)
+                              (set! rounds (+ rounds 1)))
+                            (let ((args-json (if (and (list? args) (pair? args)) (json->string args) "{}")))
+                              (log! (string-append "[tool] " name " " (short args-json 100))))
+                            (set! waiting #t)
+                            (approve name args
+                              (lambda (ok)
+                                (when (= my turn)
+                                  (set! waiting #f)
+                                  (let ((r (if (not ok)
+                                               (cons #f refusal)
+                                               (in-other-window (lambda () (agent-run-tool name args))))))
+                                    (log! (cond ((not ok) "[denied]")
+                                                ((car r) (string-append "[tool] ok: " (short (cdr r) 160)))
+                                                (else (string-append "[tool] error: " (short (cdr r) 160)))))
+                                    (set! reply-line tail-line)
+                                    (reply! (car r) (cdr r))))))))))
+                     #:on-done (lambda () (when (= my turn) (finish!)))
+                     #:on-error (lambda (msg) (when (= my turn) (fail! msg))))))
+            (set! handle h)
+            (set! cancel-fn (lambda () (agent-cancel-cli! h)))))))
+
+    (define (send-http-round! p)
       (let ((name (agent-provider-name p))
             (done? #f)
             (problem #f))
@@ -302,37 +370,38 @@
         (set! reply '())
         (set! calls '())
         (guard (e (#t (fail! (error-text e))))
-          (set! handle
-            (agent-start-request
-              http-stream p (conversation-system!) (agent-tool-specs) (request-messages)
-              #:on-event
-              (lambda (event)
-                (let ((ev (agent-parse-event (agent-provider-style p) event)))
-                  (cond ((not ev) #f)
-                        ((eq? (car ev) 'text) (set! reply (cons (cdr ev) reply)) (append! (cdr ev)))
-                        ((eq? (car ev) 'tool) (apply note-call! (cdr ev)))
-                        ((eq? (car ev) 'done) (set! done? #t))
-                        (else (set! problem (cdr ev))))))
-              #:on-done
-              (lambda (response)
-                (let ((status (cdr (assq 'status response))))
-                  (cond
-                    ((not (<= 200 status 299))
-                     (fail! (string-append "HTTP " (number->string status) " from " name ": "
-                                           (agent-error-message (cdr (assq 'body response))) ". "
-                                           (status-hint status name))))
-                    (problem (fail! (string-append name " reported an error: " problem
-                                                   ". Press RET to send again.")))
-                    ((not done?)
-                     (fail! (string-append "The connection to " name " closed before the reply finished. "
-                                           "Your message is back in the input; press RET to send it again.")))
-                    ((pair? calls) (run-calls! p))
-                    (else (finish!)))))
-              #:on-error
-              (lambda (err)
-                (fail! (string-append "Could not reach " (agent-provider-endpoint p) ": "
-                                      (cdr (assq 'message err))
-                                      ". Check the URL and that the server is running, then press RET."))))))))
+          (let ((h (agent-start-request
+                     http-stream p (conversation-system!) (agent-tool-specs) (request-messages)
+                     #:on-event
+                     (lambda (event)
+                       (let ((ev (agent-parse-event (agent-provider-style p) event)))
+                         (cond ((not ev) #f)
+                               ((eq? (car ev) 'text) (set! reply (cons (cdr ev) reply)) (append! (cdr ev)))
+                               ((eq? (car ev) 'tool) (apply note-call! (cdr ev)))
+                               ((eq? (car ev) 'done) (set! done? #t))
+                               (else (set! problem (cdr ev))))))
+                     #:on-done
+                     (lambda (response)
+                       (let ((status (cdr (assq 'status response))))
+                         (cond
+                           ((not (<= 200 status 299))
+                            (fail! (string-append "HTTP " (number->string status) " from " name ": "
+                                                  (agent-error-message (cdr (assq 'body response))) ". "
+                                                  (status-hint status name))))
+                           (problem (fail! (string-append name " reported an error: " problem
+                                                          ". Press RET to send again.")))
+                           ((not done?)
+                            (fail! (string-append "The connection to " name " closed before the reply finished. "
+                                                  "Your message is back in the input; press RET to send it again.")))
+                           ((pair? calls) (run-calls! p))
+                           (else (finish!)))))
+                     #:on-error
+                     (lambda (err)
+                       (fail! (string-append "Could not reach " (agent-provider-endpoint p) ": "
+                                             (cdr (assq 'message err))
+                                             ". Check the URL and that the server is running, then press RET."))))))
+            (set! handle h)
+            (set! cancel-fn (lambda () (http-cancel! h)))))))
 
     ; ── Tool calls ──
 
@@ -417,6 +486,7 @@
             (text (join reply))
             (my turn))
         (set! handle #f)
+        (set! cancel-fn #f)
         (set! waiting #t)
         (set! texts (cons text texts))
         (let loop ((rest cs) (results '()))
@@ -453,9 +523,10 @@
           (bred/message! "No reply is streaming")
           (begin
             (when handle
-              (http-cancel! handle)
+              (when cancel-fn (cancel-fn))
               (set! texts (cons (join reply) texts)))
             (set! handle #f)
+            (set! cancel-fn #f)
             (set! waiting #f)
             (set! turn (+ turn 1))
             (if (and (string=? (turn-text) "") (null? tool-log))
@@ -638,25 +709,44 @@
     (define (register-provider!)
       (bred/read-string "Provider name: "
         (lambda (name)
-          (bred/completing-read "Style (anthropic or openai): " '("anthropic" "openai")
+          (bred/completing-read "Style (anthropic, openai, or claude-cli): " '("anthropic" "openai" "claude-cli")
             (lambda (style)
               (let ((style (string->symbol (trim style))))
-                (bred/read-string "Endpoint: "
-                  (lambda (endpoint)
-                    (bred/read-string "Model: "
-                      (lambda (model)
-                        (bred/read-string "API key environment variable (empty: none, or #:api-key in agent.scm): "
-                          (lambda (var)
+                (if (eq? style 'claude-cli)
+                    (bred/read-string "Command: "
+                      (lambda (cmd)
+                        (bred/read-string "Model (default = CLI default): "
+                          (lambda (model)
                             (guard (e (#t (bred/message! (error-text e))))
                               (let ((name (agent-register-provider! (trim name) #:style style
-                                                                    #:endpoint (trim endpoint) #:model (trim model)
-                                                                    #:api-key-env (trim var))))
+                                                                    #:endpoint (if (string=? (trim cmd) "")
+                                                                                   "claude"
+                                                                                   (trim cmd))
+                                                                    #:model (trim model))))
                                 (agent-select-provider! name)
                                 (agent-save-provider! (agent-provider name))
                                 (refresh!)
                                 (bred/message! (string-append "Registered " name " and saved it to "
-                                                              (agent-config-file))))))))))
-                  #:initial (if (memq style '(anthropic openai)) (agent-default-endpoint style) ""))))))))
+                                                              (agent-config-file))))))
+                          #:initial "default"))
+                      #:initial "claude")
+                    (bred/read-string "Endpoint: "
+                      (lambda (endpoint)
+                        (bred/read-string "Model: "
+                          (lambda (model)
+                            (bred/read-string "API key environment variable (empty: none, or #:api-key in agent.scm): "
+                              (lambda (var)
+                                (guard (e (#t (bred/message! (error-text e))))
+                                  (let ((name (agent-register-provider! (trim name) #:style style
+                                                                        #:endpoint (trim endpoint) #:model (trim model)
+                                                                        #:api-key-env (trim var))))
+                                    (agent-select-provider! name)
+                                    (agent-save-provider! (agent-provider name))
+                                    (refresh!)
+                                    (bred/message! (string-append "Registered " name " and saved it to "
+                                                                  (agent-config-file))))))))
+                          #:initial ""))
+                      #:initial (if (memq style '(anthropic openai)) (agent-default-endpoint style) "")))))))))
 
     ; ── Setup ──
 
@@ -696,7 +786,7 @@
               (list "agent-select-provider" select-provider! "Choose the AI provider for *agent*" '("Provider: "))
               (list "agent-select-model" select-model! "Choose the model of the current agent provider" '("Model: "))
               (list "agent-register-provider" register-provider! "Add an AI provider for *agent*"
-                    '("Provider name: " "Style (anthropic or openai): " "Endpoint: " "Model: "
+                    '("Provider name: " "Style (anthropic, openai, or claude-cli): " "Endpoint or command: " "Model: "
                       "API key environment variable (empty: none, or #:api-key in agent.scm): "))
               (list "agent-new-conversation" new-conversation! "Start another conversation in *agent*"
                     '("Conversation name: "))

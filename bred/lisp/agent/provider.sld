@@ -20,7 +20,12 @@
           agent-default-endpoint
           agent-start-request
           agent-parse-event
-          agent-error-message)
+          agent-error-message
+          agent-provider-cli?
+          agent-claude-cli-argv
+          agent-claude-cli-prompt
+          agent-start-cli-request
+          agent-cancel-cli!)
   (import (scheme base)
           (scheme char)
           (scheme cxr)
@@ -48,11 +53,16 @@
     (define (->name x) (if (symbol? x) (symbol->string x) x))
 
     (define (agent-default-endpoint style)
-      (if (eq? style 'anthropic)
-          "https://api.anthropic.com/v1/messages"
-          "https://api.openai.com/v1/chat/completions"))
+      (cond ((eq? style 'anthropic) "https://api.anthropic.com/v1/messages")
+            ((eq? style 'claude-cli) "claude")
+            (else "https://api.openai.com/v1/chat/completions")))
 
-    ; (agent-register-provider! name #:style 'anthropic|'openai #:endpoint url #:model id
+    (define (agent-provider-cli? p)
+      (eq? (agent-provider-style p) 'claude-cli))
+
+    (define default-claude-cli-models '("default" "sonnet" "opus" "haiku"))
+
+    ; (agent-register-provider! name #:style 'anthropic|'openai|'claude-cli #:endpoint url #:model id
     ;                           [#:api-key-env "VAR"] [#:models (id ...)])
     ; Registering a name again replaces it. The first provider registered is the selected one.
     (define (agent-register-provider! name . opts)
@@ -69,12 +79,22 @@
           (loop (if (pair? (cdr rest)) (cddr rest) '()))))
       (let* ((name (->name name))
              (style (opt #:style 'openai))
-             (model (opt #:model #f))
+             (cli? (eq? style 'claude-cli))
+             (raw-model (opt #:model #f))
+             (model (if (and cli? (or (not raw-model) (equal? raw-model "")))
+                        "default"
+                        raw-model))
+             (models (opt #:models
+                          (if cli?
+                              (if (member model default-claude-cli-models)
+                                  default-claude-cli-models
+                                  (cons model default-claude-cli-models))
+                              (list model))))
              (key-env (opt #:api-key-env #f)))
         (unless (and (string? name) (> (string-length name) 0))
           (error "agent-register-provider!: the name must be a non-empty string"))
-        (unless (memq style '(anthropic openai))
-          (error "agent-register-provider!: #:style must be 'anthropic or 'openai"))
+        (unless (memq style '(anthropic openai claude-cli))
+          (error "agent-register-provider!: #:style must be 'anthropic, 'openai, or 'claude-cli"))
         (unless (and (string? model) (> (string-length model) 0))
           (error "agent-register-provider!: #:model needs a model id such as \"claude-sonnet-5-5\""))
         (let ((key (opt #:api-key #f)))
@@ -84,7 +104,7 @@
           (cons (make-provider name style
                                (opt #:endpoint (agent-default-endpoint style))
                                model
-                               (opt #:models (list model))
+                               models
                                (and (string? key-env) (> (string-length key-env) 0) key-env))
                 (remove-named name)))
         (if (not (agent-provider current)) (set! current name))
@@ -197,7 +217,7 @@
                               (anthropic? (list (cons "x-api-key" key) '("anthropic-version" . "2023-06-01")))
                               (else (list (cons "Authorization" (string-append "Bearer " key)))))))
              (wire (apply append (map (lambda (m) (if anthropic? (anthropic-message m) (openai-messages m))) messages)))
-             (body (json->string
+             (body (encode-json
                      (append (list (cons "model" (agent-provider-model p)))
                              (if anthropic? '(("max_tokens" . 8192)) '())
                              (if (and system anthropic?) (list (cons "system" system)) '())
@@ -211,12 +231,14 @@
                                            (if (and system (not anthropic?))
                                                (cons (list (cons "role" "system") (cons "content" system)) wire)
                                                wire))))))))
-        (apply start "POST" (agent-provider-endpoint p) #:headers headers
-               #:body (string-replace body (json->string empty-object) "{}") callbacks)))
+        (apply start "POST" (agent-provider-endpoint p) #:headers headers #:body body callbacks)))
 
-    ; json->string writes '() as [], and an Anthropic tool_use needs an object, so this string stands in for {}.
+    ; json->string writes '() as [], and an Anthropic tool_use or MCP object needs {}, so this string stands in for {}.
     ; ponytail: a marker swapped after encoding; give (summa json) an empty-object value if more places need one.
     (define empty-object "@@bred-empty-object@@")
+
+    (define (encode-json v)
+      (string-replace (json->string v) (json->string empty-object) "{}"))
 
     (define (string-replace text from to)
       (let ((n (string-length from)))
@@ -316,4 +338,359 @@
               ((string? (field json "error")) (field json "error"))
               ((string? (field json "message")) (field json "message"))
               ((> (string-length body) 200) (substring body 0 200))
-              (else body))))))
+              (else body))))
+
+    ; ── Claude CLI (non-API-key terminal login) ──
+
+    (define-record-type <cli-handle>
+      (make-cli-handle process cancelled? queue in-flight?)
+      cli-handle?
+      (process cli-handle-process)
+      (cancelled? cli-handle-cancelled? set-cli-handle-cancelled!)
+      (queue cli-handle-queue set-cli-handle-queue!)
+      (in-flight? cli-handle-in-flight? set-cli-handle-in-flight!))
+
+    (define (starts-with? text prefix)
+      (let ((n (string-length prefix)))
+        (and (<= n (string-length text))
+             (string=? prefix (substring text 0 n)))))
+
+    (define (contains-ci? text needle)
+      (let* ((hay (string-downcase text))
+             (sub (string-downcase needle))
+             (n (string-length sub))
+             (m (string-length hay)))
+        (let loop ((i 0))
+          (cond ((> (+ i n) m) #f)
+                ((string=? sub (substring hay i (+ i n))) #t)
+                (else (loop (+ i 1)))))))
+
+    (define (trim-text text)
+      (let loop ((start 0) (end (string-length text)))
+        (cond ((and (< start end) (char-whitespace? (string-ref text start))) (loop (+ start 1) end))
+              ((and (< start end) (char-whitespace? (string-ref text (- end 1)))) (loop start (- end 1)))
+              (else (substring text start end)))))
+
+    (define (strip-cr line)
+      (let ((n (string-length line)))
+        (if (and (> n 0) (char=? #\return (string-ref line (- n 1))))
+            (substring line 0 (- n 1))
+            line)))
+
+    (define (join-chunks chunks)
+      (apply string-append (reverse chunks)))
+
+    (define (error-text e)
+      (if (error-object? e)
+          (error-object-message e)
+          (written e)))
+
+    (define (login-hint msg)
+      (if (or (contains-ci? msg "login")
+              (contains-ci? msg "logged in")
+              (contains-ci? msg "auth")
+              (contains-ci? msg "api key"))
+          " Run `claude auth login` in your terminal, then press RET."
+          " Press RET to send again."))
+
+    (define mcp-tool-prefix "mcp__bred__")
+
+    (define (agent-claude-cli-argv p system)
+      (let ((model (agent-provider-model p)))
+        (append
+          (list (agent-provider-endpoint p)
+                "-p"
+                "--input-format" "stream-json"
+                "--output-format" "stream-json"
+                "--verbose"
+                "--include-partial-messages"
+                "--no-session-persistence"
+                "--tools" ""
+                "--strict-mcp-config"
+                "--mcp-config" "{\"mcpServers\":{\"bred\":{\"type\":\"sdk\",\"name\":\"bred\"}}}"
+                "--allowedTools" "mcp__bred__*"
+                "--permission-mode" "dontAsk")
+          (if (and (string? model) (> (string-length model) 0) (not (string=? model "default")))
+              (list "--model" model)
+              '())
+          (if (and (string? system) (> (string-length system) 0))
+              (list "--system-prompt" system)
+              '()))))
+
+    (define (agent-claude-cli-prompt messages)
+      (let ((chat (let loop ((ms messages) (acc '()))
+                    (if (null? ms)
+                        (reverse acc)
+                        (let ((m (car ms)))
+                          (if (and (pair? m) (string? (car m)) (string? (cdr m)))
+                              (loop (cdr ms) (cons m acc))
+                              (loop (cdr ms) acc)))))))
+        (cond ((null? chat) "")
+              ((null? (cdr chat)) (cdar chat))
+              (else
+               (let* ((rev (reverse chat))
+                      (latest (cdar rev))
+                      (history (reverse (cdr rev)))
+                      (formatted (map (lambda (m)
+                                        (string-append (if (string=? (car m) "user") "User:\n" "Assistant:\n")
+                                                       (cdr m)))
+                                      history)))
+                 (apply string-append
+                        "Previous conversation:\n\n"
+                        (append (let sep ((fs formatted) (acc '()))
+                                  (cond ((null? fs) (reverse acc))
+                                        ((null? (cdr fs)) (reverse (cons (car fs) acc)))
+                                        (else (sep (cdr fs) (cons "\n\n" (cons (car fs) acc))))))
+                                (list "\n\nCurrent user message:\n" latest))))))))
+
+    ; Runs Claude Code CLI in bidirectional stream-json mode using the user's normal terminal login (no --bare,
+    ; no API key required) and serves Bred's editor tools over the in-process SDK MCP control channel.
+    (define (agent-start-cli-request p system tools messages . opts)
+      (define (opt key)
+        (let loop ((rest opts))
+          (cond ((null? rest) #f)
+                ((null? (cdr rest)) (error "agent-start-cli-request: no value after" (car rest)))
+                ((eq? (car rest) key) (cadr rest))
+                (else (loop (cddr rest))))))
+      (let* ((on-text (opt #:on-text))
+             (on-tool-call (opt #:on-tool-call))
+             (on-round (opt #:on-round))
+             (on-done (opt #:on-done))
+             (on-error (opt #:on-error))
+             (prompt (agent-claude-cli-prompt messages))
+             (argv (agent-claude-cli-argv p system))
+             (handle #f)
+             (pending-chunks '())
+             (stderr-chunks '())
+             (sent-user? #f)
+             (saw-delta? #f)
+             (got-result? #f)
+             (cli-error #f)
+             (assistant-error #f))
+
+        (define (send-json! obj)
+          (when (and handle (not (cli-handle-cancelled? handle)))
+            (bred/process-send! (cli-handle-process handle)
+                                (string-append (encode-json obj) "\n"))))
+
+        (define (send-control-success! req-id payload)
+          (send-json!
+            (list (cons "type" "control_response")
+                  (cons "response"
+                        (list (cons "subtype" "success")
+                              (cons "request_id" req-id)
+                              (cons "response" payload))))))
+
+        (define (send-control-error! req-id msg)
+          (send-json!
+            (list (cons "type" "control_response")
+                  (cons "response"
+                        (list (cons "subtype" "error")
+                              (cons "request_id" req-id)
+                              (cons "error" msg))))))
+
+        (define (send-mcp-response! req-id mcp-payload)
+          (send-control-success! req-id (list (cons "mcp_response" mcp-payload))))
+
+        (define (mcp-rpc-payload rpc-id result)
+          (append '(("jsonrpc" . "2.0"))
+                  (if (eq? rpc-id #f) '() (list (cons "id" rpc-id)))
+                  (list (cons "result" result))))
+
+        (define (pump-tools!)
+          (when (and handle
+                     (not (cli-handle-cancelled? handle))
+                     (not (cli-handle-in-flight? handle))
+                     (pair? (cli-handle-queue handle)))
+            (let* ((q (cli-handle-queue handle))
+                   (item (car q))
+                   (req-id (list-ref item 0))
+                   (rpc-id (list-ref item 1))
+                   (tool-name (list-ref item 2))
+                   (args (list-ref item 3)))
+              (set-cli-handle-queue! handle (cdr q))
+              (set-cli-handle-in-flight! handle #t)
+              (let ((reply! (lambda (ok? text)
+                              (when (and handle (not (cli-handle-cancelled? handle)))
+                                (send-mcp-response!
+                                  req-id
+                                  (mcp-rpc-payload
+                                    rpc-id
+                                    (list (cons "content"
+                                                (vector (list (cons "type" "text") (cons "text" text))))
+                                          (cons "isError" (not ok?)))))
+                                (set-cli-handle-in-flight! handle #f)
+                                (pump-tools!)))))
+                (if on-tool-call
+                    (on-tool-call tool-name args reply!)
+                    (reply! #f "Tool calls are not enabled"))))))
+
+        (define (handle-mcp-message req-id msg)
+          (let* ((method (field msg "method"))
+                 (rpc-id (field msg "id")))
+            (cond
+              ((equal? method "initialize")
+               (let ((ver (or (field msg "params" "protocolVersion") "2025-03-26")))
+                 (send-mcp-response!
+                   req-id
+                   (mcp-rpc-payload
+                     rpc-id
+                     (list (cons "protocolVersion" ver)
+                           (cons "capabilities" (list (cons "tools" empty-object)))
+                           (cons "serverInfo" '(("name" . "bred") ("version" . "1.0"))))))))
+              ((equal? method "notifications/initialized")
+               (send-mcp-response! req-id (mcp-rpc-payload rpc-id empty-object)))
+              ((equal? method "tools/list")
+               (let ((specs (list->vector
+                              (map (lambda (t)
+                                     (list (cons "name" (car t))
+                                           (cons "description" (cadr t))
+                                           (cons "inputSchema" (caddr t))))
+                                   (or tools '())))))
+                 (send-mcp-response! req-id (mcp-rpc-payload rpc-id (list (cons "tools" specs))))))
+              ((equal? method "tools/call")
+               (let* ((raw-name (field msg "params" "name"))
+                      (tool-name (if (and (string? raw-name) (starts-with? raw-name mcp-tool-prefix))
+                                     (substring raw-name (string-length mcp-tool-prefix) (string-length raw-name))
+                                     (if (string? raw-name) raw-name "")))
+                      (raw-args (field msg "params" "arguments"))
+                      (args (if (list? raw-args) raw-args '())))
+                 (set-cli-handle-queue!
+                   handle
+                   (append (cli-handle-queue handle) (list (list req-id rpc-id tool-name args))))
+                 (pump-tools!)))
+              (else
+               (send-mcp-response! req-id (mcp-rpc-payload rpc-id empty-object))))))
+
+        (define (handle-control-request json)
+          (let ((req-id (field json "request_id"))
+                (sub (field json "request" "subtype")))
+            (cond
+              ((equal? sub "mcp_message")
+               (handle-mcp-message req-id (field json "request" "message")))
+              ((equal? sub "can_use_tool")
+               (let ((tool-name (field json "request" "tool_name"))
+                     (input (field json "request" "input")))
+                 (if (and (string? tool-name) (starts-with? tool-name mcp-tool-prefix))
+                     (send-control-success!
+                       req-id
+                       (list (cons "behavior" "allow")
+                             (cons "updatedInput" (if (and (list? input) (pair? input)) input empty-object))))
+                     (send-control-success!
+                       req-id
+                       '(("behavior" . "deny")
+                         ("message" . "Only Bred editor tools are enabled in M-x agent."))))))
+              (else
+               (send-control-error! req-id "unsupported control request")))))
+
+        (define (handle-line raw-line)
+          (let ((line (strip-cr raw-line)))
+            (when (and handle (not (cli-handle-cancelled? handle)) (> (string-length (trim-text line)) 0))
+              (let ((json (parse-json line)))
+                (when (list? json)
+                  (let ((type (field json "type")))
+                    (cond
+                      ((equal? type "control_request")
+                       (handle-control-request json))
+                      ((equal? type "control_response")
+                       (when (and (equal? (field json "response" "request_id") "bred_init")
+                                  (not sent-user?))
+                         (set! sent-user? #t)
+                         (if (equal? (field json "response" "subtype") "error")
+                             (let ((err (field json "response" "error")))
+                               (set! cli-error (if (string? err) err "claude failed to initialize"))
+                               (bred/process-close-stdin! (cli-handle-process handle)))
+                             (send-json!
+                               (list (cons "type" "user")
+                                     (cons "message" (list (cons "role" "user") (cons "content" prompt))))))))
+                      ((equal? type "stream_event")
+                       (let ((ev (field json "event")))
+                         (cond
+                           ((and (equal? (field ev "type") "message_start") on-round)
+                            (on-round))
+                           ((and (equal? (field ev "type") "content_block_delta")
+                                 (equal? (field ev "delta" "type") "text_delta")
+                                 (string? (field ev "delta" "text")))
+                            (set! saw-delta? #t)
+                            (when on-text (on-text (field ev "delta" "text")))))))
+                      ((equal? type "assistant")
+                       (let ((err (field json "error")))
+                         (when (string? err) (set! assistant-error err))))
+                      ((equal? type "result")
+                       (set! got-result? #t)
+                       (if (eq? #t (field json "is_error"))
+                           (let ((r (field json "result"))
+                                 (e0 (field json "errors" 0)))
+                             (set! cli-error (cond ((and (string? r) (> (string-length r) 0)) r)
+                                                   ((and (string? e0) (> (string-length e0) 0)) e0)
+                                                   (assistant-error assistant-error)
+                                                   (else "claude reported an error"))))
+                           (let ((r (field json "result")))
+                             (when (and (not saw-delta?)
+                                        (string? r)
+                                        (> (string-length r) 0)
+                                        on-text)
+                               (on-text r))))
+                       (bred/process-close-stdin! (cli-handle-process handle))))))))))
+
+        (define (on-output chunk)
+          (when (and handle (not (cli-handle-cancelled? handle)))
+            (let ((n (string-length chunk)))
+              (let loop ((start 0) (i 0))
+                (cond
+                  ((>= i n)
+                   (when (< start n)
+                     (set! pending-chunks (cons (substring chunk start n) pending-chunks))))
+                  ((char=? #\newline (string-ref chunk i))
+                   (let ((line (join-chunks (cons (substring chunk start i) pending-chunks))))
+                     (set! pending-chunks '())
+                     (handle-line line)
+                     (loop (+ i 1) (+ i 1))))
+                  (else (loop start (+ i 1))))))))
+
+        (define (on-stderr chunk)
+          (set! stderr-chunks (cons chunk stderr-chunks)))
+
+        (define (on-exit code)
+          (when (and handle (not (cli-handle-cancelled? handle)))
+            (when (pair? pending-chunks)
+              (let ((line (join-chunks pending-chunks)))
+                (set! pending-chunks '())
+                (handle-line line)))
+            (cond
+              (cli-error
+               (when on-error (on-error (string-append cli-error "." (login-hint cli-error)))))
+              ((and got-result? (= code 0))
+               (when on-done (on-done)))
+              (else
+               (let* ((err-raw (trim-text (join-chunks stderr-chunks)))
+                      (err-short (if (> (string-length err-raw) 200) (substring err-raw 0 200) err-raw))
+                      (msg (cond ((> (string-length err-short) 0) err-short)
+                                 (assistant-error assistant-error)
+                                 (else (string-append (agent-provider-endpoint p)
+                                                      " exited with code "
+                                                      (number->string code))))))
+                 (when on-error (on-error (string-append msg "." (login-hint msg)))))))))
+
+        (let ((proc (guard (e (#t (error
+                                   (string-append
+                                     "Could not start \"" (agent-provider-endpoint p) "\": "
+                                     (error-text e)
+                                     ". Install Claude Code CLI and sign in with `claude auth login`, "
+                                     "or check the command in " (agent-config-file)))))
+                      (bred/process-start argv
+                        #:on-output on-output
+                        #:on-stderr on-stderr
+                        #:on-exit on-exit))))
+          (set! handle (make-cli-handle proc #f '() #f))
+          (send-json! '(("type" . "control_request")
+                        ("request_id" . "bred_init")
+                        ("request" ("subtype" . "initialize"))))
+          handle)))
+
+    (define (agent-cancel-cli! handle)
+      (when (cli-handle? handle)
+        (set-cli-handle-cancelled! handle #t)
+        (set-cli-handle-queue! handle '())
+        (set-cli-handle-in-flight! handle #f)
+        (bred/process-kill! (cli-handle-process handle))))))
