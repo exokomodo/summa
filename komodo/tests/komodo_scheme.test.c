@@ -831,6 +831,63 @@ static void test_native_args_by_reference(void) {
     km_engine_free(&eng);
 }
 
+static void test_cartridge_exit_stops_run_and_sets_code(void) {
+    static const char* const WHERES[] = {"top", "init", "update", "draw"};
+    static const struct {
+        const char* call;
+        int         code;
+    } CALLS[] = {
+        {"(exit)", 0},
+        {"(exit #t)", 0},
+        {"(exit #f)", 1},
+        {"(exit 3)", 3},
+        {"(emergency-exit 4)", 4},
+    };
+    /* The hooks each record themselves in `log`, newest first, before the hook named by `where` exits. */
+    static const char* const EXPECTED_LOG[] = {"()", "(init)", "(update init)", "(draw update init)"};
+    for (size_t w = 0; w < sizeof(WHERES) / sizeof(WHERES[0]); ++w) {
+        for (size_t c = 0; c < sizeof(CALLS) / sizeof(CALLS[0]); ++c) {
+            const char* where = WHERES[w];
+            char        src[1024];
+            snprintf(src,
+                     sizeof(src),
+                     "(import (scheme base) (scheme process-context))\n"
+                     "(define log '())\n"
+                     "(define (note! s) (set! log (cons s log)))\n"
+                     "(define (km-init) (note! 'init) %s)\n"
+                     "(define (km-update dt) (note! 'update) %s)\n"
+                     "(define (km-draw) (note! 'draw) %s)\n"
+                     "%s\n"
+                     "(define after-exit #t)\n",
+                     strcmp(where, "init") == 0 ? CALLS[c].call : "",
+                     strcmp(where, "update") == 0 ? CALLS[c].call : "",
+                     strcmp(where, "draw") == 0 ? CALLS[c].call : "",
+                     strcmp(where, "top") == 0 ? CALLS[c].call : "");
+            KmEngine eng = {0};
+            SUMMA_TEST_ASSERT(km_engine_init(&eng, 32, 32, 1));
+            KmCartridge* cart = km_cartridge_create(&eng);
+            SUMMA_TEST_ASSERT(cart != nullptr);
+            char err[256] = {0};
+            int  code     = -1;
+            SUMMA_TEST_ASSERT(!km_cartridge_exit_requested(cart, &code));
+            SUMMA_TEST_ASSERT(km_cartridge_load_cstr(cart, src, err, sizeof(err)));
+            for (int f = 0; f < 3; ++f) {
+                SUMMA_TEST_ASSERT(km_cartridge_step(cart, 1.0f / 60.0f, false, err, sizeof(err)));
+            }
+            SUMMA_TEST_ASSERT(km_cartridge_exit_requested(cart, &code));
+            SUMMA_TEST_ASSERT_EQ(CALLS[c].code, code);
+            char out[128] = {0};
+            SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "log", out, sizeof(out), err, sizeof(err)));
+            SUMMA_TEST_ASSERT_EQ_STR(EXPECTED_LOG[w], out);
+            /* A top-level exit stops loading, so nothing after it is defined. */
+            SUMMA_TEST_ASSERT_EQ(strcmp(where, "top") != 0,
+                                 km_cartridge_eval(cart, "after-exit", out, sizeof(out), err, sizeof(err)));
+            km_cartridge_destroy(cart);
+            km_engine_free(&eng);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_scheme", argc, argv);
     SUMMA_TEST_RUN(test_deterministic_seeded_replay);
@@ -846,5 +903,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_ui_ttf_font_id_measurement_and_ellipsis);
     SUMMA_TEST_RUN(test_scheme_instanced_and_new_ui_ffi);
     SUMMA_TEST_RUN(test_native_args_by_reference);
+    SUMMA_TEST_RUN(test_cartridge_exit_stops_run_and_sets_code);
     return summa_test_end();
 }
