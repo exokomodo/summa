@@ -238,9 +238,20 @@ static bool bred_tab_bar_handle_mouse(BredEditor* ed, const KmInputState* input)
             ed->pending_len = 0;
             bred_uarg_reset(ed);
             bred_editor_sync_buf_from_pane(ed);
+            const BredPane* before  = bred_editor_active_pane(ed);
+            const size_t    pane_id = before ? before->id : 0u;
+            const uint64_t  prev_id = before ? bred_editor_buffer_id(ed, before->buffer_idx) : 0u;
             if (bred_editor_switch_to_buffer_idx(ed, i)) {
                 snprintf(ed->echo, sizeof(ed->echo), "Buffer: %.63s", ed->buffers[i].name);
             }
+            const BredPane* after       = bred_editor_active_pane(ed);
+            ed->tab_drag_armed          = true;
+            ed->tab_drag_active         = false;
+            ed->tab_drag_buffer_id      = bred_editor_buffer_id(ed, i);
+            ed->tab_drag_prev_buffer_id = (after && after->id == pane_id) ? prev_id : 0u;
+            ed->tab_drag_start_x        = mx;
+            ed->tab_drag_start_y        = my;
+            ed->tab_drop_zone           = BRED_DROP_NONE;
             return true;
         }
         break;
@@ -251,6 +262,70 @@ static bool bred_tab_bar_handle_mouse(BredEditor* ed, const KmInputState* input)
         return true;
     }
     return false;
+}
+
+static void bred_tab_drag_reset(BredEditor* ed) {
+    ed->tab_drag_armed  = false;
+    ed->tab_drag_active = false;
+    ed->tab_drop_zone   = BRED_DROP_NONE;
+}
+
+/* The edge strip of an ordinary window under the point, or its center; the nearest edge wins. */
+static BredDropZone bred_drop_zone_at(const BredEditor* ed, float x, float y, size_t* out_pane_id) {
+    const size_t idx = bred_pane_at_pos(ed, x, y);
+    if (idx == BRED_INVALID_IDX || ed->panes[idx].side != BRED_SIDE_NONE)
+        return BRED_DROP_NONE;
+    const KmRect r = ed->panes[idx].rect;
+    if (r.w <= 0.0f || r.h <= 0.0f)
+        return BRED_DROP_NONE;
+    *out_pane_id                = ed->panes[idx].id;
+    const float        fx       = (x - r.x) / r.w;
+    const float        fy       = (y - r.y) / r.h;
+    const float        dist[4]  = {fx, 1.0f - fx, fy, 1.0f - fy};
+    const BredDropZone zones[4] = {BRED_DROP_LEFT, BRED_DROP_RIGHT, BRED_DROP_TOP, BRED_DROP_BOTTOM};
+    size_t             best     = 0u;
+    for (size_t i = 1u; i < 4u; ++i) {
+        if (dist[i] < dist[best])
+            best = i;
+    }
+    return dist[best] < 0.25f ? zones[best] : BRED_DROP_CENTER;
+}
+
+/* Follows a tab pressed in an earlier frame. True when the frame belongs to the drag, so nothing else reads it. */
+static bool bred_tab_drag_handle(BredEditor* ed, const KmInputState* input) {
+    if (!ed->tab_drag_armed)
+        return false;
+    const bool was_active = ed->tab_drag_active;
+    if (!was_active && input->mouse_pressed[KM_MOUSE_LEFT]) { /* missed the release: this is a fresh press */
+        bred_tab_drag_reset(ed);
+        return false;
+    }
+    if (input->keys_pressed[KM_KEY_ESCAPE]) {
+        bred_tab_drag_reset(ed);
+        return was_active;
+    }
+    const float mx = input->mouse_x;
+    const float my = input->mouse_y;
+    if (!input->mouse_down[KM_MOUSE_LEFT]) {
+        size_t             pane_id = 0u;
+        const BredDropZone zone    = was_active ? bred_drop_zone_at(ed, mx, my, &pane_id) : BRED_DROP_NONE;
+        const size_t       buf_idx = bred_editor_buffer_index(ed, ed->tab_drag_buffer_id);
+        bred_tab_drag_reset(ed);
+        if (zone != BRED_DROP_NONE && buf_idx != BRED_INVALID_IDX)
+            bred_editor_drop_buffer(ed, buf_idx, pane_id, zone);
+        return was_active;
+    }
+    if (!was_active) {
+        if (fabsf(mx - ed->tab_drag_start_x) < 6.0f && fabsf(my - ed->tab_drag_start_y) < 6.0f)
+            return false;
+        ed->tab_drag_active = true;
+        /* A drag carries the tab elsewhere, so the window it was pressed in goes back to what it showed. */
+        const size_t prev = bred_editor_buffer_index(ed, ed->tab_drag_prev_buffer_id);
+        if (prev != BRED_INVALID_IDX)
+            bred_editor_switch_to_buffer_idx(ed, prev);
+    }
+    ed->tab_drop_zone = bred_drop_zone_at(ed, mx, my, &ed->tab_drop_pane_id);
+    return true;
 }
 
 static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
@@ -677,6 +752,9 @@ static void bred_update_step(BredEditor* ed, const KmInputState* input) {
     bred_editor_poll(ed);
     bred_editor_ensure_layout(ed);
     bred_kmacro_record_input(ed, input);
+
+    if (bred_tab_drag_handle(ed, input))
+        return;
 
     if (ed->describe_key_mode) {
         bred_handle_describe_key(ed, input);

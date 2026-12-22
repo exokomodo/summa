@@ -662,6 +662,30 @@ bool bred_editor_previous_tab(BredEditor* ed) {
     return true;
 }
 
+bool bred_editor_drop_buffer(BredEditor* ed, size_t buf_idx, size_t pane_id, BredDropZone zone) {
+    if (!ed || buf_idx >= ed->buffer_count || zone == BRED_DROP_NONE || ed->pane_count == 0)
+        return false;
+    const size_t target = bred_editor_pane_index_by_id(ed, pane_id);
+    /* Side windows hand their buffers to an ordinary window, so they take no drops. */
+    if (ed->panes[target].id != pane_id || ed->panes[target].side != BRED_SIDE_NONE)
+        return false;
+    bred_editor_select_window(ed, target);
+    if (zone != BRED_DROP_CENTER) {
+        const bool horizontal = zone == BRED_DROP_LEFT || zone == BRED_DROP_RIGHT;
+        if (!bred_editor_split_window(ed, horizontal ? BRED_SPLIT_RIGHT : BRED_SPLIT_BELOW))
+            return false;
+        const size_t new_idx = ed->pane_count - 1u;
+        if (zone == BRED_DROP_LEFT || zone == BRED_DROP_TOP)
+            bred_split_swap_panes(ed->split_root, pane_id, ed->panes[new_idx].id);
+        bred_editor_select_window(ed, new_idx);
+        bred_editor_ensure_layout(ed);
+    }
+    if (!bred_editor_switch_to_buffer_idx(ed, buf_idx))
+        return false;
+    snprintf(ed->echo, sizeof(ed->echo), "Buffer: %.63s", ed->buffers[buf_idx].name);
+    return true;
+}
+
 bool bred_editor_close_tab(BredEditor* ed, size_t idx) {
     if (!ed || idx >= ed->buffer_count)
         return false;

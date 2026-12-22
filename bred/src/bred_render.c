@@ -1095,6 +1095,36 @@ float bred_tab_bar_height(const BredEditor* ed) {
     return (ttf && ttf->line_height > 18.0f) ? (ttf->line_height + 8.0f) : 26.0f;
 }
 
+bool bred_editor_tab_drop_rect(const BredEditor* ed, KmRect* out_rect) {
+    if (!ed || !ed->tab_drag_active || ed->tab_drop_zone == BRED_DROP_NONE)
+        return false;
+    const size_t idx = bred_editor_pane_index_by_id(ed, ed->tab_drop_pane_id);
+    if (idx >= ed->pane_count || ed->panes[idx].id != ed->tab_drop_pane_id)
+        return false;
+    KmRect r = ed->panes[idx].rect;
+    switch (ed->tab_drop_zone) {
+    case BRED_DROP_LEFT:
+        r.w *= 0.5f;
+        break;
+    case BRED_DROP_RIGHT:
+        r.w *= 0.5f;
+        r.x += r.w;
+        break;
+    case BRED_DROP_TOP:
+        r.h *= 0.5f;
+        break;
+    case BRED_DROP_BOTTOM:
+        r.h *= 0.5f;
+        r.y += r.h;
+        break;
+    default:
+        break;
+    }
+    if (out_rect)
+        *out_rect = r;
+    return true;
+}
+
 bool bred_tab_bar_rect(const BredEditor* ed, KmRect* out_rect) {
     if (!ed || !ed->show_tab_bar || ed->tab_bar_rect.w <= 0.0f || ed->tab_bar_rect.h <= 0.0f)
         return false;
@@ -1324,6 +1354,11 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
     bred_span_list_free(&spans);
 
     bred_tab_bar_render(ed, dl, &th);
+    KmRect drop = {0};
+    if (bred_editor_tab_drop_rect(ed, &drop)) {
+        km_draw_rect(dl, drop, (KmColor){th.accent.r, th.accent.g, th.accent.b, 64u});
+        km_draw_rect_lines(dl, drop, 2.0f, th.accent);
+    }
     bred_dbg_toolbar_render(ed, dl, &th);
     bred_dbg_sidebar_render(ed, dl, &th);
 

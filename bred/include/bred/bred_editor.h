@@ -143,6 +143,16 @@ typedef struct {
     bool   visible;    /* intersects visible tab strip */
 } BredTabRect;
 
+/* Where a dragged tab lands on a window: an edge splits it that way, the center shows the buffer in it. */
+typedef enum {
+    BRED_DROP_NONE = 0,
+    BRED_DROP_CENTER,
+    BRED_DROP_LEFT,
+    BRED_DROP_RIGHT,
+    BRED_DROP_TOP,
+    BRED_DROP_BOTTOM,
+} BredDropZone;
+
 typedef struct BredEditor {
     BredBuffer*    buffers;
     size_t         buffer_count;
@@ -162,6 +172,14 @@ typedef struct BredEditor {
     float          tab_bar_scroll_x;
     size_t         tab_bar_hover_idx;
     bool           tab_bar_hover_close;
+    bool           tab_drag_armed;  /* left button went down on a tab */
+    bool           tab_drag_active; /* moved past the threshold: a drag, not a click */
+    uint64_t       tab_drag_buffer_id;
+    uint64_t       tab_drag_prev_buffer_id; /* what the selected window showed before the press switched it */
+    float          tab_drag_start_x;
+    float          tab_drag_start_y;
+    size_t         tab_drop_pane_id;
+    BredDropZone   tab_drop_zone;
 
     size_t synced_buf_idx;
     size_t synced_cursor_line;
@@ -346,15 +364,19 @@ size_t   bred_editor_buffer_index(const BredEditor* ed, uint64_t buffer_id);
  * back to what it had unless the procedure moved it on. */
 bool bred_editor_run_in_buffer(BredEditor* ed, uint64_t buffer_id, const KmHostValue* proc, char* err, size_t err_cap);
 
-float       bred_tab_bar_height(const BredEditor* ed);
-bool        bred_tab_bar_rect(const BredEditor* ed, KmRect* out_rect);
-bool        bred_tab_bar_item_rect(const BredEditor* ed, size_t buf_idx, BredTabRect* out_tab);
-bool        bred_tab_bar_scroll_buttons(const BredEditor* ed, KmRect* out_left_btn, KmRect* out_right_btn);
-void        bred_tab_bar_scroll_by(BredEditor* ed, float delta_x);
-void        bred_tab_bar_ensure_active_visible(BredEditor* ed);
-bool        bred_editor_next_tab(BredEditor* ed);
-bool        bred_editor_previous_tab(BredEditor* ed);
-bool        bred_editor_close_tab(BredEditor* ed, size_t idx);
+float bred_tab_bar_height(const BredEditor* ed);
+bool  bred_tab_bar_rect(const BredEditor* ed, KmRect* out_rect);
+bool  bred_tab_bar_item_rect(const BredEditor* ed, size_t buf_idx, BredTabRect* out_tab);
+bool  bred_tab_bar_scroll_buttons(const BredEditor* ed, KmRect* out_left_btn, KmRect* out_right_btn);
+void  bred_tab_bar_scroll_by(BredEditor* ed, float delta_x);
+void  bred_tab_bar_ensure_active_visible(BredEditor* ed);
+bool  bred_editor_next_tab(BredEditor* ed);
+bool  bred_editor_previous_tab(BredEditor* ed);
+bool  bred_editor_close_tab(BredEditor* ed, size_t idx);
+/* Shows the buffer in the window, or in a new window split off the given side of it. */
+bool bred_editor_drop_buffer(BredEditor* ed, size_t buf_idx, size_t pane_id, BredDropZone zone);
+/* The highlight of the window region a tab being dragged would land on; false when there is none. */
+bool        bred_editor_tab_drop_rect(const BredEditor* ed, KmRect* out_rect);
 BredBuffer* bred_editor_active_buffer(BredEditor* ed);
 size_t      bred_editor_active_buffer_idx(BredEditor* ed);
 BredPane*   bred_editor_active_pane(BredEditor* ed);
