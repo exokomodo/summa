@@ -955,9 +955,14 @@ the other window or evaluates it, after asking. Other commands: `agent-select-pr
 From `(agent provider)`, which `commands.scm` imports:
 
 - `(agent-register-provider! name #:style style #:model id [option value]...)` → the name. `style` is `'anthropic`
-  for the Messages API or `'openai` for chat completions, which local servers such as Ollama also speak.
-  `#:endpoint url` defaults to the vendor's own. `#:api-key-env "VAR"` names the variable that holds the key, and
-  `#:models list` offers models to `agent-select-model`. Registering a name again replaces it.
+  for the Messages API, `'openai` for chat completions (which local servers such as Ollama also speak), or
+  `'claude-cli` to use your local `claude` CLI and its terminal login (`claude auth login`) without an API key.
+  `#:endpoint url` defaults to the vendor's own, or `"claude"` for `'claude-cli`. For `'claude-cli`, `#:model` is
+  optional and defaults to `"default"` (the CLI's default), `#:models` defaults to
+  `'("default" "sonnet" "opus" "haiku")`, Claude's built-in CLI tools are disabled (`--tools ""`), and Bred's tools run
+  inside Bred with the same approval prompts over Claude Code's in-process MCP channel. `#:api-key-env "VAR"` names
+  the variable that holds the key, and `#:models list` offers models to `agent-select-model`. Registering a name again
+  replaces it.
 - `(agent-providers)` → list of provider names, oldest first.
 - `(agent-select-provider! name)` → `#t`. Raises for an unknown name.
 

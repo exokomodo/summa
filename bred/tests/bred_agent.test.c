@@ -699,6 +699,321 @@ static void test_tools_and_system_prompt(void) {
     SUMMA_TEST_ASSERT(unlink(path) == 0);
 }
 
+static const char FAKE_CLAUDE_STREAM[] =
+    "#!/bin/sh\n"
+    "printf '%s\\n' \"$@\" > \"$BRED_T_DIR/cli_argv\"\n"
+    ": > \"$BRED_T_DIR/cli_stdin\"\n"
+    "printf '%s\\n' "
+    "'{\"type\":\"control_request\",\"request_id\":\"m1\",\"request\":{\"subtype\":\"mcp_message\","
+    "\"server_name\":\"bred\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\","
+    "\"params\":{\"protocolVersion\":\"2025-11-25\"}}}}'\n"
+    "printf '%s\\n' "
+    "'{\"type\":\"control_request\",\"request_id\":\"m2\",\"request\":{\"subtype\":\"mcp_message\","
+    "\"server_name\":\"bred\",\"message\":{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}}'\n"
+    "printf '%s\\n' "
+    "'{\"type\":\"control_request\",\"request_id\":\"m3\",\"request\":{\"subtype\":\"mcp_message\","
+    "\"server_name\":\"bred\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}}'\n"
+    "while IFS= read -r line; do\n"
+    "  printf '%s\\n' \"$line\" >> \"$BRED_T_DIR/cli_stdin\"\n"
+    "  case \"$line\" in\n"
+    "    *'\"bred_init\"'*)\n"
+    "      printf '%s\\n' "
+    "'{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"bred_init\","
+    "\"response\":{}}}'\n"
+    "      ;;\n"
+    "    *'\"type\":\"user\"'*)\n"
+    "      printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}'\n"
+    "      printf '%s\\n' "
+    "'{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,"
+    "\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}}'\n"
+    "      sleep 0.2\n"
+    "      printf '%s\\n' "
+    "'{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,"
+    "\"delta\":{\"type\":\"text_delta\",\"text\":\" from claude-cli\"}}}'\n"
+    "      printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,"
+    "\"result\":\"Hello from claude-cli\"}'\n"
+    "      ;;\n"
+    "  esac\n"
+    "done\n";
+
+static const char FAKE_CLAUDE_TOOLS[] =
+    "#!/bin/sh\n"
+    ": > \"$BRED_T_DIR/cli_tools_stdin\"\n"
+    "replies=0\n"
+    "saw_denied=0\n"
+    "while IFS= read -r line; do\n"
+    "  printf '%s\\n' \"$line\" >> \"$BRED_T_DIR/cli_tools_stdin\"\n"
+    "  case \"$line\" in\n"
+    "    *'\"bred_init\"'*)\n"
+    "      printf '%s\\n' "
+    "'{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"bred_init\","
+    "\"response\":{}}}'\n"
+    "      ;;\n"
+    "    *'\"type\":\"user\"'*)\n"
+    "      printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}'\n"
+    "      if [ \"$BRED_T_CLI_MODE\" = \"approve\" ]; then\n"
+    "        printf '%s\\n' "
+    "'{\"type\":\"control_request\",\"request_id\":\"t1\",\"request\":{\"subtype\":\"mcp_message\","
+    "\"server_name\":\"bred\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\","
+    "\"params\":{\"name\":\"mcp__bred__write_extension\",\"arguments\":{\"path\":\"greet-cli.scm\","
+    "\"text\":\"(bred/define-command! \\\"greet-cli\\\" (lambda () (bred/create-buffer! "
+    "\\\"*greeted-cli*\\\")) \\\"Greet CLI\\\")\\n\"}}}}}'\n"
+    "        printf '%s\\n' "
+    "'{\"type\":\"control_request\",\"request_id\":\"t2\",\"request\":{\"subtype\":\"mcp_message\","
+    "\"server_name\":\"bred\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\","
+    "\"params\":{\"name\":\"mcp__bred__reload_extension\",\"arguments\":{\"name\":\"greet-cli\"}}}}}'\n"
+    "        printf '%s\\n' "
+    "'{\"type\":\"control_request\",\"request_id\":\"t3\",\"request\":{\"subtype\":\"mcp_message\","
+    "\"server_name\":\"bred\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\","
+    "\"params\":{\"name\":\"mcp__bred__run_command\",\"arguments\":{\"name\":\"greet-cli\"}}}}}'\n"
+    "      else\n"
+    "        printf '%s\\n' "
+    "'{\"type\":\"control_request\",\"request_id\":\"t1\",\"request\":{\"subtype\":\"mcp_message\","
+    "\"server_name\":\"bred\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\","
+    "\"params\":{\"name\":\"mcp__bred__write_extension\",\"arguments\":{\"path\":\"nope-cli.scm\","
+    "\"text\":\"(bred/message! 1)\"}}}}}'\n"
+    "      fi\n"
+    "      ;;\n"
+    "    *'\"mcp_response\"'*)\n"
+    "      replies=$((replies + 1))\n"
+    "      case \"$line\" in\n"
+    "        *'\"isError\":true'*'user denied'*|*'user denied'*'\"isError\":true'*) saw_denied=1 ;;\n"
+    "      esac\n"
+    "      if [ \"$BRED_T_CLI_MODE\" = \"approve\" ] && [ \"$replies\" -eq 3 ]; then\n"
+    "        printf '%s\\n' "
+    "'{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,"
+    "\"delta\":{\"type\":\"text_delta\",\"text\":\"Done via claude-cli.\"}}}'\n"
+    "        printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,"
+    "\"result\":\"Done via claude-cli.\"}'\n"
+    "      elif [ \"$BRED_T_CLI_MODE\" = \"deny\" ] && [ \"$replies\" -eq 1 ]; then\n"
+    "        if [ \"$saw_denied\" -eq 1 ]; then msg='Denied as expected.'; else msg='BUG: not denied'; fi\n"
+    "        printf '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,"
+    "\"delta\":{\"type\":\"text_delta\",\"text\":\"%s\"}}}\\n' \"$msg\"\n"
+    "        printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"%s\"}\\n' \"$msg\"\n"
+    "      fi\n"
+    "      ;;\n"
+    "  esac\n"
+    "done\n";
+
+static const char FAKE_CLAUDE_SLOW[] =
+    "#!/bin/sh\n"
+    "trap 'exit 0' TERM\n"
+    "while IFS= read -r line; do\n"
+    "  case \"$line\" in\n"
+    "    *'\"bred_init\"'*)\n"
+    "      printf '%s\\n' "
+    "'{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"bred_init\","
+    "\"response\":{}}}'\n"
+    "      ;;\n"
+    "    *'\"type\":\"user\"'*)\n"
+    "      while :; do\n"
+    "        printf '%s\\n' "
+    "'{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,"
+    "\"delta\":{\"type\":\"text_delta\",\"text\":\"tick \"}}}'\n"
+    "        sleep 0.03\n"
+    "      done\n"
+    "      ;;\n"
+    "  esac\n"
+    "done\n";
+
+static const char FAKE_CLAUDE_LOGIN_ERR[] =
+    "#!/bin/sh\n"
+    "while IFS= read -r line; do\n"
+    "  case \"$line\" in\n"
+    "    *'\"bred_init\"'*)\n"
+    "      printf '%s\\n' "
+    "'{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"bred_init\","
+    "\"response\":{}}}'\n"
+    "      ;;\n"
+    "    *'\"type\":\"user\"'*)\n"
+    "      printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,"
+    "\"result\":\"Not logged in - Please run /login\"}'\n"
+    "      ;;\n"
+    "  esac\n"
+    "done\n";
+
+static const char FAKE_CLAUDE_STDERR[] = "#!/bin/sh\n"
+                                         "printf 'boom from stderr\\n' >&2\n"
+                                         "exit 1\n";
+
+static void test_claude_cli_streams_and_multi_turn(void) {
+    write_file("fake-claude-stream", FAKE_CLAUDE_STREAM, 0700);
+    SCOPED_ENV(env) {
+        char expr[512];
+        SUMMA_TEST_ASSERT(eval(env, "(agent-register-provider! \"claude-bare\" #:style 'claude-cli)"));
+        SUMMA_TEST_ASSERT(
+            is_true(env, "(equal? \"claude\" (agent-provider-endpoint (agent-provider \"claude-bare\")))"));
+        SUMMA_TEST_ASSERT(
+            is_true(env, "(equal? \"default\" (agent-provider-model (agent-provider \"claude-bare\")))"));
+        SUMMA_TEST_ASSERT(
+            is_true(env, "(and (member \"sonnet\" (agent-provider-models (agent-provider \"claude-bare\"))) #t)"));
+
+        snprintf(expr,
+                 sizeof(expr),
+                 "(agent-register-provider! \"claude-sub\" #:style 'claude-cli #:endpoint \"%s/fake-claude-stream\")"
+                 "(agent-select-provider! \"claude-sub\")",
+                 TMP_DIR);
+        SUMMA_TEST_ASSERT(eval(env, expr));
+        SUMMA_TEST_ASSERT(eval(env, "(send! \"first question\")"));
+        SUMMA_TEST_ASSERT(update_until(env, "(has? \"Hello\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(and (agent-busy?) (not (has? \"from claude-cli\")))"));
+        SUMMA_TEST_ASSERT(update_until(env, "(not (agent-busy?))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(has? \"Hello from claude-cli\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(not (has? \"[error]\"))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(= 2 (length (agent-messages)))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(null? (bred/process-list))"));
+
+        char argv[32768];
+        char stdin_log[32768];
+        read_file("cli_argv", argv, sizeof(argv));
+        read_file("cli_stdin", stdin_log, sizeof(stdin_log));
+        SUMMA_TEST_ASSERT(strstr(argv, "--input-format\nstream-json\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(argv, "--output-format\nstream-json\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(argv, "--tools\n\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(argv, "--strict-mcp-config\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(argv, "--allowedTools\nmcp__bred__*\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(argv, "--permission-mode\ndontAsk\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(argv, "--bare") == nullptr);
+        SUMMA_TEST_ASSERT(strstr(argv, "--model") == nullptr);
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "\"capabilities\":{\"tools\":{}}") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "\"write_extension\"") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "\"eval_scheme\"") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "first question") != nullptr);
+
+        /* Second turn includes prior conversation, and explicit model passes --model. */
+        SUMMA_TEST_ASSERT(eval(env, "(agent-set-model! \"sonnet\")"));
+        SUMMA_TEST_ASSERT(eval(env, "(send! \"follow up\")"));
+        SUMMA_TEST_ASSERT(update_until(env, "(not (agent-busy?))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(= 4 (length (agent-messages)))"));
+        read_file("cli_argv", argv, sizeof(argv));
+        read_file("cli_stdin", stdin_log, sizeof(stdin_log));
+        SUMMA_TEST_ASSERT(strstr(argv, "--model\nsonnet\n") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "Previous conversation:") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "first question") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "Hello from claude-cli") != nullptr);
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "follow up") != nullptr);
+    }
+}
+
+static void test_claude_cli_tools_approval_and_denial(void) {
+    write_file("fake-claude-tools", FAKE_CLAUDE_TOOLS, 0700);
+    SUMMA_TEST_ASSERT(setenv("BRED_T_CLI_MODE", "approve", 1) == 0);
+    SCOPED_ENV(env) {
+        char expr[512];
+        snprintf(expr,
+                 sizeof(expr),
+                 "(agent-register-provider! \"cli-tools\" #:style 'claude-cli #:endpoint \"%s/fake-claude-tools\")"
+                 "(agent-pre-approve-tools! '(\"run_command\"))"
+                 "(agent-select-provider! \"cli-tools\")"
+                 "(send! \"add greet-cli\")",
+                 TMP_DIR);
+        SUMMA_TEST_ASSERT(eval(env, expr));
+        /* write_extension asks; reload_extension and run_command follow in order from the FIFO queue. */
+        SUMMA_TEST_ASSERT(answer(env, "y"));
+        SUMMA_TEST_ASSERT(update_until(env, "(not (agent-busy?))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(has? \"Done via claude-cli.\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(not (has? \"[error]\"))"));
+        SUMMA_TEST_ASSERT(ext_file_exists("greet-cli.scm"));
+        SUMMA_TEST_ASSERT(is_true(env, "(and (member \"*greeted-cli*\" (bred/buffer-list)) #t)"));
+        char stdin_log[16384];
+        read_file("cli_tools_stdin", stdin_log, sizeof(stdin_log));
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "\"isError\":false") != nullptr);
+
+        /* Denied tool sends isError:true + refusal text and writes nothing. */
+        SUMMA_TEST_ASSERT(setenv("BRED_T_CLI_MODE", "deny", 1) == 0);
+        SUMMA_TEST_ASSERT(eval(env, "(bred/exec-command! \"agent-new-conversation\" '(\"cli-deny\"))"));
+        SUMMA_TEST_ASSERT(eval(env, "(send! \"write nope-cli\")"));
+        SUMMA_TEST_ASSERT(answer(env, "n"));
+        SUMMA_TEST_ASSERT(update_until(env, "(not (agent-busy?))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(has? \"Denied as expected.\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(has? \"[denied]\")"));
+        SUMMA_TEST_ASSERT(!ext_file_exists("nope-cli.scm"));
+        read_file("cli_tools_stdin", stdin_log, sizeof(stdin_log));
+        SUMMA_TEST_ASSERT(strstr(stdin_log, "\"isError\":true") != nullptr);
+    }
+}
+
+static void test_claude_cli_cancel_and_errors(void) {
+    write_file("fake-claude-slow", FAKE_CLAUDE_SLOW, 0700);
+    write_file("fake-claude-login-err", FAKE_CLAUDE_LOGIN_ERR, 0700);
+    write_file("fake-claude-stderr", FAKE_CLAUDE_STDERR, 0700);
+    write_file("fake-claude-stream", FAKE_CLAUDE_STREAM, 0700);
+
+    SCOPED_ENV(env) {
+        char expr[512];
+        /* Cancel mid-stream kills child cleanly. */
+        snprintf(expr,
+                 sizeof(expr),
+                 "(agent-register-provider! \"cli-slow\" #:style 'claude-cli #:endpoint \"%s/fake-claude-slow\")"
+                 "(agent-select-provider! \"cli-slow\")",
+                 TMP_DIR);
+        SUMMA_TEST_ASSERT(eval(env, expr));
+        SUMMA_TEST_ASSERT(eval(env, "(send! \"go\")"));
+        SUMMA_TEST_ASSERT(update_until(env, "(has? \"tick tick\")"));
+        SUMMA_TEST_ASSERT(eval(env, "(bred/exec-command! \"agent-cancel\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(and (not (agent-busy?)) (has? \"[canceled]\"))"));
+        SUMMA_TEST_ASSERT(eval(env, "(define cli-frozen (agent-text))"));
+        update_for(env, 20);
+        SUMMA_TEST_ASSERT(is_true(env, "(string=? cli-frozen (agent-text))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(null? (bred/process-list))"));
+
+        /* Missing binary reports login hint and restores input. */
+        SUMMA_TEST_ASSERT(eval(env, "(bred/exec-command! \"agent-new-conversation\" '(\"cli-missing\"))"));
+        SUMMA_TEST_ASSERT(eval(env,
+                               "(agent-register-provider! \"cli-missing\" #:style 'claude-cli"
+                               " #:endpoint \"/nonexistent/claude\")"
+                               "(agent-select-provider! \"cli-missing\")"));
+        SUMMA_TEST_ASSERT(eval(env, "(send! \"hello missing\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(and (not (agent-busy?)) (has? \"claude auth login\"))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(equal? \"hello missing\" (agent-input))"));
+
+        /* Login error in result surfaces claude auth login hint and keeps conversation empty. */
+        SUMMA_TEST_ASSERT(eval(env, "(bred/exec-command! \"agent-new-conversation\" '(\"cli-auth\"))"));
+        snprintf(expr,
+                 sizeof(expr),
+                 "(agent-register-provider! \"cli-auth\" #:style 'claude-cli"
+                 " #:endpoint \"%s/fake-claude-login-err\")"
+                 "(agent-select-provider! \"cli-auth\")"
+                 "(bred/exec-command! \"agent-send\")",
+                 TMP_DIR);
+        SUMMA_TEST_ASSERT(eval(env, expr));
+        SUMMA_TEST_ASSERT(update_until(env, "(not (agent-busy?))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(and (has? \"Not logged in\") (has? \"claude auth login\"))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(equal? \"hello missing\" (agent-input))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(null? (agent-messages))"));
+
+        /* Non-zero exit with stderr surfaces stderr text. */
+        SUMMA_TEST_ASSERT(eval(env, "(bred/exec-command! \"agent-new-conversation\" '(\"cli-stderr\"))"));
+        snprintf(expr,
+                 sizeof(expr),
+                 "(agent-register-provider! \"cli-stderr\" #:style 'claude-cli"
+                 " #:endpoint \"%s/fake-claude-stderr\")"
+                 "(agent-select-provider! \"cli-stderr\")"
+                 "(bred/exec-command! \"agent-send\")",
+                 TMP_DIR);
+        SUMMA_TEST_ASSERT(eval(env, expr));
+        SUMMA_TEST_ASSERT(update_until(env, "(not (agent-busy?))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(has? \"boom from stderr\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(equal? \"hello missing\" (agent-input))"));
+
+        /* Interactive M-x agent-register-provider skips the API key prompt for claude-cli and saves to agent.scm. */
+        snprintf(expr,
+                 sizeof(expr),
+                 "(bred/exec-command! \"agent-register-provider\""
+                 " (list \"my-claude\" \"claude-cli\" \"%s/fake-claude-stream\" \"default\"))",
+                 TMP_DIR);
+        SUMMA_TEST_ASSERT(eval(env, expr));
+    }
+    char cfg[4096];
+    read_file(".config/bred/agent.scm", cfg, sizeof(cfg));
+    SUMMA_TEST_ASSERT(strstr(cfg, "\"my-claude\"") != nullptr);
+    SUMMA_TEST_ASSERT(strstr(cfg, "#:style 'claude-cli") != nullptr);
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(is_true(env, "(and (member \"my-claude\" (agent-providers)) #t)"));
+        SUMMA_TEST_ASSERT(is_true(env, "(eq? 'claude-cli (agent-provider-style (agent-provider \"my-claude\")))"));
+    }
+}
+
 int main(int argc, char** argv) {
     const char* const base = getenv("TEST_TMPDIR");
     const char* const path = getenv("PATH");
@@ -728,6 +1043,9 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_tool_round_cap);
     SUMMA_TEST_RUN(test_write_extension_stays_inside);
     SUMMA_TEST_RUN(test_tools_and_system_prompt);
+    SUMMA_TEST_RUN(test_claude_cli_streams_and_multi_turn);
+    SUMMA_TEST_RUN(test_claude_cli_tools_approval_and_denial);
+    SUMMA_TEST_RUN(test_claude_cli_cancel_and_errors);
     char cleanup[600];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", TMP_DIR);
     if (system(cleanup) != 0)
