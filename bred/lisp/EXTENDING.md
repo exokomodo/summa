@@ -459,7 +459,8 @@ handle raises. Sizes count text columns and lines.
 - `(bred/window-start [window])` → the line shown at its top.
 - `(bred/set-window-start! window line)` → ok. Scrolls so `line` is at the top, without moving point.
 - `(bred/display-buffer name [#:side side] [#:size n])` → the side window, without selecting it. `side` is `'right`
-  (the default), `'left`, `'top`, or `'bottom`. Each side holds one window, and a second call reuses it.
+  (the default), `'left`, `'top`, or `'bottom`. Each side holds one window, and a second call reuses it; `#:size`
+  applies only when the window is new or changes buffer, so showing the same buffer again keeps a size the user dragged.
 
 Side windows stay put when the main area is split, balanced, or collapsed. Switching buffers, opening a file, or
 splitting while one is selected acts on the last ordinary window instead. Killing its buffer, or `q` when that is
