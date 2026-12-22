@@ -365,6 +365,52 @@ void test_scheme_quasiquote_control_and_shadowing(void) {
     assert_prints("(let ((unquote 'shadowed)) (list unquote `(a ,unquote b)))", "(shadowed (a (unquote unquote) b))");
 }
 
+/* do restores its own environment after a callee whose body (case, do) leaves the evaluator elsewhere (#418). */
+#define DO_CALLEES                                       \
+    "(define (f x) (case x ((0) 'zero) (else 'other))) " \
+    "(define (g) (do ((i 0 (+ i 1))) ((= i 2) 'done))) " \
+    "(define (h x) (case x ((3) #t) (else #f))) "        \
+    "(define (gt i) (do ((i 0 (+ i 1))) ((= i 2) (>= i 9)))) "
+
+void test_scheme_do_restores_env_after_call(void) {
+    /* The issue's programs: command position, top level. */
+    assert_prints(DO_CALLEES "(define acc '()) (do ((i 0 (+ i 1))) ((= i 3)) (f i) (set! acc (cons i acc))) acc",
+                  "(2 1 0)");
+    assert_prints(DO_CALLEES "(define acc '()) (do ((i 0 (+ i 1))) ((= i 3)) (g) (set! acc (cons i acc))) acc",
+                  "(2 1 0)");
+    /* Command position, inside a procedure. */
+    assert_prints(DO_CALLEES
+                  "(define (t n) (do ((i 0 (+ i 1)) (acc '())) ((= i n) acc) (f i) (set! acc (cons i acc)))) "
+                  "(t 3)",
+                  "(2 1 0)");
+    assert_prints(DO_CALLEES "(define (t n) (do ((i 0 (+ i 1)) (acc '())) ((= i n) acc) (g) (set! acc (cons i acc)))) "
+                             "(t 3)",
+                  "(2 1 0)");
+    /* Init position: a later init reads the enclosing scope. */
+    assert_prints(DO_CALLEES "(define (t n) (do ((a (f n)) (b n)) (#t (list a b)))) (t 7)", "(other 7)");
+    assert_prints(DO_CALLEES "(define (t i) (do ((a (g)) (b i)) (#t (list a b)))) (t 7)", "(done 7)");
+    /* Test position: the test itself calls the callee, then commands and steps run. */
+    assert_prints(DO_CALLEES
+                  "(define (t n) (do ((i 0 (+ i 1)) (acc '())) ((h i) (list n acc)) (set! acc (cons i acc)))) "
+                  "(t 7)",
+                  "(7 (2 1 0))");
+    assert_prints(DO_CALLEES "(define (t n) (do ((i 0 (+ i 1)) (acc '())) ((or (gt i) (= i 3)) (list n acc)) "
+                             "(set! acc (cons i acc)))) (t 7)",
+                  "(7 (2 1 0))");
+    /* Step position: a later step reads the loop variables. */
+    assert_prints(DO_CALLEES "(define (t) (do ((i 0 (+ i 1)) (a 'x (f i)) (acc '() (cons i acc))) ((= i 3) acc))) (t)",
+                  "(2 1 0)");
+    assert_prints(DO_CALLEES "(define (t) (do ((i 0 (+ i 1)) (a 'x (g)) (acc '() (cons i acc))) ((= i 3) acc))) (t)",
+                  "(2 1 0)");
+    /* parameterize evaluates its later parameter and value expressions in its own scope too. */
+    assert_prints(DO_CALLEES "(define p (make-parameter 0)) (define q (make-parameter 0)) "
+                             "(define (t n) (parameterize ((p (f n)) (q n)) (list (p) (q)))) (t 7)",
+                  "(other 7)");
+    assert_prints(DO_CALLEES "(define p (make-parameter 0)) (define q (make-parameter 0)) "
+                             "(define (t i) (parameterize ((p (g)) (q i)) (list (p) (q)))) (t 7)",
+                  "(done 7)");
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("scheme.r7rs_control", argc, argv);
     SUMMA_TEST_RUN(test_scheme_call_cc_escape_multishot_and_multival);
@@ -376,5 +422,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_define_record_type_generative);
     SUMMA_TEST_RUN(test_scheme_higher_order_cek_and_callcc);
     SUMMA_TEST_RUN(test_scheme_quasiquote_control_and_shadowing);
+    SUMMA_TEST_RUN(test_scheme_do_restores_env_after_call);
     return summa_test_end();
 }
