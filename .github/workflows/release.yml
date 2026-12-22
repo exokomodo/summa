@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+    - 'v*'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  formulas:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Point the formulas at the tag's source tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
+          curl -fsSL -o source.tar.gz "${url}"
+          scripts/brew_stamp.sh "${url}" "$(sha256sum source.tar.gz | cut -d' ' -f1)"
+          rm source.tar.gz
+
+      - name: Open a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          branch="release/${TAG}-formulas"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "${branch}"
+          git commit -s -am "release: point homebrew formulas at ${TAG}"
+          git push origin "${branch}"
+          gh pr create --base main --head "${branch}" \
+            --title "release: point homebrew formulas at ${TAG}" \
+            --body "Points every formula in \`Formula/\` at the \`${TAG}\` source tarball."

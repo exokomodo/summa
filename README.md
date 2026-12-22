@@ -118,6 +118,25 @@ standardize on **tagged `.dron` formats** and **PKZIP `.zip` (`DRON + assets`) b
 - **`daybreak/`** — Daybreak-to-C23 compiler and Summa-backed runtime (`//daybreak:daybreak`,
   `//daybreak:runtime`).
 
+## Installing with Homebrew
+
+Every application has a Homebrew formula in [`Formula/`](Formula/), so this repository is its own tap. It works on
+macOS (arm64 and x86_64) and Linux (x86_64 and arm64):
+
+```sh
+brew tap exokomodo/summa https://github.com/exokomodo/summa
+brew install exokomodo/summa/bred      # or daw, daybreak, komodo, modeler, pixelart,
+                                       # sfx, simplogic, spitball, studio, terminal, texture
+```
+
+Formulas build from source with Bazel, fetched by `bazelisk`. Until a release is tagged, install the latest `main`
+with `--HEAD` (`brew install --HEAD exokomodo/summa/bred`). Pushing a `v*` tag opens a pull request that points every
+formula at that tag's source tarball. Runtime assets, such as `bred/lisp/`, go in the formula's `libexec/`, so the
+installed binaries work outside a Bazel workspace.
+
+`scripts/brew_check.sh [app ...]` (`make brew/check`) builds, tests and audits the formulas from your checkout; CI runs
+it on macOS and Linux.
+
 ## Building & Testing
 
 ```sh
