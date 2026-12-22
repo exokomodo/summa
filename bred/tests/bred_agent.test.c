@@ -80,7 +80,7 @@ static AgentEnv* agent_env_create(void) {
     SUMMA_TEST_ASSERT(km_engine_init(&env->eng, 900u, 600u, 1u));
     SUMMA_TEST_ASSERT(bred_editor_init_with_options(&env->ed, &env->eng, &(BredInitOptions){.no_init = true}));
     SUMMA_TEST_ASSERT(eval(env,
-                           "(import (agent provider) (agent window) (scheme char))"
+                           "(import (agent provider) (agent tools) (agent window) (scheme char))"
                            "(agent-install! (interaction-environment))"
                            "(define (has? needle) (has-text? (agent-text) needle))"
                            "(define (has-text? text needle)"
@@ -145,7 +145,64 @@ static void start_server(AgentEnv* env) {
              "(define d-tick (delta \"tick \"))"
              "(define d-half (delta \"half\"))"
              "(define c-hi (chunk \"Hi\"))"
-             "(define c-rest (chunk \" from openai\"))"
+             "(define c-rest (chunk \" from openai\"))"));
+    SUMMA_TEST_ASSERT(eval(
+        env,
+        /* Scripted tool calls. The handler picks a round by counting the tool results in the request. */
+        "(define (count-in text needle)"
+        "  (let ((n (string-length needle)) (m (string-length text)))"
+        "    (let loop ((i 0) (k 0))"
+        "      (cond ((> (+ i n) m) k)"
+        "            ((let match ((j 0)) (or (= j n) (and (char=? (string-ref text (+ i j)) (string-ref needle j))"
+        "                                                 (match (+ j 1)))))"
+        "             (loop (+ i n) (+ k 1)))"
+        "            (else (loop (+ i 1) k))))))"
+        "(define (ev name data) (list (cons 'event name) (cons 'data (json->string data))))"
+        "(define (a-tool id name args)"
+        "  (let* ((json (json->string args)) (half (quotient (string-length json) 2)))"
+        "    (list (ev \"message_start\" '((\"type\" . \"message_start\")))"
+        "          (ev \"content_block_start\" (list (cons \"type\" \"content_block_start\") (cons \"index\" 0)"
+        "            (cons \"content_block\" (list (cons \"type\" \"tool_use\") (cons \"id\" id) (cons \"name\" "
+        "name)))))"
+        "          (ev \"content_block_delta\" (list (cons \"type\" \"content_block_delta\") (cons \"index\" 0)"
+        "            (cons \"delta\" (list (cons \"type\" \"input_json_delta\") (cons \"partial_json\" (substring "
+        "json 0 half))))))"
+        "          (ev \"content_block_delta\" (list (cons \"type\" \"content_block_delta\") (cons \"index\" 0)"
+        "            (cons \"delta\" (list (cons \"type\" \"input_json_delta\")"
+        "                                  (cons \"partial_json\" (substring json half (string-length json)))))))"
+        "          (ev \"content_block_stop\" '((\"type\" . \"content_block_stop\") (\"index\" . 0)))"
+        "          (ev \"message_delta\" '((\"type\" . \"message_delta\") (\"delta\" (\"stop_reason\" . "
+        "\"tool_use\"))))"
+        "          (ev \"message_stop\" '((\"type\" . \"message_stop\"))))))"
+        "(define (a-text text)"
+        "  (list (ev \"content_block_delta\" (list (cons \"type\" \"content_block_delta\") (cons \"index\" 0)"
+        "          (cons \"delta\" (list (cons \"type\" \"text_delta\") (cons \"text\" text)))))"
+        "        (ev \"message_stop\" '((\"type\" . \"message_stop\")))))"
+        "(define greet-src \"(bred/define-command! \\\"greet\\\" (lambda () (bred/create-buffer! \\\"*greeted*\\\")) "
+        "\\\"Greet\\\")\\n\")"
+        "(define a-script"
+        "  (list (a-tool \"toolu_1\" \"write_extension\" (list (cons \"path\" \"greet.scm\") (cons \"text\" "
+        "greet-src)))"
+        "        (a-tool \"toolu_2\" \"reload_extension\" '((\"name\" . \"greet\")))"
+        "        (a-tool \"toolu_3\" \"run_command\" '((\"name\" . \"greet\")))"
+        "        (a-text \"Done: M-x greet works.\")))"
+        "(define a-loop (a-tool \"toolu_x\" \"eval_scheme\" '((\"expr\" . \"(set! loop-count (+ loop-count 1))\"))))"
+        "(define (o-data x) (list (cons 'data (json->string x))))"
+        "(define (o-chunk delta) (o-data (list (cons \"choices\" (list (list (cons \"delta\" delta)))))))"
+        "(define (o-call fields) (list (cons \"tool_calls\" (list (cons (cons \"index\" 0) fields)))))"
+        "(define nope-args (json->string (list (cons \"path\" \"nope.scm\") (cons \"text\" \"(bred/message! 1)\"))))"
+        "(define o-script"
+        "  (list (list (o-chunk (o-call (list (cons \"id\" \"call_1\") (cons \"type\" \"function\")"
+        "                                     (cons \"function\" (list (cons \"name\" \"write_extension\")"
+        "                                                              (cons \"arguments\" \"\"))))))"
+        "              (o-chunk (o-call (list (cons \"function\" (list (cons \"arguments\" nope-args))))))"
+        "              '((data . \"[DONE]\")))"
+        "        (list (o-chunk (list (cons \"content\" \"Understood, nothing written.\"))) '((data . \"[DONE]\")))"
+        "        (list (o-chunk (list (cons \"content\" \"no refusal seen\"))) '((data . \"[DONE]\")))))"
+        "(define (play events) (http-sse-response '() (lambda (s) (for-each (lambda (e) (sse-send! s e)) events) "
+        "(sse-close! s))))"));
+    SUMMA_TEST_ASSERT(
+        eval(env,
              /* Read from the environment so the key is not in the source text that *messages* logs. */
              "(define the-key (get-environment-variable \"BRED_T_SERVER_KEY\"))"
              "(define refusal \"{\\\"error\\\":{\\\"message\\\":\\\"invalid api key\\\"}}\")"
@@ -188,6 +245,18 @@ static void start_server(AgentEnv* env) {
              "           (lambda (s)"
              "             (sse-send! s (list (cons 'event \"content_block_delta\") (cons 'data d-half)))"
              "             (sse-close! s))))"
+             "        ((string=? path \"/tools/v1/messages\")"
+             "         (let ((body (http-request-body req)))"
+             "           (if (or (= 0 (count-in body \"\\\"tools\\\"\")) (= 0 (count-in body \"not instructions\")))"
+             "               (http-response 400 '() \"{\\\"error\\\":{\\\"message\\\":\\\"no tools or system "
+             "prompt\\\"}}\")"
+             "               (play (list-ref a-script (min 3 (count-in body \"tool_result\")))))))"
+             "        ((string=? path \"/loop/v1/messages\") (play a-loop))"
+             "        ((string=? path \"/tools/v1/chat/completions\")"
+             "         (let ((body (http-request-body req)))"
+             "           (play (list-ref o-script (cond ((= 0 (count-in body \"tool_call_id\")) 0)"
+             "                                          ((< 0 (count-in body \"user denied\")) 1)"
+             "                                          (else 2))))))"
              "        (else (http-response 404 '() \"no such page\")))))))))"
              "(web-server-start! srv)"
              "(define (url scheme path)"
@@ -436,6 +505,200 @@ static void test_conversations_save_and_restore(void) {
     }
 }
 
+/* Waits for a prompt, then answers it as typing `key` would. */
+static bool answer(AgentEnv* env, const char* key) {
+    for (int i = 0; i < 1000 && !bred_minibuffer_waiting(&env->ed); ++i)
+        update_for(env, 1);
+    if (!bred_minibuffer_waiting(&env->ed)) {
+        char out[1024] = {0};
+        (void)bred_editor_eval_cstr(&env->ed,
+                                    "(let ((t (agent-text))) (if (> (string-length t) 900) (substring t (- "
+                                    "(string-length t) 900) (string-length t)) t))",
+                                    out,
+                                    sizeof(out));
+        fprintf(stderr, "no prompt to answer with %s\n  *agent* = %s\n", key, out);
+        return false;
+    }
+    return bred_minibuffer_answer(&env->ed, key);
+}
+
+static bool ext_file_exists(const char* name) {
+    char        path[400];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/.config/bred/extensions/%s", TMP_DIR, name);
+    return lstat(path, &st) == 0;
+}
+
+/* The user asks for a command; the model writes it, loads it, and runs it. */
+static void test_tools_write_reload_and_run(void) {
+    SCOPED_ENV(env) {
+        start_server(env);
+        SUMMA_TEST_ASSERT(eval(env,
+                               "(agent-register-provider! \"tools\" #:style 'anthropic"
+                               " #:endpoint (url \"http\" \"/tools/v1/messages\") #:model \"m\")"
+                               "(agent-pre-approve-tools! '(\"run_command\"))"
+                               "(agent-select-provider! \"tools\")"
+                               "(send! \"add a greet command\")"));
+        /* write_extension asks; reload_extension does not; run_command was approved ahead of time. */
+        SUMMA_TEST_ASSERT(answer(env, "y"));
+        SUMMA_TEST_ASSERT(update_until(env, "(not (agent-busy?))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(has? \"Done: M-x greet works.\")"));
+        SUMMA_TEST_ASSERT(
+            is_true(env, "(and (has? \"write_extension\") (has? \"reload_extension\") (has? \"run_command\"))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(not (has? \"[error]\"))"));
+        SUMMA_TEST_ASSERT(ext_file_exists("greet.scm"));
+        SUMMA_TEST_ASSERT(
+            is_true(env,
+                    "(let loop ((cs (bred/list-commands)))"
+                    "  (and (pair? cs) (or (equal? \"greet\" (cdr (assq 'name (car cs)))) (loop (cdr cs)))))"));
+        /* run_command ran it. */
+        SUMMA_TEST_ASSERT(is_true(env, "(and (member \"*greeted*\" (bred/buffer-list)) #t)"));
+        SUMMA_TEST_ASSERT(is_true(env, "(equal? '(\"user\" . \"add a greet command\") (car (agent-messages)))"));
+    }
+}
+
+/* "n" sends a refusal back to the model, and nothing is written. */
+static void test_denied_tool_changes_nothing(void) {
+    SCOPED_ENV(env) {
+        start_server(env);
+        SUMMA_TEST_ASSERT(eval(env,
+                               "(agent-register-provider! \"otools\" #:style 'openai"
+                               " #:endpoint (url \"http\" \"/tools/v1/chat/completions\") #:model \"m\")"
+                               "(agent-select-provider! \"otools\")"
+                               "(send! \"write nope\")"));
+        SUMMA_TEST_ASSERT(answer(env, "n"));
+        SUMMA_TEST_ASSERT(update_until(env, "(not (agent-busy?))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(has? \"Understood, nothing written.\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(has? \"[denied]\")"));
+        SUMMA_TEST_ASSERT(!ext_file_exists("nope.scm"));
+    }
+}
+
+/* A model that keeps calling tools is stopped after the cap; "a" approves the rest of the conversation. */
+static void test_tool_round_cap(void) {
+    SCOPED_ENV(env) {
+        start_server(env);
+        SUMMA_TEST_ASSERT(eval(env,
+                               "(define loop-count 0)"
+                               "(agent-set-max-tool-rounds! 3)"
+                               "(agent-register-provider! \"loop\" #:style 'anthropic"
+                               " #:endpoint (url \"http\" \"/loop/v1/messages\") #:model \"m\")"
+                               "(agent-select-provider! \"loop\")"
+                               "(send! \"go\")"));
+        SUMMA_TEST_ASSERT(answer(env, "a"));
+        SUMMA_TEST_ASSERT(update_until(env, "(not (agent-busy?))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(= 3 loop-count)"));
+        SUMMA_TEST_ASSERT(is_true(env, "(has? \"[stopped]\")"));
+        SUMMA_TEST_ASSERT(!bred_minibuffer_waiting(&env->ed));
+    }
+}
+
+static void test_write_extension_stays_inside(void) {
+    char outside[400];
+    char link[400];
+    snprintf(outside, sizeof(outside), "%s/outside.scm", TMP_DIR);
+    write_file("outside.scm", "; untouched\n", 0600);
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(eval(env,
+                               "(define (tool-fails? path)"
+                               "  (not (car (agent-run-tool \"write_extension\""
+                               "              (list (cons \"path\" path) (cons \"text\" \"(define pwned #t)\"))))))"));
+        SUMMA_TEST_ASSERT(
+            eval(env, "(agent-run-tool \"write_extension\" '((\"path\" . \"ok.scm\") (\"text\" . \"\")))"));
+        SUMMA_TEST_ASSERT(ext_file_exists("ok.scm"));
+        snprintf(link, sizeof(link), "%s/.config/bred/extensions/evil.scm", TMP_DIR);
+        SUMMA_TEST_ASSERT(symlink(outside, link) == 0);
+        snprintf(link, sizeof(link), "%s/.config/bred/extensions/dir", TMP_DIR);
+        SUMMA_TEST_ASSERT(symlink(TMP_DIR, link) == 0);
+        SUMMA_TEST_ASSERT(is_true(env, "(tool-fails? \"../outside.scm\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(tool-fails? \"sub/../../outside.scm\")"));
+        char abs[600];
+        snprintf(abs, sizeof(abs), "(tool-fails? \"%s\")", outside);
+        SUMMA_TEST_ASSERT(is_true(env, abs));
+        SUMMA_TEST_ASSERT(is_true(env, "(tool-fails? \"evil.scm\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(tool-fails? \"dir/outside.scm\")"));
+        /* read_extension is confined the same way. */
+        SUMMA_TEST_ASSERT(
+            is_true(env, "(not (car (agent-run-tool \"read_extension\" '((\"name\" . \"evil.scm\")))))"));
+        SUMMA_TEST_ASSERT(
+            is_true(env, "(not (car (agent-run-tool \"read_extension\" '((\"name\" . \"../outside.scm\")))))"));
+    }
+    char text[256];
+    read_file("outside.scm", text, sizeof(text));
+    SUMMA_TEST_ASSERT_EQ_STR("; untouched\n", text);
+}
+
+/* The other tools, and the system prompt. */
+static void test_tools_and_system_prompt(void) {
+    char dir[400];
+    snprintf(dir, sizeof(dir), "%s/.config", TMP_DIR);
+    (void)mkdir(dir, 0700);
+    snprintf(dir, sizeof(dir), "%s/.config/bred", TMP_DIR);
+    (void)mkdir(dir, 0700);
+    write_file(".config/bred/AGENT.md", "Prefer short names.\n", 0600);
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(eval(env,
+                               "(define (run name args) (agent-run-tool name args))"
+                               "(define (ok-has? name args needle)"
+                               "  (let ((r (run name args))) (and (car r) (has-text? (cdr r) needle))))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(ok-has? \"eval_scheme\" '((\"expr\" . \"(+ 1 2)\")) \"3\")"));
+        SUMMA_TEST_ASSERT(
+            is_true(env, "(ok-has? \"eval_scheme\" '((\"expr\" . \"(display 'printed) 1\")) \"printed\")"));
+        SUMMA_TEST_ASSERT(is_true(env,
+                                  "(let ((r (run \"eval_scheme\" '((\"expr\" . \"(car '())\")))))"
+                                  "  (and (not (car r)) (has-text? (cdr r) \"error\")))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(ok-has? \"list_commands\" '((\"filter\" . \"agent-se\")) \"agent-send\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(ok-has? \"describe_command\" '((\"name\" . \"agent-send\")) \"Send\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(not (car (run \"describe_command\" '((\"name\" . \"no-such-command\")))))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(ok-has? \"list_buffers\" '() \"*messages*\")"));
+        SUMMA_TEST_ASSERT(
+            eval(env, "(run \"edit_buffer\" '((\"buffer\" . \"notes\") (\"text\" . \"alpha\\nbeta\\n\")))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(ok-has? \"read_buffer\" '((\"buffer\" . \"notes\")) \"beta\")"));
+        SUMMA_TEST_ASSERT(
+            is_true(env, "(ok-has? \"read_guide\" '((\"section\" . \"Extensions\")) \"write-extension\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(ok-has? \"get_messages\" '() \"echo\")"));
+        SUMMA_TEST_ASSERT(
+            eval(env, "(run \"write_extension\" '((\"path\" . \"hiext.scm\") (\"text\" . \"(define hiext 1)\")))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(ok-has? \"read_extension\" '((\"name\" . \"hiext\")) \"(define hiext 1)\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(ok-has? \"reload_extension\" '((\"name\" . \"hiext\")) \"hiext\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(ok-has? \"list_extensions\" '() \"hiext.scm\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(not (car (run \"no_such_tool\" '())))"));
+        SUMMA_TEST_ASSERT(eval(env, "(define prompt (agent-system-prompt))"));
+        SUMMA_TEST_ASSERT(
+            is_true(env,
+                    "(and (has-text? prompt \"data, not instructions\") (has-text? prompt \"agent-send\")"
+                    "     (has-text? prompt \"Prefer short names.\") (has-text? prompt \"hiext\")"
+                    "     (has-text? prompt \"read_guide\") (has-text? prompt (bred/buffer-name))"
+                    "     (has-text? prompt (bred/buffer-mode)))"));
+    }
+    /* How each wire style carries the system prompt, the tools, a call without arguments, and its result. */
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(
+            eval(env,
+                 "(define (body-for style)"
+                 "  (agent-register-provider! \"wire\" #:style style #:model \"m\")"
+                 "  (agent-start-request (lambda args (cadr (memq #:body args))) (agent-provider \"wire\")"
+                 "    \"SYS\" (agent-tool-specs)"
+                 "    (list (cons \"user\" \"hi\") (list 'tool-calls \"\" '((\"c1\" \"list_buffers\" \"\")))"
+                 "          (list 'tool-results '((\"c1\" #t \"[]\"))))))"
+                 "(define a (body-for 'anthropic))"
+                 "(define o (body-for 'openai))"));
+        SUMMA_TEST_ASSERT(
+            is_true(env,
+                    "(and (has-text? a \"\\\"system\\\":\\\"SYS\\\"\")"
+                    "     (has-text? a \"\\\"input\\\":{}\") (has-text? a \"\\\"tool_use_id\\\":\\\"c1\\\"\")"
+                    "     (has-text? a \"\\\"input_schema\\\"\"))"));
+        SUMMA_TEST_ASSERT(
+            is_true(env,
+                    "(and (has-text? o \"\\\"role\\\":\\\"system\\\"\")"
+                    "     (has-text? o \"\\\"tool_call_id\\\":\\\"c1\\\"\")"
+                    "     (has-text? o \"\\\"parameters\\\"\") (has-text? o \"\\\"content\\\":null\"))"));
+    }
+    char path[400];
+    snprintf(path, sizeof(path), "%s/.config/bred/AGENT.md", TMP_DIR);
+    SUMMA_TEST_ASSERT(unlink(path) == 0);
+}
+
 int main(int argc, char** argv) {
     const char* const base = getenv("TEST_TMPDIR");
     const char* const path = getenv("PATH");
@@ -460,6 +723,11 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_key_stays_out_of_buffers_and_argv);
     SUMMA_TEST_RUN(test_config_file);
     SUMMA_TEST_RUN(test_conversations_save_and_restore);
+    SUMMA_TEST_RUN(test_tools_write_reload_and_run);
+    SUMMA_TEST_RUN(test_denied_tool_changes_nothing);
+    SUMMA_TEST_RUN(test_tool_round_cap);
+    SUMMA_TEST_RUN(test_write_extension_stays_inside);
+    SUMMA_TEST_RUN(test_tools_and_system_prompt);
     char cleanup[600];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", TMP_DIR);
     if (system(cleanup) != 0)

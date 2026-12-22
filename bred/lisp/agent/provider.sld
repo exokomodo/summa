@@ -23,6 +23,7 @@
           agent-error-message)
   (import (scheme base)
           (scheme char)
+          (scheme cxr)
           (scheme file)
           (scheme read)
           (scheme write)
@@ -183,9 +184,11 @@
 
     ; ── Wire styles ──
 
-    ; Starts a streaming request with `start`, which is (bred http)'s http-stream, for messages, a list of
-    ; (role . text). Raises for a missing key before anything is sent.
-    (define (agent-start-request start p messages . callbacks)
+    ; Starts a streaming request with `start`, which is (bred http)'s http-stream. `system` is the system prompt and
+    ; `tools` a list of (name description json-schema), either of which may be #f. `messages`, oldest first, holds
+    ; (role . text), (tool-calls text ((id name arguments-json) ...)) for a reply that called tools, and
+    ; (tool-results ((id ok? text) ...)) for what they returned. Raises for a missing key before anything is sent.
+    (define (agent-start-request start p system tools messages . callbacks)
       (let* ((key (provider-key p))
              (anthropic? (eq? (agent-provider-style p) 'anthropic))
              (headers (append
@@ -193,15 +196,77 @@
                         (cond ((not key) '())
                               (anthropic? (list (cons "x-api-key" key) '("anthropic-version" . "2023-06-01")))
                               (else (list (cons "Authorization" (string-append "Bearer " key)))))))
+             (wire (apply append (map (lambda (m) (if anthropic? (anthropic-message m) (openai-messages m))) messages)))
              (body (json->string
                      (append (list (cons "model" (agent-provider-model p)))
                              (if anthropic? '(("max_tokens" . 8192)) '())
+                             (if (and system anthropic?) (list (cons "system" system)) '())
+                             (if (and tools (pair? tools))
+                                 (list (cons "tools" (map (lambda (t) (if anthropic? (anthropic-tool t) (openai-tool t)))
+                                                          tools)))
+                                 '())
                              (list (cons "stream" #t)
                                    (cons "messages"
                                          (list->vector
-                                           (map (lambda (m) (list (cons "role" (car m)) (cons "content" (cdr m))))
-                                                messages))))))))
-        (apply start "POST" (agent-provider-endpoint p) #:headers headers #:body body callbacks)))
+                                           (if (and system (not anthropic?))
+                                               (cons (list (cons "role" "system") (cons "content" system)) wire)
+                                               wire))))))))
+        (apply start "POST" (agent-provider-endpoint p) #:headers headers
+               #:body (string-replace body (json->string empty-object) "{}") callbacks)))
+
+    ; json->string writes '() as [], and an Anthropic tool_use needs an object, so this string stands in for {}.
+    ; ponytail: a marker swapped after encoding; give (summa json) an empty-object value if more places need one.
+    (define empty-object "@@bred-empty-object@@")
+
+    (define (string-replace text from to)
+      (let ((n (string-length from)))
+        (let loop ((i 0) (start 0) (acc '()))
+          (cond ((> (+ i n) (string-length text))
+                 (apply string-append (reverse (cons (substring text start (string-length text)) acc))))
+                ((string=? from (substring text i (+ i n))) (loop (+ i n) (+ i n) (cons to (cons (substring text start i) acc))))
+                (else (loop (+ i 1) start acc))))))
+
+    (define (parse-arguments json)
+      (let ((v (parse-json json)))
+        (if (and (pair? v) (list? v)) v empty-object)))
+
+    (define (anthropic-tool t)
+      (list (cons "name" (car t)) (cons "description" (cadr t)) (cons "input_schema" (caddr t))))
+
+    (define (openai-tool t)
+      (list (cons "type" "function")
+            (cons "function" (list (cons "name" (car t)) (cons "description" (cadr t)) (cons "parameters" (caddr t))))))
+
+    (define (anthropic-message m)
+      (cond
+        ((eq? (car m) 'tool-calls)
+         (list (list (cons "role" "assistant")
+                     (cons "content"
+                           (append (if (string=? (cadr m) "") '() (list (list (cons "type" "text") (cons "text" (cadr m)))))
+                                   (map (lambda (c) (list (cons "type" "tool_use") (cons "id" (car c)) (cons "name" (cadr c))
+                                                          (cons "input" (parse-arguments (caddr c)))))
+                                        (caddr m)))))))
+        ((eq? (car m) 'tool-results)
+         (list (list (cons "role" "user")
+                     (cons "content"
+                           (map (lambda (r) (list (cons "type" "tool_result") (cons "tool_use_id" (car r))
+                                                  (cons "content" (caddr r)) (cons "is_error" (not (cadr r)))))
+                                (cadr m))))))
+        (else (list (list (cons "role" (car m)) (cons "content" (cdr m)))))))
+
+    (define (openai-messages m)
+      (cond
+        ((eq? (car m) 'tool-calls)
+         (list (list (cons "role" "assistant")
+                     (cons "content" (if (string=? (cadr m) "") 'null (cadr m)))
+                     (cons "tool_calls"
+                           (map (lambda (c) (list (cons "id" (car c)) (cons "type" "function")
+                                                  (cons "function" (list (cons "name" (cadr c)) (cons "arguments" (caddr c))))))
+                                (caddr m))))))
+        ((eq? (car m) 'tool-results)
+         (map (lambda (r) (list (cons "role" "tool") (cons "tool_call_id" (car r)) (cons "content" (caddr r))))
+              (cadr m)))
+        (else (list (list (cons "role" (car m)) (cons "content" (cdr m)))))))
 
     (define (field json . path)
       (let loop ((v json) (path path))
@@ -214,7 +279,9 @@
     (define (parse-json text)
       (guard (e (#t #f)) (string->json text)))
 
-    ; An SSE event from (bred http) becomes (text . string), (done), (error . message), or #f to ignore.
+    ; An SSE event from (bred http) becomes (text . string), (tool index id name arguments), (done), (error . message),
+    ; or #f to ignore. A tool call streams in pieces: the first names it, and later ones with the same index carry
+    ; more of its JSON arguments, with id and name #f.
     (define (agent-parse-event style event)
       (let* ((data (cdr (assq 'data event)))
              (name (cdr (assq 'event event))))
@@ -227,7 +294,17 @@
                 ((eq? style 'anthropic)
                  (cond ((string=? name "message_stop") '(done))
                        ((string? (field json "delta" "text")) (cons 'text (field json "delta" "text")))
+                       ((equal? "tool_use" (field json "content_block" "type"))
+                        (list 'tool (field json "index") (field json "content_block" "id")
+                              (field json "content_block" "name") ""))
+                       ((string? (field json "delta" "partial_json"))
+                        (list 'tool (field json "index") #f #f (field json "delta" "partial_json")))
                        (else #f)))
+                ((field json "choices" 0 "delta" "tool_calls" 0)
+                 => (lambda (call)
+                      (let ((args (field call "function" "arguments")))
+                        (list 'tool (or (field call "index") 0) (field call "id") (field call "function" "name")
+                              (if (string? args) args "")))))
                 ((string? (field json "choices" 0 "delta" "content"))
                  (cons 'text (field json "choices" 0 "delta" "content")))
                 (else #f))))))

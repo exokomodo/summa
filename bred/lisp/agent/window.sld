@@ -10,7 +10,9 @@
           agent-input
           agent-messages
           agent-conversations
-          agent-goto-code-block!)
+          agent-goto-code-block!
+          agent-pre-approve-tools!
+          agent-set-max-tool-rounds!)
   (import (scheme base)
           (scheme char)
           (scheme cxr)
@@ -20,17 +22,26 @@
           (scheme repl)
           (scheme write)
           (bred core)
+          (summa json)
           (bred http)
-          (agent provider))
+          (agent provider)
+          (agent tools))
   (begin
     (define buffer "*agent*")
     (define separator "──── RET or C-c C-c send · C-c C-k cancel · C-c C-a apply code ────")
 
+    ; messages is a list of (role . text), oldest first. Role "tool" is a [tool] line from the transcript, which is
+    ; shown but not sent. system is the system prompt, built when the conversation first sends, and allowed the tools
+    ; the user said to always allow in it.
     (define-record-type <conversation>
-      (make-conversation name messages)
+      (new-conversation name messages system allowed)
       conversation?
       (name conversation-name)
-      (messages conversation-messages set-conversation-messages!)) ; list of (role . text), oldest first
+      (messages conversation-messages set-conversation-messages!)
+      (system conversation-system set-conversation-system!)
+      (allowed conversation-allowed set-conversation-allowed!))
+
+    (define (make-conversation name messages) (new-conversation name messages #f '()))
 
     (define conversations (list (make-conversation "chat 1" '())))
     (define conversation (car conversations))
@@ -44,6 +55,17 @@
     ; Where the transcript ends: the separator line comes right after it, then the input.
     (define tail-line 1)
     (define tail-col 0)
+
+    ; Tool use within one turn: the user's message, then rounds of model replies and the tool calls they make.
+    (define max-rounds 10)  ; consecutive rounds with tool calls before the turn is stopped
+    (define pre-approved '()) ; tools that never ask
+    (define waiting #f)     ; asking the user about a tool call
+    (define turn 0)         ; bumped by each send and cancel, so answers to an old prompt do nothing
+    (define rounds 0)
+    (define calls '())      ; calls streaming in, newest first, each #(index id name argument-chunks)
+    (define exchange '())   ; this turn's calls and results, sent with the next round
+    (define texts '())      ; this turn's reply texts, newest first
+    (define tool-log '())   ; this turn's [tool] lines, newest first
 
     ; ── Strings ──
 
@@ -153,10 +175,13 @@
         (bred/delete-region!)))
 
     (define (insert-message! role text)
-      (bred/insert! (if (string=? role "user") "\n\nYou:\n" "\n\nAssistant:\n"))
-      (let ((line (bred/point-line)))
-        (bred/insert! text)
-        (if (string=? role "assistant") (add-code-buttons! text line))))
+      (if (string=? role "tool")
+          (bred/insert! (string-append "\n" text))
+          (begin
+            (bred/insert! (if (string=? role "user") "\n\nYou:\n" "\n\nAssistant:\n"))
+            (let ((line (bred/point-line)))
+              (bred/insert! text)
+              (if (string=? role "assistant") (add-code-buttons! text line))))))
 
     ; Rebuilds the buffer from the conversation, keeping what was typed.
     (define (render!)
@@ -184,26 +209,48 @@
             (bred/set-point! (if (> line old) (+ line (- tail-line old)) line) col)))))
 
     (define (agent-open!)
-      (in-agent (lambda () (if (not handle) (render!))))
+      (in-agent (lambda () (if (not (agent-busy?)) (render!))))
       (bred/select-window! (agent-window))
       (bred/set-point! (bred/line-count) 1000000)
       #t)
 
     ; ── Talking ──
 
-    (define (agent-busy?) (and handle #t))
+    (define (agent-busy?) (or (and handle #t) waiting))
 
     (define (fail! message)
       (set! handle #f)
+      (set! waiting #f)
       (append! (string-append "\n[error] " message "\n"))
       (in-agent (lambda () (input-start!) (bred/insert! pending)))
       (bred/message! (string-append "agent: " message)))
 
+    ; The turn's reply texts, oldest first, with a blank line between them.
+    (define (turn-text)
+      (let loop ((ts (reverse texts)) (out ""))
+        (cond ((null? ts) out)
+              ((string=? (car ts) "") (loop (cdr ts) out))
+              ((string=? out "") (loop (cdr ts) (car ts)))
+              (else (loop (cdr ts) (string-append out "\n\n" (car ts)))))))
+
+    ; Keeps the turn in the conversation. When the model only called tools, the [tool] lines stand in for its reply.
+    (define (record-turn!)
+      (let ((text (turn-text))
+            (log (reverse tool-log)))
+        (set-conversation-messages! conversation
+          (append (conversation-messages conversation)
+                  (list (cons "user" pending))
+                  (map (lambda (line) (cons "tool" line)) log)
+                  (list (cons "assistant"
+                              (if (and (string=? text "") (pair? log))
+                                  (apply string-append (map (lambda (line) (string-append line "\n")) log))
+                                  text)))))))
+
     (define (finish!)
       (let ((text (join reply)))
         (set! handle #f)
-        (set-conversation-messages! conversation
-          (append (conversation-messages conversation) (list (cons "user" pending) (cons "assistant" text))))
+        (set! texts (cons text texts))
+        (record-turn!)
         (in-agent (lambda () (add-code-buttons! text reply-line)))))
 
     (define (status-hint status name)
@@ -213,65 +260,207 @@
             ((= status 429) "The provider is rate limiting you; wait a moment, then press RET.")
             (else "Press RET to send again.")))
 
+    (define (request-messages)
+      (append (let loop ((ms (conversation-messages conversation)))
+                (cond ((null? ms) '())
+                      ((string=? "tool" (caar ms)) (loop (cdr ms)))
+                      (else (cons (car ms) (loop (cdr ms))))))
+              (list (cons "user" pending))
+              exchange))
+
+    (define (conversation-system!)
+      (or (conversation-system conversation)
+          (let ((text (in-other-window agent-system-prompt)))
+            (set-conversation-system! conversation text)
+            text)))
+
     (define (agent-send!)
       (let ((text (trim (in-agent current-input)))
             (p (agent-provider)))
         (cond
-          (handle (bred/message! "A reply is still streaming; C-c C-k cancels it"))
+          ((agent-busy?) (bred/message! "A reply is still streaming; C-c C-k cancels it"))
           ((string=? text "") (bred/message! "Type a message below the line first"))
           ((not p)
            (append! "\n\n[error] No provider is registered. Run M-x agent-register-provider, or see the top of this buffer.\n"))
           (else
-           (let ((name (agent-provider-name p))
-                 (done? #f)
-                 (problem #f))
-             (in-agent clear-input!)
-             (append! (string-append "\n\nYou:\n" text "\n\nAssistant:\n"))
-             (set! reply-line tail-line)
-             (set! reply '())
-             (set! pending text)
-             (guard (e (#t (fail! (error-text e))))
-               (set! handle
-                 (agent-start-request
-                   http-stream p (append (conversation-messages conversation) (list (cons "user" text)))
-                   #:on-event
-                   (lambda (event)
-                     (let ((ev (agent-parse-event (agent-provider-style p) event)))
-                       (cond ((not ev) #f)
-                             ((eq? (car ev) 'text) (set! reply (cons (cdr ev) reply)) (append! (cdr ev)))
-                             ((eq? (car ev) 'done) (set! done? #t))
-                             (else (set! problem (cdr ev))))))
-                   #:on-done
-                   (lambda (response)
-                     (let ((status (cdr (assq 'status response))))
-                       (cond
-                         ((not (<= 200 status 299))
-                          (fail! (string-append "HTTP " (number->string status) " from " name ": "
-                                                (agent-error-message (cdr (assq 'body response))) ". "
-                                                (status-hint status name))))
-                         (problem (fail! (string-append name " reported an error: " problem
-                                                        ". Press RET to send again.")))
-                         ((not done?)
-                          (fail! (string-append "The connection to " name " closed before the reply finished. "
-                                                "Your message is back in the input; press RET to send it again.")))
-                         (else (finish!)))))
-                   #:on-error
-                   (lambda (err)
-                     (fail! (string-append "Could not reach " (agent-provider-endpoint p) ": "
-                                           (cdr (assq 'message err))
-                                           ". Check the URL and that the server is running, then press RET.")))))))))))
+           (in-agent clear-input!)
+           (append! (string-append "\n\nYou:\n" text "\n\nAssistant:\n"))
+           (set! pending text)
+           (set! turn (+ turn 1))
+           (set! rounds 0)
+           (set! exchange '())
+           (set! texts '())
+           (set! tool-log '())
+           (guard (e (#t (fail! (error-text e))))
+             (send-round! p))))))
+
+    (define (send-round! p)
+      (let ((name (agent-provider-name p))
+            (done? #f)
+            (problem #f))
+        (set! reply-line tail-line)
+        (set! reply '())
+        (set! calls '())
+        (guard (e (#t (fail! (error-text e))))
+          (set! handle
+            (agent-start-request
+              http-stream p (conversation-system!) (agent-tool-specs) (request-messages)
+              #:on-event
+              (lambda (event)
+                (let ((ev (agent-parse-event (agent-provider-style p) event)))
+                  (cond ((not ev) #f)
+                        ((eq? (car ev) 'text) (set! reply (cons (cdr ev) reply)) (append! (cdr ev)))
+                        ((eq? (car ev) 'tool) (apply note-call! (cdr ev)))
+                        ((eq? (car ev) 'done) (set! done? #t))
+                        (else (set! problem (cdr ev))))))
+              #:on-done
+              (lambda (response)
+                (let ((status (cdr (assq 'status response))))
+                  (cond
+                    ((not (<= 200 status 299))
+                     (fail! (string-append "HTTP " (number->string status) " from " name ": "
+                                           (agent-error-message (cdr (assq 'body response))) ". "
+                                           (status-hint status name))))
+                    (problem (fail! (string-append name " reported an error: " problem
+                                                   ". Press RET to send again.")))
+                    ((not done?)
+                     (fail! (string-append "The connection to " name " closed before the reply finished. "
+                                           "Your message is back in the input; press RET to send it again.")))
+                    ((pair? calls) (run-calls! p))
+                    (else (finish!)))))
+              #:on-error
+              (lambda (err)
+                (fail! (string-append "Could not reach " (agent-provider-endpoint p) ": "
+                                      (cdr (assq 'message err))
+                                      ". Check the URL and that the server is running, then press RET."))))))))
+
+    ; ── Tool calls ──
+
+    (define (agent-set-max-tool-rounds! n) (set! max-rounds n) #t)
+    (define (agent-pre-approve-tools! names) (set! pre-approved names) #t)
+
+    (define refusal
+      "The user denied this tool call, so nothing was changed. Do not repeat it; ask the user what they want instead.")
+
+    (define (note-call! index id name args)
+      (let ((c (let loop ((cs calls))
+                 (cond ((null? cs) #f)
+                       ((eqv? index (vector-ref (car cs) 0)) (car cs))
+                       (else (loop (cdr cs)))))))
+        (if c
+            (begin
+              (if (string? id) (vector-set! c 1 id))
+              (if (string? name) (vector-set! c 2 name))
+              (vector-set! c 3 (cons args (vector-ref c 3))))
+            (set! calls (cons (vector index
+                                      (if (string? id) id (string-append "call_" (number->string (length calls))))
+                                      (if (string? name) name "")
+                                      (list args))
+                              calls)))))
+
+    ; Runs thunk with a window other than *agent* selected, so a tool that opens or switches buffers leaves the
+    ; transcript where it is.
+    (define (in-other-window thunk)
+      (let ((from (bred/selected-window)))
+        (let loop ((ws (bred/window-list)))
+          (cond ((null? ws) (thunk))
+                ((equal? buffer (bred/window-buffer (car ws))) (loop (cdr ws)))
+                (else (dynamic-wind
+                        (lambda () (bred/select-window! (car ws)))
+                        thunk
+                        (lambda () (if (memv from (bred/window-list)) (bred/select-window! from)))))))))
+
+    (define (short text n)
+      (let* ((at (string-find text "\n"))
+             (line (if at (substring text 0 at) text)))
+        (if (> (string-length line) n) (string-append (substring line 0 n) "...") line)))
+
+    (define (log! line)
+      (set! tool-log (cons line tool-log))
+      (append! (string-append "\n" line "\n")))
+
+    (define (parse-arguments text)
+      (if (string=? (trim text) "")
+          '()
+          (let ((v (guard (e (#t 'invalid)) (string->json text))))
+            (if (list? v) v 'invalid))))
+
+    ; A command that saves or writes files outside the extension directory: always asked about.
+    ; ponytail: matched by name; a command that writes files under another name is only as safe as run_command's
+    ; approval.
+    (define (writes-files? name args)
+      (let ((cmd (and (string=? name "run_command") (list? args) (assoc "name" args))))
+        (and cmd (string? (cdr cmd)) (or (string-find (cdr cmd) "save") (string-find (cdr cmd) "write")) #t)))
+
+    ; Calls k with #t when the call may run. C-g at the prompt cancels the whole turn.
+    (define (approve name args k)
+      (let ((can-always? (not (writes-files? name args)))
+            (my turn))
+        (if (or (not (agent-tool-changes-state? name))
+                (and can-always? (or (member name pre-approved) (member name (conversation-allowed conversation)))))
+            (k #t)
+            (bred/read-char
+              (string-append "Allow " name "? y yes, n no" (if can-always? ", a always in this conversation" "")
+                             " (C-g stops): ")
+              (lambda (c)
+                (when (= my turn)
+                  (let ((c (string-downcase c)))
+                    (cond ((string=? c "y") (k #t))
+                          ((and can-always? (string=? c "a"))
+                           (set-conversation-allowed! conversation (cons name (conversation-allowed conversation)))
+                           (k #t))
+                          (else (k #f))))))
+              #:on-cancel (lambda () (if (= my turn) (agent-cancel!)))))))
+
+    (define (run-calls! p)
+      (let ((cs (map (lambda (c) (list (vector-ref c 1) (vector-ref c 2) (join (vector-ref c 3)))) (reverse calls)))
+            (text (join reply))
+            (my turn))
+        (set! handle #f)
+        (set! waiting #t)
+        (set! texts (cons text texts))
+        (let loop ((rest cs) (results '()))
+          (cond
+            ((not (= my turn)) #f)
+            ((null? rest)
+             (set! waiting #f)
+             (set! exchange (append exchange (list (list 'tool-calls text cs) (list 'tool-results (reverse results)))))
+             (set! rounds (+ rounds 1))
+             (if (< rounds max-rounds)
+                 (send-round! p)
+                 (begin
+                   (record-turn!)
+                   (append! (string-append "\n[stopped] after " (number->string rounds)
+                                           " tool rounds in a row, the most allowed (agent-set-max-tool-rounds!). "
+                                           "Send a message to let it go on.\n")))))
+            (else
+             (let* ((c (car rest))
+                    (name (cadr c))
+                    (args (parse-arguments (caddr c))))
+               (log! (string-append "[tool] " name " " (short (caddr c) 100)))
+               (approve name args
+                 (lambda (ok)
+                   (let ((r (cond ((not ok) (cons #f refusal))
+                                  ((eq? args 'invalid) (cons #f "the arguments are not valid JSON"))
+                                  (else (in-other-window (lambda () (agent-run-tool name args)))))))
+                     (log! (cond ((not ok) "[denied]")
+                                 ((car r) (string-append "[tool] ok: " (short (cdr r) 160)))
+                                 (else (string-append "[tool] error: " (short (cdr r) 160)))))
+                     (loop (cdr rest) (cons (list (car c) (car r) (cdr r)) results)))))))))))
 
     (define (agent-cancel!)
-      (if (not handle)
+      (if (not (agent-busy?))
           (bred/message! "No reply is streaming")
-          (let ((text (join reply)))
-            (http-cancel! handle)
+          (begin
+            (when handle
+              (http-cancel! handle)
+              (set! texts (cons (join reply) texts)))
             (set! handle #f)
-            (if (string=? text "")
+            (set! waiting #f)
+            (set! turn (+ turn 1))
+            (if (and (string=? (turn-text) "") (null? tool-log))
                 (in-agent (lambda () (input-start!) (bred/insert! pending)))
-                (set-conversation-messages! conversation
-                  (append (conversation-messages conversation)
-                          (list (cons "user" pending) (cons "assistant" text)))))
+                (record-turn!))
             (append! "\n[canceled]\n")
             (bred/message! "Canceled the reply"))))
 
@@ -352,7 +541,7 @@
     ; ── Conversations ──
 
     (define (idle?)
-      (or (not handle) (begin (bred/message! "Wait for the reply, or cancel it with C-c C-k") #f)))
+      (or (not (agent-busy?)) (begin (bred/message! "Wait for the reply, or cancel it with C-c C-k") #f)))
 
     (define (switch-to! c)
       (set! conversation c)
@@ -406,7 +595,7 @@
       (and (list? ms)
            (let loop ((ms ms))
              (or (null? ms)
-                 (and (pair? (car ms)) (member (caar ms) '("user" "assistant")) (string? (cdar ms))
+                 (and (pair? (car ms)) (member (caar ms) '("user" "assistant" "tool")) (string? (cdar ms))
                       (loop (cdr ms)))))))
 
     (define (load-conversation!)
@@ -422,7 +611,7 @@
     ; ── Providers ──
 
     (define (refresh!)
-      (if (and (not handle) (member buffer (bred/buffer-list))) (in-agent render!)))
+      (if (and (not (agent-busy?)) (member buffer (bred/buffer-list))) (in-agent render!)))
 
     (define (select-provider!)
       (if (null? (agent-providers))
@@ -477,6 +666,7 @@
 
     (define (agent-install! . env)
       (set! eval-env (if (pair? env) (car env) (interaction-environment)))
+      (agent-tools-set-env! eval-env)
       (bred/define-face! 'agent-role #:inherit 'keyword #:bold #t)
       (bred/define-face! 'agent-code #:inherit 'string)
       (bred/define-face! 'agent-heading #:inherit 'type #:bold #t)
@@ -490,7 +680,8 @@
       (bred/define-highlighter! "Agent"
         (list (list "^```" 'agent-code #:end "```")
               '("^(?:You|Assistant):$" agent-role)
-              '("^\\[(?:error|canceled)\\].*" agent-error)
+              '("^\\[(?:error|canceled|stopped|denied)\\].*" agent-error)
+              '("^\\[tool\\].*" comment)
               (list (string-append "^" (substring separator 0 4) ".*") 'comment)
               '("^#{1,6} .*" agent-heading)
               '("`[^`]+`" agent-code)
