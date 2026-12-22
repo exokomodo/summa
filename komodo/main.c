@@ -234,11 +234,14 @@ int main(int argc, char** argv) {
         return rc;
     }
 
-    int exit_code = 0;
+    /* A cartridge's (exit n) ends the run once the current hook returns; n becomes the process status. */
+    int  exit_code   = 0;
+    int  cart_code   = 0;
+    bool cart_exited = km_cartridge_exit_requested(cart, &cart_code);
     if (headless) {
         if (frames <= 0)
             frames = 1;
-        for (int64_t f = 0; f < frames; ++f) {
+        for (int64_t f = 0; f < frames && !cart_exited; ++f) {
             if (has_replay && (size_t)f < replay_log.count) {
                 km_replay_apply_frame(&replay_log, (size_t)f, &engine);
             }
@@ -251,6 +254,7 @@ int main(int argc, char** argv) {
                 exit_code = 1;
                 break;
             }
+            cart_exited = km_cartridge_exit_requested(cart, &cart_code);
         }
         if (exit_code == 0 && capture_path) {
             if (!km_png_write_file(&engine.fb, capture_path)) {
@@ -277,7 +281,7 @@ int main(int argc, char** argv) {
                 km_window_set_shaders(win, c_vs, c_fs, err, sizeof(err));
             }
             int64_t f = 0;
-            while (!engine.quit_requested && (frames < 0 || f < frames)) {
+            while (!cart_exited && !engine.quit_requested && (frames < 0 || f < frames)) {
                 km_window_poll(win, &engine);
                 if (engine.quit_requested)
                     break;
@@ -292,6 +296,7 @@ int main(int argc, char** argv) {
                     exit_code = 1;
                     break;
                 }
+                cart_exited = km_cartridge_exit_requested(cart, &cart_code);
                 if (!km_window_present(win, &engine, err, sizeof(err))) {
                     fprintf(stderr, "Present error: %s\n", err);
                     exit_code = 1;
@@ -324,5 +329,5 @@ int main(int argc, char** argv) {
     km_replay_free(&replay_log);
     km_cartridge_destroy(cart);
     km_engine_free(&engine);
-    return exit_code;
+    return exit_code != 0 ? exit_code : cart_code;
 }

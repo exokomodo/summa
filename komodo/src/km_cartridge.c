@@ -39,6 +39,8 @@ struct KmCartridge {
     float                  ui_scroll_slots[KM_UI_SCROLL_STACK_CAP];
     char                   last_host_err[256];
     bool                   host_locked;
+    bool                   exited;
+    int                    exit_code;
 };
 
 static char* km_cstr_dup(const char* s) {
@@ -2619,8 +2621,20 @@ bool km_cartridge_register_binding(
     return true;
 }
 
+/* The interpreter clears its exit flag when the next evaluation starts, so latch it on the cartridge right after each
+ * one whose `exit` should end the run. */
+static void km_latch_exit(KmCartridge* cart) {
+    int code = 0;
+    if (!cart->exited && summa_scheme_did_exit(&code)) {
+        cart->exited    = true;
+        cart->exit_code = code;
+    }
+}
+
 static bool km_call_optional_proc(
     KmCartridge* cart, SummaSchemeSymbolName sym, bool has_arg, double arg_val, char* err_buf, size_t err_cap) {
+    if (cart->exited)
+        return true;
     SummaSchemeBinding b   = {};
     SummaSchemeError   err = summa_scheme_environment_get_name(cart->env, sym, &b);
     if (err.had)
@@ -2636,6 +2650,7 @@ static bool km_call_optional_proc(
     }
     SummaSchemeValue res = {};
     err                  = summa_scheme_call_procedure(cart->env, b.value.value.procedure, &args, &res);
+    km_latch_exit(cart);
     summa_list_dispose(&args);
     summa_scheme_value_free(&res);
     if (err.had) {
@@ -2652,6 +2667,7 @@ bool km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf
     }
     SummaSchemeValue out = {};
     SummaSchemeError err = summa_scheme_eval_cstr(cart->env, source, &out);
+    km_latch_exit(cart);
     summa_scheme_value_free(&out);
     if (err.had) {
         km_set_err(err_buf, err_cap, err.message);
@@ -2787,6 +2803,7 @@ bool km_cartridge_load_file_atomic(
         line                       = forms[i].line;
         SummaSchemeValue       res = {};
         const SummaSchemeError err = summa_scheme_evaluate(cart->env, forms[i].form, &res);
+        km_latch_exit(cart);
         if (err.had) {
             km_set_err(err_buf, err_cap, err.message);
             ok = false;
@@ -3113,6 +3130,14 @@ bool km_cartridge_step(KmCartridge* cart, float dt, bool rasterize, char* err_bu
     }
     km_engine_end_step(cart->engine, rasterize);
     return ok;
+}
+
+bool km_cartridge_exit_requested(const KmCartridge* cart, int* out_code) {
+    if (!cart || !cart->exited)
+        return false;
+    if (out_code)
+        *out_code = cart->exit_code;
+    return true;
 }
 
 bool km_cartridge_has_custom_shader(const KmCartridge* cart, const char** out_vert_src, const char** out_frag_src) {

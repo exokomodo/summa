@@ -6,6 +6,14 @@ Cartridges define optional lifecycle hooks:
 - `(km-update dt)` — fixed-timestep simulation hook.
 - `(km-draw)` — records draw and immediate-mode UI commands for the current frame.
 
+## Quitting
+
+`(exit [obj])` and `(emergency-exit [obj])` from `(scheme process-context)` end the run, whether called at top level
+or from a hook. The current form or hook stops, no later hook runs, and `komodo run` closes its window (if any), shuts
+down normally, and returns the status: `(exit)` and `(exit #t)` give 0, `(exit #f)` gives 1, and `(exit n)` gives `n`.
+A cartridge embedded in another host, or driven by `komodo mcp`, never ends the host process; the host reads the
+request with `km_cartridge_exit_requested(cart, &code)`, and `km_cartridge_step` calls no more hooks afterward.
+
 ## Core Bindings
 
 - **Engine**: `(km/width)`, `(km/height)`, `(km/frame)`, `(km/dt)`, `(km/time)`, `(km/seed)`

@@ -177,6 +177,9 @@ bool km_cartridge_eval_capture(KmCartridge* cart,
                                char*        err_buf,
                                size_t       err_cap);
 bool km_cartridge_step(KmCartridge* cart, float dt, bool rasterize, char* err_buf, size_t err_cap);
+/* True once the cartridge has called `exit` or `emergency-exit` while loading or from a lifecycle hook; `out_code`
+ * gets the requested process status. From then on km_cartridge_step calls no more hooks. */
+bool km_cartridge_exit_requested(const KmCartridge* cart, int* out_code);
 bool km_cartridge_has_custom_shader(const KmCartridge* cart, const char** out_vert_src, const char** out_frag_src);
 
 #endif /* KOMODO_KM_CARTRIDGE_H */
