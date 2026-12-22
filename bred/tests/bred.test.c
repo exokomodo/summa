@@ -1454,6 +1454,57 @@ static void test_mouse_focus_cursor_selection_scroll_and_divider(void) {
     km_engine_free(&eng);
 }
 
+static void drag_step(KmEngine* eng, BredEditor* ed, float x, float y, bool down) {
+    km_engine_inject_mouse(eng, x, y, KM_MOUSE_LEFT, down);
+    km_engine_begin_step(eng, 0.016f);
+    bred_editor_update(ed, &eng->input);
+    km_engine_end_step(eng, false);
+}
+
+/* Background work (an agent streaming into a side window) must not cancel or undo a divider drag. */
+static void test_side_divider_drag_survives_background_work(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 900, 600, 1));
+    BredEditor ed = {0};
+    SUMMA_TEST_ASSERT(bred_editor_init(&ed, &eng));
+
+    const size_t agent = bred_editor_find_or_create_buffer(&ed, "*agent*");
+    SUMMA_TEST_ASSERT(bred_editor_display_side_buffer(&ed, agent, BRED_SIDE_RIGHT, 2) != 0);
+    BredSplitNode* dock = bred_split_dock_node(ed.split_root, BRED_SIDE_RIGHT);
+    SUMMA_TEST_ASSERT(dock != nullptr);
+    const float r0 = dock->ratio;
+    SUMMA_TEST_ASSERT(r0 > 0.87f);
+    const float y = dock->rect.y + dock->rect.h * 0.5f;
+    const float x = dock->rect.x + dock->rect.w * r0;
+
+    /* A narrow side window can be dragged a little without snapping to the ordinary-window limit. */
+    drag_step(&eng, &ed, x, y, true);
+    SUMMA_TEST_ASSERT(ed.mouse_drag_divider == dock);
+    drag_step(&eng, &ed, x - 9.0f, y, true);
+    SUMMA_TEST_ASSERT(fabsf(dock->ratio - (r0 - 9.0f / dock->rect.w)) < 0.005f);
+
+    /* The agent shows its buffer again and selects its window back and forth between frames. */
+    const float dragged = dock->ratio;
+    SUMMA_TEST_ASSERT(bred_editor_display_side_buffer(&ed, agent, BRED_SIDE_RIGHT, 2) != 0);
+    SUMMA_TEST_ASSERT(fabsf(dock->ratio - dragged) < 0.0001f);
+    const size_t from = ed.active_pane;
+    SUMMA_TEST_ASSERT(bred_editor_select_window(&ed, ed.pane_count - 1u));
+    SUMMA_TEST_ASSERT(bred_editor_select_window(&ed, from));
+
+    /* Another side window opening mid-drag leaves the drag in hand. */
+    const size_t log = bred_editor_find_or_create_buffer(&ed, "*log*");
+    SUMMA_TEST_ASSERT(bred_editor_display_side_buffer(&ed, log, BRED_SIDE_BOTTOM, 4) != 0);
+    SUMMA_TEST_ASSERT(ed.mouse_drag_divider == dock);
+
+    drag_step(&eng, &ed, x - 300.0f, y, true);
+    SUMMA_TEST_ASSERT(fabsf(dock->ratio - (x - 300.0f - dock->rect.x) / dock->rect.w) < 0.005f);
+    drag_step(&eng, &ed, x - 300.0f, y, false);
+    SUMMA_TEST_ASSERT(ed.mouse_drag_divider == nullptr);
+
+    bred_editor_free(&ed);
+    km_engine_free(&eng);
+}
+
 static void test_sexpr_scanner_edge_cases(void) {
     BredBuffer buf = {0};
     SUMMA_TEST_ASSERT(bred_buffer_init(&buf, "*sexpr*"));
@@ -7841,6 +7892,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_mark_region_kill_ring_and_clipboard);
     SUMMA_TEST_RUN(test_isearch_query_replace_and_goto_line);
     SUMMA_TEST_RUN(test_mouse_focus_cursor_selection_scroll_and_divider);
+    SUMMA_TEST_RUN(test_side_divider_drag_survives_background_work);
     SUMMA_TEST_RUN(test_sexpr_scanner_edge_cases);
     SUMMA_TEST_RUN(test_disk_scheme_runtime_typed_api_and_hooks);
     SUMMA_TEST_RUN(test_scheme_defcmd_describe_bindings_and_ttf);

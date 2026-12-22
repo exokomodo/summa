@@ -397,17 +397,20 @@ size_t bred_editor_display_side_buffer(BredEditor* ed, size_t buf_idx, BredSide 
     size_t idx = 0;
     while (idx < ed->pane_count && ed->panes[idx].side != side)
         idx++;
-    if (idx == ed->pane_count) {
-        ed->mouse_drag_divider = nullptr;
+    /* Docking wraps the root without freeing a node, so a divider drag in progress stays valid. */
+    const bool fresh = idx == ed->pane_count;
+    if (fresh) {
         if (!bred_panes_ensure_cap(ed, ed->pane_count + 1u) ||
             !bred_split_dock(&ed->split_root, side, ed->next_pane_id))
             return 0;
         ed->panes[ed->pane_count++] = (BredPane){.id = ed->next_pane_id++, .side = side};
     }
+    /* Showing the same buffer again (an agent streaming into its panel) keeps the size the user dragged it to. */
+    const bool resize = fresh || ed->panes[idx].buffer_idx != buf_idx;
     bred_editor_set_window_buffer(ed, idx, buf_idx);
     bred_editor_ensure_layout(ed);
     BredSplitNode* node = bred_split_dock_node(ed->split_root, side);
-    if (size > 0 && node) {
+    if (size > 0 && resize && node) {
         /* ponytail: stored as a share of the frame, so the panel scales when the frame is resized. */
         const BredBuffer*       buf   = &ed->buffers[buf_idx];
         const BredGutterMetrics gm    = bred_editor_gutter_metrics(ed, buf);

@@ -6,9 +6,13 @@ static float bred_clamp_ratio(float r) {
     return fminf(fmaxf(r, 0.15f), 0.85f);
 }
 
-static float bred_node_ratio(const BredSplitNode* node) {
+float bred_split_clamp_node_ratio(const BredSplitNode* node, float r) {
     /* A side window may be a few columns wide or a few lines tall. */
-    return node->dock == BRED_SIDE_NONE ? bred_clamp_ratio(node->ratio) : fminf(fmaxf(node->ratio, 0.02f), 0.98f);
+    return node->dock == BRED_SIDE_NONE ? bred_clamp_ratio(r) : fminf(fmaxf(r, 0.02f), 0.98f);
+}
+
+static float bred_node_ratio(const BredSplitNode* node) {
+    return bred_split_clamp_node_ratio(node, node->ratio);
 }
 
 BredSplitNode* bred_split_make_leaf(size_t pane_id) {

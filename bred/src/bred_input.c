@@ -288,11 +288,7 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
             } else if (d->dir == BRED_SPLIT_BELOW && d->rect.h > 1.0f) {
                 r = (my - d->rect.y) / d->rect.h;
             }
-            if (r < 0.15f)
-                r = 0.15f;
-            if (r > 0.85f)
-                r = 0.85f;
-            d->ratio = r;
+            d->ratio = bred_split_clamp_node_ratio(d, r);
             bred_editor_ensure_layout(ed);
             return true;
         }
