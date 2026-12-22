@@ -16,3 +16,4 @@
 (bred/load-file "keybindings.scm")
 (bred/load-file "scratch.scm")
 (bred/load-file "bagit/main.scm")
+(bred/load-file "file-tree.scm")

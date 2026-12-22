@@ -11,6 +11,11 @@ C23 + `summa/scheme` daily-driver Emacs-inspired editor rendered via Komodo (`//
 - Directory browser (`C-x d` / `M-x dired`) with permissions/type/size formatting, navigation (`n`/`p`),
   open/descend (`RET`), parent (`^`), refresh (`g`), mkdir (`+`), and delete (`D` with confirmation), plus
   live fuzzy project file finder (`C-x p f` / `M-x project-find-file`) skipping `.git` and `bazel-*`.
+- File tree sidebar (`M-x file-tree`), a docked `*file-tree*` explorer rooted at the project root: expand and
+  collapse directories inline (`RET`/`TAB`/click, `l`/`h`), open files in the editing window or a split (`|`/`-`),
+  reveal the current file (`R`), create (`a` file, `A`/`+` directory), rename (`r`), delete (`d`, with confirmation),
+  refresh (`g`), show dotfiles and `.gitignore`'d entries (`.`/`H`), and change the root (`C`, `^` up). Written in
+  Scheme in `bred/lisp/file-tree.scm`.
 - Project search (`M-x grep`) and compilation runner (`M-x compile`) capturing stdout/stderr into
   read-only `*grep*` / `*compilation*` buffers with diagnostic parsing, inline gutter markers and line
   highlights, echo on point hover, and jump-to-error (`RET`, ``C-x ` ``, `M-n`, `M-p`). Dired, grep, compile,
@@ -74,6 +79,7 @@ bazel test //bred/...
 | `C-h b` / `k` / `f` / `a`                    | `describe-*` / `apropos`       | Inspect bindings and commands              |
 | `C-x d`                                      | `dired`                        | Browse directory (`n`/`p`/`^`/`+`/`D`)     |
 | `C-x p f` / `Cmd-p`                          | `project-find-file`            | Fuzzy find file under workspace root       |
+| `M-x file-tree`                              | `file-tree`                    | Toggle the docked file tree sidebar        |
 | `M-x grep`                                   | `grep`                         | Search project text files into `*grep*`    |
 | `M-x compile`                                | `compile`                      | Run shell build command into buffer        |
 | ``C-x ` ``                                   | `next-error`                   | Jump to next grep/compile diagnostic       |
