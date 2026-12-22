@@ -106,6 +106,9 @@ void test_scheme_numbers_gcd_lcm_num_den_div_expt_square(void) {
     assert_prints("(list (expt 2 10) (expt 2/3 -2) (expt 0 0) (expt 0.0 0) "
                   "(< (magnitude (- (expt -1+0i 1/2) 0+1i)) 1e-12) (square 3/4))",
                   "(1024 9/4 1 1.0 #t 9/16)");
+    assert_prints("(list (square 2.0) (real? (square 2.0)) (< (square 2.0) 5) (square -3) (square 1.5) "
+                  "(square (expt 2 40)) (square 1+2i) (square 1.0+2.0i) (exact? (square 2.0)))",
+                  "(4.0 #t #t 9 2.25 1208925819614629174706176 -3+4i -3.0+4.0i #f)");
     assert_prints("(list (exact 1.5) (inexact 3/2) (inexact 1+1/2i) (exact 0.5-0.25i))",
                   "(3/2 1.5 1.0+0.5i 1/2-1/4i)");
 }
