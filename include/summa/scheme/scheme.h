@@ -8499,6 +8499,17 @@ static void summa_scheme_env_recycle(SummaSchemeEnvPool* pool, SummaSchemeEnviro
     }
 }
 
+/* A continuation resumes in its own frame's scope, not whatever scope the callee that produced the value left behind.
+ */
+static void
+summa_scheme_env_restore(SummaSchemeEnvPool* pool, SummaSchemeEnvironment* io_cur, SummaSchemeEnvironment env) {
+    if (env != *io_cur) {
+        const SummaSchemeEnvironment e = summa_scheme_environment_acquire(env);
+        summa_scheme_env_recycle(pool, *io_cur);
+        *io_cur = e;
+    }
+}
+
 static void summa_scheme_env_pool_drain(SummaSchemeEnvPool* pool) {
     for (size_t i = 0; i < pool->count; i++) {
         free(summa_scheme_environment_ref(pool->items[i]));
@@ -40978,6 +40989,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             if (result_err.had) {
                 goto raise_err_label;
             }
+            summa_scheme_env_restore(&env_pool, &cur_env, k->env);
             SummaSchemeContFrame f  = summa_scheme_cont_frame_cow_ex(&k, &frame_pool);
             SummaSchemeValue     cp = {};
             summa_scheme_value_copy_fast(&cp, &cur_val);
@@ -41020,6 +41032,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             if (result_err.had) {
                 goto raise_err_label;
             }
+            summa_scheme_env_restore(&env_pool, &cur_env, k->env);
             const SummaList meta = k->a.value.vector.value;
             const SummaList tvec = meta->value[2].value.vector.value;
             if (summa_scheme_truthy(&cur_val)) {
@@ -41079,6 +41092,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             continue;
         }
         case SUMMA_CONT_DO_CMDS: {
+            summa_scheme_env_restore(&env_pool, &cur_env, k->env);
             SummaSchemeContFrame f    = summa_scheme_cont_frame_cow_ex(&k, &frame_pool);
             const SummaList      meta = f->a.value.vector.value;
             const SummaList      cvec = meta->value[3].value.vector.value;
@@ -41117,6 +41131,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             if (result_err.had) {
                 goto raise_err_label;
             }
+            summa_scheme_env_restore(&env_pool, &cur_env, k->env);
             SummaSchemeContFrame f    = summa_scheme_cont_frame_cow_ex(&k, &frame_pool);
             const SummaList      meta = f->a.value.vector.value;
             const SummaList      vvec = meta->value[0].value.vector.value;
@@ -41499,6 +41514,7 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             if (result_err.had) {
                 goto raise_err_label;
             }
+            summa_scheme_env_restore(&env_pool, &cur_env, k->env);
             SummaSchemeContFrame f = summa_scheme_cont_frame_cow_ex(&k, &frame_pool);
             if (f->substate == 0) {
                 if (cur_val.type != SummaSchemeParameterType) {
