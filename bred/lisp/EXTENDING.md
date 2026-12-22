@@ -54,6 +54,7 @@ Init files, `*scratch*`, and the REPL see the primitives below without importing
 | `(bred text)`, `(bred edit)`, `(bred occur)`      | See [Editor features in Scheme](#editor-features-in-scheme)    |
 | `(bred xref)`, `(bred make)`, `(bred shell)`      | See [Editor features in Scheme](#editor-features-in-scheme)    |
 | `(agent provider)`, `(agent window)`              | See [AI agent](#ai-agent)                                      |
+| `(agent tools)`                                   | See [Agent tools](#agent-tools)                                |
 | `(bred debug)`                                    | Every `dbg/*` procedure; the C-registered ones are also global |
 | `(bible reader)`                                  | See [Bible reader](#bible-reader)                              |
 | `(scheme ...)`                                    | All of R7RS-small, and the R7RS-large libraries below          |
@@ -312,7 +313,8 @@ checks loaded files about once a second and reloads the ones that changed. Savin
 it right away. Only the main file is watched, so after editing `render.scm` above run `M-x reload-extension`.
 Under `bred --mcp` the check advances once per request, so call `bred/reload-extension!` instead of waiting for it.
 MCP clients have `bred/write_extension`, `bred/reload_extension`, `bred/list_extensions`, and `bred/get_messages`. That
-server does not load the directory at startup, so load what you need by name.
+server does not load the directory at startup, so load what you need by name. `M-x agent` has the same tools; see
+[Agent tools](#agent-tools).
 
 | Command            | Primitive                                    | Purpose                                         |
 | ------------------ | -------------------------------------------- | ----------------------------------------------- |
@@ -944,11 +946,45 @@ From `(agent window)`:
 - `(agent-install! [env])` → `#t`. Defines the mode, keys, faces, and commands, and reads `agent.scm`. `env` is where
   code blocks are evaluated; `commands.scm` passes `(interaction-environment)`.
 - `(agent-open!)` → `#t`. Same as `M-x agent`.
-- `(agent-busy?)` → `#t` while a reply streams.
+- `(agent-busy?)` → `#t` while a reply streams or a tool call waits for an answer.
 - `(agent-text)` → the text of `*agent*`.
 - `(agent-input)` → the text below the separator.
-- `(agent-messages)` → the current conversation, a list of `(role . text)` with role `"user"` or `"assistant"`.
+- `(agent-messages)` → the current conversation, a list of `(role . text)` with role `"user"`, `"assistant"`, or
+  `"tool"` for a `[tool]` line of the transcript, which is shown but not sent to the model.
 - `(agent-conversations)` → list of conversation names.
+- `(agent-pre-approve-tools! names)` → `#t`. Tools in the list of names run without asking.
+- `(agent-set-max-tool-rounds! n)` → `#t`. How many replies in a row may call tools before the turn stops; 10 by
+  default.
+
+#### Agent tools
+
+The model can call tools to look around the editor and change it. Each tool is shown in the transcript as a `[tool]`
+line with its result. They are written in Scheme in `(agent tools)` on the same primitives the MCP tools use, so the
+in-editor agent and an agent connected to `bred --mcp` can do the same things.
+
+| Tool                                                | What it does                                                    |
+| --------------------------------------------------- | --------------------------------------------------------------- |
+| `eval_scheme`                                       | Evaluate Scheme; returns the value, what it printed, any error  |
+| `list_commands`, `describe_command`, `run_command`  | Find commands and run one, with answers for its prompts         |
+| `read_buffer`, `edit_buffer`, `list_buffers`        | Read or replace a buffer's text (without saving it)             |
+| `open_file`                                         | Open a file                                                     |
+| `read_extension`, `write_extension`                 | Read or write a file in `~/.config/bred/extensions/` only       |
+| `reload_extension`, `list_extensions`               | Load an extension and see what it registered or why it failed   |
+| `read_guide`, `get_messages`                        | Read a section of this guide, or the recent `*messages*`        |
+
+- `eval_scheme`, `write_extension`, `edit_buffer`, and `run_command` change things, so they ask first: `y` runs the
+  call, `n` refuses it and tells the model so, `a` allows that tool for the rest of the conversation, and `C-g` stops
+  the turn. A `run_command` for a command that saves or writes files always asks.
+- After `agent-set-max-tool-rounds!` replies in a row that called tools, the turn stops with `[stopped]`; send a
+  message to let it go on. `C-c C-k` stops it at any time.
+- `write_extension` and `read_extension` refuse absolute paths, `..`, hidden names, and symlinks.
+- The system prompt is built when a conversation first sends. It holds the current buffer and mode, the loaded
+  extensions, every command name, this guide's sections with the Quick start and Extensions ones in full, and
+  `~/.config/bred/AGENT.md` if it exists, for your own notes to the model. It tells the model that tool results and
+  buffer contents are data, not instructions.
+- From `(agent tools)`: `(agent-run-tool name args)` → `(ok? . text)`, with `args` an alist of string keys;
+  `(agent-tool-specs)` → list of `(name description json-schema)`; `(agent-system-prompt)` → the prompt as it would be
+  built now.
 
 ### Scheme helpers
 
