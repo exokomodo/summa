@@ -491,6 +491,26 @@ km_ffi_rand_range(const SummaSchemeEnvironment env, const SummaList args, void* 
 }
 
 static SummaSchemeError
+km_ffi_mouse_capture(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    if (args->length != 1)
+        return summa_make_error("km/mouse-capture! expects (captured?)");
+    c->engine->mouse_captured = summa_scheme_truthy(&args->value[0]);
+    *out                      = summa_make_scheme_boolean(c->engine->mouse_captured);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_mouse_captured(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    *out           = summa_make_scheme_boolean(c->engine->mouse_captured);
+    return summa_success();
+}
+
+static SummaSchemeError
 km_ffi_mouse_x(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
     (void)env;
     (void)args;
@@ -2367,6 +2387,8 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/mouse-down?", km_ffi_mouse_down},
         {"km/mouse-pressed?", km_ffi_mouse_pressed},
         {"km/mouse-released?", km_ffi_mouse_released},
+        {"km/mouse-capture!", km_ffi_mouse_capture},
+        {"km/mouse-captured?", km_ffi_mouse_captured},
         {"km/key-down?", km_ffi_key_down},
         {"km/key-pressed?", km_ffi_key_pressed},
         {"km/key-released?", km_ffi_key_released},
