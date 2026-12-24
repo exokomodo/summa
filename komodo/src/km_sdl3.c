@@ -106,6 +106,7 @@ struct KmWindow {
     KmGpuTexEntry            gpu_textures[KM_MAX_TEXTURES];
     bool                     frag_has_uniforms;
     bool                     frag_has_samplers;
+    bool                     mouse_captured;
     SDL_AudioStream*         audio_stream;
     KmTessellator            tess;
     float                    pixel_scale;
@@ -1388,6 +1389,16 @@ static uint32_t km_translate_sdl_mods(SDL_Keymod m) {
     return out;
 }
 
+static void km_window_sync_mouse_capture(KmWindow* win, const KmEngine* eng) {
+    if (!win || !win->window || !eng)
+        return;
+    if (win->mouse_captured != eng->mouse_captured) {
+        if (SDL_SetWindowRelativeMouseMode(win->window, eng->mouse_captured)) {
+            win->mouse_captured = eng->mouse_captured;
+        }
+    }
+}
+
 void km_window_poll(KmWindow* win, KmEngine* eng) {
     if (!win || !eng)
         return;
@@ -1405,7 +1416,8 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             memset(eng->input.keys_down, 0, sizeof(eng->input.keys_down));
             memset(eng->input.mouse_down, 0, sizeof(eng->input.mouse_down));
-            eng->input.mods = 0u;
+            eng->input.mods     = 0u;
+            eng->mouse_captured = false;
             break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
@@ -1467,6 +1479,7 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
     }
 
     km_window_sync_metrics(win, eng);
+    km_window_sync_mouse_capture(win, eng);
     if (win->audio_stream) {
         const int target_bytes = 2048 * 2 * (int)sizeof(float);
         while (SDL_GetAudioStreamQueued(win->audio_stream) < target_bytes) {
@@ -1493,6 +1506,7 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
 bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t err_cap) {
     if (!win || !win->gpu || !win->pipeline || !eng)
         return false;
+    km_window_sync_mouse_capture(win, eng);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(win->gpu);
     if (!cmd) {

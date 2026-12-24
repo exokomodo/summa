@@ -34,6 +34,7 @@ struct KmEngine {
     float          dt;
     bool           paused;
     bool           quit_requested;
+    bool           mouse_captured;
     KmRng          rng;
     KmInputState   input;
     KmDrawList     draw;
