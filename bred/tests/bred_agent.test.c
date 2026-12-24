@@ -149,14 +149,18 @@ static void start_server(AgentEnv* env) {
     SUMMA_TEST_ASSERT(eval(
         env,
         /* Scripted tool calls. The handler picks a round by counting the tool results in the request. */
+        /* memv skips to each candidate natively. Looking at every character of a 15 KB request in Scheme takes about
+         * half a second under ASan. */
         "(define (count-in text needle)"
-        "  (let ((n (string-length needle)) (m (string-length text)))"
-        "    (let loop ((i 0) (k 0))"
-        "      (cond ((> (+ i n) m) k)"
-        "            ((let match ((j 0)) (or (= j n) (and (char=? (string-ref text (+ i j)) (string-ref needle j))"
-        "                                                 (match (+ j 1)))))"
-        "             (loop (+ i n) (+ k 1)))"
-        "            (else (loop (+ i 1) k))))))"
+        "  (let ((chars (string->list needle)))"
+        "    (let loop ((rest (string->list text)) (k 0))"
+        "      (let ((at (memv (car chars) rest)))"
+        "        (if (not at)"
+        "            k"
+        "            (let match ((a at) (b chars))"
+        "              (cond ((null? b) (loop a (+ k 1)))"
+        "                    ((and (pair? a) (char=? (car a) (car b))) (match (cdr a) (cdr b)))"
+        "                    (else (loop (cdr at) k)))))))))"
         "(define (ev name data) (list (cons 'event name) (cons 'data (json->string data))))"
         "(define (a-tool id name args)"
         "  (let* ((json (json->string args)) (half (quotient (string-length json) 2)))"
