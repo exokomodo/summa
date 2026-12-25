@@ -41643,7 +41643,10 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
                     ans = summa_scheme_pair_make(cp, ans);
                 }
             } else if (mode == SUMMA_MAP_VEC) {
-                ans = summa_make_scheme_vector(summa_scheme_list_make(f->list1.value, f->list1.length));
+                /* The frame frees `list1` when recycled, so the vector retains its own elements. */
+                const SummaList vec = summa_scheme_list_make_with_capacity(f->list1.length);
+                summa_scheme_list_copy_elements(vec, &f->list1);
+                ans = summa_make_scheme_vector(vec);
             } else if (mode == SUMMA_MAP_STR) {
                 char*  buf = nullptr;
                 size_t len = 0, cap = 0;
