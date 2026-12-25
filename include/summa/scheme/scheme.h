@@ -12107,8 +12107,20 @@ static SummaSchemeError summa_scheme_builtin_expt([[maybe_unused]] const SummaSc
         *out = summa_make_scheme_floating(0.0);
         return summa_success();
     }
-    if (b1 == 0.0 && b2 == 0.0 && a1 > 0.0) {
-        *out = summa_make_scheme_floating(pow(a1, a2));
+    const bool exact_int_exp = (expv->type == SummaSchemeIntegerType || expv->type == SummaSchemeBigIntType);
+    if (b1 == 0.0 && b2 == 0.0 && (a1 > 0.0 || exact_int_exp || (isfinite(a2) && floor(a2) == a2))) {
+        double res = pow(fabs(a1), a2);
+        if (a1 < 0.0) {
+            const bool odd_exp =
+                (expv->type == SummaSchemeIntegerType)
+                    ? (((uint64_t)expv->value.integer.value & 1u) != 0u)
+                    : ((expv->type == SummaSchemeBigIntType) ? summa_bigint_is_odd(&expv->value.bigint.value->value)
+                                                             : (fmod(fabs(a2), 2.0) == 1.0));
+            if (odd_exp) {
+                res = -res;
+            }
+        }
+        *out = summa_make_scheme_floating(res);
         return summa_success();
     }
     const double mag     = hypot(a1, b1);
@@ -41931,13 +41943,18 @@ static SummaSchemeError summa_scheme_eval_cek(const SummaSchemeEnvironment entry
             SummaSchemeValue             hp  = {};
             summa_scheme_value_copy(&hp, &top->handler);
             handlers = summa_scheme_rc_retain(top->parent);
-            summa_scheme_rc_release(top);
             if (noncont_raise) {
                 const SummaSchemeContFrame ncf = summa_scheme_cont_frame_acquire(
                     &frame_pool, SUMMA_CONT_RAISE_NONCONT, k, cur_env, winds, params, handlers);
                 summa_scheme_rc_release(k);
                 k = ncf;
+            } else {
+                const SummaSchemeContFrame rf = summa_scheme_cont_frame_acquire(
+                    &frame_pool, SUMMA_CONT_RESTORE_HANDLERS, k, cur_env, winds, params, top);
+                summa_scheme_rc_release(k);
+                k = rf;
             }
+            summa_scheme_rc_release(top);
             cur_proc = hp;
             summa_scheme_call_args_init(&call_args, inline_call_args, 1u);
             call_args.value[call_args.length++] = cur_val;
