@@ -549,6 +549,25 @@ void test_scheme_lifetime_long_pair_chain_destroys_iteratively() {
     SUMMA_TEST_ASSERT_EQ(gc_before, summa_scheme_gc_live_count());
 }
 
+/* GitHub issue #429: the vector `vector-map` returns must own its elements, not
+ * borrow them from the continuation frame that collected them. */
+void test_scheme_lifetime_vector_map_result_owns_its_elements_issue_429() {
+    assert_prints("(define (spin k last)"
+                  "  (if (zero? k) last"
+                  "      (spin (- k 1) (vector-map (lambda (c) (vector c (list c) (string #\\a))) #(1 2 3 4 5)))))"
+                  "(spin 500 #f)",
+                  "#(#(1 (1) \"a\") #(2 (2) \"a\") #(3 (3) \"a\") #(4 (4) \"a\") #(5 (5) \"a\"))");
+    assert_prints("(define (spin k last) (if (zero? k) last (spin (- k 1) (vector-map list #(1 2 3)))))"
+                  "(spin 500 #f)",
+                  "#((1) (2) (3))");
+    assert_prints("(define (spin k last) (if (zero? k) last (spin (- k 1) (vector-map string #(#\\a #\\b)))))"
+                  "(spin 500 #f)",
+                  "#(\"a\" \"b\")");
+    assert_reclaims_every_environment("(define v (vector-map (lambda (n) (lambda () n)) #(7 8 9)))"
+                                      "(+ ((vector-ref v 0)) ((vector-ref v 1)) ((vector-ref v 2)))",
+                                      "24");
+}
+
 #pragma endregion Counted payloads
 
 int main(int argc, char** argv) {
@@ -591,6 +610,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_lifetime_self_set_during_body_and_operands_issue_44);
     SUMMA_TEST_RUN(test_scheme_lifetime_cyclic_pair_and_vector_collects_cleanly_issue_45);
     SUMMA_TEST_RUN(test_scheme_lifetime_long_pair_chain_destroys_iteratively);
+    SUMMA_TEST_RUN(test_scheme_lifetime_vector_map_result_owns_its_elements_issue_429);
 
     return summa_test_end();
 }
