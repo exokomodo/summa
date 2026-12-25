@@ -157,6 +157,14 @@ void test_scheme_numbers_bignums_and_exact_closed(void) {
                   "(make-rectangular 1000000000000000000000/3 100000000000000000000))",
                   "#t");
     assert_prints("(list (expt -1 (expt 2 100)) (expt -1 (+ 1 (expt 2 100))))", "(1 -1)");
+    assert_prints("(list (real? (expt -0.05 2)) (< (abs (- (expt -0.05 2) 0.0025)) 1e-15) "
+                  "(real? (expt -0.05 3)) (< (abs (+ (expt -0.05 3) 0.000125)) 1e-15) "
+                  "(real? (expt -2.0 0)) (= (expt -2.0 0) 1.0) "
+                  "(real? (expt -2.0 -3)) (= (expt -2.0 -3) -0.125) "
+                  "(= (expt -1.0 (+ (expt 2 100) 1)) -1.0) "
+                  "(real? (expt -2.0 2.0)) (= (expt -2.0 2.0) 4.0) "
+                  "(real? (expt -2.0 0.5)) (complex? (expt -2.0 0.5)))",
+                  "(#t #t #t #t #t #t #t #t #t #t #t #f #t)");
     assert_prints("(cond-expand (exact-closed #t) (else #f))", "#t");
     assert_prints("(real? -2.5+0i)", "#t");
     assert_prints("(real? -2.5+0.0i)", "#f");

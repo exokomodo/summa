@@ -159,11 +159,19 @@ void test_scheme_multiple_values_and_math_div(void) {
 }
 
 void test_scheme_exceptions_and_guard(void) {
-    /* raise-continuable resumes when handler returns. */
+    /* raise-continuable resumes when handler returns, including repeated raises. */
     assert_prints("(with-exception-handler "
                   "  (lambda (c) (+ c 10)) "
                   "  (lambda () (* 2 (raise-continuable 5))))",
                   "30");
+    assert_prints("(with-exception-handler "
+                  "  (lambda (c) (+ c 10)) "
+                  "  (lambda () "
+                  "    (let* ((a (raise-continuable 1)) "
+                  "           (b (raise-continuable 2)) "
+                  "           (c (raise-continuable 3))) "
+                  "      (list a b c))))",
+                  "(11 12 13)");
 
     /* Non-continuable raise escalates a secondary exception if inner handler returns. */
     assert_prints("(call/cc "
