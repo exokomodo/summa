@@ -118,7 +118,7 @@ bool bred_dbg_adapter_available(BredDbgState* dbg, const char* name) {
         return false;
     }
     /* Not from init.scm, so that it works under `bred -q` and costs nothing until it is used. */
-    char err[200] = {0};
+    char err[160] = {0};
     if (!km_cartridge_eval_with_bindings(ed->scheme, nullptr, 0u, import, nullptr, 0u, err, sizeof(err)))
         snprintf(dbg->last_error, sizeof(dbg->last_error), "cannot load the %.40s debugger: %s", name, err);
     return adapter_find(dbg, name) != nullptr;
