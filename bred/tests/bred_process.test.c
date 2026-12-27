@@ -345,6 +345,36 @@ static void test_process_callbacks_run_between_mcp_calls(void) {
     SUMMA_TEST_ASSERT(no_children());
 }
 
+static void test_process_wait(void) {
+    SCOPED_ENV(env) {
+        SUMMA_TEST_ASSERT(eval(env, "(define got \"\") (define codes '())"));
+        SUMMA_TEST_ASSERT(eval(env,
+                               "(define p (bred/process-start '(\"sh\" \"-c\" \"read x; echo got $x; read y; exit 4\")"
+                               " #:on-output (lambda (s) (set! got (string-append got s)))"
+                               " #:on-exit (lambda (c) (set! codes (cons c codes)))))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(eq? #f (bred/process-wait! p 10))"));
+        SUMMA_TEST_ASSERT(eval(env, "(bred/process-send! p \"one\\n\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(and (eq? #t (bred/process-wait! p 5000)) (string=? got \"got one\\n\"))"));
+        SUMMA_TEST_ASSERT(eval(env, "(bred/process-send! p \"two\\n\")"));
+        SUMMA_TEST_ASSERT(is_true(env, "(eqv? 4 (bred/process-wait! p 5000))"));
+        /* on-exit still runs, once, from the next update. */
+        SUMMA_TEST_ASSERT(is_true(env, "(and (null? codes) (bred/process-alive? p))"));
+        SUMMA_TEST_ASSERT(update_until(env, "(equal? codes '(4))"));
+        SUMMA_TEST_ASSERT(is_true(env, "(eq? #f (bred/process-wait! p 5000))"));
+
+        /* From inside one of its own callbacks. */
+        SUMMA_TEST_ASSERT(
+            eval(env,
+                 "(define seen '()) (define q #f)"
+                 "(set! q (bred/process-start '(\"sh\" \"-c\" \"echo a; read x; echo b\")"
+                 " #:on-output (lambda (s) (set! seen (cons s seen))"
+                 "   (when (null? (cdr seen)) (bred/process-send! q \"\\n\") (bred/process-wait! q 5000)))"
+                 " #:on-exit (lambda (c) (set! seen (cons c seen)))))"));
+        SUMMA_TEST_ASSERT(update_until(env, "(equal? seen '(0 \"b\\n\" \"a\\n\"))"));
+        assert_eval_error(env, "(bred/process-wait! p)", "handle milliseconds");
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("bred_process", argc, argv);
     SUMMA_TEST_RUN(test_subprocess_run_large_stdin_and_capped_output);
@@ -361,5 +391,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_process_editor_exit_kills_everything);
     SUMMA_TEST_RUN(test_process_callbacks_may_use_the_process_api);
     SUMMA_TEST_RUN(test_process_callbacks_run_between_mcp_calls);
+    SUMMA_TEST_RUN(test_process_wait);
     return summa_test_end();
 }

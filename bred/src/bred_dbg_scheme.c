@@ -3,6 +3,7 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 
+#include <bred/bred_dbg_adapter.h>
 #include <bred/bred_dbg_daybreak.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
@@ -852,7 +853,7 @@ dbg_scm_launch(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err
     if (argc >= 2 && dbg_hv_str(&argv[1]))
         snprintf(cfg.args, sizeof(cfg.args), "%.511s", dbg_hv_str(&argv[1]));
     if (argc >= 3 && dbg_hv_str(&argv[2]))
-        (void)bred_dbg_backend_from_name(dbg_hv_str(&argv[2]), &cfg.backend);
+        bred_dbg_config_set_backend(&cfg, dbg_hv_str(&argv[2]));
     if (argc >= 4 && dbg_hv_str(&argv[3]))
         snprintf(cfg.cwd, sizeof(cfg.cwd), "%.511s", dbg_hv_str(&argv[3]));
     if (argc >= 5)
@@ -1265,7 +1266,7 @@ dbg_scm_define_target(size_t argc, const KmHostValue* argv, KmHostValue* out, ch
     if (argc >= 3 && dbg_hv_str(&argv[2]))
         snprintf(cfg.args, sizeof(cfg.args), "%.511s", dbg_hv_str(&argv[2]));
     if (argc >= 4 && dbg_hv_str(&argv[3]))
-        (void)bred_dbg_backend_from_name(dbg_hv_str(&argv[3]), &cfg.backend);
+        bred_dbg_config_set_backend(&cfg, dbg_hv_str(&argv[3]));
     if (argc >= 5 && dbg_hv_str(&argv[4]))
         snprintf(cfg.cwd, sizeof(cfg.cwd), "%.511s", dbg_hv_str(&argv[4]));
 
@@ -1327,7 +1328,7 @@ static bool dbg_scm_define_daybreak_target(
     if (argc >= 4 && dbg_hv_str(&argv[3]))
         snprintf(cfg.daybreak_map, sizeof(cfg.daybreak_map), "%.511s", dbg_hv_str(&argv[3]));
     if (argc >= 5 && dbg_hv_str(&argv[4]))
-        (void)bred_dbg_backend_from_name(dbg_hv_str(&argv[4]), &cfg.backend);
+        bred_dbg_config_set_backend(&cfg, dbg_hv_str(&argv[4]));
 
     for (size_t i = 0; i < dbg->saved_target_count; ++i) {
         if (strcmp(dbg->saved_target_names[i], name) == 0) {
@@ -1422,7 +1423,7 @@ dbg_scm_daybreak_launch(size_t argc, const KmHostValue* argv, KmHostValue* out, 
     if (argc >= 3 && dbg_hv_str(&argv[2]))
         snprintf(cfg.daybreak_map, sizeof(cfg.daybreak_map), "%.511s", dbg_hv_str(&argv[2]));
     if (argc >= 4 && dbg_hv_str(&argv[3]))
-        (void)bred_dbg_backend_from_name(dbg_hv_str(&argv[3]), &cfg.backend);
+        bred_dbg_config_set_backend(&cfg, dbg_hv_str(&argv[3]));
     *out = km_host_bool(bred_dbg_launch(ed, &cfg));
     return true;
 }
@@ -1539,6 +1540,14 @@ void bred_dbg_scheme_attach(BredEditor* ed) {
         {"dbg/unpair-array!", dbg_scm_unpair_array},
         {"dbg/clear-array-pairs!", dbg_scm_clear_array_pairs},
         {"dbg/set-page-size!", dbg_scm_set_page_size},
+        {"dbg/register-adapter!", bred_scm_dbg_register_adapter},
+        {"dbg/notify-stopped!", bred_scm_dbg_notify_stopped},
+        {"dbg/notify-running!", bred_scm_dbg_notify_running},
+        {"dbg/notify-exited!", bred_scm_dbg_notify_exited},
+        {"dbg/console-append!", bred_scm_dbg_console_append},
+        {"dbg/output-append!", bred_scm_dbg_output_append},
+        {"dbg/adapter-breakpoints", bred_scm_dbg_adapter_breakpoints},
+        {"dbg/breakpoint-verified!", bred_scm_dbg_breakpoint_verified},
     };
     KmHostNativeEntry entries[sizeof(NATIVES) / sizeof(NATIVES[0])] = {};
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {

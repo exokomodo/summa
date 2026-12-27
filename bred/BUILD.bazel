@@ -6,9 +6,9 @@ cc_library(
     srcs = [
         "src/bred_buffer.c",
         "src/bred_dbg.c",
+        "src/bred_dbg_adapter.c",
         "src/bred_dbg_dap.c",
         "src/bred_dbg_daybreak.c",
-        "src/bred_dbg_gdb_mi.c",
         "src/bred_dbg_lldb_cli.c",
         "src/bred_dbg_proc.c",
         "src/bred_dbg_scheme.c",
@@ -43,6 +43,7 @@ cc_library(
     hdrs = [
         "include/bred/bred_buffer.h",
         "include/bred/bred_dbg.h",
+        "include/bred/bred_dbg_adapter.h",
         "include/bred/bred_dbg_backends.h",
         "include/bred/bred_dbg_daybreak.h",
         "include/bred/bred_dbg_scheme.h",
@@ -298,6 +299,10 @@ cc_test(
     name = "bred_dbg_backends_test",
     srcs = ["tests/bred_dbg_backends.test.c"],
     copts = SUMMA_COPTS,
+    data = glob([
+        "lisp/**/*.scm",
+        "lisp/**/*.sld",
+    ]),
     deps = [
         ":core",
         "//:summa",

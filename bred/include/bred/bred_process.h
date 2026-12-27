@@ -25,6 +25,8 @@ bool bred_scm_process_kill(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
 bool bred_scm_process_interrupt(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
+bool bred_scm_process_wait(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
 bool bred_scm_process_alive(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud);
 bool bred_scm_process_list(
