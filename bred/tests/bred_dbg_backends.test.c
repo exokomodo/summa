@@ -79,7 +79,8 @@ static bool file_contains(const char* path, const char* needle) {
     FILE* f          = fopen(path, "r");
     if (!f)
         return false;
-    (void)fread(text, 1u, sizeof(text) - 1u, f);
+    const size_t len = fread(text, 1u, sizeof(text) - 1u, f);
+    text[len]        = '\0';
     fclose(f);
     if (strstr(text, needle))
         return true;
