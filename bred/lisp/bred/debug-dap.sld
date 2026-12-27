@@ -35,16 +35,6 @@
 
     ; ── Values ──
 
-    ; The text under a key, or #f.
-    (define (text object key)
-      (let ((v (ref object key))) (and (string? v) v)))
-
-    (define (int object key default) (->int (ref object key) default))
-
-    ; The objects in the array under a key.
-    (define (items object key)
-      (let ((v (ref object key))) (if (list? v) v '())))
-
     (define (success? reply) (and reply (eq? #t (ref reply "success"))))
 
     (define (starts-with-any? s prefixes)

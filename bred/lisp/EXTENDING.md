@@ -1002,7 +1002,8 @@ Source maps and Daybreak:
 - `(bred/dbg-add-source-map! from to)` → older name for `dbg/add-source-map!`.
 - `(bred/dbg-clear-source-maps!)` → older name for `dbg/clear-source-maps!`.
 - `(dbg/load-daybreak-map! path)` → ok.
-- `(dbg/daybreak-launch! program [include-dir [map-path [backend]]])` → ok.
+- `(dbg/daybreak-launch! program [include-dir [map-path [backend]]])` → ok. Builds a `.day` program with the Daybreak
+  compiler (`BRED_DAYBREAK_EXE`, then the project's own build, then `PATH`) and the C compiler, and debugs the result.
 - `(dbg/define-daybreak-target! name program [include-dir [map-path [backend]]])` → `#t`. Saves a preset.
 - `(dbg/daybreak-active?)` → `#t` when the session has a Daybreak map.
 - `(dbg/daybreak-step-filter! on?)` → ok. `on?` must be a boolean.
@@ -1017,7 +1018,8 @@ A debugger backend can be written in Scheme and registered from any file bred lo
 - `(dbg/register-adapter! name label open-session)` → `#t`. `name` is what `backend` arguments select, and `label` what
   the toolbar shows. Registering a name again replaces it for the next launch, also for the adapters that ship with
   bred: `"gdb-mi"`, `"dap"`, `"gdb-dap"` (what `"dap"` selects when it finds gdb), and `"lldb-cli"`. Raises for the
-  names of the other built-in backends.
+  names of the other built-in backends. `"daybreak"` is taken by `debug-daybreak.sld`, which is no backend: it adds
+  Daybreak's source files, values, and stepping to whichever backend runs the program.
 - `(dbg/notify-stopped! reason [thread-id])` → ok. Reports that the target stopped. `reason` is `'breakpoint`, `'step`,
   `'pause`, `'signal`, `'exception`, or `'entry`. This and the next two return `#f` when no adapter is active.
 - `(dbg/notify-running!)` → ok. Reports that it runs again.

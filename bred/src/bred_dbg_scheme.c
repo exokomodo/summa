@@ -4,7 +4,6 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_dbg_adapter.h>
-#include <bred/bred_dbg_daybreak.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_editor.h>
@@ -1297,6 +1296,19 @@ dbg_scm_define_target(size_t argc, const KmHostValue* argv, KmHostValue* out, ch
     return true;
 }
 
+/* Calls an operation of the Daybreak session; #f when that fails. */
+static bool
+dbg_scm_daybreak(BredEditor* ed, const char* op, size_t argc, const KmHostValue* argv, KmHostValue* out, bool open) {
+    BredDbgState* const dbg = open ? bred_dbg_ensure(ed) : ed->dbg;
+    if (dbg && open)
+        (void)bred_dbg_daybreak_open(dbg);
+    if (!dbg || !bred_dbg_daybreak_call(dbg, op, argc, argv, out)) {
+        km_host_value_free(out);
+        *out = km_host_bool(false);
+    }
+    return true;
+}
+
 static bool dbg_scm_load_daybreak_map(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     const char* path = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
@@ -1304,7 +1316,9 @@ static bool dbg_scm_load_daybreak_map(
         snprintf(err, err_cap, "dbg/load-daybreak-map! expects path string");
         return false;
     }
-    *out = km_host_bool(bred_dbg_daybreak_load_map(ud, path));
+    (void)dbg_scm_daybreak(ud, "load-map", 1u, argv, out, true);
+    if (((BredEditor*)ud)->dbg)
+        bred_dbg_daybreak_sync_breakpoint_paths(((BredEditor*)ud)->dbg);
     return true;
 }
 
@@ -1363,9 +1377,7 @@ dbg_scm_daybreak_active(size_t argc, const KmHostValue* argv, KmHostValue* out, 
     (void)argv;
     (void)err;
     (void)err_cap;
-    BredEditor* ed = ud;
-    *out           = km_host_bool(ed->dbg && bred_dbg_daybreak_is_active(ed->dbg));
-    return true;
+    return dbg_scm_daybreak(ud, "active?", 0u, nullptr, out, false);
 }
 
 static bool dbg_scm_daybreak_step_filter(
@@ -1374,38 +1386,16 @@ static bool dbg_scm_daybreak_step_filter(
         snprintf(err, err_cap, "dbg/daybreak-step-filter! expects boolean");
         return false;
     }
-    *out = km_host_bool(bred_dbg_daybreak_set_step_filter(ud, argv[0].as.boolean));
-    return true;
+    return dbg_scm_daybreak(ud, "step-filter", 1u, argv, out, true);
 }
 
 static bool dbg_scm_daybreak_enum_name(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
-    BredEditor* ed    = ud;
-    const char* ename = (argc >= 1) ? dbg_hv_str(&argv[0]) : nullptr;
-    if (!ename || argc < 2) {
+    if (argc < 2 || !dbg_hv_str(&argv[0])) {
         snprintf(err, err_cap, "dbg/daybreak-enum-name expects (enum-name value)");
         return false;
     }
-    if (!ed->dbg || !ed->dbg->daybreak) {
-        *out = km_host_bool(false);
-        return true;
-    }
-    char formatted[BRED_DBG_SHORT_CAP] = {0};
-    if (argv[1].kind == KM_HOST_INT) {
-        if (bred_dbg_daybreak_lookup_enum_int(
-                ed->dbg->daybreak, ename, argv[1].as.integer, formatted, sizeof(formatted))) {
-            *out = km_host_string_dup(formatted);
-            return true;
-        }
-    } else if (dbg_hv_str(&argv[1])) {
-        if (bred_dbg_daybreak_format_enum(
-                ed->dbg->daybreak, ename, dbg_hv_str(&argv[1]), formatted, sizeof(formatted))) {
-            *out = km_host_string_dup(formatted);
-            return true;
-        }
-    }
-    *out = km_host_bool(false);
-    return true;
+    return dbg_scm_daybreak(ud, "enum-name", 2u, argv, out, false);
 }
 
 static bool

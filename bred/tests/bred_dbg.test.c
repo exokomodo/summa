@@ -2,7 +2,7 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg.h> /* verify include guard */
-#include <bred/bred_dbg_daybreak.h>
+#include <bred/bred_dbg_adapter.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_scheme_backend.h>
 #include <bred/bred_dbg_sourcemap.h>
@@ -1009,6 +1009,45 @@ static const BredDbgBackendVTable DB_STEP_MOCK_VT = {
     .destroy       = db_step_mock_destroy,
 };
 
+static void unlink_tmp_file(char* path) {
+    if (path) {
+        (void)unlink(path);
+        free(path);
+    }
+}
+
+#define SCOPED_TMP_FILE(var, init) SUMMA_TEST_SCOPED_VALUE(BredOwnedStr, var, init, unlink_tmp_file)
+
+static char* write_temp_scm(const char* tag, const char* content) {
+    const char* dir = getenv("TEST_TMPDIR");
+    if (!dir || !dir[0])
+        dir = "/tmp";
+    char path[BRED_PATH_CAP];
+    snprintf(path, sizeof(path), "%.420s/%s_%ld.scm", dir, tag, (long)getpid());
+    FILE* fp = fopen(path, "wb");
+    if (!fp)
+        return nullptr;
+    (void)fwrite(content, 1u, strlen(content), fp);
+    fclose(fp);
+    size_t n   = strlen(path);
+    char*  dup = malloc(n + 1u);
+    if (dup)
+        memcpy(dup, path, n + 1u);
+    return dup;
+}
+
+/* Loads a Daybreak map the way a user does, from a file. */
+static bool load_daybreak_map(BredEditor* ed, const char* json) {
+    bool ok = false;
+    SCOPED_TMP_FILE(path, write_temp_scm("bred_daymap", json)) {
+        char expr[BRED_PATH_CAP + 64u];
+        char out[256] = {0};
+        snprintf(expr, sizeof(expr), "(dbg/load-daybreak-map! \"%s\")", path ? path : "");
+        ok = bred_editor_eval_cstr(ed, expr, out, sizeof(out)) && strcmp(out, "#t") == 0;
+    }
+    return ok;
+}
+
 static void test_dbg_daybreak_map_parsing_and_formatting(void) {
     static const char* const DAYMAP_JSON =
         "{\n"
@@ -1038,19 +1077,10 @@ static void test_dbg_daybreak_map_parsing_and_formatting(void) {
     SCOPED_ENV(env) {
         SUMMA_TEST_ASSERT(env && env->ok);
         BredEditor* ed = &env->ed;
-        SUMMA_TEST_ASSERT(bred_dbg_daybreak_load_map_cstr(ed, DAYMAP_JSON, "/tmp/app.daymap.json"));
-        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_active(ed->dbg));
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->daybreak->module_count);
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->daybreak->func_count);
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->daybreak->enum_count);
-        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->daybreak->struct_count);
-        SUMMA_TEST_ASSERT_EQ(3u, ed->dbg->daybreak->synthetic_prefix_count);
-
-        /* Synthetic temp filtering */
-        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_synthetic_var(ed->dbg->daybreak, "db_match_0"));
-        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_synthetic_var(ed->dbg->daybreak, "_db_tmp"));
-        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_synthetic_var(ed->dbg->daybreak, "__db_res"));
-        SUMMA_TEST_ASSERT(!bred_dbg_daybreak_is_synthetic_var(ed->dbg->daybreak, "total"));
+        SUMMA_TEST_ASSERT(load_daybreak_map(ed, DAYMAP_JSON));
+        /* What is not a map leaves the loaded one alone. */
+        SUMMA_TEST_ASSERT(!load_daybreak_map(ed, "[1, 2]"));
+        SUMMA_TEST_ASSERT(!load_daybreak_map(ed, "{\"modules\": "));
 
         /* Populate locals with synthetic temps + enums + ccstring + SummaString + array */
         BredDbgVar* lv = calloc(8u, sizeof(BredDbgVar));
@@ -1082,7 +1112,7 @@ static void test_dbg_daybreak_map_parsing_and_formatting(void) {
         ed->dbg->local_count = 8u;
         ed->dbg->local_cap   = 8u;
 
-        bred_dbg_daybreak_postprocess_locals(ed);
+        bred_dbg_daybreak_postprocess_locals(ed->dbg);
         SUMMA_TEST_ASSERT_EQ(5u, ed->dbg->local_count);
         SUMMA_TEST_ASSERT_EQ_STR("opt", ed->dbg->locals[0].name);
         SUMMA_TEST_ASSERT_EQ_STR("Option.Some", ed->dbg->locals[0].display_val);
@@ -1094,6 +1124,15 @@ static void test_dbg_daybreak_map_parsing_and_formatting(void) {
         SUMMA_TEST_ASSERT_EQ_STR("\"daybreak\" (len=8)", ed->dbg->locals[3].display_val);
         SUMMA_TEST_ASSERT_EQ_STR("primes", ed->dbg->locals[4].name);
         SUMMA_TEST_ASSERT_EQ_STR("[2, 3, 5]", ed->dbg->locals[4].display_val);
+
+        /* A long value can be cut inside a character. */
+        BredDbgVar cut = {.type_name = "char *", .raw_val = "0x1 \"caf\xC3", .display_val = "as is"};
+        bred_dbg_daybreak_format_var(ed->dbg, &cut);
+        SUMMA_TEST_ASSERT_EQ_STR("as is", cut.display_val);
+        snprintf(cut.type_name, sizeof(cut.type_name), "char *[9]");
+        snprintf(cut.raw_val, sizeof(cut.raw_val), "{\"caf\xC3");
+        bred_dbg_daybreak_format_var(ed->dbg, &cut);
+        SUMMA_TEST_ASSERT_EQ_STR(cut.raw_val, cut.display_val);
 
         /* Scheme bindings & printer */
         char out[256] = {0};
@@ -1107,6 +1146,9 @@ static void test_dbg_daybreak_map_parsing_and_formatting(void) {
         SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
             ed, "(dbg/daybreak-enum-name \"Color\" \"Color_Green\")", out, sizeof(out), err, sizeof(err)));
         SUMMA_TEST_ASSERT_EQ_STR("\"Color.Green\"", out);
+        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
+            ed, "(dbg/daybreak-enum-name \"Option\" 5)", out, sizeof(out), err, sizeof(err)));
+        SUMMA_TEST_ASSERT_EQ_STR("#f", out);
         SUMMA_TEST_ASSERT(
             bred_dbg_eval_scheme_expr(ed,
                                       "(dbg/define-daybreak-target! \"e1\" \"euler/001.day\" \"daybreak/examples\")",
@@ -1140,7 +1182,7 @@ static void test_dbg_daybreak_step_filtering(void) {
         be->ctx      = mc;
         dbg->backend = be;
 
-        SUMMA_TEST_ASSERT(bred_dbg_daybreak_load_map_cstr(ed, MAP_JSON, "/tmp/app.daymap.json"));
+        SUMMA_TEST_ASSERT(load_daybreak_map(ed, MAP_JSON));
         BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
         snprintf(cfg.program, sizeof(cfg.program), "/repo/app.day");
         SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
@@ -1156,40 +1198,19 @@ static void test_dbg_daybreak_step_filtering(void) {
         SUMMA_TEST_ASSERT_EQ(12u, dbg->frames[0].line);
 
         /* Bounded hop cap prevents infinite loop when trapped in non-.day frames */
-        mc->stay_in_runtime                 = true;
-        mc->step_out_calls                  = 0u;
-        dbg->daybreak->step_filter_max_hops = 4u;
+        mc->stay_in_runtime = true;
+        mc->step_out_calls  = 0u;
         SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
-        SUMMA_TEST_ASSERT_EQ(4u, mc->step_out_calls);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_DAYBREAK_STEP_NONE, dbg->daybreak->pending_step_op);
+        SUMMA_TEST_ASSERT_EQ(32u, mc->step_out_calls);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, dbg->state);
+
+        /* Without the filter a step stays where it lands. */
+        char out[64] = {0};
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(dbg/daybreak-step-filter! #f)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT_EQ_STR("#t", out);
+        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
+        SUMMA_TEST_ASSERT_EQ(32u, mc->step_out_calls);
     }
-}
-
-static void unlink_tmp_file(char* path) {
-    if (path) {
-        (void)unlink(path);
-        free(path);
-    }
-}
-
-#define SCOPED_TMP_FILE(var, init) SUMMA_TEST_SCOPED_VALUE(BredOwnedStr, var, init, unlink_tmp_file)
-
-static char* write_temp_scm(const char* tag, const char* content) {
-    const char* dir = getenv("TEST_TMPDIR");
-    if (!dir || !dir[0])
-        dir = "/tmp";
-    char path[BRED_PATH_CAP];
-    snprintf(path, sizeof(path), "%.420s/%s_%ld.scm", dir, tag, (long)getpid());
-    FILE* fp = fopen(path, "wb");
-    if (!fp)
-        return nullptr;
-    (void)fwrite(content, 1u, strlen(content), fp);
-    fclose(fp);
-    size_t n   = strlen(path);
-    char*  dup = malloc(n + 1u);
-    if (dup)
-        memcpy(dup, path, n + 1u);
-    return dup;
 }
 
 static bool poll_until_state(BredEditor* ed, BredDbgStateKind target, int max_iters) {

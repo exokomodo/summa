@@ -17,7 +17,6 @@ struct BredEditor;
 struct BredDbgState;
 struct BredDbgBackend;
 struct BredDbgAdapter;
-struct BredDbgDaybreakState;
 
 enum {
     BRED_DBG_SHORT_CAP         = 128,
@@ -422,9 +421,9 @@ typedef struct BredDbgState {
     bool              last_hover_valid;
 
     /* Optional Scheme bridge state (opaque; owned by bred_dbg_scheme.c) */
-    BredDbgSchemeState*          scheme_state;
-    struct BredDbgDaybreakState* daybreak;
-    void*                        host_editor; /* BredEditor* */
+    BredDbgSchemeState* scheme_state;
+    BredDbgBackend*     daybreak;    /* Daybreak session, null until needed; owned by bred_dbg_adapter.c */
+    void*               host_editor; /* BredEditor* */
 
     struct BredDbgAdapter* adapters; /* owned by bred_dbg_adapter.c */
 

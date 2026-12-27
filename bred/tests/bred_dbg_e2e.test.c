@@ -5,13 +5,13 @@
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_dbg.h>
-#include <bred/bred_dbg_daybreak.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_kernel.h>
 #include <bred/bred_scheme.h>
+#include <dirent.h>
 #include <komodo/km_engine.h>
 #include <komodo/km_raster.h>
 #include <stdio.h>
@@ -659,6 +659,22 @@ static bool e2e_find_var(const BredDbgState* dbg, const char* name, const BredDb
     return false;
 }
 
+static bool e2e_daybreak_active(BredEditor* ed) {
+    char out[32] = {0};
+    return bred_editor_eval_cstr(ed, "(dbg/daybreak-active?)", out, sizeof(out)) && strcmp(out, "#t") == 0;
+}
+
+/* Whether a direct launch has its build directory in the temporary directory. */
+static bool e2e_daybreak_build_exists(void) {
+    DIR* const dir   = opendir(e2e_tmpdir());
+    bool       found = false;
+    for (const struct dirent* ent = dir ? readdir(dir) : nullptr; ent; ent = readdir(dir))
+        found = found || strncmp(ent->d_name, "bred_db_", strlen("bred_db_")) == 0;
+    if (dir)
+        closedir(dir);
+    return found;
+}
+
 static void test_e2e_daybreak_multi_module_debugging(void) {
     char               dbg_exe[BRED_PATH_CAP] = {0};
     BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
@@ -764,7 +780,7 @@ static void test_e2e_daybreak_multi_module_debugging(void) {
         BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
         snprintf(cfg.program, sizeof(cfg.program), "%s", bin_path);
         SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_active(ed->dbg));
+        SUMMA_TEST_ASSERT(e2e_daybreak_active(ed));
 
         if (ed->dbg->state != BRED_DBG_STOPPED) {
             SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
@@ -888,10 +904,8 @@ static void test_e2e_daybreak_direct_day_launch(void) {
         snprintf(cfg.daybreak_include_dir, sizeof(cfg.daybreak_include_dir), "daybreak/examples");
 
         SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT(bred_dbg_daybreak_is_active(ed->dbg));
-        SUMMA_TEST_ASSERT(ed->dbg->daybreak->owns_temp_artifacts);
-        char saved_temp_bin[BRED_PATH_CAP];
-        snprintf(saved_temp_bin, sizeof(saved_temp_bin), "%s", ed->dbg->daybreak->temp_bin_path);
+        SUMMA_TEST_ASSERT(e2e_daybreak_active(ed));
+        SUMMA_TEST_ASSERT(e2e_daybreak_build_exists());
 
         if (ed->dbg->state != BRED_DBG_STOPPED) {
             SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
@@ -917,9 +931,8 @@ static void test_e2e_daybreak_direct_day_launch(void) {
 
         (void)bred_dbg_stop(ed);
         SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
-        /* Temp binary cleaned up on stop */
-        struct stat st = {0};
-        SUMMA_TEST_ASSERT(stat(saved_temp_bin, &st) != 0);
+        /* Build directory removed on stop */
+        SUMMA_TEST_ASSERT(!e2e_daybreak_build_exists());
     }
 }
 
