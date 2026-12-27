@@ -810,7 +810,7 @@ static const char* shown_local(const BredDbgState* dbg, const char* name) {
 }
 
 static void test_daybreak_builds_and_debugs_source(void) {
-    char              dir[BRED_PATH_CAP], path[BRED_PATH_CAP], log[BRED_PATH_CAP], expr[BRED_PATH_CAP + 64u];
+    char              dir[BRED_PATH_CAP], path[BRED_PATH_CAP], log[BRED_PATH_CAP], expr[2u * BRED_PATH_CAP];
     char              out[256]  = {0};
     const char* const old_path  = getenv("PATH");
     char* const       saved     = strdup(old_path ? old_path : "/usr/bin:/bin");
