@@ -98,6 +98,7 @@ static const char* adapter_shipped(const char* name) {
         {"dap", "(import (bred debug-dap))"},
         {"gdb-dap", "(import (bred debug-dap))"},
         {"lldb-cli", "(import (bred debug-lldb-cli))"},
+        {"daybreak", "(import (bred debug-daybreak))"},
     };
     for (size_t i = 0; i < sizeof(SHIPPED) / sizeof(SHIPPED[0]); ++i) {
         if (strcmp(SHIPPED[i].name, name) == 0)
@@ -163,7 +164,7 @@ static bool adapter_call(BredDbgBackend*    be,
         bred_editor_log(ed, msg);
         return false;
     }
-    return dbg->backend == be;
+    return dbg->backend == be || dbg->daybreak == be;
 }
 
 /* Runs an inspection operation. Also false when the target resumed, exited, or stopped again meanwhile: what the
@@ -187,6 +188,14 @@ static bool adapter_query_list(
     return adapter_query(be, dbg, op, argc, argv, out, err, sizeof(err)) && out->kind == KM_HOST_LIST;
 }
 
+/* Takes what a launch or attach returned, or `err` if it raised: a string is the reason it failed. */
+static bool adapter_started(BredDbgState* dbg, bool called, const KmHostValue* res, const char* err) {
+    const char* msg = called ? host_text(res) : err;
+    if (msg && msg[0])
+        snprintf(dbg->last_error, sizeof(dbg->last_error), "%s", msg);
+    return called && !msg && host_truthy(res);
+}
+
 static bool adapter_begin(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLaunchConfig* cfg, const char* op) {
     const BredAdapterCtx* ctx = be->ctx;
     KmHostValue           arg = km_host_list_new(6u);
@@ -201,10 +210,7 @@ static bool adapter_begin(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLa
     KmHostValue res = km_host_nil();
     char        err[BRED_DBG_MSG_CAP];
     const bool  called = adapter_call(be, dbg, op, 1u, &arg, &res, err, sizeof(err));
-    const char* msg    = called ? host_text(&res) : err;
-    const bool  ok     = called && !msg && host_truthy(&res);
-    if (msg && msg[0])
-        snprintf(dbg->last_error, sizeof(dbg->last_error), "%s", msg);
+    const bool  ok     = adapter_started(dbg, called, &res, err);
     km_host_value_free(&res);
     km_host_value_free(&arg);
     return ok;
@@ -636,8 +642,7 @@ static const BredDbgBackendVTable* adapter_vtable(BredDbgBackendKind kind) {
     }
 }
 
-BredDbgBackend*
-bred_dbg_adapter_backend_create(BredDbgState* dbg, const char* name, BredDbgBackendKind kind, const char* exe) {
+static BredDbgBackend* adapter_open(BredDbgState* dbg, const char* name, BredDbgBackendKind kind, const char* exe) {
     if (!bred_dbg_adapter_available(dbg, name)) {
         if (!dbg->last_error[0])
             snprintf(dbg->last_error, sizeof(dbg->last_error), "no debug adapter named %.100s", name);
@@ -655,7 +660,6 @@ bred_dbg_adapter_backend_create(BredDbgState* dbg, const char* name, BredDbgBack
     be->vt  = adapter_vtable(kind);
     be->ctx = ctx;
     snprintf(ctx->exe, sizeof(ctx->exe), "%s", exe ? exe : "");
-    snprintf(dbg->backend_label, sizeof(dbg->backend_label), "%s", adapter->label);
     const KmHostBinding bind     = {.name = "__dbg_open__", .value = adapter->open};
     char                err[200] = {0};
     if (!km_cartridge_eval_with_bindings_value(
@@ -665,6 +669,186 @@ bred_dbg_adapter_backend_create(BredDbgState* dbg, const char* name, BredDbgBack
         return nullptr;
     }
     return be;
+}
+
+BredDbgBackend*
+bred_dbg_adapter_backend_create(BredDbgState* dbg, const char* name, BredDbgBackendKind kind, const char* exe) {
+    BredDbgBackend* const be = adapter_open(dbg, name, kind, exe);
+    if (be)
+        snprintf(dbg->backend_label, sizeof(dbg->backend_label), "%s", adapter_find(dbg, name)->label);
+    return be;
+}
+
+/* ── Daybreak ────────────────────────────────────────────────────────────── */
+
+bool bred_dbg_daybreak_open(BredDbgState* dbg) {
+    if (!dbg->daybreak)
+        dbg->daybreak = adapter_open(dbg, "daybreak", BRED_DBG_BACKEND_ADAPTER, nullptr);
+    return dbg->daybreak != nullptr;
+}
+
+bool bred_dbg_daybreak_call(
+    BredDbgState* dbg, const char* op, size_t argc, const KmHostValue* argv, KmHostValue* out) {
+    char err[BRED_DBG_MSG_CAP];
+    *out = km_host_nil();
+    return dbg->daybreak && adapter_call(dbg->daybreak, dbg, op, argc, argv, out, err, sizeof(err));
+}
+
+/* Calls an operation whose result says nothing. */
+static void daybreak_tell(BredDbgState* dbg, const char* op, size_t argc, const KmHostValue* argv) {
+    KmHostValue res = km_host_nil();
+    (void)bred_dbg_daybreak_call(dbg, op, argc, argv, &res);
+    km_host_value_free(&res);
+}
+
+void bred_dbg_daybreak_stop(BredDbgState* dbg) {
+    daybreak_tell(dbg, "stop", 0u, nullptr);
+}
+
+void bred_dbg_daybreak_free(BredDbgState* dbg) {
+    if (!dbg->daybreak)
+        return;
+    bred_dbg_daybreak_stop(dbg);
+    adapter_destroy(dbg->daybreak);
+    dbg->daybreak = nullptr;
+}
+
+static bool is_day_file(const char* path) {
+    const size_t len = strlen(path);
+    return len >= 4u && strcmp(path + len - 4u, ".day") == 0;
+}
+
+void bred_dbg_daybreak_sync_breakpoint_paths(BredDbgState* dbg) {
+    for (size_t i = 0; dbg->daybreak && i < dbg->bp_count; ++i) {
+        BredDbgBreakpoint* bp = &dbg->bps[i];
+        if (!is_day_file(bp->file))
+            continue;
+        KmHostValue file = km_host_string_dup(bp->file);
+        KmHostValue res  = km_host_nil();
+        if (bred_dbg_daybreak_call(dbg, "source-path", 1u, &file, &res) && host_text(&res))
+            snprintf(bp->remote_file, sizeof(bp->remote_file), "%s", host_text(&res));
+        km_host_value_free(&res);
+        km_host_value_free(&file);
+    }
+}
+
+bool bred_dbg_daybreak_prepare(BredDbgState* dbg, const BredDbgLaunchConfig* cfg, BredDbgLaunchConfig* out_cfg) {
+    char map[BRED_PATH_CAP + 16u];
+    snprintf(map, sizeof(map), "%s.daymap.json", cfg->program);
+    if (!dbg->daybreak && !cfg->daybreak_map[0] && !is_day_file(cfg->program) && access(map, F_OK) != 0)
+        return true;
+    if (!bred_dbg_daybreak_open(dbg))
+        return false;
+    const bool mock =
+        cfg->backend == BRED_DBG_BACKEND_MOCK ||
+        (cfg->backend == BRED_DBG_BACKEND_AUTO && dbg->backend && dbg->backend->vt->kind == BRED_DBG_BACKEND_MOCK);
+    const char* dir = cfg->daybreak_include_dir;
+    KmHostValue arg = km_host_list_new(4u);
+    host_put(&arg, "program", km_host_string_dup(cfg->program));
+    host_put(&arg, "map", cfg->daybreak_map[0] ? km_host_string_dup(cfg->daybreak_map) : km_host_bool(false));
+    host_put(&arg, "include-dir", dir[0] ? km_host_string_dup(dir) : km_host_bool(false));
+    host_put(&arg, "build?", km_host_bool(!mock));
+    KmHostValue res = km_host_nil();
+    char        err[BRED_DBG_MSG_CAP];
+    const bool  called = adapter_call(dbg->daybreak, dbg, "launch", 1u, &arg, &res, err, sizeof(err));
+    const bool  ok     = adapter_started(dbg, called, &res, err);
+    if (ok) {
+        host_ref_text(&res, "program", out_cfg->program, sizeof(out_cfg->program));
+        bred_dbg_daybreak_sync_breakpoint_paths(dbg);
+    }
+    km_host_value_free(&res);
+    km_host_value_free(&arg);
+    return ok;
+}
+
+void bred_dbg_daybreak_format_var(BredDbgState* dbg, BredDbgVar* var) {
+    if (!dbg || !dbg->daybreak || var->fmt != BRED_DBG_FMT_AUTO)
+        return;
+    KmHostValue arg = km_host_list_new(3u);
+    host_put(&arg, "type", km_host_string_dup(var->type_name));
+    host_put(&arg, "value", km_host_string_dup(var->raw_val));
+    host_put(&arg, "expr", km_host_string_dup(var->eval_expr));
+    KmHostValue res = km_host_nil();
+    if (adapter_query_list(dbg->daybreak, dbg, "format", 1u, &arg, &res)) {
+        const KmHostValue kind = host_ref(&res, "kind");
+        const char*       name = host_text(&kind);
+        host_ref_text(&res, "display", var->display_val, sizeof(var->display_val));
+        if (name)
+            var->val_kind = strcmp(name, "string") == 0 ? BRED_DBG_VAL_STRING : BRED_DBG_VAL_ARRAY;
+    }
+    km_host_value_free(&res);
+    km_host_value_free(&arg);
+}
+
+static bool host_list_has(const KmHostValue* list, const char* want) {
+    for (size_t i = 0; i < list->as.list.count; ++i) {
+        const char* text = host_text(&list->as.list.items[i]);
+        if (text && strcmp(text, want) == 0)
+            return true;
+    }
+    return false;
+}
+
+void bred_dbg_daybreak_postprocess_locals(BredDbgState* dbg) {
+    if (!dbg->daybreak || dbg->local_count == 0u)
+        return;
+    KmHostValue names  = km_host_list_new(dbg->local_count);
+    KmHostValue hidden = km_host_nil();
+    for (size_t i = 0; i < dbg->local_count; ++i)
+        (void)km_host_list_push(&names, km_host_string_dup(dbg->locals[i].name));
+    if (adapter_query_list(dbg->daybreak, dbg, "hidden", 1u, &names, &hidden)) {
+        size_t kept = 0u;
+        for (size_t i = 0; i < dbg->local_count; ++i) {
+            if (host_list_has(&hidden, dbg->locals[i].name))
+                bred_dbg_var_cleanup(&dbg->locals[i]);
+            else
+                dbg->locals[kept++] = dbg->locals[i];
+        }
+        dbg->local_count = kept;
+    }
+    km_host_value_free(&hidden);
+    km_host_value_free(&names);
+    for (size_t i = 0; i < dbg->local_count; ++i)
+        bred_dbg_daybreak_format_var(dbg, &dbg->locals[i]);
+}
+
+void bred_dbg_daybreak_step(BredDbgState* dbg, bool on) {
+    const KmHostValue arg = km_host_bool(on);
+    daybreak_tell(dbg, "step", 1u, &arg);
+}
+
+/* What the library wants done instead of showing this stop, or null. */
+static bool (*daybreak_next_step(BredDbgState* dbg))(BredDbgBackend*, BredDbgState*) {
+    if (!dbg->backend || !dbg->backend->vt)
+        return nullptr;
+    const BredDbgBackendVTable* vt                    = dbg->backend->vt;
+    const KmHostValue           arg                   = km_host_bool(dbg->stop_reason == BRED_DBG_STOP_STEP);
+    KmHostValue                 res                   = km_host_nil();
+    const bool                  ok                    = bred_dbg_daybreak_call(dbg, "next-step", 1u, &arg, &res);
+    const char*                 act                   = ok && host_text(&res) ? host_text(&res) : "";
+    bool (*const run)(BredDbgBackend*, BredDbgState*) = strcmp(act, "step-out") == 0    ? vt->step_out
+                                                        : strcmp(act, "step-over") == 0 ? vt->step_over
+                                                        : strcmp(act, "continue") == 0  ? vt->cont
+                                                                                        : nullptr;
+    km_host_value_free(&res);
+    return run;
+}
+
+bool bred_dbg_daybreak_handle_stop(BredDbgState* dbg) {
+    while (dbg->daybreak && dbg->state == BRED_DBG_STOPPED) {
+        bool (*const run)(BredDbgBackend*, BredDbgState*) = daybreak_next_step(dbg);
+        if (!run)
+            return false;
+        dbg->pending_jump_source = false;
+        if (!run(dbg->backend, dbg)) {
+            bred_dbg_daybreak_step(dbg, false);
+            return false;
+        }
+        if (dbg->state != BRED_DBG_STOPPED)
+            return true;
+        (void)bred_dbg_refresh_all(dbg->host_editor);
+    }
+    return false;
 }
 
 /* ── Scheme primitives ───────────────────────────────────────────────────── */

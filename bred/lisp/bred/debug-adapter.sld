@@ -3,6 +3,9 @@
   (export field
           ref
           ->int
+          text
+          int
+          items
           prefix?
           quoted
           bytes->text
@@ -33,6 +36,16 @@
     (define (->int x default)
       (let ((n (if (string? x) (string->number x) x)))
         (if (exact-integer? n) n default)))
+
+    ; The text under a string key, or #f.
+    (define (text object key)
+      (let ((v (ref object key))) (and (string? v) v)))
+
+    (define (int object key default) (->int (ref object key) default))
+
+    ; The objects in the array under a string key.
+    (define (items object key)
+      (let ((v (ref object key))) (if (list? v) v '())))
 
     (define (prefix? p s)
       (and (<= (string-length p) (string-length s)) (string=? p (substring s 0 (string-length p)))))

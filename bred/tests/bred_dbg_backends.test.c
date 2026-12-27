@@ -6,6 +6,7 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_dbg.h>
 #include <bred/bred_editor.h>
+#include <dirent.h>
 #include <errno.h>
 #include <komodo/km_engine.h>
 #include <stdio.h>
@@ -711,6 +712,213 @@ static void test_lldb_cli_failures(void) {
     assert_fake_failures(BRED_DBG_BACKEND_LLDB_CLI, FAKE_LLDB, "failed to spawn lldb: /nonexistent/x");
 }
 
+/* ── Daybreak ────────────────────────────────────────────────────────────── */
+
+/* Stands in for the Daybreak compiler: `emit -g --debug-map MAP ... -o OUT`. */
+static const char FAKE_DAYBREAK[] =
+    "#!/bin/sh\n"
+    "echo \"daybreak $*\" >>\"${0%/*}/tools.log\"\n"
+    "case \"$*\" in *broken.day*) echo 'broken.day:1: bad syntax' >&2; exit 1 ;; esac\n"
+    "echo \"{\\\"modules\\\": [\\\"$DAY_MODULE\\\"], \\\"enums\\\": [{\\\"name\\\": \\\"Mode\\\", \\\"variants\\\":\n"
+    "  [{\\\"name\\\": \\\"Idle\\\", \\\"c_name\\\": \\\"Mode_Idle\\\"},\n"
+    "   {\\\"name\\\": \\\"Active\\\", \\\"c_name\\\": \\\"Mode_Active\\\"}]}]}\" >\"$4\"\n";
+
+static const char FAKE_CC[] = "#!/bin/sh\n"
+                              "echo \"cc $*\" >>\"${0%/*}/tools.log\"\n"
+                              "while [ \"$1\" != -o ]; do shift; done\n"
+                              "echo built >\"$2\"\n";
+
+/* A target stopped in main.day whose values have to be looked up with further expressions. */
+static const char DAY_ADAPTER[] =
+    "(import (scheme base) (bred debug))\n"
+    "(define day-program #f)\n"
+    "(define day-stops 0)\n"
+    "(define (var name type value) (list (cons 'name name) (cons 'expr name) (cons 'type type) (cons 'value value)))\n"
+    "(define answers\n"
+    "  '((\"((SummaString)(s))->value\" . \"0x10 \\\"a, \\\\\\\"b\\\\\\\"\\\"\") (\"((SummaString)(s))->length\" . "
+    "\"6\")\n"
+    "    (\"((SummaArray)(xs))->length\" . \"9\") (\"((SummaArray)(arr))->length\" . \"3\")\n"
+    "    (\"((SummaArray)(none))->length\" . \"0\") (\"((SummaArray)(torn))->length\" . \"2\")))\n"
+    "(define (day-eval frame expr)\n"
+    "  (define (ends? tail)\n"
+    "    (let ((n (string-length expr)) (m (string-length tail)))\n"
+    "      (and (>= n m) (string=? tail (substring expr (- n m) n)))))\n"
+    "  (define (element i) (string-append \"((const int64_t*)(((SummaArray)(xs))->elements))[\" (number->string i) "
+    "\"]\"))\n"
+    "  (cond ((assoc expr answers) => (lambda (hit) (list (cons 'value (cdr hit)))))\n"
+    "        (else (let loop ((i 0))\n"
+    "                (cond ((= i 9) \"no such value\")\n"
+    "                      ((string=? expr (element i)) (list (cons 'value (number->string (* i i)))))\n"
+    "                      (else (loop (+ i 1))))))))\n"
+    "(dbg/register-adapter! \"day\" \"DAY\"\n"
+    "  (lambda ()\n"
+    "    (list (cons 'launch (lambda (config) (set! day-program (cdr (assq 'program config)))\n"
+    "                          (dbg/notify-stopped! 'breakpoint) #t))\n"
+    "          (cons 'stop (lambda () (set! day-stops (+ day-stops 1)) #t))\n"
+    "          (cons 'stack (lambda (thread) '(((id . 1) (func . \"main\") (file . \"/x/main.day\") (line . 2)))))\n"
+    "          (cons 'eval day-eval)\n"
+    "          (cons 'locals (lambda (frame)\n"
+    "            (list (var \"_db_1\" \"int\" \"1\") (var \"mode\" \"const Mode\" \"0x1\") (var \"s\" \"SummaString\" "
+    "\"0x20\")\n"
+    "                  (var \"nil\" \"SummaString\" \"0x0\") (var \"xs\" \"DbIntList\" \"0x30\") (var \"none\" "
+    "\"DbIntList\" \"0x30\")\n"
+    "                  (var \"torn\" \"DbIntList\" \"0x30\") (var \"arr\" \"SummaArray\" \"0x40\")\n"
+    "                  (var \"flat\" \"SummaArray\" \"{elements = 0x1, length = 4}\")\n"
+    "                  (var \"n\" \"int\" \"7\"))))))) \n";
+
+static size_t count_builds(const char* dir_path) {
+    DIR* const dir   = opendir(dir_path);
+    size_t     count = 0u;
+    for (const struct dirent* ent = dir ? readdir(dir) : nullptr; ent; ent = readdir(dir))
+        count += strncmp(ent->d_name, "bred_db_", strlen("bred_db_")) == 0;
+    if (dir)
+        closedir(dir);
+    return count;
+}
+
+/* A project with what a build needs, and a fake toolchain in its bin/ that comes first in PATH. */
+static void make_day_project(DbgEnvPtr env, const char* dir) {
+    static const struct {
+        const char* path;
+        const char* text;
+        mode_t      mode;
+    } FILES[] = {
+        {"daybreak/include/daybreak/db_runtime.h", "", 0644},
+        {"include/summa/array/array.h", "", 0644},
+        {"app/src/main.day", "", 0644},
+        {"app/src/broken.day", "", 0644},
+        {"bin/daybreak-under-test", FAKE_DAYBREAK, 0755},
+        {"bin/cc", FAKE_CC, 0755},
+        {"day.scm", DAY_ADAPTER, 0644},
+    };
+    for (size_t i = 0; i < sizeof(FILES) / sizeof(FILES[0]); ++i) {
+        char path[BRED_PATH_CAP];
+        char expr[BRED_PATH_CAP + 64u];
+        snprintf(path, sizeof(path), "%.300s/%s", dir, FILES[i].path);
+        snprintf(expr, sizeof(expr), "(bred/make-directory! \"%.*s\")", (int)(strrchr(path, '/') - path), path);
+        assert_eval(env, "#t", expr);
+        write_file(path, FILES[i].text, FILES[i].mode);
+    }
+}
+
+static const char* shown_local(const BredDbgState* dbg, const char* name) {
+    for (size_t i = 0; i < dbg->local_count; ++i) {
+        if (strcmp(dbg->locals[i].name, name) == 0)
+            return dbg->locals[i].display_val;
+    }
+    return "<missing>";
+}
+
+static void test_daybreak_builds_and_debugs_source(void) {
+    char              dir[BRED_PATH_CAP], path[BRED_PATH_CAP], log[BRED_PATH_CAP], expr[2u * BRED_PATH_CAP];
+    char              out[256]  = {0};
+    const char* const old_path  = getenv("PATH");
+    char* const       saved     = strdup(old_path ? old_path : "/usr/bin:/bin");
+    const char* const old_tmp   = getenv("TEST_TMPDIR");
+    char* const       saved_tmp = old_tmp ? strdup(old_tmp) : nullptr;
+    tmp_path(dir, sizeof(dir), "day_project");
+    snprintf(log, sizeof(log), "%.300s/bin/tools.log", dir);
+    SCOPED_ENV(env) {
+        BredEditor* ed = &env->ed;
+        make_day_project(env, dir);
+        char search[8192];
+        snprintf(search, sizeof(search), "%.300s/bin:%s", dir, saved);
+        (void)setenv("PATH", search, 1);
+        snprintf(path, sizeof(path), "%.300s/bin/daybreak-under-test", dir);
+        (void)setenv("BRED_DAYBREAK_EXE", path, 1);
+        (void)setenv("TEST_TMPDIR", dir, 1);
+        (void)setenv("DAY_MODULE", "/built/elsewhere/main.day", 1);
+        snprintf(expr, sizeof(expr), "(bred/load-file \"%.300s/day.scm\")", dir);
+        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, expr, out, sizeof(out)));
+
+        BredDbgLaunchConfig cfg = {0};
+        bred_dbg_config_set_backend(&cfg, "day");
+        snprintf(cfg.program, sizeof(cfg.program), "%.300s/app/src/main.day", dir);
+        snprintf(cfg.daybreak_include_dir, sizeof(cfg.daybreak_include_dir), "/extra");
+        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, cfg.program, 2u, nullptr) != 0u);
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ_STR("", ed->dbg->last_error);
+        SUMMA_TEST_ASSERT_EQ_STR("DAY", ed->dbg->backend_label);
+        SUMMA_TEST_ASSERT_EQ(1u, count_builds(dir));
+
+        /* The compiler, then cc on what it wrote, then the debugger on that. */
+        snprintf(expr,
+                 sizeof(expr),
+                 " -I %.200s/app/src -I %.200s/app -I /extra %.200s/app/src/main.day -o ",
+                 dir,
+                 dir,
+                 dir);
+        SUMMA_TEST_ASSERT(file_contains(log, "daybreak emit -g --debug-map "));
+        SUMMA_TEST_ASSERT(file_contains(log, expr));
+        SUMMA_TEST_ASSERT(file_contains(log, "cc -std=c2x -g -O0 -I"));
+        assert_eval(env, "#t", "(begin (import (scheme file)) (file-exists? day-program))");
+
+        /* The breakpoint goes by the only module with the same name. */
+        SUMMA_TEST_ASSERT_EQ_STR("/built/elsewhere/main.day", ed->dbg->bps[0].remote_file);
+
+        SUMMA_TEST_ASSERT_EQ(9u, ed->dbg->local_count);
+        SUMMA_TEST_ASSERT_EQ_STR("Mode.Active", shown_local(ed->dbg, "mode"));
+        SUMMA_TEST_ASSERT_EQ_STR("\"a, \\\"b\\\"\" (len=6)", shown_local(ed->dbg, "s"));
+        SUMMA_TEST_ASSERT_EQ_STR("<null>", shown_local(ed->dbg, "nil"));
+        SUMMA_TEST_ASSERT_EQ_STR("[0, 1, 4, 9, 16, 25, 36, 49, ...]", shown_local(ed->dbg, "xs"));
+        SUMMA_TEST_ASSERT_EQ_STR("DbIntList[len=0]", shown_local(ed->dbg, "none"));
+        SUMMA_TEST_ASSERT_EQ_STR("DbIntList[len=2]", shown_local(ed->dbg, "torn"));
+        SUMMA_TEST_ASSERT_EQ_STR("SummaArray[len=3]", shown_local(ed->dbg, "arr"));
+        SUMMA_TEST_ASSERT_EQ_STR("SummaArray[len=4]", shown_local(ed->dbg, "flat"));
+        SUMMA_TEST_ASSERT_EQ_STR("7", shown_local(ed->dbg, "n"));
+
+        assert_eval(env, "#t", "(dbg/stop!)");
+        SUMMA_TEST_ASSERT_EQ(0u, count_builds(dir));
+
+        /* A failed build says why, reaches no debugger, and leaves nothing behind. */
+        snprintf(cfg.program, sizeof(cfg.program), "%.300s/app/src/broken.day", dir);
+        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_ERROR, ed->dbg->state);
+        SUMMA_TEST_ASSERT(strstr(ed->dbg->last_error, "daybreak emit failed: broken.day:1: bad syntax") != nullptr);
+        SUMMA_TEST_ASSERT_EQ(0u, count_builds(dir));
+
+        /* Closing the editor removes the build of a session that is still open. */
+        snprintf(cfg.program, sizeof(cfg.program), "%.300s/app/src/main.day", dir);
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ(1u, count_builds(dir));
+    }
+    SUMMA_TEST_ASSERT_EQ(0u, count_builds(dir));
+    (void)setenv("PATH", saved, 1);
+    (void)unsetenv("BRED_DAYBREAK_EXE");
+    if (saved_tmp)
+        (void)setenv("TEST_TMPDIR", saved_tmp, 1);
+    else
+        (void)unsetenv("TEST_TMPDIR");
+    free(saved);
+    free(saved_tmp);
+}
+
+/* Programs without a map do not load the library, and "daybreak" is no backend of its own. */
+static void test_daybreak_stays_out_of_other_sessions(void) {
+    char path[BRED_PATH_CAP];
+    SCOPED_ENV(env) {
+        BredEditor*         ed  = &env->ed;
+        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
+        snprintf(cfg.program, sizeof(cfg.program), "/x/prog");
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        assert_eval(env, "(#f #f)", "(list (dbg/daybreak-active?) (dbg/daybreak-enum-name \"Mode\" 1))");
+        SUMMA_TEST_ASSERT(ed->dbg->daybreak == nullptr);
+        bred_dbg_config_set_backend(&cfg, "daybreak");
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_AUTO, cfg.backend);
+
+        /* A map next to the program is found by itself; one that was asked for must load. */
+        cfg.backend = BRED_DBG_BACKEND_MOCK;
+        tmp_path(cfg.program, sizeof(cfg.program), "mapped");
+        snprintf(path, sizeof(path), "%.400s.daymap.json", cfg.program);
+        write_file(path, "{\"modules\": [\"/x/main.day\"]}", 0644);
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        assert_eval(env, "#t", "(dbg/daybreak-active?)");
+        snprintf(cfg.daybreak_map, sizeof(cfg.daybreak_map), "/nonexistent.json");
+        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ_STR("failed to load daymap: /nonexistent.json", ed->dbg->last_error);
+    }
+}
+
 static void test_backend_auto_select(void) {
     char               exe[BRED_PATH_CAP] = {0};
     BredDbgBackendKind k                  = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, exe, sizeof(exe));
@@ -734,6 +942,8 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_lldb_cli_parsers);
     SUMMA_TEST_RUN(test_lldb_cli_session);
     SUMMA_TEST_RUN(test_lldb_cli_failures);
+    SUMMA_TEST_RUN(test_daybreak_builds_and_debugs_source);
+    SUMMA_TEST_RUN(test_daybreak_stays_out_of_other_sessions);
     SUMMA_TEST_RUN(test_backend_auto_select);
     return summa_test_end();
 }
