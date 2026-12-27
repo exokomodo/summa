@@ -1,6 +1,6 @@
 #include <bred/bred_extension.h>
-#include <bred/bred_dbg.h>
-#include <bred/bred_dbg_ui.h>
+#include <bred/bred_dbg_scheme_backend.h>
+#include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_popup.h>
 #include <bred/bred_process.h>
@@ -274,9 +274,8 @@ void bred_editor_ensure_layout(BredEditor* ed) {
     float h  = ed->has_viewport_bounds ? ed->viewport_bounds.h : (ed->engine ? (float)ed->engine->height : 600.0f);
     const KmFont* ttf    = (ed->font_id != 0 && ed->engine) ? km_font_get(&ed->engine->fonts, ed->font_id) : nullptr;
     const float   echo_h = (ttf && ttf->line_height > 20.0f) ? ttf->line_height + 6.0f : 24.0f;
-    KmRect        work   = {0};
-    bred_dbg_ui_compute_layout(ed, (KmRect){x0, y0, w, h}, echo_h, &work);
-    float tab_h = bred_tab_bar_height(ed);
+    KmRect        work   = {x0, y0, w, h > echo_h ? h - echo_h : h};
+    float         tab_h  = bred_tab_bar_height(ed);
     if (tab_h > 0.0f && work.h > tab_h + 40.0f && work.w > 40.0f) {
         ed->tab_bar_rect = (KmRect){work.x, work.y, work.w, tab_h};
         work.y += tab_h;
@@ -1980,175 +1979,6 @@ static bool bred_cmd_query_replace_regexp(BredEditor* ed) {
     return true;
 }
 
-static bool bred_cmd_dbg_start(BredEditor* ed) {
-    BredDbgState* dbg = bred_dbg_ensure(ed);
-    bred_minibuffer_open(ed, BRED_MINI_DBG_LAUNCH, dbg ? dbg->launch_cfg.program : "");
-    return true;
-}
-static bool bred_cmd_dbg_attach(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_DBG_ATTACH, "");
-    return true;
-}
-static bool bred_cmd_dbg_continue(BredEditor* ed) {
-    BredDbgState* dbg = bred_dbg_ensure(ed);
-    if (!dbg)
-        return false;
-    if (dbg->state == BRED_DBG_STOPPED)
-        return bred_dbg_continue(ed);
-    if (dbg->state == BRED_DBG_RUNNING)
-        return bred_dbg_pause(ed);
-    if (dbg->launch_cfg.program[0] != '\0')
-        return bred_dbg_restart(ed);
-    bred_minibuffer_open(ed, BRED_MINI_DBG_LAUNCH, "");
-    return true;
-}
-static bool bred_cmd_dbg_pause(BredEditor* ed) {
-    return bred_dbg_pause(ed);
-}
-static bool bred_cmd_dbg_step_over(BredEditor* ed) {
-    return bred_dbg_step_over(ed);
-}
-static bool bred_cmd_dbg_step_into(BredEditor* ed) {
-    return bred_dbg_step_into(ed);
-}
-static bool bred_cmd_dbg_step_out(BredEditor* ed) {
-    return bred_dbg_step_out(ed);
-}
-static bool bred_cmd_dbg_restart(BredEditor* ed) {
-    return bred_dbg_restart(ed);
-}
-static bool bred_cmd_dbg_stop(BredEditor* ed) {
-    return bred_dbg_stop(ed);
-}
-static bool bred_cmd_dbg_toggle_bp(BredEditor* ed) {
-    BredPane*   ap  = bred_editor_active_pane(ed);
-    BredBuffer* buf = bred_editor_active_buffer(ed);
-    if (!ap || !buf)
-        return false;
-    const char* fp = buf->path[0] ? buf->path : buf->name;
-    (void)bred_dbg_toggle_breakpoint(ed, fp, ap->cursor_line + 1u);
-    snprintf(ed->echo, sizeof(ed->echo), "Toggled breakpoint at %s:%zu", buf->name, ap->cursor_line + 1u);
-    return true;
-}
-static bool bred_cmd_dbg_bp_condition(BredEditor* ed) {
-    BredPane*   ap  = bred_editor_active_pane(ed);
-    BredBuffer* buf = bred_editor_active_buffer(ed);
-    if (!ap || !buf)
-        return false;
-    BredDbgState* dbg = bred_dbg_ensure(ed);
-    if (!dbg)
-        return false;
-    const char*              fp = buf->path[0] ? buf->path : buf->name;
-    const BredDbgBreakpoint* ex = bred_dbg_breakpoint_at_line(dbg, fp, ap->cursor_line + 1u);
-    if (!ex) {
-        (void)bred_dbg_add_breakpoint(ed, fp, ap->cursor_line + 1u, nullptr);
-        ex = bred_dbg_breakpoint_at_line(dbg, fp, ap->cursor_line + 1u);
-    }
-    if (!ex)
-        return false;
-    ed->dbg_cond_bp_id = ex->id;
-    char init[BRED_DBG_VALUE_CAP + 8u];
-    if (ex->is_scheme_cond && ex->condition[0])
-        snprintf(init, sizeof(init), "scm:%s", ex->condition);
-    else
-        snprintf(init, sizeof(init), "%s", ex->condition);
-    bred_minibuffer_open(ed, BRED_MINI_DBG_BP_COND, init);
-    return true;
-}
-static bool bred_cmd_dbg_add_watch(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_DBG_WATCH, "");
-    return true;
-}
-static bool bred_cmd_dbg_add_scheme_watch(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_DBG_SCHEME_WATCH, "");
-    return true;
-}
-static bool bred_cmd_dbg_eval(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_DBG_EVAL, "");
-    return true;
-}
-static bool bred_cmd_dbg_toggle_sidebar(BredEditor* ed) {
-    BredDbgState* dbg = bred_dbg_ensure(ed);
-    if (!dbg)
-        return false;
-    dbg->sidebar_visible = !dbg->sidebar_visible;
-    bred_editor_ensure_layout(ed);
-    snprintf(ed->echo, sizeof(ed->echo), "Debugger sidebar %s", dbg->sidebar_visible ? "shown" : "hidden");
-    return true;
-}
-static bool bred_cmd_dbg_toggle_sidebar_side(BredEditor* ed) {
-    BredDbgState* dbg = bred_dbg_ensure(ed);
-    if (!dbg)
-        return false;
-    dbg->sidebar_dock_left = !dbg->sidebar_dock_left;
-    dbg->sidebar_visible   = true;
-    bred_editor_ensure_layout(ed);
-    snprintf(ed->echo, sizeof(ed->echo), "Debugger sidebar docked %s", dbg->sidebar_dock_left ? "left" : "right");
-    return true;
-}
-static bool bred_cmd_dbg_toggle_toolbar(BredEditor* ed) {
-    BredDbgState* dbg = bred_dbg_ensure(ed);
-    if (!dbg)
-        return false;
-    bool currently_vis           = (!dbg->toolbar_manual_override && bred_dbg_is_active(ed)) || dbg->toolbar_visible;
-    dbg->toolbar_manual_override = true;
-    dbg->toolbar_visible         = !currently_vis;
-    bred_editor_ensure_layout(ed);
-    snprintf(ed->echo, sizeof(ed->echo), "Debugger toolbar %s", dbg->toolbar_visible ? "shown" : "hidden");
-    return true;
-}
-static bool bred_cmd_dbg_console(BredEditor* ed) {
-    return bred_dbg_open_console(ed);
-}
-static bool bred_cmd_dbg_output(BredEditor* ed) {
-    return bred_dbg_open_output(ed);
-}
-static bool bred_cmd_dbg_mem_view(BredEditor* ed) {
-    BredDbgState* dbg = bred_dbg_ensure(ed);
-    bred_minibuffer_open(ed, BRED_MINI_DBG_MEM_ADDR, dbg ? dbg->mem.addr_expr : "");
-    return true;
-}
-static bool bred_cmd_dbg_focus_sidebar(BredEditor* ed) {
-    BredDbgState* dbg = bred_dbg_ensure(ed);
-    if (!dbg)
-        return false;
-    dbg->sidebar_visible = true;
-    dbg->sidebar_focused = true;
-    bred_editor_ensure_layout(ed);
-    snprintf(ed->echo, sizeof(ed->echo), "Debugger sidebar focused (ESC to return)");
-    return true;
-}
-static bool bred_cmd_dbg_load_config(BredEditor* ed) {
-    if (bred_dbg_load_project_config(ed)) {
-        snprintf(ed->echo, sizeof(ed->echo), "Loaded debug config (.bred-debug.scm)");
-    } else {
-        snprintf(ed->echo, sizeof(ed->echo), "No .bred-debug.scm or ~/.config/bred/debug.scm found");
-    }
-    return true;
-}
-static bool bred_cmd_dbg_pair_array(BredEditor* ed) {
-    bred_minibuffer_open(ed, BRED_MINI_DBG_PAIR_ARRAY, "");
-    return true;
-}
-static bool bred_cmd_dbg_unpair_array(BredEditor* ed) {
-    if (ed->dbg && ed->dbg->array_assoc_count > 0u) {
-        uint32_t last_id = ed->dbg->array_assocs[ed->dbg->array_assoc_count - 1u].id;
-        return bred_dbg_unpair_array(ed, last_id);
-    }
-    snprintf(ed->echo, sizeof(ed->echo), "No dynamic array associations");
-    return false;
-}
-static bool bred_cmd_dbg_clear_array_pairs(BredEditor* ed) {
-    bred_dbg_clear_array_pairs(ed);
-    return true;
-}
-static bool bred_cmd_dbg_set_page_size(BredEditor* ed) {
-    char init[32];
-    snprintf(init, sizeof(init), "%zu", bred_dbg_page_size(ed->dbg));
-    bred_minibuffer_open(ed, BRED_MINI_DBG_PAGE_SIZE, init);
-    return true;
-}
-
 static void bred_register_builtins(BredEditor* ed) {
     struct Reg {
         const char*   name;
@@ -2299,35 +2129,6 @@ static void bred_register_builtins(BredEditor* ed) {
         {"text-scale-reset", "Help", "Reset editor font zoom scale to 2.0x", bred_cmd_text_scale_reset},
         {"toggle-word-wrap", "Help", "Toggle line soft-wrapping in panes", bred_cmd_toggle_word_wrap},
         {"show-paren-mode", "Modes", "Toggle matching parenthesis highlighting", bred_cmd_show_paren_mode},
-        {"dbg-start", "Debugger", "Launch debugger target via minibuffer", bred_cmd_dbg_start},
-        {"dbg-attach", "Debugger", "Attach debugger to running PID", bred_cmd_dbg_attach},
-        {"dbg-continue", "Debugger", "Continue, pause, or launch debug session", bred_cmd_dbg_continue},
-        {"dbg-pause", "Debugger", "Interrupt running debug target", bred_cmd_dbg_pause},
-        {"dbg-step-over", "Debugger", "Step over current source line", bred_cmd_dbg_step_over},
-        {"dbg-step-into", "Debugger", "Step into function call", bred_cmd_dbg_step_into},
-        {"dbg-step-out", "Debugger", "Step out of current function", bred_cmd_dbg_step_out},
-        {"dbg-restart", "Debugger", "Restart current debug session", bred_cmd_dbg_restart},
-        {"dbg-stop", "Debugger", "Stop and disconnect debug session", bred_cmd_dbg_stop},
-        {"dbg-toggle-breakpoint", "Debugger", "Toggle breakpoint at current line", bred_cmd_dbg_toggle_bp},
-        {"dbg-bp-condition", "Debugger", "Edit condition (prefix scm:) on breakpoint", bred_cmd_dbg_bp_condition},
-        {"dbg-add-watch", "Debugger", "Add native debugger watch expression", bred_cmd_dbg_add_watch},
-        {"dbg-add-scheme-watch", "Debugger", "Add live Scheme watch expression", bred_cmd_dbg_add_scheme_watch},
-        {"dbg-eval", "Debugger", "Evaluate native or Scheme expression", bred_cmd_dbg_eval},
-        {"dbg-toggle-sidebar", "Debugger", "Show or hide debugger inspector sidebar", bred_cmd_dbg_toggle_sidebar},
-        {"dbg-toggle-sidebar-side", "Debugger", "Toggle sidebar dock left or right", bred_cmd_dbg_toggle_sidebar_side},
-        {"dbg-toggle-toolbar", "Debugger", "Show or hide debug control toolbar", bred_cmd_dbg_toggle_toolbar},
-        {"dbg-console", "Debugger", "Open interactive *dbg-console* buffer", bred_cmd_dbg_console},
-        {"dbg-output", "Debugger", "Open target *dbg-output* buffer", bred_cmd_dbg_output},
-        {"dbg-mem-view", "Debugger", "Inspect target memory at address", bred_cmd_dbg_mem_view},
-        {"dbg-focus-sidebar", "Debugger", "Show and focus debugger sidebar", bred_cmd_dbg_focus_sidebar},
-        {"dbg-load-config", "Debugger", "Load .bred-debug.scm launch config", bred_cmd_dbg_load_config},
-        {"dbg-pair-array",
-         "Debugger",
-         "Associate pointer and integer length as dynamic array",
-         bred_cmd_dbg_pair_array},
-        {"dbg-unpair-array", "Debugger", "Remove last dynamic array association", bred_cmd_dbg_unpair_array},
-        {"dbg-clear-array-pairs", "Debugger", "Clear all dynamic array associations", bred_cmd_dbg_clear_array_pairs},
-        {"dbg-set-page-size", "Debugger", "Set array pagination page size (4-256)", bred_cmd_dbg_set_page_size},
         {"keyboard-quit", "Help", "Cancel current prefix or minibuffer action", bred_cmd_keyboard_quit},
     };
     for (size_t i = 0; i < sizeof(REGS) / sizeof(REGS[0]); ++i) {
@@ -2357,16 +2158,6 @@ static void bred_register_builtins(BredEditor* ed) {
         {"describe-key", "Key chord, such as C-x C-f"},
         {"describe-command", "Command name"},
         {"apropos-command", "Search text"},
-        {"dbg-start", "Program with arguments, or a saved target"},
-        {"dbg-attach", "Process id"},
-        {"dbg-continue", "Program with arguments, or a saved target (only without a session)"},
-        {"dbg-bp-condition", "Condition (prefix scm: for Scheme)"},
-        {"dbg-add-watch", "Native expression"},
-        {"dbg-add-scheme-watch", "Scheme expression"},
-        {"dbg-eval", "Expression (prefix scm: for Scheme)"},
-        {"dbg-mem-view", "Address expression"},
-        {"dbg-pair-array", "Pointer and length expressions"},
-        {"dbg-set-page-size", "Array page size (4-256)"},
     };
     for (size_t p = 0; p < sizeof(PROMPTS) / sizeof(PROMPTS[0]); ++p) {
         for (size_t i = 0; i < ed->cmd_count; ++i) {
@@ -2519,31 +2310,6 @@ static void bred_register_default_bindings(BredEditor* ed) {
         {"C-h k", "describe-key"},
         {"C-h f", "describe-command"},
         {"C-h a", "apropos-command"},
-        {"F5", "dbg-continue"},
-        {"S-F5", "dbg-stop"},
-        {"C-S-F5", "dbg-restart"},
-        {"F6", "dbg-pause"},
-        {"F9", "dbg-toggle-breakpoint"},
-        {"F10", "dbg-step-over"},
-        {"F11", "dbg-step-into"},
-        {"S-F11", "dbg-step-out"},
-        {"C-c d s", "dbg-start"},
-        {"C-c d a", "dbg-attach"},
-        {"C-c d c", "dbg-continue"},
-        {"C-c d p", "dbg-pause"},
-        {"C-c d n", "dbg-step-over"},
-        {"C-c d i", "dbg-step-into"},
-        {"C-c d o", "dbg-step-out"},
-        {"C-c d r", "dbg-restart"},
-        {"C-c d k", "dbg-stop"},
-        {"C-c d b", "dbg-toggle-breakpoint"},
-        {"C-c d B", "dbg-bp-condition"},
-        {"C-c d w", "dbg-add-watch"},
-        {"C-c d W", "dbg-add-scheme-watch"},
-        {"C-c d e", "dbg-eval"},
-        {"C-c d v", "dbg-toggle-sidebar"},
-        {"C-c d t", "dbg-toggle-toolbar"},
-        {"C-c d g", "dbg-console"},
     };
     for (size_t i = 0; i < sizeof(BINDS) / sizeof(BINDS[0]); ++i) {
         bred_keymap_bind_str(&ed->binds, &ed->bind_count, &ed->bind_cap, BINDS[i].spec, BINDS[i].cmd);
@@ -2656,7 +2422,8 @@ void bred_editor_free(BredEditor* ed) {
     bred_timer_list_free(ed->timers);
     ed->timers = nullptr;
     bred_popup_close(ed);
-    bred_dbg_free(ed); /* before the processes: a debug adapter ends its debugger through one */
+    bred_dbg_scheme_backend_free(ed);
+    bred_dbg_sourcemap_free(ed);
     bred_process_free(ed);
     bred_ext_free(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
@@ -2966,8 +2733,4 @@ void bred_editor_finish_edit_step(BredEditor* ed,
     }
     bred_sync_active_pane_from_buf(ed);
     bred_adjust_other_panes(ed, before_buf_idx, before_lines, before_line, before_col, before_line_len);
-    if (ed->dbg && before_buf_idx < ed->buffer_count && ed->buffers[before_buf_idx].line_count != before_lines) {
-        const BredBuffer* b = &ed->buffers[before_buf_idx];
-        bred_dbg_on_buffer_lines_changed(ed, b->path[0] ? b->path : b->name, before_lines, before_line, b->line_count);
-    }
 }

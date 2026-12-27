@@ -15,7 +15,7 @@
           open-lldb-cli-session)
   (import (scheme base)
           (bred debug-adapter)
-          (bred debug-native)
+          (bred debug-session)
           (summa regex))
   (begin
     ; ── Parsers ──

@@ -2,20 +2,19 @@
 #define BRED_BRED_DBG_SCHEME_BACKEND_H
 
 /*
- * bred/bred_dbg_scheme_backend.h — pluggable S-form-aware Summa Scheme debugger backend.
+ * bred/bred_dbg_scheme_backend.h — runs a Scheme program on a thread of its own under the interpreter's debugger.
+ * lisp/bred/debug-scheme.sld makes a debug adapter of it.
  * Zero external dependencies. C23.
  */
 
-#include <bred/bred_dbg.h>
-#include <stdbool.h>
-
 struct BredEditor;
 
-BredDbgBackend* bred_dbg_scheme_backend_create(void);
-bool            bred_dbg_is_scheme_program(const char* path);
-bool            bred_dbg_launch_scheme_source(struct BredEditor* ed,
-                                              const char*        virtual_name,
-                                              const char*        source,
-                                              bool               stop_on_entry);
+/* What runs, at BredEditor.dbg_scheme. */
+typedef struct BredDbgSchemeCtx BredDbgSchemeCtx;
+
+/* Registers (bred debug-scheme-native). */
+void bred_dbg_scheme_backend_attach(struct BredEditor* ed);
+/* Aborts the program and waits for its thread. */
+void bred_dbg_scheme_backend_free(struct BredEditor* ed);
 
 #endif /* BRED_BRED_DBG_SCHEME_BACKEND_H */

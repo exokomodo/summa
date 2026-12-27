@@ -1,0 +1,163 @@
+; A debugger without a debugger: every program is at compute_step in the same made-up state. For tests, and to try the
+; debugger's windows where nothing can be debugged.
+(define-library (bred debug-mock)
+  (export open-mock-session)
+  (import (scheme base)
+          (bred debug-adapter)
+          (bred debug-session)
+          (bred text)
+          (summa regex))
+  (begin
+    ; With a fixed number of decimals.
+    (define (fixed x decimals)
+      (let* ((scale (expt 10 decimals)) (n (exact (round (* x scale)))) (digits (number->string (remainder n scale))))
+        (string-append (number->string (quotient n scale)) "." (make-string (- decimals (string-length digits)) #\0)
+                       digits)))
+
+    (define (int-text n) (number->string n))
+
+    (define (open-mock-session)
+      (define program "demo.c")
+      (define steps 0)
+      (define counter 1)
+      (define vx 3)
+      (define vy 4)
+
+      (define (verify!)
+        (for-each (lambda (b) (dbg/breakpoint-verified! (field b 'id))) (dbg/adapter-breakpoints))
+        #t)
+
+      (define (launch config)
+        (let ((given (field config 'program)))
+          (set! program (if (string=? given "") "demo.c" given)))
+        (set! steps 0)
+        (set! counter 1)
+        (set! vx 3)
+        (verify!)
+        (dbg/notify-stopped! (if (field config 'stop-on-entry) 'entry 'breakpoint)))
+
+      (define (continue)
+        (set! steps (+ steps 1))
+        (set! counter (+ counter 10))
+        (set! vx (+ vx 1))
+        (if (pair? (dbg/breakpoints)) (dbg/notify-stopped! 'breakpoint) (dbg/notify-exited! 0)))
+
+      (define (step)
+        (set! steps (+ steps 1))
+        (set! counter (+ counter 1))
+        (dbg/notify-stopped! 'step))
+
+      ; Plain variables: (expression type value [ref child-count]).
+      (define (variables)
+        (list
+          (list "counter" "int" (int-text counter))
+          (list "vx" "double" (fixed vx 2))
+          (list "vy" "double" (fixed vy 2))
+          (list "pos" "struct Vec2" (string-append "{x=" (fixed vx 1) ", y=" (fixed vy 1) "}") 500)
+          (list "do" "int" "99")
+          (list "samples" "int [150]"
+                (string-append "{" (int-text counter) ", " (int-text (+ 10 counter)) ", " (int-text (+ 20 counter))
+                               ", ...}")
+                501 150)
+          (list "dyn_buf" "int *" "0x100005000")
+          (list "dyn_len" "size_t" "75")
+          (list "pkt" "struct Packet" "{data=0x100006000, count=40}" 502)))
+
+      (define (describe name expr type value ref count)
+        (list (cons 'name name) (cons 'expr expr) (cons 'type type) (cons 'value value) (cons 'ref ref)
+              (cons 'child-count count)))
+
+      (define (variable v)
+        (let ((more (cdr (cddr v))))
+          (append (describe (car v) (car v) (cadr v) (cadr (cdr v))
+                            (if (pair? more) (car more) 0)
+                            (if (and (pair? more) (pair? (cdr more))) (cadr more) 0))
+                  (if (string=? (car v) "samples") '((kind . array)) '()))))
+
+      (define (locals frame)
+        (if (= frame 101)
+            (list (describe "argc" "argc" "int" "1" 0 0)
+                  (append (describe "label" "label" "const char *" "\"bred-mock\"" 0 0) '((kind . string))))
+            (map variable (variables))))
+
+      (define (expand var)
+        (let* ((given (field var 'expr)) (start (field var 'start)) (count (field var 'count)) (ref (field var 'ref)))
+          (define (child name type value) (describe name (string-append given "." name) type value 0 0))
+          (define (answer total start children)
+            (list (cons 'children children) (cons 'child-count total) (cons 'start start)))
+          (cond ((= ref 500) (answer 2 0 (list (child "x" "double" (fixed vx 2)) (child "y" "double" (fixed vy 2)))))
+                ((= ref 502)
+                 (answer 2 0 (list (child "data" "int *" "0x100006000") (child "count" "int" "40"))))
+                ((= ref 501)
+                 (let ((start (if (>= start 150) (* count (quotient 149 count)) start)))
+                   (answer 150 start
+                           (let loop ((i start))
+                             (if (or (= i 150) (= i (+ start count)))
+                                 '()
+                                 (let ((name (string-append "[" (int-text i) "]")))
+                                   (cons (describe name (string-append "(" given ")" name) "int"
+                                                   (int-text (+ (* 10 i) counter)) 0 0)
+                                         (loop (+ i 1)))))))))
+                (else #f))))
+
+      ; An element of dyn_buf or pkt.data, or #f.
+      (define (element expr)
+        (let ((m (regex-find "^\\(?(dyn_buf|pkt\\)?\\.data)\\)?\\[(\\d+)\\]$" expr)))
+          (and m
+               (let ((i (string->number (cadr (cdr m)))) (buffer? (string=? (cadr m) "dyn_buf")))
+                 (and (< i (if buffer? 75 40))
+                      (int-text (+ counter (if buffer? (+ 1000 i) (+ 2000 (* 3 i))))))))))
+
+      (define (evaluate frame expr)
+        (define (number type value) (describe expr expr type value 0 0))
+        (cond ((element expr) => (lambda (value) (number "int" value)))
+              ((assoc expr (variables)) => variable)
+              ((string=? expr "pos.x") (number "double" (fixed vx 2)))
+              ((string=? expr "pos.y") (number "double" (fixed vy 2)))
+              ((string=? expr "counter * 2") (number "int" (int-text (* 2 counter))))
+              ((member expr '("pkt.count" "(pkt).count")) (number "int" "40"))
+              ((string=? expr "pkt.data") (number "int *" "0x100006000"))
+              (else (string-append "unknown mock symbol: " expr))))
+
+      (define (memory expr size)
+        (let ((bytes (make-bytevector size 0)))
+          (do ((i 0 (+ i 1))) ((= i size)) (bytevector-u8-set! bytes i (+ 65 (modulo i 26))))
+          (list (cons 'address #x100004000) (cons 'bytes bytes))))
+
+      (list
+        (cons 'launch launch)
+        (cons 'attach launch)
+        (cons 'stop (lambda () #t))
+        (cons 'continue continue)
+        (cons 'pause (lambda () (dbg/notify-stopped! 'pause)))
+        (cons 'step-over step)
+        (cons 'step-into step)
+        (cons 'step-out step)
+        (cons 'sync-breakpoints verify!)
+        (cons 'threads (lambda () '(((id . 1) (name . "main")) ((id . 2) (name . "worker-1")))))
+        (cons 'stack
+              (lambda (thread)
+                (list (list '(id . 100) '(func . "compute_step") (cons 'file program)
+                            (cons 'line (+ 12 (modulo steps 5))) (cons 'address (+ #x100001000 (* 4 steps))))
+                      (list '(id . 101) '(func . "main") (cons 'file program) '(line . 42) '(address . #x100001080)))))
+        (cons 'locals locals)
+        (cons 'expand expand)
+        (cons 'eval evaluate)
+        (cons 'eval-var evaluate)
+        (cons 'memory memory)
+        (cons 'registers
+              (lambda ()
+                (list (list '(name . "pc")
+                            (cons 'value (string-append "0x" (number->string (+ #x100001000 (* 4 steps)) 16))))
+                      '((name . "sp") (value . "0x16fdfe800")))))
+        (cons 'disassemble
+              (lambda (address count)
+                (let loop ((i 0))
+                  (if (= i count)
+                      '()
+                      (cons (list (cons 'address (+ address (* 4 i)))
+                                  (cons 'text (string-append "nop ; mock+" (int-text i))))
+                            (loop (+ i 1)))))))
+        (cons 'console (lambda (command) (dbg/console-append! (string-append "[mock] " command "\n"))))))
+
+    (register-built-in! "mock" "MOCK" open-mock-session)))

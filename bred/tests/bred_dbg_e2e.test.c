@@ -4,236 +4,191 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
-#include <bred/bred_dbg.h>
-#include <bred/bred_dbg_scheme.h>
-#include <bred/bred_dbg_sourcemap.h>
-#include <bred/bred_dbg_ui.h>
-#include <bred/bred_editor.h>
-#include <bred/bred_kernel.h>
-#include <bred/bred_scheme.h>
-#include <dirent.h>
-#include <komodo/km_engine.h>
-#include <komodo/km_raster.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <summa/test/test.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
 
-typedef struct {
-    KmEngine   eng;
-    BredEditor ed;
-    bool       ok;
-} BredE2EEnv;
+#include <bred/bred_dbg_sourcemap.h>
+#include <bred/bred_kernel.h>
+#include <dirent.h>
+#include <komodo/km_raster.h>
 
-typedef BredE2EEnv* BredE2EEnvPtr;
+#include "bred_dbg_testing.h"
 
-static BredE2EEnvPtr make_e2e_env(void) {
-    BredE2EEnvPtr env = calloc(1u, sizeof(*env));
-    if (!env)
-        return nullptr;
-    if (!km_engine_init(&env->eng, 960u, 600u, 1u)) {
-        free(env);
-        return nullptr;
-    }
-    BredInitOptions opts = {.no_init = true};
-    if (!bred_editor_init_with_options(&env->ed, &env->eng, &opts)) {
-        km_engine_free(&env->eng);
-        free(env);
-        return nullptr;
-    }
-    env->ok = true;
-    return env;
+static const char* tmpdir(void) {
+    const char* const t = getenv("TEST_TMPDIR");
+    return t && t[0] ? t : "/tmp";
 }
 
-static void free_e2e_env(BredE2EEnvPtr env) {
-    if (!env)
-        return;
-    if (env->ok)
-        bred_editor_free(&env->ed);
-    km_engine_free(&env->eng);
-    free(env);
-}
+/* What these tests use besides the prelude. Everything they write is in `dir`. */
+static const char E2E_PRELUDE[] =
+    "(define (run . argv) (let ((result (bred/process-run argv)))"
+    "  (or (= 0 (field result 'exit)) (error (field result 'stderr)))))"
+    "(define cc (or (in-path \"cc\") (in-path \"clang\") (in-path \"gcc\")))"
+    "(define (in-dir name) (string-append dir \"/\" name))"
+    "(define (at? name line)"
+    "  (and (string-suffix? name (frame-raw-file (top))) (= line (frame-line (top)))))"
+    "(define (showing? name)"
+    "  (equal? (bred/file-truename (bred/buffer-path)) (bred/file-truename (in-dir name))))"
+    "(define (buffers-of name)"
+    "  (define (shows? path)"
+    "    (and (string? path) (file-exists? path)"
+    "         (equal? (bred/file-truename path) (bred/file-truename (in-dir name)))))"
+    "  (length (filter (lambda (b) (shows? (bred/buffer-path b))) (bred/buffer-list))))"
+    "(define ready? (and cc (find-backend \"auto\") #t))"
+    "ready?";
 
-#define SCOPED_E2E_ENV(name) SUMMA_TEST_SCOPED_VALUE(BredE2EEnvPtr, name, make_e2e_env(), free_e2e_env)
-
-static const char* e2e_tmpdir(void) {
-    const char* t = getenv("TEST_TMPDIR");
-    return (t && t[0]) ? t : "/tmp";
-}
-
-static void e2e_sleep_ms(int ms) {
-    struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
-    nanosleep(&ts, nullptr);
-}
-
-static bool e2e_poll_until_stopped(BredEditor* ed, int max_ms) {
-    int elapsed = 0;
-    while (elapsed < max_ms) {
-        (void)bred_dbg_poll(ed);
-        if (ed->dbg && ed->dbg->state == BRED_DBG_STOPPED)
-            return true;
-        if (ed->dbg && (ed->dbg->state == BRED_DBG_ERROR || ed->dbg->state == BRED_DBG_EXITED))
-            return false;
-        e2e_sleep_ms(20);
-        elapsed += 20;
-    }
+/* False, after saying so, when the host has no debugger or no compiler. */
+static bool e2e_ready(DbgEnvPtr env, const char* name) {
+    char dir[BRED_PATH_CAP];
+    char out[256];
+    dbg_tmp_path(dir, sizeof(dir), name);
+    (void)mkdir(dir, 0755);
+    dbg_define(env, "dir", dir);
+    SUMMA_TEST_ASSERT(dbg_eval(env, E2E_PRELUDE, out, sizeof(out)));
+    if (strcmp(out, "#t") == 0)
+        return true;
+    printf("    (skip: no host debugger or C compiler available)\n");
     return false;
 }
 
-static bool e2e_run_ok(const char* const* argv) {
-    BredDbgProc proc;
-    bred_dbg_proc_init(&proc);
-    if (!bred_dbg_proc_spawn(&proc, argv, nullptr, false))
-        return false;
-    int code  = -1;
-    int spins = 0;
-    while (spins < 1000) {
-        char buf[256];
-        (void)bred_dbg_proc_read_stdout(&proc, buf, sizeof(buf));
-        (void)bred_dbg_proc_read_stderr(&proc, buf, sizeof(buf));
-        if (!bred_dbg_proc_is_alive(&proc, &code))
-            break;
-        e2e_sleep_ms(10);
-        spins++;
-    }
-    bred_dbg_proc_stop(&proc);
-    return code == 0;
+static void e2e_write(const char* dir_name, const char* name, const char* text) {
+    char dir[BRED_PATH_CAP];
+    char path[2u * BRED_PATH_CAP];
+    dbg_tmp_path(dir, sizeof(dir), dir_name);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    dbg_write_file(path, text, 0644);
 }
 
-static bool e2e_write_file(const char* path, const char* content) {
-    FILE* f = fopen(path, "w");
-    if (!f)
-        return false;
-    size_t len = strlen(content);
-    bool   ok  = fwrite(content, 1u, len, f) == len;
-    if (fclose(f) != 0)
-        ok = false;
-    return ok;
+static void e2e_clean(DbgEnvPtr env) {
+    assert_eval(env, "(#t \"idle\")", "(let ((ok (dbg/stop!))) (list ok (dbg/state)))");
+    assert_true(env, "(run \"rm\" \"-rf\" dir)");
 }
 
-typedef char* E2EOwnedStr;
+static const char POINT_C[] = "#include <stdio.h>\n"
+                              "struct Point {\n"
+                              "    int x;\n"
+                              "    int y;\n"
+                              "};\n"
+                              "static int compute(struct Point p, int scale) {\n"
+                              "    int base = p.x * scale;\n"
+                              "    int total = base + p.y;\n"
+                              "    return total;\n"
+                              "}\n"
+                              "int main(void) {\n"
+                              "    struct Point pt = {3, 4};\n"
+                              "    int out = compute(pt, 10);\n"
+                              "    printf(\"%d\\n\", out);\n"
+                              "    return 0;\n"
+                              "}\n";
 
 static void test_e2e_live_host_debugger(void) {
-    char               dbg_exe[BRED_PATH_CAP] = {0};
-    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
-    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
-        printf("    (skip: no host gdb/lldb backend available)\n");
-        return;
-    }
+    SCOPED_ENV(env) {
+        if (e2e_ready(env, "point")) {
+            e2e_write("point", "point.c", POINT_C);
+            assert_true(env, "(run cc \"-g\" \"-O0\" \"-o\" (in-dir \"point\") (in-dir \"point.c\"))");
+            assert_true(env, "(dbg/toggle-breakpoint! (in-dir \"point.c\") 7)");
+            assert_moves(env, "(dbg/launch! (in-dir \"point\"))", "stopped");
+            assert_true(env, "(and (at? \"point.c\" 7) (has? (frame-func (top)) \"compute\") (pair? (local-list)))");
+            assert_true(env, "(showing? \"point.c\")");
 
-    char cc_exe[BRED_PATH_CAP] = {0};
-    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
-        printf("    (skip: no host C compiler available)\n");
-        return;
-    }
-
-    char src_path[BRED_PATH_CAP];
-    char bin_path[BRED_PATH_CAP];
-    snprintf(src_path, sizeof(src_path), "%.420s/bred_dbg_target_%ld.c", e2e_tmpdir(), (long)getpid());
-    snprintf(bin_path, sizeof(bin_path), "%.420s/bred_dbg_target_%ld", e2e_tmpdir(), (long)getpid());
-
-    static const char* const FIXTURE_C = "#include <stdio.h>\n"
-                                         "struct Point {\n"
-                                         "    int x;\n"
-                                         "    int y;\n"
-                                         "};\n"
-                                         "static int compute(struct Point p, int scale) {\n"
-                                         "    int base = p.x * scale;\n"
-                                         "    int total = base + p.y;\n"
-                                         "    return total;\n"
-                                         "}\n"
-                                         "int main(void) {\n"
-                                         "    struct Point pt = {3, 4};\n"
-                                         "    int out = compute(pt, 10);\n"
-                                         "    printf(\"%d\\n\", out);\n"
-                                         "    return 0;\n"
-                                         "}\n";
-
-    SUMMA_TEST_ASSERT(e2e_write_file(src_path, FIXTURE_C));
-
-    const char* const argv[] = {cc_exe, "-g", "-O0", "-o", bin_path, src_path, nullptr};
-    SUMMA_TEST_ASSERT(e2e_run_ok(argv));
-    struct stat st = {0};
-    SUMMA_TEST_ASSERT(stat(bin_path, &st) == 0);
-
-    SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-
-        /* Set breakpoint on `int base = p.x * scale;` (line 7) before launching */
-        uint32_t bp_id = bred_dbg_add_breakpoint(ed, src_path, 7u, nullptr);
-        SUMMA_TEST_ASSERT(bp_id != 0u);
-
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
-        snprintf(cfg.program, sizeof(cfg.program), "%s", bin_path);
-        bool launched = bred_dbg_launch(ed, &cfg);
-        SUMMA_TEST_ASSERT(launched);
-        if (launched && ed->dbg->state != BRED_DBG_STOPPED) {
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+            /* Both kinds of watches see the locals of the C frame. */
+            assert_eval(env,
+                        "(\"10\" \"20\")",
+                        "(begin (add-watch! \"scale\" #f) (add-watch! \"(* scale 2)\" #t) (values-of))");
+            assert_moves(env, "(dbg/step-over!)", "stopped");
+            assert_true(env, "(>= (frame-line (top)) 8)");
+            e2e_clean(env);
         }
+    }
+}
 
-        if (ed->dbg && ed->dbg->state == BRED_DBG_STOPPED) {
-            bred_dbg_jump_to_active_frame(ed);
-            SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
-            SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].func, "compute") != nullptr);
-            SUMMA_TEST_ASSERT_EQ(7u, ed->dbg->frames[0].line);
+static void test_e2e_post_exit_breakpoints_and_restarts(void) {
+    SCOPED_ENV(env) {
+        if (e2e_ready(env, "restart")) {
+            e2e_write("restart", "point.c", POINT_C);
+            assert_true(env, "(run cc \"-g\" \"-O0\" \"-o\" (in-dir \"point\") (in-dir \"point.c\"))");
+            assert_eval(env, "1", "(begin (bred/find-file! (in-dir \"point.c\")) (buffers-of \"point.c\"))");
+            assert_true(env, "(dbg/toggle-breakpoint! (in-dir \"point.c\") 7)");
+            assert_moves(env, "(dbg/launch! (in-dir \"point\") \"\" \"auto\" dir)", "stopped");
+            assert_true(env, "(at? \"point.c\" 7)");
+            /* Debug info may name the file by another path. It is still the open buffer. */
+            assert_eval(env, "1", "(buffers-of \"point.c\")");
+            assert_moves(env, "(dbg/continue!)", "exited");
 
-            /* Source mapping opened fixture buffer at line 7 */
-            const BredBuffer* ab = bred_editor_active_buffer(ed);
-            SUMMA_TEST_ASSERT(ab != nullptr);
-            SUMMA_TEST_ASSERT(ab->path[0] != '\0');
-            SUMMA_TEST_ASSERT(ed->dbg->local_count > 0u);
-
-            /* Add native watch & Scheme watch referencing C local directly */
-            uint32_t wn = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "scale");
-            uint32_t ws = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* scale 2)");
-            SUMMA_TEST_ASSERT(wn != 0u);
-            SUMMA_TEST_ASSERT(ws != 0u);
-            bred_dbg_refresh_watches(ed);
-            SUMMA_TEST_ASSERT(!ed->dbg->watches[1].has_error);
-            SUMMA_TEST_ASSERT_EQ_STR("20", ed->dbg->watches[1].value);
-
-            /* Step over advances to line 8 */
-            SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-            if (ed->dbg->state != BRED_DBG_STOPPED) {
-                SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 5000));
+            /* A breakpoint set after the program ended holds in the next runs. */
+            assert_true(env, "(remove-breakpoint! (breakpoint-id (bp 0)))");
+            assert_true(env, "(dbg/toggle-breakpoint! (bred/file-truename (in-dir \"point.c\")) 8)");
+            for (int r = 0; r < 3; ++r) {
+                assert_moves(env, "(restart!)", "stopped");
+                assert_true(env, "(and (at? \"point.c\" 8) (= 1 (buffers-of \"point.c\")))");
+                assert_moves(env, "(dbg/continue!)", "exited");
             }
-            SUMMA_TEST_ASSERT(ed->dbg->frames[0].line >= 8u);
+
+            dbg_click_text(env, "*debugger-toolbar*", "Restart", "Restart");
+            SUMMA_TEST_ASSERT(dbg_poll_until(env, "stopped"));
+            assert_true(env, "(at? \"point.c\" 8)");
+            e2e_clean(env);
         }
-
-        (void)bred_dbg_stop(ed);
-        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
     }
+}
 
-    unlink(src_path);
-    unlink(bin_path);
-    char dsym[BRED_PATH_CAP + 8u];
-    snprintf(dsym, sizeof(dsym), "%s.dSYM", bin_path);
-    /* Best effort cleanup of .dSYM dir left by macOS clang -g */
-    const char* const rm_argv[] = {"rm", "-rf", dsym, nullptr};
-    (void)e2e_run_ok(rm_argv);
+static void test_e2e_step_out_of_main_and_header_stepping(void) {
+    static const char* const FIXTURE_H = "#ifndef FIB_HELPER_H\n"
+                                         "#define FIB_HELPER_H\n"
+                                         "typedef struct FibPair { int a; int b; } FibPair;\n"
+                                         "static int fib_step(FibPair p) {\n"
+                                         "    int sum = p.a + p.b;\n"
+                                         "    return sum;\n"
+                                         "}\n"
+                                         "#endif\n";
+    static const char* const FIXTURE_C = "#include \"fib_helper.h\"\n"
+                                         "int main(void) {\n"
+                                         "    FibPair p = {3, 5};\n"
+                                         "    int r = fib_step(p);\n"
+                                         "    return r - 8;\n"
+                                         "}\n";
+    SCOPED_ENV(env) {
+        if (e2e_ready(env, "header")) {
+            e2e_write("header", "fib_helper.h", FIXTURE_H);
+            e2e_write("header", "main.c", FIXTURE_C);
+            assert_true(env, "(run cc \"-g\" \"-O0\" \"-o\" (in-dir \"main\") (in-dir \"main.c\"))");
+            assert_eval(env, "ok", "(begin (bred/find-file! (in-dir \"main.c\")) 'ok)");
+            assert_true(env, "(dbg/toggle-breakpoint! (in-dir \"main.c\") 4)");
+            assert_moves(env, "(dbg/launch! (in-dir \"main\") \"\" \"auto\" dir)", "stopped");
+            assert_true(env, "(showing? \"main.c\")");
+            assert_moves(env, "(dbg/step-into!)", "stopped");
+            assert_true(env, "(and (showing? \"fib_helper.h\") (>= (bred/line-count) 5))");
+            assert_moves(env, "(dbg/step-out!)", "stopped");
+            assert_true(env, "(showing? \"main.c\")");
+
+            /* Stepping past the end of main ends the program or stays in the source. It never opens an empty buffer
+             * for a file that is not here. */
+            for (int i = 0; i < 4; ++i) {
+                char out[64];
+                SUMMA_TEST_ASSERT(
+                    dbg_eval(env, "(and (stopped?) (not (string=? \"\" (frame-raw-file (top)))))", out, sizeof(out)));
+                if (strcmp(out, "#t") != 0)
+                    break;
+                assert_true(env, "(dbg/step-over!)");
+                SUMMA_TEST_ASSERT(dbg_eval(env,
+                                           "(let wait ((n 1000))"
+                                           "  (when (and (> n 0) (string=? (dbg/state) \"running\"))"
+                                           "    (bred/process-run '(\"sleep\" \"0.01\")) (poll!) (wait (- n 1))))",
+                                           out,
+                                           sizeof(out)));
+                assert_true(env,
+                            "(and (or (showing? \"main.c\") (showing? \"fib_helper.h\")) (> (bred/line-count) 1))");
+            }
+            e2e_clean(env);
+        }
+    }
 }
 
 static void test_e2e_headless_png_capture(void) {
-    SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
-        ed->has_viewport_bounds = true;
-        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
-
-        (void)bred_dbg_add_breakpoint(ed, "demo.c", 12u, "counter > 2");
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        (void)bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "counter");
-        (void)bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* vx vy)");
-        ed->dbg->sidebar_visible = true;
+    SCOPED_ENV(env) {
+        BredEditor* const ed = &env->ed;
+        assert_true(env, "(set-breakpoint-condition! (add-breakpoint! \"demo.c\" 12) \"counter > 2\" #f)");
+        assert_true(env, "(mock!)");
+        assert_eval(env, "2", "(begin (add-watch! \"counter\" #f) (add-watch! \"(* vx vy)\" #t))");
         bred_editor_ensure_layout(ed);
 
         km_engine_begin_step(&env->eng, 1.0f / 60.0f);
@@ -241,12 +196,13 @@ static void test_e2e_headless_png_capture(void) {
         km_engine_end_step(&env->eng, true);
 
         char png_path[BRED_PATH_CAP];
-        snprintf(png_path, sizeof(png_path), "%.420s/bred_dbg_capture.png", e2e_tmpdir());
+        dbg_tmp_path(png_path, sizeof(png_path), "capture.png");
         SUMMA_TEST_ASSERT(km_png_write_file(&env->eng.fb, png_path));
         struct stat st = {0};
         SUMMA_TEST_ASSERT(stat(png_path, &st) == 0);
         SUMMA_TEST_ASSERT(st.st_size > 100);
-        unlink(png_path);
+        if (!getenv("BRED_KEEP_CAPTURE"))
+            unlink(png_path);
     }
 }
 
@@ -266,24 +222,32 @@ static void free_kernel_box(E2EKernelBox box) {
 
 #define SCOPED_KERNEL(name) SUMMA_TEST_SCOPED_VALUE(E2EKernelBox, name, make_kernel_box(), free_kernel_box)
 
+static void assert_kernel_eval(void* state, const char* want, const char* expr) {
+    char out[2048] = {0};
+    SUMMA_TEST_ASSERT(bred_editor_eval_cstr(bred_kernel_editor(state), expr, out, sizeof(out)));
+    SUMMA_TEST_ASSERT_EQ_STR(want, out);
+}
+
+typedef char* E2EOwnedStr;
+
 static void test_e2e_dron_persistence_roundtrip(void) {
     char*  serialized = nullptr;
     size_t ser_len    = 0u;
     SCOPED_KERNEL(src) {
         SUMMA_TEST_ASSERT(src.state != nullptr);
-        BredEditor* ed = bred_kernel_editor(src.state);
-        SUMMA_TEST_ASSERT(ed != nullptr);
-        uint32_t bp = bred_dbg_add_breakpoint(ed, "/work/foo.c", 42u, "x > 0");
-        SUMMA_TEST_ASSERT(bp != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_set_breakpoint_condition(ed, bp, "(> x 0)", true));
-        SUMMA_TEST_ASSERT(bred_dbg_set_breakpoint_enabled(ed, bp, false));
-        (void)bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "count");
-        (void)bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* vx vy)");
-        SUMMA_TEST_ASSERT(bred_dbg_sourcemap_add(ed, "/proc/self/cwd", "/work"));
-        ed->dbg->sidebar_visible   = true;
-        ed->dbg->sidebar_ratio     = 0.35f;
-        ed->dbg->sidebar_dock_left = true;
-
+        assert_kernel_eval(src.state,
+                           "left",
+                           "(begin"
+                           "  (import (bred debug) (bred debug-session) (bred debug-ui))"
+                           "  (define id (add-breakpoint! \"/work/foo.c\" 42))"
+                           "  (set-breakpoint-condition! id \"(> x 0)\" #t)"
+                           "  (enable-breakpoint! id #f)"
+                           "  (dbg/add-watch! \"count\")"
+                           "  (dbg/add-scheme-watch! \"(* vx vy)\")"
+                           "  (dbg/add-source-map! \"/proc/self/cwd\" \"/work\")"
+                           "  (bred/exec-command! \"dbg-toggle-sidebar-side\")"
+                           "  (bred/set-window-ratio! (list-ref (bred/window-tree) 3) 0.35)"
+                           "  (cadr (bred/window-tree)))");
         SUMMA_TEST_ASSERT(bred_kernel_vtable()->serialize_dron(src.state, &serialized, &ser_len));
         SUMMA_TEST_ASSERT(serialized != nullptr && ser_len > 0u);
     }
@@ -293,380 +257,62 @@ static void test_e2e_dron_persistence_roundtrip(void) {
             SUMMA_TEST_ASSERT(dst.state != nullptr);
             char err[128] = {0};
             SUMMA_TEST_ASSERT(bred_kernel_vtable()->deserialize_dron(dst.state, text, err, sizeof(err)));
-            BredEditor* ed = bred_kernel_editor(dst.state);
-            SUMMA_TEST_ASSERT(ed->dbg != nullptr);
-            SUMMA_TEST_ASSERT(ed->dbg->sidebar_visible);
-            SUMMA_TEST_ASSERT(ed->dbg->sidebar_dock_left);
-            SUMMA_TEST_ASSERT(ed->dbg->sidebar_ratio > 0.34f && ed->dbg->sidebar_ratio < 0.36f);
-            SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->bp_count);
-            SUMMA_TEST_ASSERT_EQ_STR("/work/foo.c", ed->dbg->bps[0].file);
-            SUMMA_TEST_ASSERT_EQ(42u, ed->dbg->bps[0].line);
-            SUMMA_TEST_ASSERT(ed->dbg->bps[0].is_scheme_cond);
-            SUMMA_TEST_ASSERT_EQ_STR("(> x 0)", ed->dbg->bps[0].condition);
-            SUMMA_TEST_ASSERT(!ed->dbg->bps[0].enabled);
-            SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->watch_count);
-            SUMMA_TEST_ASSERT_EQ(BRED_DBG_WATCH_NATIVE, ed->dbg->watches[0].kind);
-            SUMMA_TEST_ASSERT_EQ_STR("count", ed->dbg->watches[0].expr);
-            SUMMA_TEST_ASSERT_EQ(BRED_DBG_WATCH_SCHEME, ed->dbg->watches[1].kind);
-            SUMMA_TEST_ASSERT_EQ_STR("(* vx vy)", ed->dbg->watches[1].expr);
-            SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->source_map_count);
-            SUMMA_TEST_ASSERT_EQ_STR("/proc/self/cwd", ed->dbg->source_maps[0].target);
-            SUMMA_TEST_ASSERT_EQ_STR("/work", ed->dbg->source_maps[0].local);
+            assert_kernel_eval(dst.state,
+                               "(left #t)",
+                               "(begin (import (bred debug-session) (bred debug-native))"
+                               "       (let ((tree (bred/window-tree)))"
+                               "         (list (cadr tree) (< 0.34 (list-ref tree 2) 0.36))))");
+            assert_kernel_eval(dst.state,
+                               "((\"/work/foo.c\" 42 #t \"(> x 0)\" #f))",
+                               "(map (lambda (b) (list (breakpoint-file b) (breakpoint-line b) (breakpoint-scheme? b)"
+                               "                       (breakpoint-condition b) (breakpoint-enabled? b)))"
+                               "     (breakpoint-list))");
+            assert_kernel_eval(dst.state,
+                               "((#f \"count\") (#t \"(* vx vy)\"))",
+                               "(map (lambda (w) (list (watch-scheme? w) (watch-expr w))) (watch-list))");
+            assert_kernel_eval(dst.state, "((\"/proc/self/cwd\" \"/work\"))", "(debug/source-maps)");
         }
     }
 }
 
+/* .bred-debug.scm of the project, and the user's, load when the editor starts and with dbg-load-config. */
 static void test_e2e_debug_config_scm(void) {
-    char cfg_path[BRED_PATH_CAP];
-    snprintf(cfg_path, sizeof(cfg_path), "%.420s/bred_debug_cfg_%ld.scm", e2e_tmpdir(), (long)getpid());
     static const char* const CFG = "(import (bred debug))\n"
                                    "(dbg/define-target! \"demo\" \"/tmp/demo\" \"--flag\" \"mock\")\n"
                                    "(dbg/add-source-map! \"/remote\" \"/local\")\n";
-    SUMMA_TEST_ASSERT(e2e_write_file(cfg_path, CFG));
-
-    SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        char err[256] = {0};
-        SUMMA_TEST_ASSERT(bred_scheme_load_file(&env->ed, cfg_path, err, sizeof(err)));
-        SUMMA_TEST_ASSERT(env->ed.dbg != nullptr);
-        if (env->ed.dbg) {
-            SUMMA_TEST_ASSERT_EQ(1u, env->ed.dbg->saved_target_count);
-            SUMMA_TEST_ASSERT_EQ_STR("demo", env->ed.dbg->saved_target_names[0]);
-            SUMMA_TEST_ASSERT_EQ_STR("/tmp/demo", env->ed.dbg->saved_targets[0].program);
-            SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_MOCK, env->ed.dbg->saved_targets[0].backend);
-            SUMMA_TEST_ASSERT_EQ(1u, env->ed.dbg->source_map_count);
-            SUMMA_TEST_ASSERT_EQ_STR("/remote", env->ed.dbg->source_maps[0].target);
-            SUMMA_TEST_ASSERT_EQ_STR("/local", env->ed.dbg->source_maps[0].local);
-        }
+    SCOPED_ENV(env) {
+        char dir[BRED_PATH_CAP];
+        dbg_tmp_path(dir, sizeof(dir), "project");
+        (void)mkdir(dir, 0755);
+        e2e_write("project", ".bred-debug.scm", CFG);
+        bred_editor_set_project_root(&env->ed, dir);
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(&env->ed, "dbg-load-config"));
+        SUMMA_TEST_ASSERT_EQ_STR("Loaded debug config (.bred-debug.scm)", env->ed.echo);
+        assert_eval(env, "(\"demo\")", "(target-names)");
+        assert_eval(env, "((\"/remote\" \"/local\"))", "(begin (import (bred debug-native)) (debug/source-maps))");
+        assert_eval(env,
+                    "(\"/tmp/demo\" \"--flag\" \"mock\")",
+                    "(begin (launch-line! \"demo\")"
+                    "       (map (lambda (k) (field (launch-config) k)) '(program args backend)))");
+        dbg_define(env, "dir", dir);
+        assert_eval(env, "0", "(field (bred/process-run (list \"rm\" \"-rf\" dir)) 'exit)");
     }
-
-    unlink(cfg_path);
 }
 
-static size_t e2e_count_src_buffers(const BredEditor* ed, const char* path) {
-    size_t n = 0;
-    for (size_t i = 0; i < ed->buffer_count; ++i) {
-        if (ed->buffers[i].path[0] && bred_dbg_paths_same_file(ed->buffers[i].path, path))
-            n++;
+static const char* find_daybreak_exe(void) {
+    static const char* const PATHS[] = {"daybreak/daybreak", "bazel-bin/daybreak/daybreak"};
+    for (size_t i = 0; i < sizeof(PATHS) / sizeof(PATHS[0]); ++i) {
+        struct stat st = {0};
+        if (stat(PATHS[i], &st) == 0 && S_ISREG(st.st_mode) && access(PATHS[i], X_OK) == 0)
+            return PATHS[i];
     }
-    return n;
-}
-
-static bool e2e_poll_until_exited(BredEditor* ed, int max_ms) {
-    int elapsed = 0;
-    while (elapsed < max_ms) {
-        (void)bred_dbg_poll(ed);
-        if (ed->dbg && ed->dbg->state == BRED_DBG_EXITED)
-            return true;
-        if (ed->dbg && ed->dbg->state == BRED_DBG_ERROR)
-            return false;
-        e2e_sleep_ms(20);
-        elapsed += 20;
-    }
-    return false;
-}
-
-static void e2e_click_at(BredEditor* ed, float x, float y) {
-    KmInputState in     = {0};
-    in.mouse_x          = x;
-    in.mouse_y          = y;
-    in.mouse_pressed[0] = true;
-    in.mouse_down[0]    = true;
-    in.mouse_clicks[0]  = 1u;
-    bred_editor_update(ed, &in);
-}
-
-static void test_e2e_post_exit_breakpoints_and_restarts(void) {
-    char               dbg_exe[BRED_PATH_CAP] = {0};
-    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
-    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
-        printf("    (skip: no host gdb/lldb backend available)\n");
-        return;
-    }
-
-    char cc_exe[BRED_PATH_CAP] = {0};
-    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
-        printf("    (skip: no host C compiler available)\n");
-        return;
-    }
-
-    char src_path[BRED_PATH_CAP];
-    char bin_path[BRED_PATH_CAP];
-    snprintf(src_path, sizeof(src_path), "%.420s/bred_dbg_restart_%ld.c", e2e_tmpdir(), (long)getpid());
-    snprintf(bin_path, sizeof(bin_path), "%.420s/bred_dbg_restart_%ld", e2e_tmpdir(), (long)getpid());
-
-    static const char* const FIXTURE_C = "#include <stdio.h>\n"
-                                         "struct Point {\n"
-                                         "    int x;\n"
-                                         "    int y;\n"
-                                         "};\n"
-                                         "static int compute(struct Point p, int scale) {\n"
-                                         "    int base = p.x * scale;\n"
-                                         "    int total = base + p.y;\n"
-                                         "    return total;\n"
-                                         "}\n"
-                                         "int main(void) {\n"
-                                         "    struct Point pt = {3, 4};\n"
-                                         "    int out = compute(pt, 10);\n"
-                                         "    printf(\"%d\\n\", out);\n"
-                                         "    return 0;\n"
-                                         "}\n";
-    SUMMA_TEST_ASSERT(e2e_write_file(src_path, FIXTURE_C));
-
-    const char* const argv[] = {cc_exe, "-g", "-O0", "-o", bin_path, src_path, nullptr};
-    SUMMA_TEST_ASSERT(e2e_run_ok(argv));
-
-    SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed          = &env->ed;
-        ed->has_viewport_bounds = true;
-        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
-
-        size_t orig_buf = bred_editor_open_file(ed, src_path);
-        SUMMA_TEST_ASSERT(orig_buf != BRED_INVALID_IDX);
-        SUMMA_TEST_ASSERT_EQ(1u, e2e_count_src_buffers(ed, src_path));
-
-        uint32_t bp1 = bred_dbg_add_breakpoint(ed, src_path, 7u, nullptr);
-        SUMMA_TEST_ASSERT(bp1 != 0u);
-
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
-        snprintf(cfg.program, sizeof(cfg.program), "%s", bin_path);
-        snprintf(cfg.cwd, sizeof(cfg.cwd), "%s", e2e_tmpdir());
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        if (ed->dbg->state != BRED_DBG_STOPPED)
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        if (ed->dbg->frame_count > 0)
-            SUMMA_TEST_ASSERT_EQ(7u, ed->dbg->frames[0].line);
-        /* No duplicate buffer created for symlink path alias */
-        SUMMA_TEST_ASSERT_EQ(1u, e2e_count_src_buffers(ed, src_path));
-
-        /* Continue to program exit */
-        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
-        SUMMA_TEST_ASSERT(e2e_poll_until_exited(ed, 10000));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_EXITED, ed->dbg->state);
-
-        /* Remove BP1 and add BP2 on line 8 AFTER exit (using canonical realpath alias if different) */
-        SUMMA_TEST_ASSERT(bred_dbg_remove_breakpoint(ed, bp1));
-        char*       real_src = realpath(src_path, nullptr);
-        const char* bp2_path = (real_src && real_src[0]) ? real_src : src_path;
-        uint32_t    bp2      = bred_dbg_add_breakpoint(ed, bp2_path, 8u, nullptr);
-        free(real_src);
-        SUMMA_TEST_ASSERT(bp2 != 0u);
-        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->bp_count);
-
-        /* 3 consecutive restarts via bred_dbg_restart() */
-        for (int r = 0; r < 3; ++r) {
-            SUMMA_TEST_ASSERT(bred_dbg_restart(ed));
-            if (ed->dbg->state != BRED_DBG_STOPPED)
-                SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
-            SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-            if (ed->dbg->frame_count > 0)
-                SUMMA_TEST_ASSERT_EQ(8u, ed->dbg->frames[0].line);
-            SUMMA_TEST_ASSERT_EQ(1u, e2e_count_src_buffers(ed, src_path));
-            SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
-            SUMMA_TEST_ASSERT(e2e_poll_until_exited(ed, 10000));
-        }
-
-        /* 4th restart via clicking the toolbar Restart button */
-        bred_editor_ensure_layout(ed);
-        KmRect restart_r = {0};
-        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_rect(ed, BRED_DBG_BTN_RESTART, &restart_r));
-        e2e_click_at(ed, restart_r.x + restart_r.w * 0.5f, restart_r.y + restart_r.h * 0.5f);
-        if (ed->dbg->state != BRED_DBG_STOPPED)
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        if (ed->dbg->frame_count > 0)
-            SUMMA_TEST_ASSERT_EQ(8u, ed->dbg->frames[0].line);
-
-        (void)bred_dbg_stop(ed);
-        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
-    }
-
-    unlink(src_path);
-    unlink(bin_path);
-    char dsym[BRED_PATH_CAP + 8u];
-    snprintf(dsym, sizeof(dsym), "%s.dSYM", bin_path);
-    const char* const rm_argv[] = {"rm", "-rf", dsym, nullptr};
-    (void)e2e_run_ok(rm_argv);
-}
-
-static void test_e2e_step_out_of_main_and_header_stepping(void) {
-    char               dbg_exe[BRED_PATH_CAP] = {0};
-    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
-    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
-        printf("    (skip: no host gdb/lldb backend available)\n");
-        return;
-    }
-
-    char cc_exe[BRED_PATH_CAP] = {0};
-    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
-        printf("    (skip: no host C compiler available)\n");
-        return;
-    }
-
-    char hdr_path[BRED_PATH_CAP];
-    char src_path[BRED_PATH_CAP];
-    char bin_path[BRED_PATH_CAP];
-    snprintf(hdr_path, sizeof(hdr_path), "%.420s/fib_helper.h", e2e_tmpdir());
-    snprintf(src_path, sizeof(src_path), "%.420s/main_hdr_%ld.c", e2e_tmpdir(), (long)getpid());
-    snprintf(bin_path, sizeof(bin_path), "%.420s/main_hdr_%ld", e2e_tmpdir(), (long)getpid());
-
-    static const char* const FIXTURE_H = "#ifndef FIB_HELPER_H\n"
-                                         "#define FIB_HELPER_H\n"
-                                         "typedef struct FibPair { int a; int b; } FibPair;\n"
-                                         "static int fib_step(FibPair p) {\n"
-                                         "    int sum = p.a + p.b;\n"
-                                         "    return sum;\n"
-                                         "}\n"
-                                         "#endif\n";
-    static const char* const FIXTURE_C = "#include \"fib_helper.h\"\n"
-                                         "int main(void) {\n"
-                                         "    FibPair p = {3, 5};\n"
-                                         "    int r = fib_step(p);\n"
-                                         "    return r - 8;\n"
-                                         "}\n";
-    SUMMA_TEST_ASSERT(e2e_write_file(hdr_path, FIXTURE_H));
-    SUMMA_TEST_ASSERT(e2e_write_file(src_path, FIXTURE_C));
-
-    const char* const argv[] = {cc_exe, "-g", "-O0", "-o", bin_path, src_path, nullptr};
-    SUMMA_TEST_ASSERT(e2e_run_ok(argv));
-
-    SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed          = &env->ed;
-        ed->has_viewport_bounds = true;
-        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
-
-        size_t orig_buf = bred_editor_open_file(ed, src_path);
-        SUMMA_TEST_ASSERT(orig_buf != BRED_INVALID_IDX);
-
-        uint32_t bp = bred_dbg_add_breakpoint(ed, src_path, 4u, nullptr);
-        SUMMA_TEST_ASSERT(bp != 0u);
-
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
-        snprintf(cfg.program, sizeof(cfg.program), "%s", bin_path);
-        snprintf(cfg.cwd, sizeof(cfg.cwd), "%s", e2e_tmpdir());
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        if (ed->dbg->state != BRED_DBG_STOPPED)
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        bred_dbg_jump_to_active_frame(ed);
-        const BredBuffer* active = bred_editor_active_buffer(ed);
-        SUMMA_TEST_ASSERT(active != nullptr && bred_dbg_paths_same_file(active->path, src_path));
-
-        /* Step into header function */
-        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
-        if (ed->dbg->state != BRED_DBG_STOPPED)
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        bred_dbg_jump_to_active_frame(ed);
-        active = bred_editor_active_buffer(ed);
-        SUMMA_TEST_ASSERT(active != nullptr);
-        SUMMA_TEST_ASSERT(bred_dbg_paths_same_file(active->path, hdr_path));
-        SUMMA_TEST_ASSERT(active->line_count >= 5u);
-
-        /* Step out back to main_hdr.c */
-        SUMMA_TEST_ASSERT(bred_dbg_step_out(ed));
-        if (ed->dbg->state != BRED_DBG_STOPPED)
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        bred_dbg_jump_to_active_frame(ed);
-        active = bred_editor_active_buffer(ed);
-        SUMMA_TEST_ASSERT(active != nullptr && bred_dbg_paths_same_file(active->path, src_path));
-
-        /* Step over past return from main: must exit or stay on real source, never open an empty phantom buffer */
-        for (int i = 0; i < 4; ++i) {
-            if (ed->dbg->state == BRED_DBG_EXITED)
-                break;
-            if (ed->dbg->frame_count > 0 && ed->dbg->frames[0].raw_file[0] == '\0')
-                break;
-            SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-            if (ed->dbg->state != BRED_DBG_STOPPED && ed->dbg->state != BRED_DBG_EXITED) {
-                (void)e2e_poll_until_stopped(ed, 5000);
-            }
-            if (ed->dbg->state == BRED_DBG_STOPPED)
-                bred_dbg_jump_to_active_frame(ed);
-            active = bred_editor_active_buffer(ed);
-            SUMMA_TEST_ASSERT(active != nullptr);
-            SUMMA_TEST_ASSERT(active->line_count > 1u);
-            SUMMA_TEST_ASSERT(bred_dbg_paths_same_file(active->path, src_path) ||
-                              bred_dbg_paths_same_file(active->path, hdr_path));
-            SUMMA_TEST_ASSERT(strstr(active->name, "dyld") == nullptr);
-        }
-
-        (void)bred_dbg_stop(ed);
-        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
-    }
-
-    unlink(hdr_path);
-    unlink(src_path);
-    unlink(bin_path);
-    char dsym[BRED_PATH_CAP + 8u];
-    snprintf(dsym, sizeof(dsym), "%s.dSYM", bin_path);
-    const char* const rm_argv[] = {"rm", "-rf", dsym, nullptr};
-    (void)e2e_run_ok(rm_argv);
-}
-
-static bool e2e_poll_until_done_or_stopped(BredEditor* ed, int max_ms) {
-    int elapsed = 0;
-    while (elapsed < max_ms) {
-        (void)bred_dbg_poll(ed);
-        if (ed->dbg && (ed->dbg->state == BRED_DBG_STOPPED || ed->dbg->state == BRED_DBG_EXITED ||
-                        ed->dbg->state == BRED_DBG_ERROR))
-            return true;
-        e2e_sleep_ms(20);
-        elapsed += 20;
-    }
-    return false;
-}
-
-static bool e2e_file_exists_exec(const char* path) {
-    struct stat st = {0};
-    return path && path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
-}
-
-static bool e2e_ends_with(const char* s, const char* suffix) {
-    if (!s || !suffix)
-        return false;
-    size_t sl = strlen(s);
-    size_t xl = strlen(suffix);
-    return sl >= xl && strcmp(s + (sl - xl), suffix) == 0;
-}
-
-static const char* e2e_find_daybreak_exe(void) {
-    if (e2e_file_exists_exec("daybreak/daybreak"))
-        return "daybreak/daybreak";
-    if (e2e_file_exists_exec("bazel-bin/daybreak/daybreak"))
-        return "bazel-bin/daybreak/daybreak";
+    printf("    (skip: daybreak binary not found)\n");
     return nullptr;
 }
 
-static bool e2e_find_var(const BredDbgState* dbg, const char* name, const BredDbgVar** out) {
-    if (!dbg || !name)
-        return false;
-    for (size_t i = 0; i < dbg->local_count; ++i) {
-        if (strcmp(dbg->locals[i].name, name) == 0) {
-            if (out)
-                *out = &dbg->locals[i];
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool e2e_daybreak_active(BredEditor* ed) {
-    char out[32] = {0};
-    return bred_editor_eval_cstr(ed, "(dbg/daybreak-active?)", out, sizeof(out)) && strcmp(out, "#t") == 0;
-}
-
 /* Whether a direct launch has its build directory in the temporary directory. */
-static bool e2e_daybreak_build_exists(void) {
-    DIR* const dir   = opendir(e2e_tmpdir());
+static bool daybreak_build_exists(void) {
+    DIR* const dir   = opendir(tmpdir());
     bool       found = false;
     for (const struct dirent* ent = dir ? readdir(dir) : nullptr; ent; ent = readdir(dir))
         found = found || strncmp(ent->d_name, "bred_db_", strlen("bred_db_")) == 0;
@@ -676,285 +322,97 @@ static bool e2e_daybreak_build_exists(void) {
 }
 
 static void test_e2e_daybreak_multi_module_debugging(void) {
-    char               dbg_exe[BRED_PATH_CAP] = {0};
-    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
-    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
-        printf("    (skip: no host gdb/lldb backend available)\n");
-        return;
-    }
-    const char* db_exe = e2e_find_daybreak_exe();
-    if (!db_exe) {
-        printf("    (skip: daybreak binary not found)\n");
-        return;
-    }
-    char cc_exe[BRED_PATH_CAP] = {0};
-    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
-        printf("    (skip: no host C compiler available)\n");
-        return;
-    }
-
-    char helper_path[BRED_PATH_CAP];
-    char app_path[BRED_PATH_CAP];
-    char c_path[BRED_PATH_CAP];
-    char bin_path[BRED_PATH_CAP];
-    char map_path[BRED_PATH_CAP + 16u];
-    long pid = (long)getpid();
-    snprintf(helper_path, sizeof(helper_path), "%.400s/db_e2e_helper_%ld.day", e2e_tmpdir(), pid);
-    snprintf(app_path, sizeof(app_path), "%.400s/db_e2e_app_%ld.day", e2e_tmpdir(), pid);
-    snprintf(c_path, sizeof(c_path), "%.400s/db_e2e_app_%ld.c", e2e_tmpdir(), pid);
-    snprintf(bin_path, sizeof(bin_path), "%.400s/db_e2e_app_%ld", e2e_tmpdir(), pid);
-    snprintf(map_path, sizeof(map_path), "%s.daymap.json", bin_path);
-
     static const char* const HELPER_DAY = "fun scale_add (x: int factor: int bonus: int) int do\n"
                                           "  let scaled: int <- (mul x factor)\n"
                                           "  (add scaled bonus)\n"
                                           "end\n";
+    static const char* const APP_DAY    = "import \"helper.day\"\n"
+                                          "\n"
+                                          "type Mode enum is\n"
+                                          "  Idle <- 0\n"
+                                          "  Active <- 7\n"
+                                          "end\n"
+                                          "\n"
+                                          "fun main () int do\n"
+                                          "  let mode: Mode <- #Mode.Active\n"
+                                          "  let xs <- (db_list_new)\n"
+                                          "  (db_list_push xs 4)\n"
+                                          "  let first: int <- (cast int (db_list_get xs 0))\n"
+                                          "  let ans: int <- (scale_add first 10 2)\n"
+                                          "  (db_list_free xs)\n"
+                                          "  match\n"
+                                          "    (and (eq ans 42) (eq mode 7)) => 0\n"
+                                          "    (default) => 1\n"
+                                          "  end\n"
+                                          "end\n";
+    const char* const        daybreak   = find_daybreak_exe();
+    SCOPED_ENV(env) {
+        if (daybreak && e2e_ready(env, "day")) {
+            e2e_write("day", "helper.day", HELPER_DAY);
+            e2e_write("day", "app.day", APP_DAY);
+            dbg_define(env, "daybreak", daybreak);
+            assert_true(env,
+                        "(run daybreak \"emit\" \"-g\" \"--debug-map\" (in-dir \"app.daymap.json\") \"-I\" dir"
+                        "     (in-dir \"app.day\") \"-o\" (in-dir \"app.c\"))");
+            assert_true(
+                env,
+                "(run cc \"-std=c2x\" \"-g\" \"-O0\" \"-Idaybreak/include\" \"-Iinclude\" \"-o\" (in-dir \"app\")"
+                "     (in-dir \"app.c\") \"-lm\")");
 
-    char app_src[1024];
-    snprintf(app_src,
-             sizeof(app_src),
-             "import \"db_e2e_helper_%ld.day\"\n"
-             "\n"
-             "type Mode enum is\n"
-             "  Idle <- 0\n"
-             "  Active <- 7\n"
-             "end\n"
-             "\n"
-             "fun main () int do\n"
-             "  let mode: Mode <- #Mode.Active\n"
-             "  let xs <- (db_list_new)\n"
-             "  (db_list_push xs 4)\n"
-             "  let first: int <- (cast int (db_list_get xs 0))\n"
-             "  let ans: int <- (scale_add first 10 2)\n"
-             "  (db_list_free xs)\n"
-             "  match\n"
-             "    (and (eq ans 42) (eq mode 7)) => 0\n"
-             "    (default) => 1\n"
-             "  end\n"
-             "end\n",
-             pid);
+            /* Stops in the Daybreak source, never in the C made from it, with values as Daybreak writes them. */
+            assert_true(env, "(dbg/toggle-breakpoint! (in-dir \"app.day\") 10)");
+            assert_moves(env, "(dbg/launch! (in-dir \"app\"))", "stopped");
+            assert_true(env, "(and (dbg/daybreak-active?) (at? \"app.day\" 10) (showing? \"app.day\"))");
+            assert_eval(env, "\"Mode.Active\"", "(shown 'mode)");
 
-    SUMMA_TEST_ASSERT(e2e_write_file(helper_path, HELPER_DAY));
-    SUMMA_TEST_ASSERT(e2e_write_file(app_path, app_src));
-
-    const char* const db_argv[] = {
-        db_exe,
-        "emit",
-        "-g",
-        "--debug-map",
-        map_path,
-        "-I",
-        e2e_tmpdir(),
-        app_path,
-        "-o",
-        c_path,
-        nullptr,
-    };
-    SUMMA_TEST_ASSERT(e2e_run_ok(db_argv));
-
-    const char* const cc_argv[] = {
-        cc_exe,
-        "-std=c2x",
-        "-g",
-        "-O0",
-        "-Idaybreak/include",
-        "-Iinclude",
-        "-o",
-        bin_path,
-        c_path,
-        "-lm",
-        nullptr,
-    };
-    SUMMA_TEST_ASSERT(e2e_run_ok(cc_argv));
-
-    SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-
-        /* Breakpoint directly on line 10 of app.day: `let xs <- (db_list_new)` */
-        uint32_t bp_id = bred_dbg_add_breakpoint(ed, app_path, 10u, nullptr);
-        SUMMA_TEST_ASSERT(bp_id != 0u);
-
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
-        snprintf(cfg.program, sizeof(cfg.program), "%s", bin_path);
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT(e2e_daybreak_active(ed));
-
-        if (ed->dbg->state != BRED_DBG_STOPPED) {
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
-        }
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        bred_dbg_jump_to_active_frame(ed);
-
-        /* Must stop directly in app.day line 10, never generated .c or db_runtime.h */
-        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
-        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "db_e2e_app_") != nullptr);
-        SUMMA_TEST_ASSERT_EQ(10u, ed->dbg->frames[0].line);
-        const BredBuffer* ab = bred_editor_active_buffer(ed);
-        SUMMA_TEST_ASSERT(ab != nullptr && e2e_ends_with(ab->path, ".day"));
-
-        /* Enum local formats cleanly as Mode.Active */
-        const BredDbgVar* mode_var = nullptr;
-        SUMMA_TEST_ASSERT(e2e_find_var(ed->dbg, "mode", &mode_var));
-        if (mode_var) {
-            SUMMA_TEST_ASSERT_EQ_STR("Mode.Active", mode_var->display_val);
-        }
-
-        /* Step Into on (db_list_new) must skip db_runtime.h and stay in app.day */
-        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
-        if (ed->dbg->state != BRED_DBG_STOPPED) {
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
-        }
-        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
-        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "db_runtime.h") == nullptr);
-
-        /* Step over until we reach line 13: `let ans: int <- (scale_add first 10 2)` */
-        for (int i = 0; i < 6 && ed->dbg->state == BRED_DBG_STOPPED && ed->dbg->frames[0].line < 13u; ++i) {
-            SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-            if (ed->dbg->state != BRED_DBG_STOPPED) {
-                SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
+            /* Stepping into db_list_new skips the runtime. */
+            assert_moves(env, "(dbg/step-into!)", "stopped");
+            assert_true(env, "(string-suffix? \"/app.day\" (frame-raw-file (top)))");
+            for (int i = 0; i < 6; ++i) {
+                char out[64];
+                SUMMA_TEST_ASSERT(dbg_eval(env, "(< (frame-line (top)) 13)", out, sizeof(out)));
+                if (strcmp(out, "#t") != 0)
+                    break;
+                assert_moves(env, "(dbg/step-over!)", "stopped");
             }
-            SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
+            assert_true(env, "(at? \"app.day\" 13)");
+
+            /* scale_add is in the other module. */
+            assert_moves(env, "(dbg/step-into!)", "stopped");
+            assert_true(env, "(string-suffix? \"/helper.day\" (frame-raw-file (top)))");
+            assert_eval(env,
+                        "(\"4\" \"40\")",
+                        "(begin (add-watch! \"(* x factor)\" #t) (list (shown 'x) (watch-value (watch 0))))");
+            assert_moves(env, "(dbg/step-out!)", "stopped");
+            assert_true(env, "(string-suffix? \"/app.day\" (frame-raw-file (top)))");
+            assert_moves(env, "(dbg/continue!)", "exited");
+            assert_eval(env, "0", "(exit-code)");
+            e2e_clean(env);
         }
-        SUMMA_TEST_ASSERT_EQ(13u, ed->dbg->frames[0].line);
-
-        /* Step Into scale_add -> lands directly in imported helper.day */
-        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
-        if (ed->dbg->state != BRED_DBG_STOPPED) {
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
-        }
-        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
-        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "db_e2e_helper_") != nullptr);
-
-        const BredDbgVar* x_var = nullptr;
-        SUMMA_TEST_ASSERT(e2e_find_var(ed->dbg, "x", &x_var));
-        if (x_var)
-            SUMMA_TEST_ASSERT_EQ_STR("4", x_var->display_val);
-
-        uint32_t ws = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* x factor)");
-        SUMMA_TEST_ASSERT(ws != 0u);
-        bred_dbg_refresh_watches(ed);
-        SUMMA_TEST_ASSERT(!ed->dbg->watches[0].has_error);
-        SUMMA_TEST_ASSERT_EQ_STR("40", ed->dbg->watches[0].value);
-
-        /* Step Out returns to app.day */
-        SUMMA_TEST_ASSERT(bred_dbg_step_out(ed));
-        if (ed->dbg->state != BRED_DBG_STOPPED) {
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
-        }
-        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "db_e2e_app_") != nullptr);
-
-        /* Continue exits cleanly with code 0 */
-        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
-        if (ed->dbg->state != BRED_DBG_EXITED) {
-            (void)e2e_poll_until_done_or_stopped(ed, 10000);
-        }
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_EXITED, ed->dbg->state);
-        SUMMA_TEST_ASSERT_EQ(0, ed->dbg->exit_code);
-
-        (void)bred_dbg_stop(ed);
     }
-
-    unlink(helper_path);
-    unlink(app_path);
-    unlink(c_path);
-    unlink(bin_path);
-    unlink(map_path);
-    char dsym[BRED_PATH_CAP + 8u];
-    snprintf(dsym, sizeof(dsym), "%s.dSYM", bin_path);
-    const char* const rm_argv[] = {"rm", "-rf", dsym, nullptr};
-    (void)e2e_run_ok(rm_argv);
 }
 
 static void test_e2e_daybreak_direct_day_launch(void) {
-    char               dbg_exe[BRED_PATH_CAP] = {0};
-    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
-    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
-        printf("    (skip: no host gdb/lldb backend available)\n");
-        return;
-    }
-    if (!e2e_find_daybreak_exe()) {
-        printf("    (skip: daybreak binary not found)\n");
-        return;
-    }
-    char cc_exe[BRED_PATH_CAP] = {0};
-    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
-        printf("    (skip: no host C compiler available)\n");
-        return;
-    }
+    const char* const daybreak = find_daybreak_exe();
+    SCOPED_ENV(env) {
+        if (daybreak && e2e_ready(env, "direct")) {
+            assert_true(env, "(dbg/toggle-breakpoint! \"daybreak/examples/euler/001.day\" 8)");
+            assert_moves(
+                env, "(dbg/daybreak-launch! \"daybreak/examples/euler/001.day\" \"daybreak/examples\")", "stopped");
+            assert_true(env, "(and (dbg/daybreak-active?) (at? \"001.day\" 8))");
+            SUMMA_TEST_ASSERT(daybreak_build_exists());
 
-    SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-
-        /* Breakpoint on line 8 of euler/001.day: `let threes: int <- (partial_sum limit n)` */
-        uint32_t bp_id = bred_dbg_add_breakpoint(ed, "daybreak/examples/euler/001.day", 8u, nullptr);
-        SUMMA_TEST_ASSERT(bp_id != 0u);
-
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
-        snprintf(cfg.program, sizeof(cfg.program), "daybreak/examples/euler/001.day");
-        snprintf(cfg.daybreak_include_dir, sizeof(cfg.daybreak_include_dir), "daybreak/examples");
-
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT(e2e_daybreak_active(ed));
-        SUMMA_TEST_ASSERT(e2e_daybreak_build_exists());
-
-        if (ed->dbg->state != BRED_DBG_STOPPED) {
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
+            /* partial_sum is in an imported module. */
+            assert_moves(env, "(dbg/step-into!)", "stopped");
+            assert_true(env, "(string-suffix? \"helpers.day\" (frame-raw-file (top)))");
+            assert_eval(env, "\"3\"", "(shown 'scale)");
+            e2e_clean(env);
+            SUMMA_TEST_ASSERT(!daybreak_build_exists());
         }
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "001.day") != nullptr);
-        SUMMA_TEST_ASSERT_EQ(8u, ed->dbg->frames[0].line);
-
-        /* Step into partial_sum in imported helpers.day */
-        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
-        if (ed->dbg->state != BRED_DBG_STOPPED) {
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
-        }
-        SUMMA_TEST_ASSERT(ed->dbg->frame_count > 0u);
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->frames[0].raw_file, "helpers.day") != nullptr);
-        SUMMA_TEST_ASSERT(e2e_ends_with(ed->dbg->frames[0].raw_file, ".day"));
-
-        const BredDbgVar* scale_var = nullptr;
-        SUMMA_TEST_ASSERT(e2e_find_var(ed->dbg, "scale", &scale_var));
-        if (scale_var)
-            SUMMA_TEST_ASSERT_EQ_STR("3", scale_var->display_val);
-
-        (void)bred_dbg_stop(ed);
-        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
-        /* Build directory removed on stop */
-        SUMMA_TEST_ASSERT(!e2e_daybreak_build_exists());
     }
 }
 
 static void test_e2e_var_inspection_watch_pagination_and_dyn_array(void) {
-    char               dbg_exe[BRED_PATH_CAP] = {0};
-    char               cc_exe[BRED_PATH_CAP]  = {0};
-    BredDbgBackendKind chosen = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, dbg_exe, sizeof(dbg_exe));
-    if (chosen == BRED_DBG_BACKEND_MOCK || !dbg_exe[0]) {
-        printf("    (skip: no host gdb/lldb backend available)\n");
-        return;
-    }
-    if (!bred_dbg_find_in_path("cc", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("clang", cc_exe, sizeof(cc_exe)) &&
-        !bred_dbg_find_in_path("gcc", cc_exe, sizeof(cc_exe))) {
-        printf("    (skip: no host C compiler available)\n");
-        return;
-    }
-
-    char src_path[BRED_PATH_CAP], bin_path[BRED_PATH_CAP];
-    snprintf(src_path, sizeof(src_path), "%s/bred_dbg_inspect_e2e.c", e2e_tmpdir());
-    snprintf(bin_path, sizeof(bin_path), "%s/bred_dbg_inspect_e2e", e2e_tmpdir());
-
     const char* src = "#include <stddef.h>\n"
                       "#include <stdlib.h>\n"
                       "typedef struct {\n"
@@ -980,101 +438,54 @@ static void test_e2e_var_inspection_watch_pagination_and_dyn_array(void) {
                       "    free(buf.values);\n"
                       "    return sink > 0 ? 0 : 1;\n"
                       "}\n";
-    SUMMA_TEST_ASSERT(e2e_write_file(src_path, src));
-    const char* const compile_argv[] = {cc_exe, "-std=c2x", "-g", "-O0", src_path, "-o", bin_path, nullptr};
-    SUMMA_TEST_ASSERT(e2e_run_ok(compile_argv));
+    SCOPED_ENV(env) {
+        if (e2e_ready(env, "inspect")) {
+            e2e_write("inspect", "inspect.c", src);
+            assert_true(env,
+                        "(run cc \"-std=c2x\" \"-g\" \"-O0\" (in-dir \"inspect.c\") \"-o\" (in-dir \"inspect\"))");
+            assert_true(env, "(dbg/toggle-breakpoint! (in-dir \"inspect.c\") 19)");
+            assert_moves(env, "(dbg/launch! (in-dir \"inspect\"))", "stopped");
 
-    SCOPED_E2E_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, src_path, 19u, nullptr) != 0u);
+            /* A fixed array, page by page. */
+            assert_eval(
+                env,
+                "(80 (0 32 #t))",
+                "(begin (toggle-var! (local 'fixed)) (list (var-total (local 'fixed)) (page (local 'fixed))))");
+            assert_eval(env,
+                        "((64 16 #f) \"158\")",
+                        "(begin (page-var! (local 'fixed) 64)"
+                        "       (list (page (local 'fixed)) (var-display (child (local 'fixed) 15))))");
 
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
-        snprintf(cfg.program, sizeof(cfg.program), "%s", bin_path);
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        if (ed->dbg && ed->dbg->state != BRED_DBG_STOPPED)
-            SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 10000));
-        SUMMA_TEST_ASSERT(ed->dbg != nullptr && ed->dbg->state == BRED_DBG_STOPPED);
+            /* A pointer and a count in a struct. */
+            assert_true(env,
+                        "(begin (dbg/pair-array-fields! \"Buf\" \"values\" \"count\") (toggle-var! (local 'buf)) #t)");
+            assert_eval(env,
+                        "(2 \"values\" 80 (0 32 #t) \"0\")",
+                        "(begin (define (vals) (child (local 'buf) 0))"
+                        "       (toggle-var! (vals))"
+                        "       (list (child-count (local 'buf)) (var-name (vals)) (var-total (vals)) (page (vals))"
+                        "             (var-display (child (vals) 0))))");
+            assert_eval(env,
+                        "((64 16 #f) \"790\")",
+                        "(begin (page-var! (vals) 64) (list (page (vals)) (var-display (child (vals) 15))))");
 
-        if (ed->dbg && ed->dbg->state == BRED_DBG_STOPPED) {
-            /* 1. Fixed array pagination */
-            const BredDbgVar* fixed_ro = nullptr;
-            SUMMA_TEST_ASSERT(e2e_find_var(ed->dbg, "fixed", &fixed_ro));
-            BredDbgVar* fixed = (BredDbgVar*)fixed_ro;
-            SUMMA_TEST_ASSERT(fixed != nullptr && fixed->has_children);
-            if (fixed && fixed->has_children) {
-                SUMMA_TEST_ASSERT_EQ(80u, fixed->total_children);
-                SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, fixed));
-                SUMMA_TEST_ASSERT_EQ(32u, fixed->child_count);
-                SUMMA_TEST_ASSERT(fixed->has_more_pages);
-                SUMMA_TEST_ASSERT(bred_dbg_var_set_page(ed, fixed, 64u));
-                SUMMA_TEST_ASSERT_EQ(64u, fixed->page_offset);
-                SUMMA_TEST_ASSERT_EQ(16u, fixed->child_count);
-                SUMMA_TEST_ASSERT(!fixed->has_more_pages);
-                if (fixed->children && fixed->child_count > 15u)
-                    SUMMA_TEST_ASSERT_EQ_STR("158", fixed->children[15].display_val);
-            }
-
-            /* 2. Dynamic array pairing on Buf.values + Buf.count */
-            SUMMA_TEST_ASSERT(bred_dbg_pair_array_fields(ed, "Buf", "values", "count") != 0u);
-            const BredDbgVar* buf_ro = nullptr;
-            SUMMA_TEST_ASSERT(e2e_find_var(ed->dbg, "buf", &buf_ro));
-            BredDbgVar* buf = (BredDbgVar*)buf_ro;
-            SUMMA_TEST_ASSERT(buf != nullptr && bred_dbg_toggle_var_expand(ed, buf));
-            if (buf && buf->children && buf->child_count >= 2u) {
-                SUMMA_TEST_ASSERT_EQ(2u, buf->child_count);
-                BredDbgVar* vals = &buf->children[0];
-                SUMMA_TEST_ASSERT_EQ_STR("values", vals->name);
-                SUMMA_TEST_ASSERT(vals->is_dyn_array);
-                SUMMA_TEST_ASSERT_EQ(80u, vals->total_children);
-                SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, vals));
-                SUMMA_TEST_ASSERT_EQ(32u, vals->child_count);
-                if (vals->children && vals->child_count > 0u)
-                    SUMMA_TEST_ASSERT_EQ_STR("0", vals->children[0].display_val);
-                SUMMA_TEST_ASSERT(bred_dbg_var_set_page(ed, vals, 64u));
-                SUMMA_TEST_ASSERT_EQ(16u, vals->child_count);
-                if (vals->children && vals->child_count > 15u)
-                    SUMMA_TEST_ASSERT_EQ_STR("790", vals->children[15].display_val);
-            }
-
-            /* 3. Expandable watch on buf stays expanded on page 1 across steps */
-            uint32_t wid = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "buf");
-            SUMMA_TEST_ASSERT(wid != 0u);
-            if (ed->dbg->watch_count > 0u) {
-                BredDbgWatch* wb = &ed->dbg->watches[ed->dbg->watch_count - 1u];
-                SUMMA_TEST_ASSERT(!wb->has_error);
-                SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wb->var));
-                if (wb->var.children && wb->var.child_count > 0u) {
-                    SUMMA_TEST_ASSERT(wb->var.children[0].is_dyn_array);
-                    SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wb->var.children[0]));
-                    SUMMA_TEST_ASSERT(bred_dbg_var_set_page(ed, &wb->var.children[0], 32u));
-                    SUMMA_TEST_ASSERT_EQ(32u, wb->var.children[0].page_offset);
-                    if (wb->var.children[0].children && wb->var.children[0].child_count > 3u)
-                        SUMMA_TEST_ASSERT_EQ_STR("350", wb->var.children[0].children[3].display_val);
-                }
-
-                /* Step across lines 19->20->21->19 (3 steps) and verify mutation on buf.values[35] */
-                for (int s = 0; s < 3; ++s) {
-                    SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-                    if (ed->dbg->state != BRED_DBG_STOPPED)
-                        SUMMA_TEST_ASSERT(e2e_poll_until_stopped(ed, 8000));
-                    SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-                }
-                wb = &ed->dbg->watches[ed->dbg->watch_count - 1u];
-                SUMMA_TEST_ASSERT(wb->var.expanded);
-                if (wb->var.children && wb->var.child_count > 0u) {
-                    SUMMA_TEST_ASSERT(wb->var.children[0].is_dyn_array && wb->var.children[0].expanded);
-                    SUMMA_TEST_ASSERT_EQ(32u, wb->var.children[0].page_offset);
-                    if (wb->var.children[0].children && wb->var.children[0].child_count > 3u)
-                        SUMMA_TEST_ASSERT_EQ_STR("355", wb->var.children[0].children[3].display_val);
-                }
-            }
+            /* A watch on it stays on its page while the program changes what is there. */
+            assert_eval(env,
+                        "(#f (32 32 #t) \"350\")",
+                        "(begin (add-watch! \"buf\" #f)"
+                        "       (define (watched) (child (watch-var (watch 0)) 0))"
+                        "       (toggle-var! (watch-var (watch 0)))"
+                        "       (toggle-var! (watched))"
+                        "       (page-var! (watched) 32)"
+                        "       (list (watch-error (watch 0)) (page (watched)) (var-display (child (watched) 3))))");
+            for (int i = 0; i < 3; ++i)
+                assert_moves(env, "(dbg/step-over!)", "stopped");
+            assert_eval(env,
+                        "(#t (32 32 #t) \"355\")",
+                        "(list (var-expanded? (watched)) (page (watched)) (var-display (child (watched) 3)))");
+            e2e_clean(env);
         }
-
-        (void)bred_dbg_stop(ed);
     }
-    (void)unlink(src_path);
-    (void)unlink(bin_path);
 }
 
 int main(int argc, char** argv) {

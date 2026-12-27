@@ -50,7 +50,6 @@ typedef struct {
 typedef enum {
     BRED_BUF_NORMAL = 0,
     BRED_BUF_TERM,
-    BRED_BUF_DBG_CONSOLE,
 } BredBufferKind;
 
 struct TerminalKernelState;

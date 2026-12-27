@@ -4,7 +4,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
 #include <bred/bred_buffer.h>
-#include <bred/bred_dbg.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_highlight.h>
 #include <bred/bred_popup.h>
@@ -5614,9 +5613,8 @@ static void test_multi_buffer_tab_bar_and_navigation(void) {
         SUMMA_TEST_ASSERT(alpha_idx != BRED_INVALID_IDX);
         SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, alpha_idx));
         ed->buffers[alpha_idx].dirty = false;
-        bred_dbg_use_mock_backend(ed);
-        ed->panes[0].scroll_line = 0u;
-        ed->panes[0].scroll_col  = 0u;
+        ed->panes[0].scroll_line     = 0u;
+        ed->panes[0].scroll_col      = 0u;
         SCOPED_BRED_DRAW_LIST(dl_align) {
             bred_editor_render_to_list(ed, &env->eng, dl_align, ed->viewport_bounds);
         }
@@ -5633,14 +5631,13 @@ static void test_multi_buffer_tab_bar_and_navigation(void) {
 
         /* Click gutter on line 3 (1-based) -> breakpoint lands on exact line 3 */
         tab_test_click(ed, ed->panes[0].rect.x + 8.0f, text_y + 2.0f * 18.0f + 6.0f, KM_MOUSE_LEFT);
-        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "alpha.c", 3u) != nullptr);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(cdr (assq 'line (car (dbg/breakpoints))))", "3"));
 
         /* Clicking the tab bar does not move pane cursor or toggle breakpoints */
-        size_t bp_before = ed->dbg->bp_count;
         tab_test_click(ed, bar_align.x + bar_align.w - 10.0f, bar_align.y + bar_align.h * 0.5f, KM_MOUSE_LEFT);
         SUMMA_TEST_ASSERT_EQ(2u, ed->panes[0].cursor_line);
         SUMMA_TEST_ASSERT_EQ(4u, ed->panes[0].cursor_col);
-        SUMMA_TEST_ASSERT_EQ(bp_before, ed->dbg->bp_count);
+        SUMMA_TEST_ASSERT(eval_is(ed, "(length (dbg/breakpoints))", "1"));
 
         /* 6. Overflow horizontal scrolling & truncation across 16 long-named buffers */
         for (int i = 0; i < 16; ++i) {
@@ -6681,7 +6678,8 @@ static void test_extension_guide_matches_registered_primitives(void) {
         char out[256] = {0};
         SUMMA_TEST_ASSERT(bred_editor_eval_cstr(&ed,
                                                 "(import (bred helpers) (bred extras) (bred panel) (bred debug) (bred "
-                                                "http) (bible reader) (agent provider) (agent window))",
+                                                "debug-native) (bred debug-scheme-native) (bred http) (bible reader) "
+                                                "(agent provider) (agent window))",
                                                 out,
                                                 sizeof(out)));
         for (size_t i = 0; i < guide->line_count; ++i) {

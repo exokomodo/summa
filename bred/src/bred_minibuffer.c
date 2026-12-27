@@ -1,8 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_extension.h>
-#include <bred/bred_dbg.h>
-#include <bred/bred_dbg_scheme.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_project.h>
 #include <bred/bred_scheme.h>
@@ -633,8 +631,7 @@ bool bred_minibuffer_complete(BredEditor* ed) {
                 bred_minibuffer_push_candidate(ed, ed->buffers[i].name);
             }
         }
-    } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE ||
-               ed->mini_mode == BRED_MINI_DBG_LAUNCH) {
+    } else if (ed->mini_mode == BRED_MINI_FIND_FILE || ed->mini_mode == BRED_MINI_WRITE_FILE) {
         bred_mb_complete_paths(ed, pfx);
     } else if (ed->mini_mode == BRED_MINI_SCHEME) {
         bred_prompt_complete(ed);
@@ -781,160 +778,6 @@ static void bred_mb_submit(BredEditor* ed) {
             return;
         }
         bred_minibuffer_open(ed, BRED_MINI_QREPL_ACT, "");
-    } else if (mode == BRED_MINI_DBG_LAUNCH && arg[0]) {
-        BredDbgState*       dbg = bred_dbg_ensure(ed);
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
-        bool                hit = false;
-        if (dbg) {
-            for (size_t i = 0; i < dbg->saved_target_count; ++i) {
-                if (dbg->saved_target_names[i] && strcmp(dbg->saved_target_names[i], arg) == 0) {
-                    cfg = dbg->saved_targets[i];
-                    hit = true;
-                    break;
-                }
-            }
-        }
-        if (!hit) {
-            const char* sp = strchr(arg, ' ');
-            if (sp) {
-                size_t plen = (size_t)(sp - arg);
-                if (plen >= sizeof(cfg.program))
-                    plen = sizeof(cfg.program) - 1u;
-                memcpy(cfg.program, arg, plen);
-                cfg.program[plen] = '\0';
-                while (*sp == ' ')
-                    sp++;
-                snprintf(cfg.args, sizeof(cfg.args), "%.511s", sp);
-            } else {
-                snprintf(cfg.program, sizeof(cfg.program), "%.511s", arg);
-            }
-        }
-        if (!bred_dbg_launch(ed, &cfg))
-            ed->bell_triggered = true;
-    } else if (mode == BRED_MINI_DBG_ATTACH && arg[0]) {
-        int64_t pid = strtoll(arg, nullptr, 10);
-        if (pid > 0) {
-            BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO, .attach_pid = pid};
-            if (!bred_dbg_attach(ed, &cfg))
-                ed->bell_triggered = true;
-        } else {
-            snprintf(ed->echo, sizeof(ed->echo), "Invalid PID: %.120s", arg);
-            ed->bell_triggered = true;
-        }
-    } else if (mode == BRED_MINI_DBG_BP_COND) {
-        const char* cond      = arg;
-        bool        is_scheme = false;
-        if (strncmp(cond, "scm:", 4) == 0) {
-            is_scheme = true;
-            cond += 4;
-        } else if (strncmp(cond, "scheme:", 7) == 0) {
-            is_scheme = true;
-            cond += 7;
-        }
-        while (*cond == ' ')
-            cond++;
-        if (bred_dbg_set_breakpoint_condition(ed, ed->dbg_cond_bp_id, cond, is_scheme)) {
-            snprintf(ed->echo,
-                     sizeof(ed->echo),
-                     cond[0] ? "BP #%u %scondition set" : "BP #%u condition cleared",
-                     ed->dbg_cond_bp_id,
-                     is_scheme ? "Scheme " : "");
-        }
-    } else if (mode == BRED_MINI_DBG_WATCH && arg[0]) {
-        uint32_t wid = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, arg);
-        snprintf(ed->echo, sizeof(ed->echo), "Added watch #%u: %.160s", wid, arg);
-    } else if (mode == BRED_MINI_DBG_SCHEME_WATCH && arg[0]) {
-        uint32_t wid = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, arg);
-        snprintf(ed->echo, sizeof(ed->echo), "Added Scheme watch #%u: %.160s", wid, arg);
-    } else if (mode == BRED_MINI_DBG_EVAL && arg[0]) {
-        char val[BRED_DBG_VALUE_CAP]  = {0};
-        char type[BRED_DBG_SHORT_CAP] = {0};
-        char err[BRED_DBG_MSG_CAP]    = {0};
-        if (strncmp(arg, "scm:", 4) == 0 || arg[0] == '(') {
-            const char* expr = (strncmp(arg, "scm:", 4) == 0) ? (arg + 4) : arg;
-            while (*expr == ' ')
-                expr++;
-            if (bred_dbg_eval_scheme_expr(ed, expr, val, sizeof(val), err, sizeof(err)))
-                snprintf(ed->echo, sizeof(ed->echo), "[SCM] => %.220s", val);
-            else
-                snprintf(ed->echo, sizeof(ed->echo), "[SCM] error: %.200s", err[0] ? err : "failed");
-        } else {
-            if (bred_dbg_eval_native(ed, arg, val, sizeof(val), type, sizeof(type), err, sizeof(err)))
-                snprintf(ed->echo, sizeof(ed->echo), "=> %.220s", val);
-            else
-                snprintf(ed->echo, sizeof(ed->echo), "Eval error: %.200s", err[0] ? err : "failed");
-        }
-    } else if (mode == BRED_MINI_DBG_MEM_ADDR && arg[0]) {
-        BredDbgState* dbg = bred_dbg_ensure(ed);
-        if (bred_dbg_read_memory(ed, arg, 128u)) {
-            if (dbg) {
-                dbg->sidebar_tab     = BRED_DBG_TAB_MEM;
-                dbg->sidebar_visible = true;
-                bred_editor_ensure_layout(ed);
-            }
-            snprintf(ed->echo, sizeof(ed->echo), "Memory @ %.120s", arg);
-        } else {
-            snprintf(ed->echo, sizeof(ed->echo), "Memory read failed for %.120s", arg);
-        }
-    } else if (mode == BRED_MINI_DBG_PAIR_ARRAY && arg[0]) {
-        const char* p = arg;
-        while (*p && isspace((unsigned char)*p))
-            p++;
-        const char* sp = p;
-        while (*sp && !isspace((unsigned char)*sp))
-            sp++;
-        size_t plen = (size_t)(sp - p);
-        while (*sp && isspace((unsigned char)*sp))
-            sp++;
-        if (plen == 0u || !*sp) {
-            snprintf(ed->echo, sizeof(ed->echo), "Expected: <ptr_expr> <len_expr> (or <Type:ptr_field> <len_field>)");
-            ed->bell_triggered = true;
-        } else {
-            char first[BRED_DBG_VALUE_CAP];
-            if (plen >= sizeof(first))
-                plen = sizeof(first) - 1u;
-            memcpy(first, p, plen);
-            first[plen]     = '\0';
-            const char* col = strchr(first, ':');
-            if (col && col != first && col[1]) {
-                char   stype[BRED_DBG_SHORT_CAP];
-                size_t tlen = (size_t)(col - first);
-                if (tlen >= sizeof(stype))
-                    tlen = sizeof(stype) - 1u;
-                memcpy(stype, first, tlen);
-                stype[tlen] = '\0';
-                uint32_t id = bred_dbg_pair_array_fields(ed, stype, col + 1, sp);
-                snprintf(
-                    ed->echo, sizeof(ed->echo), "Paired %.64s.%.64s with %.64s (rule #%u)", stype, col + 1, sp, id);
-            } else {
-                uint32_t id = bred_dbg_pair_array_expr(ed, first, sp, "");
-                snprintf(ed->echo, sizeof(ed->echo), "Paired %.100s with %.100s (rule #%u)", first, sp, id);
-            }
-        }
-    } else if (mode == BRED_MINI_DBG_GOTO_INDEX && arg[0]) {
-        BredDbgState* dbg = bred_dbg_ensure(ed);
-        char*         end = nullptr;
-        long long     idx = strtoll(arg, &end, 10);
-        if (!dbg || !end || end == arg || idx < 0) {
-            snprintf(ed->echo, sizeof(ed->echo), "Invalid array index: %.120s", arg);
-            ed->bell_triggered = true;
-        } else {
-            BredDbgVar* v = bred_dbg_find_var_by_path(dbg, dbg->goto_index_var_path);
-            if (v && bred_dbg_var_set_page(ed, v, (size_t)idx)) {
-                snprintf(ed->echo, sizeof(ed->echo), "Showing %.100s from [%zu]", v->name, v->page_offset);
-            } else {
-                snprintf(ed->echo, sizeof(ed->echo), "Could not jump to index %lld", idx);
-            }
-        }
-    } else if (mode == BRED_MINI_DBG_PAGE_SIZE && arg[0]) {
-        char*     end = nullptr;
-        long long sz  = strtoll(arg, &end, 10);
-        if (!end || end == arg || sz <= 0) {
-            snprintf(ed->echo, sizeof(ed->echo), "Invalid page size: %.120s", arg);
-            ed->bell_triggered = true;
-        } else {
-            bred_dbg_set_page_size(ed, (size_t)sz);
-        }
     }
 }
 

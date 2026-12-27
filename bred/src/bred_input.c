@@ -1,6 +1,3 @@
-#include <bred/bred_dbg.h>
-#include <bred/bred_dbg_sourcemap.h>
-#include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_extension.h>
 #include <bred/bred_popup.h>
@@ -221,8 +218,6 @@ static bool bred_tab_bar_handle_mouse(BredEditor* ed, const KmInputState* input)
         ed->tab_bar_hover_close = on_close;
 
         if (input->mouse_pressed[KM_MOUSE_MIDDLE] || (input->mouse_pressed[KM_MOUSE_LEFT] && on_close)) {
-            if (ed->dbg)
-                ed->dbg->sidebar_focused = false;
             ed->has_prefix  = false;
             ed->prefix_cx   = false;
             ed->pending_len = 0;
@@ -231,8 +226,6 @@ static bool bred_tab_bar_handle_mouse(BredEditor* ed, const KmInputState* input)
             return true;
         }
         if (input->mouse_pressed[KM_MOUSE_LEFT]) {
-            if (ed->dbg)
-                ed->dbg->sidebar_focused = false;
             ed->has_prefix  = false;
             ed->prefix_cx   = false;
             ed->pending_len = 0;
@@ -328,16 +321,25 @@ static bool bred_tab_drag_handle(BredEditor* ed, const KmInputState* input) {
     return true;
 }
 
+/* click-hook, with 0-based positions and BRED_INVALID_IDX as the column of the gutter. */
+static void bred_run_click_hook(BredEditor* ed, size_t buf_idx, size_t line, size_t col, const char* button) {
+    KmHostValue argv[4] = {
+        km_host_string_dup(ed->buffers[buf_idx].name),
+        km_host_int((int64_t)line + 1),
+        col == BRED_INVALID_IDX ? km_host_bool(false) : km_host_int((int64_t)col),
+        km_host_symbol_dup(button),
+    };
+    bred_scheme_run_hooks(ed, BRED_HOOK_CLICK, buf_idx, 4u, argv);
+    for (size_t i = 0; i < 4u; ++i)
+        km_host_value_free(&argv[i]);
+}
+
 static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
     float mx         = input->mouse_x;
     float my         = input->mouse_y;
     float modeline_h = 22.0f;
     bred_input_font_metrics(ed, nullptr, nullptr, &modeline_h);
 
-    if (bred_dbg_toolbar_handle_mouse(ed, input))
-        return true;
-    if (bred_dbg_sidebar_handle_mouse(ed, input))
-        return true;
     if (bred_tab_bar_handle_mouse(ed, input))
         return true;
 
@@ -380,8 +382,6 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
 
         size_t p_idx = bred_pane_at_pos(ed, mx, my);
         if (p_idx != BRED_INVALID_IDX) {
-            if (ed->dbg)
-                ed->dbg->sidebar_focused = false;
             bred_editor_sync_buf_from_pane(ed);
             ed->active_pane = p_idx;
             ed->has_prefix  = false;
@@ -419,24 +419,11 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
                 }
                 float gutter_w = bred_pane_gutter_w(ed, p, buf);
                 if (mx < p->rect.x + gutter_w && buf->kind == BRED_BUF_NORMAL) {
-                    size_t      gl = 0;
-                    size_t      gc = 0;
-                    const char* fp = buf->path[0] ? buf->path : buf->name;
+                    size_t gl = 0;
+                    size_t gc = 0;
                     bred_hit_test_pane_pos(ed, p, buf, mx, my, &gl, &gc);
-                    if ((input->mods & KM_MOD_SHIFT) != 0u) {
-                        const BredDbgBreakpoint* ex =
-                            ed->dbg ? bred_dbg_breakpoint_at_line(ed->dbg, fp, gl + 1u) : nullptr;
-                        if (ex)
-                            bred_dbg_set_breakpoint_enabled(ed, ex->id, !ex->enabled);
-                    } else {
-                        bool added = bred_dbg_toggle_breakpoint(ed, fp, gl + 1u);
-                        snprintf(ed->echo,
-                                 sizeof(ed->echo),
-                                 "%s breakpoint at %s:%zu",
-                                 added ? "Breakpoint toggled" : "Breakpoint unchanged",
-                                 buf->name,
-                                 gl + 1u);
-                    }
+                    bred_run_click_hook(
+                        ed, b_idx, gl, BRED_INVALID_IDX, (input->mods & KM_MOD_SHIFT) != 0u ? "shift-left" : "left");
                     ed->mouse_dragging_text = false;
                     return true;
                 }
@@ -521,8 +508,13 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
                 p->ensure_cursor_visible = true;
             }
             bred_editor_load_pane_cursor(ed);
-            if (!bred_project_echo_diagnostic_at_point(ed))
-                (void)bred_dbg_preview_at_point(ed);
+            if (buf && in_text && buf->kind == BRED_BUF_NORMAL && clicks == 1u)
+                bred_run_click_hook(ed,
+                                    b_idx,
+                                    ed->buffers[b_idx].cursor_line,
+                                    ed->buffers[b_idx].cursor_col,
+                                    (input->mods & KM_MOD_SHIFT) != 0u ? "shift-left" : "left");
+            (void)bred_project_echo_diagnostic_at_point(ed); /* over what a hook echoed */
             return true;
         }
     }
@@ -559,29 +551,12 @@ static bool bred_handle_mouse(BredEditor* ed, const KmInputState* input) {
             BredPane*         p   = &ed->panes[p_idx];
             const BredBuffer* buf = p->buffer_idx < ed->buffer_count ? &ed->buffers[p->buffer_idx] : nullptr;
             if (buf && buf->kind == BRED_BUF_NORMAL && my < p->rect.y + p->rect.h - modeline_h) {
-                float gutter_w = bred_pane_gutter_w(ed, p, buf);
-                if (mx < p->rect.x + gutter_w) {
-                    size_t      gl = 0;
-                    size_t      gc = 0;
-                    const char* fp = buf->path[0] ? buf->path : buf->name;
-                    bred_hit_test_pane_pos(ed, p, buf, mx, my, &gl, &gc);
-                    const BredDbgBreakpoint* ex =
-                        ed->dbg ? bred_dbg_breakpoint_at_line(ed->dbg, fp, gl + 1u) : nullptr;
-                    if (!ex) {
-                        (void)bred_dbg_add_breakpoint(ed, fp, gl + 1u, nullptr);
-                        ex = bred_dbg_breakpoint_at_line(ed->dbg, fp, gl + 1u);
-                    }
-                    if (ex) {
-                        ed->dbg_cond_bp_id = ex->id;
-                        char init[BRED_DBG_VALUE_CAP + 8u];
-                        if (ex->is_scheme_cond && ex->condition[0])
-                            snprintf(init, sizeof(init), "scm:%s", ex->condition);
-                        else
-                            snprintf(init, sizeof(init), "%s", ex->condition);
-                        bred_minibuffer_open(ed, BRED_MINI_DBG_BP_COND, init);
-                    }
-                    return true;
-                }
+                size_t line = 0;
+                size_t col  = 0;
+                bred_hit_test_pane_pos(ed, p, buf, mx, my, &line, &col);
+                const bool gutter = mx < p->rect.x + bred_pane_gutter_w(ed, p, buf);
+                bred_run_click_hook(ed, p->buffer_idx, line, gutter ? BRED_INVALID_IDX : col, "right");
+                return true;
             }
         }
     }
@@ -735,7 +710,6 @@ void bred_editor_poll(BredEditor* ed) {
         return;
     bred_process_poll(ed);
     bred_timer_poll(ed);
-    bred_dbg_poll(ed);
     bred_ext_poll(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         if (ed->buffers[i].kind == BRED_BUF_TERM && ed->buffers[i].term != nullptr)
@@ -829,8 +803,7 @@ static void bred_update_step(BredEditor* ed, const KmInputState* input) {
         bred_buffer_set_time_ms(buf, (uint64_t)(ed->engine->elapsed * 1000.0));
     }
     const bool claimed = bred_minor_mode_claims(ed, input);
-    if (!claimed && (bred_repl_handle_key(ed, input) || bred_dbg_sidebar_handle_key(ed, input) ||
-                     bred_dbg_console_handle_key(ed, input)))
+    if (!claimed && bred_repl_handle_key(ed, input))
         return;
     if (!claimed && buf->kind == BRED_BUF_TERM && buf->term != nullptr) {
         bool allow_bred = ed->has_prefix || (ctrl && input->keys_pressed['x']) || (alt && input->keys_pressed['x']) ||

@@ -11,7 +11,7 @@
           open-gdb-mi-session)
   (import (scheme base)
           (bred debug-adapter)
-          (bred debug-native))
+          (bred debug-session))
   (begin
     ; ── Parser ──
 

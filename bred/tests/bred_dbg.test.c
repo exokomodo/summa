@@ -1,461 +1,282 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
-#include <bred/bred_dbg.h>
-#include <bred/bred_dbg.h> /* verify include guard */
-#include <bred/bred_dbg_adapter.h>
-#include <bred/bred_dbg_scheme.h>
-#include <bred/bred_dbg_scheme_backend.h>
-#include <bred/bred_dbg_sourcemap.h>
-#include <bred/bred_dbg_ui.h>
-#include <bred/bred_editor.h>
-#include <komodo/km_engine.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <summa/test/test.h>
-#include <time.h>
-#include <unistd.h>
 
-typedef struct {
-    KmEngine   eng;
-    BredEditor ed;
-    bool       ok;
-} BredTestEnv;
+#include <bred/bred_dbg_scheme_backend.h>
+#include <bred/bred_dbg_scheme_backend.h> /* verify include guard */
+#include <bred/bred_dbg_sourcemap.h>
+#include <bred/bred_dbg_sourcemap.h> /* verify include guard */
+#include <math.h>
 
-typedef BredTestEnv* BredTestEnvPtr;
+#include "bred_dbg_testing.h"
 
-static BredTestEnvPtr make_env(void) {
-    BredTestEnvPtr env = calloc(1u, sizeof(*env));
-    if (!env)
-        return nullptr;
-    if (!km_engine_init(&env->eng, 960u, 600u, 1u)) {
-        free(env);
-        return nullptr;
-    }
-    BredInitOptions opts = {.no_init = true};
-    if (!bred_editor_init_with_options(&env->ed, &env->eng, &opts)) {
-        km_engine_free(&env->eng);
-        free(env);
-        return nullptr;
-    }
-    env->ok = true;
-    return env;
-}
-
-static void free_env(BredTestEnvPtr env) {
-    if (!env)
-        return;
-    if (env->ok)
-        bred_editor_free(&env->ed);
-    km_engine_free(&env->eng);
-    free(env);
-}
-
-#define SCOPED_ENV(var) SUMMA_TEST_SCOPED_VALUE(BredTestEnvPtr, var, make_env(), free_env)
-
-static void free_proc(BredDbgProc p) {
-    bred_dbg_proc_stop(&p);
-}
-
-#define SCOPED_PROC(var, init) SUMMA_TEST_SCOPED_VALUE(BredDbgProc, var, init, free_proc)
+typedef char* BredOwnedStr;
 
 static void test_dbg_mock_lifecycle_and_stepping(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
+        assert_true(env, "(dbg/toggle-breakpoint! \"demo.c\" 12)");
+        assert_true(env, "(and (breakpoint-at \"demo.c\" 12) #t)");
+        assert_true(env, "(mock!)");
+        assert_eval(env,
+                    "(\"stopped\" 2 2 #t)",
+                    "(list (dbg/state) (length (thread-list)) (length (frame-list)) (breakpoint-verified? (bp 0)))");
+        assert_eval(env, "(counter vx vy pos do samples dyn_buf dyn_len pkt)", "(names)");
 
-        uint32_t bp = bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr);
-        SUMMA_TEST_ASSERT(bp != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 12u) != nullptr);
+        /* Stepping over increments counter, which shows as changed. */
+        assert_true(env, "(dbg/step-over!)");
+        assert_eval(
+            env, "(\"stopped\" \"2\" #t)", "(list (dbg/state) (shown 'counter) (var-changed? (local 'counter)))");
 
-        BredDbgLaunchConfig cfg = {
-            .backend = BRED_DBG_BACKEND_MOCK,
-        };
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        SUMMA_TEST_ASSERT(ed->dbg->thread_count == 2u);
-        SUMMA_TEST_ASSERT(ed->dbg->frame_count == 2u);
-        SUMMA_TEST_ASSERT(ed->dbg->local_count >= 4u);
-        SUMMA_TEST_ASSERT(ed->dbg->bps[0].verified);
+        assert_true(env, "(begin (toggle-var! (local 'pos)) (var-expanded? (local 'pos)))");
+        assert_eval(env, "(2 \"x\")", "(list (child-count (local 'pos)) (var-name (child (local 'pos) 0)))");
 
-        /* Step over increments counter and marks it changed */
-        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        SUMMA_TEST_ASSERT_EQ_STR("counter", ed->dbg->locals[0].name);
-        SUMMA_TEST_ASSERT_EQ_STR("2", ed->dbg->locals[0].display_val);
-        SUMMA_TEST_ASSERT(ed->dbg->locals[0].changed);
+        /* A watch has a format of its own. */
+        assert_eval(env, "\"2\"", "(begin (add-watch! \"counter\" #f) (watch-value (watch 0)))");
+        assert_eval(env, "\"0x2\"", "(begin (cycle-var-format! (watch-var (watch 0))) (watch-value (watch 0)))");
 
-        /* Expand struct var */
-        BredDbgVar* pos = &ed->dbg->locals[3];
-        SUMMA_TEST_ASSERT_EQ_STR("pos", pos->name);
-        SUMMA_TEST_ASSERT(pos->has_children);
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, pos));
-        SUMMA_TEST_ASSERT(pos->expanded);
-        SUMMA_TEST_ASSERT_EQ(2u, pos->child_count);
-        SUMMA_TEST_ASSERT_EQ_STR("x", pos->children[0].name);
+        assert_eval(env, "argc", "(begin (dbg/select-frame! 1) (car (names)))");
 
-        /* Format cycling on watch */
-        uint32_t wid = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "counter");
-        SUMMA_TEST_ASSERT(wid != 0u);
-        SUMMA_TEST_ASSERT_EQ_STR("2", ed->dbg->watches[0].value);
-        SUMMA_TEST_ASSERT(bred_dbg_cycle_watch_format(ed, wid));
-        SUMMA_TEST_ASSERT_EQ_STR("0x2", ed->dbg->watches[0].value);
+        assert_eval(env,
+                    "(#t 64)",
+                    "(let ((ok (read-memory! \"0x100004000\" 64))) (list ok (bytevector-length (memory-bytes))))");
+        assert_eval(env, "2", "(begin (show-tab! 'registers) (length (register-list)))");
+        assert_eval(env, "16", "(begin (show-tab! 'disassembly) (length (disassembly)))");
 
-        /* Frame selection switches locals */
-        SUMMA_TEST_ASSERT(bred_dbg_select_frame(ed, 1u));
-        SUMMA_TEST_ASSERT_EQ_STR("argc", ed->dbg->locals[0].name);
-
-        /* Memory, registers, disassembly */
-        SUMMA_TEST_ASSERT(bred_dbg_read_memory(ed, "0x100004000", 64u));
-        SUMMA_TEST_ASSERT(ed->dbg->mem.valid);
-        SUMMA_TEST_ASSERT_EQ(64u, ed->dbg->mem.len);
-        SUMMA_TEST_ASSERT(bred_dbg_refresh_registers(ed));
-        SUMMA_TEST_ASSERT(ed->dbg->reg_count == 2u);
-        SUMMA_TEST_ASSERT(bred_dbg_refresh_disasm(ed, 0x100001000ULL, 8u));
-        SUMMA_TEST_ASSERT_EQ(8u, ed->dbg->disasm_count);
-
-        /* Continue hits breakpoint; removing bp lets continue exit */
-        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, ed->dbg->state);
-        SUMMA_TEST_ASSERT(bred_dbg_remove_breakpoint(ed, bp));
-        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_EXITED, ed->dbg->state);
-
-        SUMMA_TEST_ASSERT(bred_dbg_stop(ed));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_IDLE, ed->dbg->state);
+        /* Continuing hits the breakpoint, and without it the program ends. */
+        assert_eval(env, "(#t \"stopped\")", "(let ((ok (dbg/continue!))) (list ok (dbg/state)))");
+        assert_true(env, "(remove-breakpoint! (breakpoint-id (bp 0)))");
+        assert_eval(env, "(#t \"exited\")", "(let ((ok (dbg/continue!))) (list ok (dbg/state)))");
+        assert_eval(env, "(#t \"idle\")", "(let ((ok (dbg/stop!))) (list ok (dbg/state)))");
     }
 }
 
 static void test_dbg_console_and_output_buffers(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
+        BredEditor* const ed = &env->ed;
+        /* Without a session there is nobody to send to. */
+        assert_eval(env, "#f", "(send-console! \"x\")");
+        assert_true(env, "(has? (bred/buffer-text \"*dbg-console*\") \"[no active debugger backend]\")");
+        assert_true(env, "(mock!)");
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "dbg-console"));
+        assert_eval(env, "(\"*dbg-console*\" \"Debugger Console\")", "(list (bred/buffer-name) (bred/buffer-mode))");
+        assert_eval(env, "ok", "(begin (bred/insert! \"info locals\") 'ok)");
+        dbg_key(env, KM_KEY_ENTER, 0u);
+        assert_true(env, "(has? (bred/buffer-text) \"info locals\\n[mock] info locals\\n(dbg) \")");
 
-        SUMMA_TEST_ASSERT(bred_dbg_open_console(ed));
-        SUMMA_TEST_ASSERT(bred_dbg_send_console(ed, "info locals"));
-        size_t cidx = bred_editor_find_buffer(ed, "*dbg-console*");
-        SUMMA_TEST_ASSERT(cidx != BRED_INVALID_IDX);
-        char* text = bred_buffer_to_string(&ed->buffers[cidx], nullptr);
-        SUMMA_TEST_ASSERT(text != nullptr);
-        SUMMA_TEST_ASSERT(strstr(text, "[mock] info locals") != nullptr);
-        free(text);
+        /* History, which keeps what was being typed, and a prompt that cannot be deleted. */
+        assert_eval(
+            env,
+            "(\"(dbg) info locals\" \"(dbg) dr\" \"(dbg) \")",
+            "(let* ((last (lambda () (bred/range-text (bred/line-count) 0 (bred/line-count) 1000)))"
+            "       (a (begin (bred/insert! \"dr\") (run! \"dbg-console-previous\" \"dbg-console-previous\") (last)))"
+            "       (b (begin (run! \"dbg-console-next\" \"dbg-console-next\") (last))))"
+            "  (run! \"dbg-console-delete-backward\" \"dbg-console-delete-backward\""
+            "        \"dbg-console-delete-backward\")"
+            "  (list a b (last)))");
 
-        bred_dbg_output_append(ed, "hello inferior\n", 15u);
-        SUMMA_TEST_ASSERT(bred_dbg_open_output(ed));
-        size_t oidx = bred_editor_find_buffer(ed, "*dbg-output*");
-        SUMMA_TEST_ASSERT(oidx != BRED_INVALID_IDX);
-        SUMMA_TEST_ASSERT(ed->buffers[oidx].read_only);
+        assert_true(env, "(dbg/output-append! \"hello inferior\\n\")");
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "dbg-output"));
+        assert_eval(env, "\"hello inferior\n\"", "(bred/buffer-text \"*dbg-output*\")");
+        const size_t output = bred_editor_find_buffer(ed, "*dbg-output*");
+        SUMMA_TEST_ASSERT(output != BRED_INVALID_IDX);
+        SUMMA_TEST_ASSERT(ed->buffers[output].read_only);
     }
 }
 
 static void test_dbg_var_meta_and_format(void) {
-    BredDbgVar v = {0};
-    snprintf(v.name, sizeof(v.name), "mask");
-    snprintf(v.type_name, sizeof(v.type_name), "uint32_t");
-    snprintf(v.raw_val, sizeof(v.raw_val), "10");
-    bred_dbg_parse_value_meta(&v);
-    SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_UINT, v.val_kind);
-    SUMMA_TEST_ASSERT_EQ(10u, v.scalar.u64);
-    v.fmt = BRED_DBG_FMT_HEX;
-    bred_dbg_format_var(&v);
-    SUMMA_TEST_ASSERT_EQ_STR("0xa", v.display_val);
-    v.fmt = BRED_DBG_FMT_BIN;
-    bred_dbg_format_var(&v);
-    SUMMA_TEST_ASSERT_EQ_STR("0b1010", v.display_val);
-    v.fmt = BRED_DBG_FMT_DEC;
-    bred_dbg_format_var(&v);
-    SUMMA_TEST_ASSERT_EQ_STR("10", v.display_val);
-
-    BredDbgVar ptr = {0};
-    snprintf(ptr.name, sizeof(ptr.name), "node");
-    snprintf(ptr.type_name, sizeof(ptr.type_name), "struct Node *");
-    snprintf(ptr.raw_val, sizeof(ptr.raw_val), "0xdeadbeef");
-    bred_dbg_parse_value_meta(&ptr);
-    SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_POINTER, ptr.val_kind);
-    SUMMA_TEST_ASSERT_EQ(0xdeadbeefULL, ptr.scalar.addr);
-    SUMMA_TEST_ASSERT(ptr.has_children);
-}
-
-static void test_dbg_proc_pipe_roundtrip(void) {
-    BredDbgProc init = {0};
-    bred_dbg_proc_init(&init);
-    SCOPED_PROC(proc, init) {
-        const char* const argv[] = {"/bin/cat", nullptr};
-        SUMMA_TEST_ASSERT(bred_dbg_proc_spawn(&proc, argv, nullptr, false));
-        const char* msg = "ping-bred\n";
-        SUMMA_TEST_ASSERT(bred_dbg_proc_write_all(&proc, msg, strlen(msg)));
-
-        char   acc[128] = {0};
-        size_t pos      = 0;
-        for (int i = 0; i < 100 && strstr(acc, "ping-bred") == nullptr; ++i) {
-            char      chunk[64];
-            ptrdiff_t n = bred_dbg_proc_read_stdout(&proc, chunk, sizeof(chunk));
-            if (n > 0) {
-                size_t copy = (size_t)n < (sizeof(acc) - 1u - pos) ? (size_t)n : (sizeof(acc) - 1u - pos);
-                memcpy(acc + pos, chunk, copy);
-                pos += copy;
-                acc[pos] = '\0';
-            } else {
-                struct timespec ts = {0, 10000000L};
-                (void)nanosleep(&ts, nullptr);
-            }
-        }
-        SUMMA_TEST_ASSERT(strstr(acc, "ping-bred") != nullptr);
-        SUMMA_TEST_ASSERT(bred_dbg_proc_is_alive(&proc, nullptr));
-        bred_dbg_proc_stop(&proc);
-        SUMMA_TEST_ASSERT(!bred_dbg_proc_is_alive(&proc, nullptr));
+    SCOPED_ENV(env) {
+        assert_eval(
+            env,
+            "(uint 10 (\"0xa\" \"0b1010\" \"10\"))",
+            "(let ((v (make-var \"mask\" \"mask\" \"uint32_t\" \"10\" 0 0 #f)))"
+            "  (list (var-kind v) (var-scalar v)"
+            "        (map (lambda (f) (set-var-format! v f) (format-var! v) (var-display v)) '(hex bin dec))))");
+        assert_eval(env,
+                    "(pointer #t #t)",
+                    "(let ((v (make-var \"node\" \"node\" \"struct Node *\" \"0xdeadbeef\" 0 0 #f)))"
+                    "  (list (var-kind v) (= (var-scalar v) #xdeadbeef) (and (var-expandable? v) #t)))");
     }
 }
 
 static void test_dbg_sourcemap_and_gutter_ui(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
+        BredEditor* const ed                    = &env->ed;
+        char              mapped[BRED_PATH_CAP] = {0};
 
-        /* Bidirectional explicit prefix rewrite rule */
-        SUMMA_TEST_ASSERT(bred_dbg_sourcemap_add(ed, "/build/docker/src", "/workspace/src"));
-        char mapped[BRED_PATH_CAP] = {0};
-        SUMMA_TEST_ASSERT(
-            bred_dbg_sourcemap_to_local(ed->dbg, ed, "/build/docker/src/main.c", mapped, sizeof(mapped)));
+        /* A rule rewrites in both directions. */
+        assert_true(env, "(dbg/add-source-map! \"/build/docker/src\" \"/workspace/src\")");
+        SUMMA_TEST_ASSERT(bred_dbg_sourcemap_to_local(ed, "/build/docker/src/main.c", mapped, sizeof(mapped)));
         SUMMA_TEST_ASSERT_EQ_STR("/workspace/src/main.c", mapped);
+        SUMMA_TEST_ASSERT(
+            bred_dbg_sourcemap_to_remote(ed, "/workspace/src/main.c", "", nullptr, 0u, mapped, sizeof(mapped)));
+        SUMMA_TEST_ASSERT_EQ_STR("/build/docker/src/main.c", mapped);
 
-        char remote[BRED_PATH_CAP] = {0};
-        SUMMA_TEST_ASSERT(bred_dbg_sourcemap_to_remote(ed->dbg, "/workspace/src/main.c", remote, sizeof(remote)));
-        SUMMA_TEST_ASSERT_EQ_STR("/build/docker/src/main.c", remote);
-
-        /* Bazel execroot strip */
+        /* Bazel execroots are stripped. */
         bred_editor_set_project_root(ed, "/workspace");
-        SUMMA_TEST_ASSERT(bred_dbg_sourcemap_to_local(
-            ed->dbg, ed, "/root/.cache/bazel/execroot/_main/bred/main.c", mapped, sizeof(mapped)));
+        SUMMA_TEST_ASSERT(
+            bred_dbg_sourcemap_to_local(ed, "/root/.cache/bazel/execroot/_main/bred/main.c", mapped, sizeof(mapped)));
         SUMMA_TEST_ASSERT(strstr(mapped, "bred/main.c") != nullptr);
 
-        /* Gutter left-click toggles BP, Shift-click disables it */
-        size_t bidx = bred_editor_find_or_create_buffer(ed, "demo.c");
-        bred_buffer_set_text(&ed->buffers[bidx], "int a = 1;\nint b = 2;\nint c = 3;\n");
+        /* A click in the gutter toggles a breakpoint, and with Shift disables it. */
+        const size_t bidx = bred_editor_find_or_create_buffer(ed, "demo.c");
+        bred_buffer_set_text(&ed->buffers[bidx], "int a = 1;\nint b = 2;\nint c = 3;\nint d = 4;\nint counter;\n");
+        bred_editor_update(ed, &(KmInputState){0}); /* reports the change */
         bred_editor_switch_to_buffer_idx(ed, bidx);
         bred_editor_ensure_layout(ed);
         bred_editor_render(ed, &env->eng);
+        const float line2_y = ed->panes[0].rect.y + 28.0f;
+        dbg_click(env, ed->panes[0].rect.x + 8.0f, line2_y);
+        assert_eval(env, "(2 #t)", "(list (breakpoint-line (bp 0)) (breakpoint-enabled? (bp 0)))");
+        KmInputState in                 = {.mods = KM_MOD_SHIFT};
+        in.mouse_x                      = ed->panes[0].rect.x + 8.0f;
+        in.mouse_y                      = line2_y;
+        in.mouse_pressed[KM_MOUSE_LEFT] = true;
+        bred_editor_update(ed, &in);
+        assert_eval(env, "(2 #f)", "(list (breakpoint-line (bp 0)) (breakpoint-enabled? (bp 0)))");
+        BredDbgLineMarks marks = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_line_marks(ed, &ed->buffers[bidx], 2u, &marks));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_MARK_DISABLED, marks.breakpoint);
 
-        float line2_y = ed->panes[0].rect.y + 24.0f;
-        km_input_begin_frame(&env->eng.input);
-        env->eng.input.mouse_x                      = 8.0f;
-        env->eng.input.mouse_y                      = line2_y;
-        env->eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
-        bred_editor_update(ed, &env->eng.input);
-        const BredDbgBreakpoint* bp = bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 2u);
-        SUMMA_TEST_ASSERT(bp != nullptr);
-        SUMMA_TEST_ASSERT(bp->enabled);
+        /* A right click asks for a condition, on a new breakpoint if there is none. */
+        in                               = (KmInputState){0};
+        in.mouse_x                       = ed->panes[0].rect.x + 8.0f;
+        in.mouse_y                       = ed->panes[0].rect.y + 10.0f;
+        in.mouse_pressed[KM_MOUSE_RIGHT] = true;
+        bred_editor_update(ed, &in);
+        SUMMA_TEST_ASSERT(ed->mini_mode != BRED_MINI_NONE);
+        snprintf(ed->mini_input, sizeof(ed->mini_input), "scm:(> counter 2)");
+        ed->mini_cursor = strlen(ed->mini_input);
+        dbg_key(env, KM_KEY_ENTER, 0u);
+        assert_eval(env,
+                    "(1 #t \"(> counter 2)\")",
+                    "(let ((b (breakpoint-at \"demo.c\" 1)))"
+                    "  (list (breakpoint-line b) (breakpoint-scheme? b) (breakpoint-condition b)))");
+        SUMMA_TEST_ASSERT(bred_dbg_line_marks(ed, &ed->buffers[bidx], 1u, &marks));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_MARK_CONDITION, marks.breakpoint);
 
-        km_input_begin_frame(&env->eng.input);
-        env->eng.input.mouse_x                      = 8.0f;
-        env->eng.input.mouse_y                      = line2_y;
-        env->eng.input.mods                         = KM_MOD_SHIFT;
-        env->eng.input.mouse_pressed[KM_MOUSE_LEFT] = true;
-        bred_editor_update(ed, &env->eng.input);
-        bp = bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 2u);
-        SUMMA_TEST_ASSERT(bp != nullptr);
-        SUMMA_TEST_ASSERT(!bp->enabled);
-
-        /* PC line highlight + theme slots + render */
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        bool is_top    = false;
-        bool is_caller = false;
-        SUMMA_TEST_ASSERT(bred_dbg_buffer_line_role(ed->dbg, &ed->buffers[bidx], 12u, &is_top, &is_caller));
-        SUMMA_TEST_ASSERT(is_top);
+        /* The line of the current frame and that of a selected caller are marked, only while stopped. */
+        assert_true(env, "(mock!)");
+        SUMMA_TEST_ASSERT(bred_dbg_line_marks(ed, &ed->buffers[bidx], 12u, &marks));
+        SUMMA_TEST_ASSERT(marks.is_pc);
+        assert_true(env, "(dbg/select-frame! 1)");
+        SUMMA_TEST_ASSERT(bred_dbg_line_marks(ed, &ed->buffers[bidx], 42u, &marks));
+        SUMMA_TEST_ASSERT(marks.is_frame && !marks.is_pc);
         bred_editor_render(ed, &env->eng);
 
-        /* Line edit delta shifts breakpoints below edit line */
-        bred_dbg_on_buffer_lines_changed(ed, "demo.c", 3u, 0u, 5u);
-        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "demo.c", 4u) != nullptr);
+        /* A click on a local shows its value. */
+        assert_true(env, "(dbg/select-frame! 0)");
+        dbg_click_text(env, "demo.c", "int counter", "counter");
+        SUMMA_TEST_ASSERT_EQ_STR("counter = 1", ed->echo);
+        assert_true(env, "(dbg/stop!)");
+        SUMMA_TEST_ASSERT(!bred_dbg_line_marks(ed, &ed->buffers[bidx], 12u, &marks));
 
-        /* Non-local/virtual source paths must not create empty phantom buffers */
-        size_t            prev_buf_count = ed->buffer_count;
-        const BredBuffer* prev_active    = bred_editor_active_buffer(ed);
-        SUMMA_TEST_ASSERT(!bred_dbg_jump_to_location(ed, "/usr/lib/dyld`start", 1749u));
-        SUMMA_TEST_ASSERT_EQ(prev_buf_count, ed->buffer_count);
-        SUMMA_TEST_ASSERT(bred_editor_active_buffer(ed) == prev_active);
+        /* Breakpoints move with the lines they are on. */
+        assert_eval(env,
+                    "ok",
+                    "(begin (bred/switch-buffer! \"demo.c\") (bred/set-point! 1 10) (bred/insert! \"\\n\\n\") 'ok)");
+        bred_editor_update(ed, &(KmInputState){0});
+        assert_eval(env, "(1 4)", "(list (breakpoint-line (bp 1)) (breakpoint-line (bp 0)))");
+
+        /* Paths that lead nowhere open no buffer. */
+        const size_t            count  = ed->buffer_count;
+        const BredBuffer* const active = bred_editor_active_buffer(ed);
+        SUMMA_TEST_ASSERT(!bred_dbg_jump_to_location(ed, "/usr/lib/dyld`start", 1749u, 0u));
+        SUMMA_TEST_ASSERT_EQ(count, ed->buffer_count);
+        SUMMA_TEST_ASSERT(bred_editor_active_buffer(ed) == active);
     }
 }
 
 static void test_dbg_scheme_watches_and_marshaling(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
+        assert_true(env, "(mock!)");
 
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        /* The locals of the frame are bound while a Scheme expression runs, also in one that is not read as inexact.
+         */
+        assert_true(env, "(begin (add-watch! \"(* vx vy)\" #t) (= 12 (var-datum (watch-var (watch 0)))))");
+        assert_eval(env, "#f", "(watch-error (watch 0))");
+        assert_true(env, "(begin (dbg/toggle-breakpoint! \"demo.c\" 12) (dbg/continue!))");
+        assert_true(env, "(and (watch-changed? (watch 0)) (= 16 (var-datum (watch-var (watch 0)))))");
 
-        /* Direct frame local binding inside Scheme watch expression */
-        uint32_t w1 = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* vx vy)");
-        SUMMA_TEST_ASSERT(w1 != 0u);
-        SUMMA_TEST_ASSERT(!ed->dbg->watches[0].has_error);
-        SUMMA_TEST_ASSERT(strcmp(ed->dbg->watches[0].value, "12") == 0 ||
-                          strcmp(ed->dbg->watches[0].value, "12.0") == 0);
+        /* A struct is an alist. */
+        assert_true(env, "(and (member (eval-scheme-text \"(dbg/field pos 'y)\") '(\"4\" \"4.0\")) #t)");
 
-        /* Step updates Scheme watch automatically (vx becomes 4.0 after continue) */
-        (void)bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr);
-        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
-        SUMMA_TEST_ASSERT(ed->dbg->watches[0].changed);
-        SUMMA_TEST_ASSERT(strcmp(ed->dbg->watches[0].value, "16") == 0 ||
-                          strcmp(ed->dbg->watches[0].value, "16.0") == 0);
+        /* A local called `do` leaves the syntax alone and is there as `$do`. */
+        assert_eval(env, "\"102\"", "(dbg/eval-scheme \"(+ $do (do ((i 0 (+ i 1))) ((= i 3) i)))\")");
 
-        /* Struct alist marshaling + (bred debug) dbg/field */
-        char out[256] = {0};
-        char err[256] = {0};
-        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(import (bred debug))", out, sizeof(out)));
-        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(ed, "(dbg/field pos 'y)", out, sizeof(out), err, sizeof(err)));
-        SUMMA_TEST_ASSERT(strcmp(out, "4") == 0 || strcmp(out, "4.0") == 0);
+        /* One broken watch does not disturb the others. */
+        assert_eval(env,
+                    "(#f #t)",
+                    "(begin (add-watch! \"(undefined-symbol 1 2)\" #t)"
+                    "       (list (watch-error (watch 0)) (has? (watch-value (watch 1)) \"<error:\")))");
 
-        /* Keyword collision safety: local named `do` must NOT shadow Scheme `do`, while `$do` resolves to 99 */
-        SUMMA_TEST_ASSERT(bred_dbg_is_scheme_keyword("do"));
-        SUMMA_TEST_ASSERT(bred_dbg_is_scheme_keyword("if"));
-        SUMMA_TEST_ASSERT(!bred_dbg_is_scheme_keyword("vx"));
-        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
-            ed, "(+ $do (do ((i 0 (+ i 1))) ((= i 3) i)))", out, sizeof(out), err, sizeof(err)));
-        SUMMA_TEST_ASSERT_EQ_STR("102", out);
+        /* Printers go by type and show wherever the value does. */
+        assert_true(env,
+                    "(dbg/register-printer! \"Vec2\""
+                    "  \"(lambda (v) (string-append \\\"V(\\\" (number->string (dbg/field v 'x)) \\\")\\\"))\")");
+        assert_true(env, "(has? (var-text (local 'pos)) \"V(4\")");
+        assert_eval(env, "1", "(length (rows-with \"> pos: \\\"V(4\"))");
 
-        /* Error isolation: broken watch records error without affecting valid watches */
-        uint32_t wbad = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(undefined-symbol 1 2)");
-        SUMMA_TEST_ASSERT(wbad != 0u);
-        SUMMA_TEST_ASSERT(ed->dbg->watches[1].has_error);
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->watches[1].value, "<error:") != nullptr);
-        SUMMA_TEST_ASSERT(!ed->dbg->watches[0].has_error);
-
-        /* Custom type pretty-printer (nakst/gf gf_hooks equivalent) */
-        SUMMA_TEST_ASSERT(bred_dbg_register_printer(
-            ed, "Vec2", "(lambda (v) (string-append \"V(\" (number->string (dbg/field v 'x)) \")\"))"));
-        char pbuf[128] = {0};
-        SUMMA_TEST_ASSERT(bred_dbg_format_with_printer(ed, &ed->dbg->locals[3], pbuf, sizeof(pbuf)));
-        SUMMA_TEST_ASSERT(strstr(pbuf, "V(4") != nullptr);
-
-        /* Pointer marshaling + predicate eval */
-        BredDbgVar ptr = {0};
-        snprintf(ptr.name, sizeof(ptr.name), "p");
-        snprintf(ptr.type_name, sizeof(ptr.type_name), "int *");
-        snprintf(ptr.raw_val, sizeof(ptr.raw_val), "0x1234");
-        bred_dbg_parse_value_meta(&ptr);
-        KmHostValue hv = bred_dbg_var_to_host_value(&ptr, 1);
-        SUMMA_TEST_ASSERT_EQ(KM_HOST_LIST, hv.kind);
-        km_host_value_free(&hv);
-
-        bool pred = false;
-        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_predicate(ed, "(> counter 5)", &pred, err, sizeof(err)));
-        SUMMA_TEST_ASSERT(pred);
+        /* A pointer is a record of its address and type. */
+        assert_eval(env,
+                    "(4660 #f)",
+                    "(let ((p (var->value (make-var \"p\" \"p\" \"int *\" \"0x1234\" 0 0 #f) 1)))"
+                    "  (list (dbg/ptr-addr p) (dbg/ptr-null? p)))");
+        assert_eval(env, "\"#t\"", "(dbg/eval-scheme \"(> counter 5)\")");
     }
 }
 
-static void click_at(BredEditor* ed, float x, float y) {
-    KmInputState in     = {0};
-    in.mouse_x          = x;
-    in.mouse_y          = y;
-    in.mouse_pressed[0] = true;
-    in.mouse_down[0]    = true;
-    in.mouse_clicks[0]  = 1u;
-    bred_editor_update(ed, &in);
+/* A breakpoint with a Scheme condition only stops where it holds, and one whose condition fails to run stops. */
+static void test_dbg_scheme_conditions(void) {
+    SCOPED_ENV(env) {
+        assert_true(env, "(set-breakpoint-condition! (add-breakpoint! \"demo.c\" 12) \"(> counter 1000)\" #t)");
+        assert_true(env, "(mock!)");
+        assert_true(env, "(begin (dbg/continue!) (set-breakpoint-condition! 1 \"(no-such-thing)\" #t))");
+        assert_eval(env, "ok", "(begin (mock!) 'ok)");
+        SUMMA_TEST_ASSERT(dbg_poll_until(env, "stopped"));
+    }
 }
-
-typedef char* BredOwnedStr;
 
 static void test_dbg_toolbar_hotkeys_and_minibuffer(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
-        ed->has_viewport_bounds = true;
-        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
-        bred_editor_ensure_layout(ed);
-
-        /* Before debug session, toolbar is hidden and panes start right below the tab bar */
-        SUMMA_TEST_ASSERT(ed->dbg->toolbar_rect.h == 0.0f);
-        SUMMA_TEST_ASSERT(ed->tab_bar_rect.y == 0.0f && ed->tab_bar_rect.h > 0.0f);
+        BredEditor* const ed = &env->ed;
+        SUMMA_TEST_ASSERT_EQ(1u, ed->pane_count);
         SUMMA_TEST_ASSERT(ed->panes[0].rect.y == ed->tab_bar_rect.y + ed->tab_bar_rect.h);
 
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        /* A launch opens the toolbar and the sidebar beside the source, which keeps the focus. */
+        assert_eval(env, "\"*scratch*\"", "(begin (mock!) (bred/buffer-name))");
         bred_editor_ensure_layout(ed);
+        SUMMA_TEST_ASSERT_EQ(3u, ed->pane_count);
+        assert_true(env, "(has? (bred/buffer-text \"*debugger-toolbar*\") \"Continue F5\")");
 
-        /* Auto-shown during active session: toolbar -> tab bar -> panes with zero overlap */
-        SUMMA_TEST_ASSERT(ed->dbg->toolbar_rect.h > 20.0f);
-        SUMMA_TEST_ASSERT(ed->tab_bar_rect.y == ed->dbg->toolbar_rect.y + ed->dbg->toolbar_rect.h);
-        SUMMA_TEST_ASSERT(ed->panes[0].rect.y == ed->tab_bar_rect.y + ed->tab_bar_rect.h);
-        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_count() == BRED_DBG_BTN_COUNT);
+        assert_eval(env, "12", "(frame-line (top))");
+        dbg_click_text(env, "*debugger-toolbar*", "Over", "Over");
+        assert_eval(env, "(13 \"*scratch*\")", "(list (frame-line (top)) (bred/buffer-name))");
+        dbg_click_text(env, "*debugger-toolbar*", "Sidebar", "Sidebar");
+        SUMMA_TEST_ASSERT_EQ(2u, ed->pane_count);
+        dbg_key(env, KM_KEY_F10, 0u);
+        assert_eval(env, "14", "(frame-line (top))");
 
-        /* Enabled/disabled gating while STOPPED vs RUNNING */
-        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STEP_OVER));
-        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STOP));
-        ed->dbg->state = BRED_DBG_RUNNING;
-        SUMMA_TEST_ASSERT(!bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STEP_OVER));
-        SUMMA_TEST_ASSERT(!bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STEP_INTO));
-        SUMMA_TEST_ASSERT(!bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_STEP_OUT));
-        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_enabled(ed, BRED_DBG_BTN_CONTINUE_PAUSE));
-        ed->dbg->state = BRED_DBG_STOPPED;
+        /* C-c d v shows it again. */
+        KmInputState c      = {.mods = KM_MOD_CTRL};
+        c.keys_pressed['c'] = true;
+        bred_editor_update(ed, &c);
+        bred_editor_update(ed, &(KmInputState){.text_input = "d", .text_len = 1u});
+        bred_editor_update(ed, &(KmInputState){.text_input = "v", .text_len = 1u});
+        SUMMA_TEST_ASSERT_EQ(3u, ed->pane_count);
 
-        /* Mouse hover echo & click hit-testing on Step Over & Toggle Sidebar */
-        KmRect step_r = {0};
-        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_rect(ed, BRED_DBG_BTN_STEP_OVER, &step_r));
-        KmInputState hov = {0};
-        hov.mouse_x      = step_r.x + step_r.w * 0.5f;
-        hov.mouse_y      = step_r.y + step_r.h * 0.5f;
-        bred_editor_update(ed, &hov);
-        SUMMA_TEST_ASSERT(strstr(ed->echo, "Step Over") != nullptr);
-
-        size_t before_line = ed->dbg->frames[0].line;
-        click_at(ed, step_r.x + step_r.w * 0.5f, step_r.y + step_r.h * 0.5f);
-        SUMMA_TEST_ASSERT(ed->dbg->frames[0].line > before_line);
-
-        KmRect sb_r = {0};
-        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_rect(ed, BRED_DBG_BTN_SIDEBAR, &sb_r));
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_visible);
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_rect.w >= 180.0f);
-        click_at(ed, sb_r.x + sb_r.w * 0.5f, sb_r.y + sb_r.h * 0.5f);
-        SUMMA_TEST_ASSERT(!ed->dbg->sidebar_visible);
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_rect.w == 0.0f);
-
-        /* F10 hotkey dispatches dbg-step-over */
-        size_t       line2          = ed->dbg->frames[0].line;
-        KmInputState fk             = {0};
-        fk.keys_pressed[KM_KEY_F10] = true;
-        bred_editor_update(ed, &fk);
-        SUMMA_TEST_ASSERT(ed->dbg->frames[0].line > line2);
-
-        /* Emacs chord C-c d v toggles sidebar */
-        KmInputState c1      = {0};
-        c1.mods              = KM_MOD_CTRL;
-        c1.keys_pressed['c'] = true;
-        bred_editor_update(ed, &c1);
-        KmInputState c2  = {0};
-        c2.text_input[0] = 'd';
-        c2.text_len      = 1u;
-        bred_editor_update(ed, &c2);
-        KmInputState c3  = {0};
-        c3.text_input[0] = 'v';
-        c3.text_len      = 1u;
-        bred_editor_update(ed, &c3);
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_visible);
-
-        /* Minibuffer Scheme watch submission */
+        /* Commands that need text ask for it, and run without asking when they are given it. */
         SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "dbg-add-scheme-watch"));
-        SUMMA_TEST_ASSERT_EQ(BRED_MINI_DBG_SCHEME_WATCH, ed->mini_mode);
+        SUMMA_TEST_ASSERT(ed->mini_mode != BRED_MINI_NONE);
         snprintf(ed->mini_input, sizeof(ed->mini_input), "(+ counter 10)");
-        ed->mini_cursor                = strlen(ed->mini_input);
-        KmInputState ent               = {0};
-        ent.keys_pressed[KM_KEY_ENTER] = true;
-        bred_editor_update(ed, &ent);
+        ed->mini_cursor = strlen(ed->mini_input);
+        dbg_key(env, KM_KEY_ENTER, 0u);
         SUMMA_TEST_ASSERT_EQ(BRED_MINI_NONE, ed->mini_mode);
-        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->watch_count);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_WATCH_SCHEME, ed->dbg->watches[0].kind);
+        assert_eval(env, "(#t \"13\")", "(list (watch-scheme? (watch 0)) (watch-value (watch 0)))");
 
-        /* C-h ? help menu includes Debugger section */
         SUMMA_TEST_SCOPED_VALUE(
             BredOwnedStr, help, bred_help_build_menu(ed->cmds, ed->cmd_count, ed->binds, ed->bind_count), free) {
             SUMMA_TEST_ASSERT(help != nullptr);
@@ -463,11 +284,68 @@ static void test_dbg_toolbar_hotkeys_and_minibuffer(void) {
             SUMMA_TEST_ASSERT(strstr(help, "dbg-step-over") != nullptr);
         }
 
-        /* Stop button click shuts down session */
-        KmRect stop_r = {0};
-        SUMMA_TEST_ASSERT(bred_dbg_toolbar_button_rect(ed, BRED_DBG_BTN_STOP, &stop_r));
-        click_at(ed, stop_r.x + stop_r.w * 0.5f, stop_r.y + stop_r.h * 0.5f);
-        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
+        /* What cannot be done now is not a button. */
+        dbg_click_text(env, "*debugger-toolbar*", "Stop", "Stop");
+        assert_eval(env, "(\"idle\" #f)", "(list (dbg/state) (active?))");
+        assert_eval(
+            env,
+            "(dbg-pc dbg-dim)",
+            "(let ((from (bred/selected-window)))"
+            "  (bred/select-window! (car (filter (lambda (w) (string=? (bred/window-buffer w) \"*debugger-toolbar*\"))"
+            "                                    (bred/window-list))))"
+            "  (let ((faces (map (lambda (col) (bred/get-text-property 1 col 'face)) '(0 13))))"
+            "    (bred/select-window! from)"
+            "    faces))");
+    }
+}
+
+/* What the prompts of the commands accept. */
+static void test_dbg_commands_with_prompts(void) {
+    static const struct {
+        const char* command;
+        const char* input;
+        const char* echo;
+    } CASES[] = {
+        {"dbg-eval", "counter * 2", "=> 2"},
+        {"dbg-eval", "scm:(* vx 2)", "[SCM] => 6.0"},
+        {"dbg-eval", "(nope)", "[SCM] error"},
+        {"dbg-add-watch", "counter", "Added watch #1: counter"},
+        {"dbg-mem-view", "0x1000", "Memory @ 0x1000"},
+        {"dbg-pair-array", "dyn_buf dyn_len", "Paired dyn_buf with dyn_len (rule #1)"},
+        {"dbg-pair-array", "Packet:data count", "Paired Packet.data with count (rule #2)"},
+        {"dbg-pair-array", "dyn_buf", "Expected: <ptr_expr> <len_expr>"},
+        {"dbg-set-page-size", "16", "16"},
+        {"dbg-set-page-size", "x", "Invalid page size: x"},
+        {"dbg-attach", "-1", "Invalid PID: -1"},
+        {"dbg-bp-condition", "x > 1", "BP #1 condition set"},
+        {"dbg-bp-condition", "", "BP #1 condition cleared"},
+    };
+    SCOPED_ENV(env) {
+        BredEditor* const ed = &env->ed;
+        assert_true(env, "(mock!)");
+        for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); ++i) {
+            SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, CASES[i].command));
+            SUMMA_TEST_ASSERT(ed->mini_mode != BRED_MINI_NONE);
+            snprintf(ed->mini_input, sizeof(ed->mini_input), "%s", CASES[i].input);
+            ed->mini_cursor = strlen(ed->mini_input);
+            dbg_key(env, KM_KEY_ENTER, 0u);
+            if (!strstr(ed->echo, CASES[i].echo))
+                fprintf(stderr, "%s %s: %s\n", CASES[i].command, CASES[i].input, ed->echo);
+            SUMMA_TEST_ASSERT(strstr(ed->echo, CASES[i].echo) != nullptr);
+        }
+
+        /* A launch takes a program with arguments, or the name of a target. */
+        assert_true(env, "(dbg/define-target! \"t\" \"prog\" \"--x\" \"mock\")");
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "dbg-start"));
+        SUMMA_TEST_ASSERT_EQ_STR("demo.c", ed->mini_input);
+        snprintf(ed->mini_input, sizeof(ed->mini_input), "t");
+        ed->mini_cursor = 1u;
+        dbg_key(env, KM_KEY_ENTER, 0u);
+        assert_eval(env,
+                    "(\"prog\" \"--x\" \"stopped\")",
+                    "(list (field (launch-config) 'program) (field (launch-config) 'args) (dbg/state))");
+        SUMMA_TEST_ASSERT(bred_editor_exec_command(ed, "dbg-restart"));
+        assert_eval(env, "\"stopped\"", "(dbg/state)");
     }
 }
 
@@ -485,17 +363,6 @@ static void free_draw_list(KmDrawList* dl) {
         return;
     km_draw_free(dl);
     free(dl);
-}
-
-static bool draw_list_contains_text(const KmDrawList* dl, const char* needle) {
-    for (size_t i = 0; i < dl->count; ++i) {
-        if (dl->cmds[i].kind == KM_CMD_TEXT) {
-            const char* txt = km_draw_cmd_text_ptr(dl, &dl->cmds[i]);
-            if (txt && strstr(txt, needle) != nullptr)
-                return true;
-        }
-    }
-    return false;
 }
 
 static size_t
@@ -619,38 +486,46 @@ static void assert_gutter_circle_invariants(BredEditor* ed,
     }
 }
 
-static void assert_gutter_clicks_at_scale(BredEditor* ed, KmEngine* eng, size_t scroll_line, size_t row) {
+/* As the renderer and the session see it. */
+static bool has_breakpoint(DbgEnvPtr env, size_t line) {
+    char out[64];
+    char expr[96];
+    snprintf(expr, sizeof(expr), "(and (breakpoint-at \"gutter_demo.c\" %zu) #t)", line);
+    const size_t     idx = bred_editor_find_buffer(&env->ed, "gutter_demo.c");
+    BredDbgLineMarks marks;
+    const bool       marked = bred_dbg_line_marks(&env->ed, &env->ed.buffers[idx], line, &marks) && marks.breakpoint;
+    SUMMA_TEST_ASSERT(dbg_eval(env, expr, out, sizeof(out)));
+    SUMMA_TEST_ASSERT_EQ_STR(marked ? "#t" : "#f", out);
+    return marked;
+}
+
+static void assert_gutter_clicks_at_scale(DbgEnvPtr env, size_t scroll_line, size_t row) {
+    BredEditor* const ed          = &env->ed;
     BredPane*         pane        = &ed->panes[0];
     const BredBuffer* buf         = &ed->buffers[pane->buffer_idx];
-    const char*       fp          = buf->path[0] ? buf->path : buf->name;
     size_t            target_line = scroll_line + row + 1u;
 
     pane->scroll_line           = scroll_line;
     pane->scroll_col            = 0u;
     pane->ensure_cursor_visible = false;
     ed->soft_wrap               = false;
-    bred_editor_render(ed, eng);
+    bred_editor_render(ed, &env->eng);
 
     BredGutterMetrics gm = bred_editor_gutter_metrics(ed, buf);
     float             my = pane->rect.y + 4.0f + ((float)row + 0.5f) * gm.line_h;
 
-    /* Ensure clean starting state for target_line */
-    const BredDbgBreakpoint* existing = bred_dbg_breakpoint_at_line(ed->dbg, fp, target_line);
-    if (existing) {
-        (void)bred_dbg_remove_breakpoint(ed, existing->id);
-    }
-
+    SUMMA_TEST_ASSERT(!has_breakpoint(env, target_line));
     /* Click breakpoint circle center -> adds breakpoint */
-    click_at(ed, pane->rect.x + gm.bp_cx_off, my);
-    SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, fp, target_line) != nullptr);
+    dbg_click(env, pane->rect.x + gm.bp_cx_off, my);
+    SUMMA_TEST_ASSERT(has_breakpoint(env, target_line));
 
     /* Click right interior edge of gutter -> toggles breakpoint off */
-    click_at(ed, pane->rect.x + gm.gutter_w - 2.0f, my);
-    SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, fp, target_line) == nullptr);
+    dbg_click(env, pane->rect.x + gm.gutter_w - 2.0f, my);
+    SUMMA_TEST_ASSERT(!has_breakpoint(env, target_line));
 
     /* Click inside text area -> no breakpoint added, cursor moves to target_line */
-    click_at(ed, pane->rect.x + gm.gutter_w + 10.0f, my);
-    SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, fp, target_line) == nullptr);
+    dbg_click(env, pane->rect.x + gm.gutter_w + 10.0f, my);
+    SUMMA_TEST_ASSERT(!has_breakpoint(env, target_line));
     SUMMA_TEST_ASSERT_EQ(target_line - 1u, pane->cursor_line);
 }
 
@@ -666,11 +541,7 @@ static void set_editor_font_scale(BredEditor* ed, float target_scale) {
 
 static void test_dbg_gutter_circle_geometry_and_zoom_clicks(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
         BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
-        ed->has_viewport_bounds = true;
-        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
 
         size_t bidx = bred_editor_find_or_create_buffer(ed, "gutter_demo.c");
         char   src[8192];
@@ -692,13 +563,12 @@ static void test_dbg_gutter_circle_geometry_and_zoom_clicks(void) {
             pos += (size_t)w;
         }
         SUMMA_TEST_ASSERT(bred_buffer_set_text(&ed->buffers[bidx], src));
+        bred_editor_update(ed, &(KmInputState){0}); /* reports the change */
         SUMMA_TEST_ASSERT(bred_editor_switch_to_buffer_idx(ed, bidx));
         bred_editor_ensure_layout(ed);
 
-        uint32_t bp_en  = bred_dbg_add_breakpoint(ed, "gutter_demo.c", 100u, nullptr);
-        uint32_t bp_dis = bred_dbg_add_breakpoint(ed, "gutter_demo.c", 101u, nullptr);
-        SUMMA_TEST_ASSERT(bp_en != 0u && bp_dis != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_set_breakpoint_enabled(ed, bp_dis, false));
+        assert_true(env, "(dbg/toggle-breakpoint! \"gutter_demo.c\" 100)");
+        assert_true(env, "(enable-breakpoint! (add-breakpoint! \"gutter_demo.c\" 101) #f)");
 
         /* 1. Bitmap mode across default, zoomed-out, and zoomed-in scales (unwrapped & soft-wrapped) */
         const float bitmap_scales[] = {2.0f, 1.0f, 3.0f, 4.0f};
@@ -714,7 +584,7 @@ static void test_dbg_gutter_circle_geometry_and_zoom_clicks(void) {
         const float click_scales[] = {2.0f, 1.25f, 3.5f};
         for (size_t i = 0; i < sizeof(click_scales) / sizeof(click_scales[0]); ++i) {
             set_editor_font_scale(ed, click_scales[i]);
-            assert_gutter_clicks_at_scale(ed, &env->eng, 99u, 3u);
+            assert_gutter_clicks_at_scale(env, 99u, 3u);
         }
 
         /* Zoom without re-rendering and verify click inside newly widened gutter hits live metrics */
@@ -726,10 +596,10 @@ static void test_dbg_gutter_circle_geometry_and_zoom_clicks(void) {
         BredGutterMetrics new_bm = bred_editor_gutter_metrics(ed, &ed->buffers[bidx]);
         SUMMA_TEST_ASSERT(new_bm.gutter_w > old_bm.gutter_w);
         float live_bm_y = ed->panes[0].rect.y + 4.0f + 4.5f * new_bm.line_h;
-        click_at(ed, ed->panes[0].rect.x + (old_bm.gutter_w + new_bm.gutter_w) * 0.5f, live_bm_y);
-        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "gutter_demo.c", 104u) != nullptr);
-        click_at(ed, ed->panes[0].rect.x + (old_bm.gutter_w + new_bm.gutter_w) * 0.5f, live_bm_y);
-        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "gutter_demo.c", 104u) == nullptr);
+        dbg_click(env, ed->panes[0].rect.x + (old_bm.gutter_w + new_bm.gutter_w) * 0.5f, live_bm_y);
+        SUMMA_TEST_ASSERT(has_breakpoint(env, 104u));
+        dbg_click(env, ed->panes[0].rect.x + (old_bm.gutter_w + new_bm.gutter_w) * 0.5f, live_bm_y);
+        SUMMA_TEST_ASSERT(!has_breakpoint(env, 104u));
 
         /* 2. TTF mode across default, zoomed-out, and zoomed-in scales (unwrapped & soft-wrapped) */
         set_editor_font_scale(ed, 2.0f);
@@ -747,7 +617,7 @@ static void test_dbg_gutter_circle_geometry_and_zoom_clicks(void) {
         const float ttf_click_scales[] = {2.0f, 1.25f, 3.0f};
         for (size_t i = 0; i < sizeof(ttf_click_scales) / sizeof(ttf_click_scales[0]); ++i) {
             set_editor_font_scale(ed, ttf_click_scales[i]);
-            assert_gutter_clicks_at_scale(ed, &env->eng, 99u, 3u);
+            assert_gutter_clicks_at_scale(env, 99u, 3u);
         }
 
         /* TTF zoom without re-rendering: click inside newly widened gutter */
@@ -759,10 +629,10 @@ static void test_dbg_gutter_circle_geometry_and_zoom_clicks(void) {
         BredGutterMetrics new_tm = bred_editor_gutter_metrics(ed, &ed->buffers[bidx]);
         SUMMA_TEST_ASSERT(new_tm.gutter_w > old_tm.gutter_w);
         float live_tm_y = ed->panes[0].rect.y + 4.0f + 4.5f * new_tm.line_h;
-        click_at(ed, ed->panes[0].rect.x + (old_tm.gutter_w + new_tm.gutter_w) * 0.5f, live_tm_y);
-        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "gutter_demo.c", 104u) != nullptr);
-        click_at(ed, ed->panes[0].rect.x + (old_tm.gutter_w + new_tm.gutter_w) * 0.5f, live_tm_y);
-        SUMMA_TEST_ASSERT(bred_dbg_breakpoint_at_line(ed->dbg, "gutter_demo.c", 104u) == nullptr);
+        dbg_click(env, ed->panes[0].rect.x + (old_tm.gutter_w + new_tm.gutter_w) * 0.5f, live_tm_y);
+        SUMMA_TEST_ASSERT(has_breakpoint(env, 104u));
+        dbg_click(env, ed->panes[0].rect.x + (old_tm.gutter_w + new_tm.gutter_w) * 0.5f, live_tm_y);
+        SUMMA_TEST_ASSERT(!has_breakpoint(env, 104u));
 
         /* 3. Right split pane (pane_rect.x > 0.0f) */
         set_editor_font_scale(ed, 2.5f);
@@ -777,276 +647,114 @@ static void test_dbg_gutter_circle_geometry_and_zoom_clicks(void) {
 
 static void test_dbg_sidebar_interactions(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
-        ed->has_viewport_bounds = true;
-        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
+        BredEditor* const ed = &env->ed;
+        assert_true(env, "(dbg/toggle-breakpoint! \"demo.c\" 12)");
+        assert_true(env, "(mock!)");
 
-        (void)bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr);
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        bred_editor_ensure_layout(ed);
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_visible);
+        /* Its share of the frame is that of its window, and outlives closing it. */
+        assert_eval(env,
+                    "(#t #t)",
+                    "(let ((share (lambda () (field (debugger-settings) 'sidebar_ratio)))"
+                    "      (window (car (filter (lambda (w) (string=? (bred/window-buffer w) \"*debugger*\")) "
+                    "(bred/window-list)))))"
+                    "  (bred/set-window-ratio! window 0.6)"
+                    "  (let ((before (share)))"
+                    "    (run! \"dbg-toggle-sidebar\" \"dbg-toggle-sidebar\")"
+                    "    (list (< 0.39 before 0.41) (< 0.39 (share) 0.41))))");
 
-        KmRect sb   = ed->dbg->sidebar_rect;
-        float  tabh = 24.0f;
-        float  rowh = 20.0f;
-        float  by   = sb.y + tabh;
+        /* Clicks expand, watch, remove, enable, and select, and leave the focus on the sidebar. */
+        dbg_click_text(env, "*debugger*", "> pos", "pos");
+        assert_eval(env, "(#t 2)", "(list (var-expanded? (local 'pos)) (child-count (local 'pos)))");
+        assert_eval(env, "1", "(length (rows-with \"x: 3.0\"))");
+        dbg_click_text(env, "*debugger*", "  counter", "+W");
+        assert_eval(env, "(#f \"counter\")", "(list (watch-scheme? (watch 0)) (watch-expr (watch 0)))");
+        assert_eval(env, "1", "(begin (add-watch! \"(* vx vy)\" #t) (length (rows-with \"[SCM] (* vx vy): 12\")))");
+        dbg_click_text(env, "*debugger*", "a x", "x");
+        assert_eval(env, "(\"(* vx vy)\")", "(map watch-expr (watch-list))");
+        dbg_click_text(env, "*debugger*", "[x] demo.c:12", "[x]");
+        assert_eval(env, "(#f 1)", "(list (breakpoint-enabled? (bp 0)) (length (rows-with \"[ ] demo.c:12\")))");
+        dbg_click_text(env, "*debugger*", "#1 main()", "main");
+        assert_eval(env, "(1 argc)", "(list (active-frame) (car (names)))");
+        assert_eval(env, "\"*debugger*\"", "(bred/buffer-name)");
 
-        /* 1. Divider resize drag */
-        KmRect       div    = ed->dbg->sidebar_divider_rect;
-        KmInputState dn     = {0};
-        dn.mouse_x          = div.x + div.w * 0.5f;
-        dn.mouse_y          = div.y + 40.0f;
-        dn.mouse_pressed[0] = true;
-        dn.mouse_down[0]    = true;
-        bred_editor_update(ed, &dn);
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_dragging_divider);
-        KmInputState mv  = {0};
-        mv.mouse_x       = 960.0f - 384.0f; /* 0.40 ratio */
-        mv.mouse_y       = div.y + 40.0f;
-        mv.mouse_down[0] = true;
-        bred_editor_update(ed, &mv);
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_ratio > 0.38f && ed->dbg->sidebar_ratio < 0.42f);
-        KmInputState up = {0};
-        up.mouse_x      = mv.mouse_x;
-        up.mouse_y      = mv.mouse_y;
-        bred_editor_update(ed, &up);
-        SUMMA_TEST_ASSERT(!ed->dbg->sidebar_dragging_divider);
+        dbg_click_text(env, "*debugger*", "Inspect", "Regs");
+        assert_eval(env, "(#t 1)", "(list (pair? (register-list)) (length (rows-with \"pc \")))");
+        dbg_click_text(env, "*debugger*", "Inspect", "Mem");
+        assert_eval(env, "1", "(length (rows-with \"Addr: <unset>\"))");
+        assert_eval(env, "8", "(begin (read-memory! \"0x1000\" 64) (- (length (sidebar-rows)) 1))");
+        dbg_click_text(env, "*debugger*", "Inspect", "Disasm");
+        assert_eval(env, "1", "(length (rows-with \"> \"))");
+        dbg_click_text(env, "*debugger*", "Inspect", "Inspect");
 
-        sb = ed->dbg->sidebar_rect;
+        /* Sections fold. */
+        dbg_click_text(env, "*debugger*", "v LOCALS", "LOCALS");
+        assert_eval(env, "0", "(length (rows-with \"argc\"))");
 
-        /* 2. Click `pos` row (row 4) to expand struct children */
-        SUMMA_TEST_ASSERT(!ed->dbg->locals[3].expanded);
-        click_at(ed, sb.x + 20.0f, by + 4.0f * rowh + 10.0f);
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_focused);
-        SUMMA_TEST_ASSERT(ed->dbg->locals[3].expanded);
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->locals[3].child_count);
+        /* Keys work on the row at point, F-keys still debug, and ESC goes back. */
+        dbg_click_text(env, "*debugger*", "> LOCALS", "LOCALS");
+        assert_eval(env, "ok", "(begin (dbg/select-frame! 0) (bred/set-point! 3 0) 'ok)");
+        dbg_key(env, KM_KEY_DOWN, 0u);
+        assert_eval(env, "4", "(bred/point-line)");
+        bred_editor_update(ed, &(KmInputState){.text_input = "/", .text_len = 1u});
+        assert_eval(env, "hex", "(var-format (local 'vx))");
+        const char* const before = "(frame-line (top))";
+        assert_eval(env, "12", before);
+        dbg_key(env, KM_KEY_F10, 0u);
+        assert_eval(env, "(13 \"*debugger*\")", "(list (frame-line (top)) (bred/buffer-name))");
+        dbg_key(env, KM_KEY_ESCAPE, 0u);
+        SUMMA_TEST_ASSERT_EQ_STR("Editor focused", ed->echo);
+        assert_eval(env, "\"*scratch*\"", "(bred/buffer-name)");
 
-        /* 3. Promote `counter` (row 1) to watch via [+W] button */
-        click_at(ed, sb.x + sb.w - 14.0f, by + 1.0f * rowh + 10.0f);
-        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->watch_count);
-        SUMMA_TEST_ASSERT_EQ_STR("counter", ed->dbg->watches[0].expr);
-
-        /* Add a Scheme watch and verify [SCM] renders */
-        (void)bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(* vx vy)");
-        SUMMA_TEST_SCOPED_VALUE(BredOwnedDrawList, dl, make_draw_list(), free_draw_list) {
-            SUMMA_TEST_ASSERT(dl != nullptr);
-            bred_editor_render_to_list(ed, &env->eng, dl, ed->viewport_bounds);
-            SUMMA_TEST_ASSERT(draw_list_contains_text(dl, "[SCM]"));
-        }
-
-        /* Delete watch 0 (now row 13: 0=LOCALS, 1..9 locals, 10..11 pos children, 12=WATCH, 13=watch0) */
-        click_at(ed, sb.x + sb.w - 12.0f, by + 13.0f * rowh + 10.0f);
-        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->watch_count);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_WATCH_SCHEME, ed->dbg->watches[0].kind);
-
-        /* Collapse `pos` so row indices are compact again */
-        click_at(ed, sb.x + 20.0f, by + 4.0f * rowh + 10.0f);
-        SUMMA_TEST_ASSERT(!ed->dbg->locals[3].expanded);
-
-        /* Rows: 0=LOCALS, 1..9 locals, 10=WATCH, 11=watch0, 12=CALL STACK, 13=thread, 14=frame0, 15=frame1, 16=BPS,
-         * 17=bp0
-         */
-        /* 4. Click BP checkbox on row 17 to toggle enabled */
-        SUMMA_TEST_ASSERT(ed->dbg->bps[0].enabled);
-        click_at(ed, sb.x + 12.0f, by + 17.0f * rowh + 10.0f);
-        SUMMA_TEST_ASSERT(!ed->dbg->bps[0].enabled);
-
-        /* 5. Click stack frame #1 (row 15) -> switches active frame & locals */
-        click_at(ed, sb.x + 24.0f, by + 15.0f * rowh + 10.0f);
-        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->active_frame_idx);
-        SUMMA_TEST_ASSERT_EQ_STR("argc", ed->dbg->locals[0].name);
-
-        /* 6. Switch tabs: Regs, Mem, Disasm */
-        float tw = sb.w / 5.0f;
-        click_at(ed, sb.x + tw * 1.5f, sb.y + tabh * 0.5f);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_TAB_REGS, ed->dbg->sidebar_tab);
-        SUMMA_TEST_ASSERT(ed->dbg->reg_count > 0u);
-        click_at(ed, sb.x + tw * 2.5f, sb.y + tabh * 0.5f);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_TAB_MEM, ed->dbg->sidebar_tab);
-        click_at(ed, sb.x + tw * 3.5f, sb.y + tabh * 0.5f);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_TAB_DISASM, ed->dbg->sidebar_tab);
-        SUMMA_TEST_ASSERT(ed->dbg->disasm_count > 0u);
-
-        /* 7. Mouse wheel scroll in Disasm */
-        KmInputState wh = {0};
-        wh.mouse_x      = sb.x + 40.0f;
-        wh.mouse_y      = by + 40.0f;
-        wh.scroll_y     = -1.0f;
-        bred_editor_update(ed, &wh);
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_scroll_y >= 0.0f);
-
-        /* 8. Keyboard nav + F10 passthrough + ESC unfocus */
-        ed->dbg->sidebar_focused      = true;
-        ed->dbg->sidebar_tab          = BRED_DBG_TAB_INSPECT;
-        ed->dbg->sidebar_selected_row = 0;
-        KmInputState kd               = {0};
-        kd.keys_pressed[KM_KEY_DOWN]  = true;
-        bred_editor_update(ed, &kd);
-        SUMMA_TEST_ASSERT_EQ(1, ed->dbg->sidebar_selected_row);
-
-        size_t       fline           = ed->dbg->frames[0].line;
-        KmInputState f10             = {0};
-        f10.keys_pressed[KM_KEY_F10] = true;
-        bred_editor_update(ed, &f10);
-        SUMMA_TEST_ASSERT(ed->dbg->frames[0].line > fline);
-        SUMMA_TEST_ASSERT(ed->dbg->sidebar_focused);
-
-        KmInputState esc                = {0};
-        esc.keys_pressed[KM_KEY_ESCAPE] = true;
-        bred_editor_update(ed, &esc);
-        SUMMA_TEST_ASSERT(!ed->dbg->sidebar_focused);
+        /* It moves to the other side with the same share. */
+        assert_eval(env,
+                    "(#t #t)",
+                    "(begin (run! \"dbg-toggle-sidebar-side\")"
+                    "       (let ((now (debugger-settings)))"
+                    "         (list (field now 'sidebar_dock_left) (< 0.39 (field now 'sidebar_ratio) 0.41))))");
     }
 }
-
-typedef struct {
-    int    step_idx;
-    size_t step_out_calls;
-    size_t step_over_calls;
-    size_t step_into_calls;
-    bool   stay_in_runtime;
-} DbStepMockCtx;
-
-static bool db_step_mock_launch(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLaunchConfig* cfg) {
-    (void)cfg;
-    DbStepMockCtx* mc   = be->ctx;
-    mc->step_idx        = 0;
-    mc->step_out_calls  = 0;
-    mc->step_over_calls = 0;
-    mc->step_into_calls = 0;
-    bred_dbg_notify_stopped(dbg, BRED_DBG_STOP_BREAKPOINT);
-    return true;
-}
-
-static bool db_step_mock_advance(BredDbgBackend* be, BredDbgState* dbg, int kind) {
-    DbStepMockCtx* mc = be->ctx;
-    if (kind == 1)
-        mc->step_over_calls++;
-    else if (kind == 2)
-        mc->step_into_calls++;
-    else if (kind == 3)
-        mc->step_out_calls++;
-    mc->step_idx++;
-    bred_dbg_notify_stopped(dbg, BRED_DBG_STOP_STEP);
-    return true;
-}
-
-static bool db_step_mock_over(BredDbgBackend* be, BredDbgState* dbg) {
-    return db_step_mock_advance(be, dbg, 1);
-}
-static bool db_step_mock_into(BredDbgBackend* be, BredDbgState* dbg) {
-    return db_step_mock_advance(be, dbg, 2);
-}
-static bool db_step_mock_out(BredDbgBackend* be, BredDbgState* dbg) {
-    return db_step_mock_advance(be, dbg, 3);
-}
-
-static bool db_step_mock_stack(BredDbgBackend* be, BredDbgState* dbg, int64_t thread_id) {
-    (void)thread_id;
-    DbStepMockCtx* mc = be->ctx;
-    free(dbg->frames);
-    dbg->frames = calloc(2u, sizeof(BredDbgFrame));
-    if (!dbg->frames)
-        return false;
-    dbg->frame_count = 2u;
-    dbg->frame_cap   = 2u;
-
-    if (mc->stay_in_runtime) {
-        dbg->frames[0] = (BredDbgFrame){.index = 0, .id = 1, .line = 62u};
-        snprintf(dbg->frames[0].func, sizeof(dbg->frames[0].func), "db_list_new");
-        snprintf(
-            dbg->frames[0].raw_file, sizeof(dbg->frames[0].raw_file), "/repo/daybreak/include/daybreak/db_runtime.h");
-        dbg->frames[1] = (BredDbgFrame){.index = 1, .id = 2, .line = 12u};
-        snprintf(dbg->frames[1].func, sizeof(dbg->frames[1].func), "main");
-        snprintf(dbg->frames[1].raw_file, sizeof(dbg->frames[1].raw_file), "/repo/app.day");
-        return true;
-    }
-
-    if (mc->step_idx == 1) {
-        dbg->frames[0] = (BredDbgFrame){.index = 0, .id = 1, .line = 62u};
-        snprintf(dbg->frames[0].func, sizeof(dbg->frames[0].func), "db_list_new");
-        snprintf(
-            dbg->frames[0].raw_file, sizeof(dbg->frames[0].raw_file), "/repo/daybreak/include/daybreak/db_runtime.h");
-        dbg->frames[1] = (BredDbgFrame){.index = 1, .id = 2, .line = 10u};
-        snprintf(dbg->frames[1].func, sizeof(dbg->frames[1].func), "main");
-        snprintf(dbg->frames[1].raw_file, sizeof(dbg->frames[1].raw_file), "/repo/app.day");
-    } else if (mc->step_idx == 2) {
-        dbg->frames[0] = (BredDbgFrame){.index = 0, .id = 1, .line = 80u};
-        snprintf(dbg->frames[0].func, sizeof(dbg->frames[0].func), "summa_string_make");
-        snprintf(dbg->frames[0].raw_file, sizeof(dbg->frames[0].raw_file), "/repo/include/summa/string/string.h");
-        dbg->frames[1] = (BredDbgFrame){.index = 1, .id = 2, .line = 11u};
-        snprintf(dbg->frames[1].func, sizeof(dbg->frames[1].func), "main");
-        snprintf(dbg->frames[1].raw_file, sizeof(dbg->frames[1].raw_file), "/repo/app.day");
-    } else {
-        dbg->frames[0] = (BredDbgFrame){.index = 0, .id = 1, .line = 12u};
-        snprintf(dbg->frames[0].func, sizeof(dbg->frames[0].func), "main");
-        snprintf(dbg->frames[0].raw_file, sizeof(dbg->frames[0].raw_file), "/repo/app.day");
-        dbg->frames[1] = (BredDbgFrame){.index = 1, .id = 2, .line = 1u};
-        snprintf(dbg->frames[1].func, sizeof(dbg->frames[1].func), "start");
-        dbg->frames[1].raw_file[0] = '\0';
-    }
-    return true;
-}
-
-static void db_step_mock_destroy(BredDbgBackend* be) {
-    if (!be)
-        return;
-    free(be->ctx);
-    free(be);
-}
-
-static const BredDbgBackendVTable DB_STEP_MOCK_VT = {
-    .name          = "db-step-mock",
-    .kind          = BRED_DBG_BACKEND_MOCK,
-    .launch        = db_step_mock_launch,
-    .step_over     = db_step_mock_over,
-    .step_into     = db_step_mock_into,
-    .step_out      = db_step_mock_out,
-    .refresh_stack = db_step_mock_stack,
-    .destroy       = db_step_mock_destroy,
-};
 
 static void unlink_tmp_file(char* path) {
-    if (path) {
-        (void)unlink(path);
-        free(path);
-    }
+    (void)unlink(path);
+    free(path);
 }
 
 #define SCOPED_TMP_FILE(var, init) SUMMA_TEST_SCOPED_VALUE(BredOwnedStr, var, init, unlink_tmp_file)
 
-static char* write_temp_scm(const char* tag, const char* content) {
-    const char* dir = getenv("TEST_TMPDIR");
-    if (!dir || !dir[0])
-        dir = "/tmp";
+static char* write_temp(const char* name, const char* content) {
     char path[BRED_PATH_CAP];
-    snprintf(path, sizeof(path), "%.420s/%s_%ld.scm", dir, tag, (long)getpid());
-    FILE* fp = fopen(path, "wb");
-    if (!fp)
-        return nullptr;
-    (void)fwrite(content, 1u, strlen(content), fp);
-    fclose(fp);
-    size_t n   = strlen(path);
-    char*  dup = malloc(n + 1u);
-    if (dup)
-        memcpy(dup, path, n + 1u);
-    return dup;
+    dbg_tmp_path(path, sizeof(path), name);
+    dbg_write_file(path, content, 0644);
+    return strdup(path);
 }
 
 /* Loads a Daybreak map the way a user does, from a file. */
-static bool load_daybreak_map(BredEditor* ed, const char* json) {
-    bool ok = false;
-    SCOPED_TMP_FILE(path, write_temp_scm("bred_daymap", json)) {
-        char expr[BRED_PATH_CAP + 64u];
-        char out[256] = {0};
-        snprintf(expr, sizeof(expr), "(dbg/load-daybreak-map! \"%s\")", path ? path : "");
-        ok = bred_editor_eval_cstr(ed, expr, out, sizeof(out)) && strcmp(out, "#t") == 0;
+static void assert_daybreak_map(DbgEnvPtr env, bool loads, const char* json) {
+    SCOPED_TMP_FILE(path, write_temp("daymap.json", json)) {
+        dbg_define(env, "map-path", path);
+        assert_eval(env, loads ? "#t" : "#f", "(dbg/load-daybreak-map! map-path)");
     }
-    return ok;
 }
+
+/* An adapter whose locals are `scripted-locals` and whose stops are `scripted-stacks`, one for each step taken. Steps
+ * are counted by kind. */
+static const char SCRIPTED_ADAPTER[] =
+    "(define scripted-locals '())"
+    "(define scripted-stacks '(()))"
+    "(define taken '())"
+    "(define (count kind) (length (filter (lambda (t) (eq? t kind)) taken)))"
+    "(define (frame id func file line) (list (cons 'id id) (cons 'func func) (cons 'file file) (cons 'line line)))"
+    "(dbg/register-adapter! \"scripted\" \"SCRIPTED\""
+    "  (lambda ()"
+    "    (define (step kind)"
+    "      (cons kind (lambda ()"
+    "        (set! taken (cons kind taken))"
+    "        (when (pair? (cdr scripted-stacks)) (set! scripted-stacks (cdr scripted-stacks)))"
+    "        (dbg/notify-stopped! 'step) #t)))"
+    "    (list (cons 'launch (lambda (config) (dbg/notify-stopped! 'breakpoint) #t))"
+    "          (step 'step-over) (step 'step-into) (step 'step-out)"
+    "          (cons 'stack (lambda (thread) (car scripted-stacks)))"
+    "          (cons 'locals (lambda (frame) scripted-locals)))))";
 
 static void test_dbg_daybreak_map_parsing_and_formatting(void) {
     static const char* const DAYMAP_JSON =
@@ -1075,164 +783,72 @@ static void test_dbg_daybreak_map_parsing_and_formatting(void) {
         "}\n";
 
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        SUMMA_TEST_ASSERT(load_daybreak_map(ed, DAYMAP_JSON));
+        assert_daybreak_map(env, true, DAYMAP_JSON);
         /* What is not a map leaves the loaded one alone. */
-        SUMMA_TEST_ASSERT(!load_daybreak_map(ed, "[1, 2]"));
-        SUMMA_TEST_ASSERT(!load_daybreak_map(ed, "{\"modules\": "));
+        assert_daybreak_map(env, false, "[1, 2]");
+        assert_daybreak_map(env, false, "{\"modules\": ");
 
-        /* Populate locals with synthetic temps + enums + ccstring + SummaString + array */
-        BredDbgVar* lv = calloc(8u, sizeof(BredDbgVar));
-        SUMMA_TEST_ASSERT(lv != nullptr);
-        snprintf(lv[0].name, sizeof(lv[0].name), "db_match_0");
-        lv[0].children    = calloc(1u, sizeof(BredDbgVar));
-        lv[0].child_count = 1u;
-        snprintf(lv[1].name, sizeof(lv[1].name), "_db_tmp");
-        snprintf(lv[2].name, sizeof(lv[2].name), "__db_res");
-        snprintf(lv[3].name, sizeof(lv[3].name), "opt");
-        snprintf(lv[3].type_name, sizeof(lv[3].type_name), "Option");
-        snprintf(lv[3].raw_val, sizeof(lv[3].raw_val), "100");
-        snprintf(lv[4].name, sizeof(lv[4].name), "col");
-        snprintf(lv[4].type_name, sizeof(lv[4].type_name), "enum Color");
-        snprintf(lv[4].raw_val, sizeof(lv[4].raw_val), "Color_Red");
-        snprintf(lv[5].name, sizeof(lv[5].name), "msg");
-        snprintf(lv[5].type_name, sizeof(lv[5].type_name), "ccstring");
-        snprintf(lv[5].raw_val, sizeof(lv[5].raw_val), "0x100003f90 \"hello\"");
-        snprintf(lv[6].name, sizeof(lv[6].name), "ss");
-        snprintf(lv[6].type_name, sizeof(lv[6].type_name), "SummaString");
-        snprintf(lv[6].raw_val, sizeof(lv[6].raw_val), "{value = 0x100 \"daybreak\", length = 8}");
-        snprintf(lv[7].name, sizeof(lv[7].name), "primes");
-        snprintf(lv[7].type_name, sizeof(lv[7].type_name), "int[3]");
-        snprintf(lv[7].raw_val, sizeof(lv[7].raw_val), "{2, 3, 5}");
+        /* Temporaries of the compiler are left out, and the rest shows as Daybreak would write it. */
+        assert_true(env, SCRIPTED_ADAPTER);
+        assert_true(env,
+                    "(begin"
+                    "  (define (var name type value) (list (cons 'name name) (cons 'type type) (cons 'value value)))"
+                    "  (set! scripted-stacks (list (list (frame 1 \"main\" \"/repo/app.day\" 10))))"
+                    "  (set! scripted-locals"
+                    "    (list (var \"db_match_0\" \"\" \"\") (var \"_db_tmp\" \"\" \"\") (var \"__db_res\" \"\" \"\")"
+                    "          (var \"opt\" \"Option\" \"100\") (var \"col\" \"enum Color\" \"Color_Red\")"
+                    "          (var \"msg\" \"ccstring\" \"0x100003f90 \\\"hello\\\"\")"
+                    "          (var \"ss\" \"SummaString\" \"{value = 0x100 \\\"daybreak\\\", length = 8}\")"
+                    "          (var \"primes\" \"int[3]\" \"{2, 3, 5}\")"
+                    /* A long value can be cut short. */
+                    "          (var \"cut\" \"char *\" \"0x1 \\\"caf\")))"
+                    "  (dbg/launch! \"app\" \"\" \"scripted\"))");
+        assert_eval(env, "(opt col msg ss primes cut)", "(names)");
+        assert_eval(
+            env,
+            "(\"Option.Some\" \"Color.Red\" \"\"hello\"\" \"\"daybreak\" (len=8)\" \"[2, 3, 5]\" \"0x1 \"caf\")",
+            "(map var-display (local-list))");
 
-        for (size_t i = 0; i < 8u; ++i)
-            bred_dbg_parse_value_meta(&lv[i]);
-        ed->dbg->locals      = lv;
-        ed->dbg->local_count = 8u;
-        ed->dbg->local_cap   = 8u;
-
-        bred_dbg_daybreak_postprocess_locals(ed->dbg);
-        SUMMA_TEST_ASSERT_EQ(5u, ed->dbg->local_count);
-        SUMMA_TEST_ASSERT_EQ_STR("opt", ed->dbg->locals[0].name);
-        SUMMA_TEST_ASSERT_EQ_STR("Option.Some", ed->dbg->locals[0].display_val);
-        SUMMA_TEST_ASSERT_EQ_STR("col", ed->dbg->locals[1].name);
-        SUMMA_TEST_ASSERT_EQ_STR("Color.Red", ed->dbg->locals[1].display_val);
-        SUMMA_TEST_ASSERT_EQ_STR("msg", ed->dbg->locals[2].name);
-        SUMMA_TEST_ASSERT_EQ_STR("\"hello\"", ed->dbg->locals[2].display_val);
-        SUMMA_TEST_ASSERT_EQ_STR("ss", ed->dbg->locals[3].name);
-        SUMMA_TEST_ASSERT_EQ_STR("\"daybreak\" (len=8)", ed->dbg->locals[3].display_val);
-        SUMMA_TEST_ASSERT_EQ_STR("primes", ed->dbg->locals[4].name);
-        SUMMA_TEST_ASSERT_EQ_STR("[2, 3, 5]", ed->dbg->locals[4].display_val);
-
-        /* A long value can be cut inside a character. */
-        BredDbgVar cut = {.type_name = "char *", .raw_val = "0x1 \"caf\xC3", .display_val = "as is"};
-        bred_dbg_daybreak_format_var(ed->dbg, &cut);
-        SUMMA_TEST_ASSERT_EQ_STR("as is", cut.display_val);
-        snprintf(cut.type_name, sizeof(cut.type_name), "char *[9]");
-        snprintf(cut.raw_val, sizeof(cut.raw_val), "{\"caf\xC3");
-        bred_dbg_daybreak_format_var(ed->dbg, &cut);
-        SUMMA_TEST_ASSERT_EQ_STR(cut.raw_val, cut.display_val);
-
-        /* Scheme bindings & printer */
-        char out[256] = {0};
-        char err[256] = {0};
-        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(import (bred debug))", out, sizeof(out)));
-        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(ed, "(dbg/daybreak-active?)", out, sizeof(out), err, sizeof(err)));
-        SUMMA_TEST_ASSERT_EQ_STR("#t", out);
-        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
-            ed, "(dbg/daybreak-enum-name \"Option\" 100)", out, sizeof(out), err, sizeof(err)));
-        SUMMA_TEST_ASSERT_EQ_STR("\"Option.Some\"", out);
-        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
-            ed, "(dbg/daybreak-enum-name \"Color\" \"Color_Green\")", out, sizeof(out), err, sizeof(err)));
-        SUMMA_TEST_ASSERT_EQ_STR("\"Color.Green\"", out);
-        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
-            ed, "(dbg/daybreak-enum-name \"Option\" 5)", out, sizeof(out), err, sizeof(err)));
-        SUMMA_TEST_ASSERT_EQ_STR("#f", out);
-        SUMMA_TEST_ASSERT(
-            bred_dbg_eval_scheme_expr(ed,
-                                      "(dbg/define-daybreak-target! \"e1\" \"euler/001.day\" \"daybreak/examples\")",
-                                      out,
-                                      sizeof(out),
-                                      err,
-                                      sizeof(err)));
-        SUMMA_TEST_ASSERT_EQ_STR("#t", out);
-        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->saved_target_count);
-        SUMMA_TEST_ASSERT_EQ_STR("euler/001.day", ed->dbg->saved_targets[0].program);
-        SUMMA_TEST_ASSERT_EQ_STR("daybreak/examples", ed->dbg->saved_targets[0].daybreak_include_dir);
-
-        char pbuf[128] = {0};
-        SUMMA_TEST_ASSERT(bred_dbg_format_with_printer(ed, &ed->dbg->locals[3], pbuf, sizeof(pbuf)));
-        SUMMA_TEST_ASSERT(strstr(pbuf, "daybreak") != nullptr);
+        assert_true(env, "(dbg/daybreak-active?)");
+        assert_eval(env,
+                    "(\"Option.Some\" \"Color.Green\" #f)",
+                    "(list (dbg/daybreak-enum-name \"Option\" 100) (dbg/daybreak-enum-name \"Color\" \"Color_Green\")"
+                    "      (dbg/daybreak-enum-name \"Option\" 5))");
+        assert_true(env, "(dbg/define-daybreak-target! \"e1\" \"euler/001.day\" \"daybreak/examples\")");
+        assert_eval(env, "(\"e1\")", "(target-names)");
     }
 }
 
 static void test_dbg_daybreak_step_filtering(void) {
-    static const char* const MAP_JSON = "{\"version\":1,\"entry\":\"/repo/app.day\",\"modules\":[\"/repo/app.day\"]}";
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor*   ed  = &env->ed;
-        BredDbgState* dbg = bred_dbg_ensure(ed);
-        SUMMA_TEST_ASSERT(dbg != nullptr);
+        assert_daybreak_map(env, true, "{\"version\":1,\"entry\":\"/repo/app.day\",\"modules\":[\"/repo/app.day\"]}");
+        assert_true(env, SCRIPTED_ADAPTER);
+        assert_true(env,
+                    "(begin"
+                    "  (define (at line) (frame 2 \"main\" \"/repo/app.day\" line))"
+                    "  (define runtime (frame 1 \"db_list_new\" \"/repo/daybreak/include/daybreak/db_runtime.h\" 62))"
+                    "  (define summa (frame 1 \"summa_string_make\" \"/repo/include/summa/string/string.h\" 80))"
+                    "  (set! scripted-stacks"
+                    "    (list (list (at 10)) (list runtime (at 10)) (list summa (at 11))"
+                    "          (list (at 12) (frame 3 \"start\" \"\" 1))))"
+                    "  (dbg/launch! \"/repo/app\" \"\" \"scripted\"))");
 
-        BredDbgBackend* be = calloc(1u, sizeof(*be));
-        DbStepMockCtx*  mc = calloc(1u, sizeof(*mc));
-        SUMMA_TEST_ASSERT(be != nullptr && mc != nullptr);
-        be->vt       = &DB_STEP_MOCK_VT;
-        be->ctx      = mc;
-        dbg->backend = be;
+        /* A step into the runtime steps out until it is back in Daybreak code. */
+        assert_eval(env,
+                    "(#t 1 2 \"/repo/app.day\" 12)",
+                    "(let ((ok (dbg/step-into!)))"
+                    "  (list ok (count 'step-into) (count 'step-out) (frame-raw-file (top)) (frame-line (top))))");
 
-        SUMMA_TEST_ASSERT(load_daybreak_map(ed, MAP_JSON));
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "/repo/app.day");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, dbg->state);
-
-        /* Step into enters db_runtime.h (step 1) -> summa/string.h (step 2) -> auto step_out back to app.day (step 3)
-         */
-        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
-        SUMMA_TEST_ASSERT_EQ(1u, mc->step_into_calls);
-        SUMMA_TEST_ASSERT_EQ(2u, mc->step_out_calls);
-        SUMMA_TEST_ASSERT(dbg->frame_count > 0u);
-        SUMMA_TEST_ASSERT_EQ_STR("/repo/app.day", dbg->frames[0].raw_file);
-        SUMMA_TEST_ASSERT_EQ(12u, dbg->frames[0].line);
-
-        /* Bounded hop cap prevents infinite loop when trapped in non-.day frames */
-        mc->stay_in_runtime = true;
-        mc->step_out_calls  = 0u;
-        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
-        SUMMA_TEST_ASSERT_EQ(32u, mc->step_out_calls);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOPPED, dbg->state);
+        /* It gives up when it never gets there. */
+        assert_eval(env,
+                    "(#t 32 \"stopped\")",
+                    "(begin (set! scripted-stacks (list (list runtime (at 12)))) (set! taken '())"
+                    "       (let ((ok (dbg/step-into!))) (list ok (count 'step-out) (dbg/state))))");
 
         /* Without the filter a step stays where it lands. */
-        char out[64] = {0};
-        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, "(dbg/daybreak-step-filter! #f)", out, sizeof(out)));
-        SUMMA_TEST_ASSERT_EQ_STR("#t", out);
-        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
-        SUMMA_TEST_ASSERT_EQ(32u, mc->step_out_calls);
+        assert_true(env, "(dbg/daybreak-step-filter! #f)");
+        assert_eval(env, "(#t 32)", "(let ((ok (dbg/step-into!))) (list ok (count 'step-out)))");
     }
-}
-
-static bool poll_until_state(BredEditor* ed, BredDbgStateKind target, int max_iters) {
-    for (int i = 0; i < max_iters; i++) {
-        (void)bred_dbg_poll(ed);
-        if (ed->dbg && ed->dbg->state == target)
-            return true;
-        if (ed->dbg && (ed->dbg->state == BRED_DBG_EXITED || ed->dbg->state == BRED_DBG_ERROR) &&
-            target != ed->dbg->state)
-            return false;
-        struct timespec ts = {0, 2000000L};
-        (void)nanosleep(&ts, nullptr);
-    }
-    return false;
-}
-
-static const BredDbgVar* find_local(const BredDbgState* dbg, const char* name) {
-    for (size_t i = 0; i < dbg->local_count; i++) {
-        if (strcmp(dbg->locals[i].name, name) == 0)
-            return &dbg->locals[i];
-    }
-    return nullptr;
 }
 
 static void test_dbg_scheme_backend_file_stepping_and_spans(void) {
@@ -1244,464 +860,277 @@ static void test_dbg_scheme_backend_file_stepping_and_spans(void) {
                           "          0))))\n"
                           "(define scale3 (make-scale 3))\n"
                           "(scale3 5)\n";
-    SCOPED_TMP_FILE(scm_path, write_temp_scm("bred_dbg_sform", scm_src))
+    SCOPED_TMP_FILE(scm_path, write_temp("sform.scm", scm_src))
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(scm_path != nullptr);
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed          = &env->ed;
-        ed->has_viewport_bounds = true;
-        ed->viewport_bounds     = (KmRect){0.0f, 0.0f, 960.0f, 600.0f};
+        BredEditor* const ed = &env->ed;
+        dbg_define(env, "path", scm_path);
+        assert_true(env, "(dbg/toggle-breakpoint! path 5)");
+        /* A Scheme program picks its backend by itself. */
+        assert_moves(env, "(dbg/launch! path)", "stopped");
+        assert_eval(env, "\"SCHEME\"", "(backend-label)");
+        assert_true(env,
+                    "(begin (define (span) (let ((f (top))) (list (frame-line f) (frame-col f) (frame-end-line f) "
+                    "(frame-end-col f))))"
+                    "       (>= (length (frame-list)) 2))");
+        assert_eval(env, "(5 11 5 30)", "(span)");
+        assert_eval(env, "(#t #t)", "(list (has? (stop-note) \"$form=\") (has? (stop-note) \"$branch=if:then\"))");
 
-        SUMMA_TEST_ASSERT(bred_dbg_is_scheme_program(scm_path));
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint_col(ed, scm_path, 5u, 11u, nullptr) != 0u);
-
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_AUTO};
-        snprintf(cfg.program, sizeof(cfg.program), "%s", scm_path);
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_SCHEME, ed->dbg->active_backend_kind);
-        SUMMA_TEST_ASSERT_EQ_STR("SCHEME", ed->dbg->backend_label);
-
-        SUMMA_TEST_ASSERT(poll_until_state(ed, BRED_DBG_STOPPED, 1000));
-        SUMMA_TEST_ASSERT(ed->dbg->frame_count >= 2u);
-        SUMMA_TEST_ASSERT_EQ(5u, ed->dbg->frames[0].line);
-        SUMMA_TEST_ASSERT_EQ(11u, ed->dbg->frames[0].col);
-        SUMMA_TEST_ASSERT_EQ(5u, ed->dbg->frames[0].end_line);
-        SUMMA_TEST_ASSERT_EQ(30u, ed->dbg->frames[0].end_col);
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->status_note, "$form=") != nullptr);
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->status_note, "$branch=if:then") != nullptr);
-
-        /* Verify exact S-form active span helper + render */
-        size_t bidx = bred_editor_find_buffer(ed, scm_path);
-        if (bidx == BRED_INVALID_IDX)
-            bidx = bred_editor_open_file(ed, scm_path);
+        /* The expression is highlighted, and drawing it works. */
+        const size_t bidx = bred_editor_find_buffer(ed, strrchr(scm_path, '/') + 1);
         SUMMA_TEST_ASSERT(bidx != BRED_INVALID_IDX);
-        size_t s0 = 0u, s1 = 0u;
-        bool   is_top = false;
-        SUMMA_TEST_ASSERT(bred_dbg_buffer_active_span(ed->dbg, &ed->buffers[bidx], 5u, &s0, &s1, &is_top));
-        SUMMA_TEST_ASSERT_EQ(10u, s0);
-        SUMMA_TEST_ASSERT_EQ(29u, s1);
-        SUMMA_TEST_ASSERT(is_top);
+        BredDbgLineMarks marks = {0};
+        SUMMA_TEST_ASSERT(bred_dbg_line_marks(ed, &ed->buffers[bidx], 5u, &marks));
+        SUMMA_TEST_ASSERT(marks.has_span && marks.is_pc_span);
+        SUMMA_TEST_ASSERT_EQ(10u, marks.col_start);
+        SUMMA_TEST_ASSERT_EQ(29u, marks.col_end);
         SUMMA_TEST_SCOPED_VALUE(BredOwnedDrawList, dl, make_draw_list(), free_draw_list) {
             SUMMA_TEST_ASSERT(dl != nullptr);
             bred_editor_render_to_list(ed, &env->eng, dl, ed->viewport_bounds);
         }
 
-        /* Inspect lexical bindings & closure capture & expand list */
-        const BredDbgVar* var_v = find_local(ed->dbg, "v");
-        const BredDbgVar* var_k = find_local(ed->dbg, "k");
-        const BredDbgVar* var_n = find_local(ed->dbg, "nums");
-        SUMMA_TEST_ASSERT(var_v != nullptr && strcmp(var_v->display_val, "5") == 0);
-        SUMMA_TEST_ASSERT(var_k != nullptr && strcmp(var_k->display_val, "3") == 0);
-        SUMMA_TEST_ASSERT(strstr(var_k->type_name, "[capture]") != nullptr);
-        SUMMA_TEST_ASSERT(var_n != nullptr && var_n->has_children);
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, (BredDbgVar*)var_n));
-        SUMMA_TEST_ASSERT_EQ(2u, var_n->child_count);
-        SUMMA_TEST_ASSERT_EQ_STR("3", var_n->children[0].display_val);
-        SUMMA_TEST_ASSERT_EQ_STR("5", var_n->children[1].display_val);
+        /* Bindings, among them captured ones, and lists. */
+        assert_eval(
+            env, "(\"5\" \"3\" #t)", "(list (shown 'v) (shown 'k) (has? (var-type (local 'k)) \"[capture]\"))");
+        assert_eval(env,
+                    "(\"3\" \"5\")",
+                    "(begin (toggle-var! (local 'nums)) (map var-display (var-children (local 'nums))))");
 
-        /* Both native & Scheme watches evaluate inside paused Scheme frame */
-        uint32_t wn = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "(* k v)");
-        uint32_t ws = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(+ k v)");
-        SUMMA_TEST_ASSERT(wn != 0u && ws != 0u);
-        SUMMA_TEST_ASSERT_EQ_STR("15", ed->dbg->watches[0].value);
-        SUMMA_TEST_ASSERT_EQ_STR("8", ed->dbg->watches[1].value);
+        /* Both kinds of watches are Scheme here. */
+        assert_eval(
+            env, "(\"15\" \"8\")", "(begin (add-watch! \"(* k v)\" #f) (add-watch! \"(+ k v)\" #t) (values-of))");
 
-        /* Step into -> (* k v) at col 14..21 */
-        SUMMA_TEST_ASSERT(bred_dbg_step_into(ed));
-        SUMMA_TEST_ASSERT(poll_until_state(ed, BRED_DBG_STOPPED, 1000));
-        SUMMA_TEST_ASSERT_EQ(5u, ed->dbg->frames[0].line);
-        SUMMA_TEST_ASSERT_EQ(14u, ed->dbg->frames[0].col);
-        SUMMA_TEST_ASSERT_EQ(21u, ed->dbg->frames[0].end_col);
+        assert_moves(env, "(dbg/step-into!)", "stopped");
+        assert_eval(env, "(5 14 5 21)", "(span)");
+        assert_moves(env, "(dbg/step-over!)", "stopped");
+        assert_eval(env, "((5 22 5 29) \"15\")", "(list (span) (shown '$result))");
+        assert_moves(env, "(dbg/step-over!)", "stopped");
+        assert_eval(env, "\"19\"", "(shown '$result)");
+        assert_true(env, "(begin (dbg/select-frame! (- (length (frame-list)) 1)) (var? (local 'scale3)))");
 
-        /* Step over -> (- v 1) at col 22..29, surfacing $result = 15 */
-        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-        SUMMA_TEST_ASSERT(poll_until_state(ed, BRED_DBG_STOPPED, 1000));
-        SUMMA_TEST_ASSERT_EQ(5u, ed->dbg->frames[0].line);
-        SUMMA_TEST_ASSERT_EQ(22u, ed->dbg->frames[0].col);
-        SUMMA_TEST_ASSERT_EQ(29u, ed->dbg->frames[0].end_col);
-        const BredDbgVar* res1 = find_local(ed->dbg, "$result");
-        SUMMA_TEST_ASSERT(res1 != nullptr && strcmp(res1->display_val, "15") == 0);
-
-        /* Step over -> AFTER (+ (* k v) (- v 1)), surfacing $result = 19 */
-        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-        SUMMA_TEST_ASSERT(poll_until_state(ed, BRED_DBG_STOPPED, 1000));
-        const BredDbgVar* res2 = find_local(ed->dbg, "$result");
-        SUMMA_TEST_ASSERT(res2 != nullptr && strcmp(res2->display_val, "19") == 0);
-
-        /* Select caller frame (<top-level>) and inspect global user binding */
-        SUMMA_TEST_ASSERT(bred_dbg_select_frame(ed, ed->dbg->frame_count - 1u));
-        SUMMA_TEST_ASSERT(find_local(ed->dbg, "scale3") != nullptr);
-
-        /* Continue to clean exit */
-        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
-        SUMMA_TEST_ASSERT(poll_until_state(ed, BRED_DBG_EXITED, 1000));
-        SUMMA_TEST_ASSERT_EQ(0, ed->dbg->exit_code);
-        SUMMA_TEST_ASSERT(bred_dbg_stop(ed));
+        assert_moves(env, "(dbg/continue!)", "exited");
+        assert_true(env, "(dbg/stop!)");
     }
+}
+
+/* Launches the Scheme program `text` under a name that is no file. */
+static void launch_source(DbgEnvPtr env, const char* name, const char* text) {
+    dbg_define(env, "source-name", name);
+    dbg_define(env, "source-text", text);
+    assert_true(env, "(launch-config! (config source-name \"scheme\" #f (cons 'source source-text)))");
 }
 
 static void test_dbg_scheme_backend_cond_bp_inline_stop_restart(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed  = &env->ed;
-        const char* src = "(let loop ((i 0))\n"
-                          "  (if (= i 6)\n"
-                          "      i\n"
-                          "      (loop (+ i 1))))\n";
+        assert_true(env, "(set-breakpoint-condition! (add-breakpoint! \"*inline-loop*\" 2) \"(= i 4)\" #f)");
+        launch_source(env,
+                      "*inline-loop*",
+                      "(let loop ((i 0))\n"
+                      "  (if (= i 6)\n"
+                      "      i\n"
+                      "      (loop (+ i 1))))\n");
+        SUMMA_TEST_ASSERT(dbg_poll_until(env, "stopped"));
+        assert_eval(env, "(\"4\" #t)", "(list (shown 'i) (> (frame-tail (top)) 0))");
 
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "*inline-loop*", 2u, "(= i 4)") != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_launch_scheme_source(ed, "*inline-loop*", src, false));
-        SUMMA_TEST_ASSERT(poll_until_state(ed, BRED_DBG_STOPPED, 1000));
-        SUMMA_TEST_ASSERT(ed->dbg->frame_count >= 1u);
-        SUMMA_TEST_ASSERT(ed->dbg->frames[0].is_tail);
-        const BredDbgVar* var_i = find_local(ed->dbg, "i");
-        SUMMA_TEST_ASSERT(var_i != nullptr && strcmp(var_i->display_val, "4") == 0);
+        assert_moves(env, "(restart!)", "stopped");
+        assert_eval(env, "\"4\"", "(shown 'i)");
+        assert_true(env, "(dbg/stop!)");
 
-        /* Restart hits conditional breakpoint again cleanly */
-        SUMMA_TEST_ASSERT(bred_dbg_restart(ed));
-        SUMMA_TEST_ASSERT(poll_until_state(ed, BRED_DBG_STOPPED, 1000));
-        var_i = find_local(ed->dbg, "i");
-        SUMMA_TEST_ASSERT(var_i != nullptr && strcmp(var_i->display_val, "4") == 0);
-        SUMMA_TEST_ASSERT(bred_dbg_stop(ed));
+        /* A program that never ends is stopped too, and can be paused. */
+        launch_source(env, "*inf*", "(let loop () (loop))");
+        assert_moves(env, "(dbg/pause!)", "stopped");
+        assert_true(env, "(dbg/continue!)");
+        assert_eval(env, "(#t #f)", "(let ((ok (dbg/stop!))) (list ok (active?)))");
 
-        /* Launch infinite loop and verify clean abort & thread join */
-        SUMMA_TEST_ASSERT(bred_dbg_launch_scheme_source(ed, "*inf*", "(let loop () (loop))", false));
-        struct timespec ts = {0, 10000000L};
-        (void)nanosleep(&ts, nullptr);
-        SUMMA_TEST_ASSERT(bred_dbg_stop(ed));
-        SUMMA_TEST_ASSERT(!bred_dbg_is_active(ed));
+        /* So is one that is still running when the editor closes. */
+        launch_source(env, "*inf*", "(let loop () (loop))");
     }
 }
 
 static void test_dbg_persistent_expansion_across_steps(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
+        assert_true(env, "(mock!)");
+        assert_true(env, "(begin (define (pos) (local 'pos)) (define (x) (child (pos) 0)) (toggle-var! (pos)))");
+        assert_eval(env, "ok", "(begin (define before (var-raw (x))) (cycle-var-format! (x)) 'ok)");
+        assert_eval(env, "(#t 2 hex)", "(list (var-expanded? (pos)) (child-count (pos)) (var-format (x)))");
+        assert_eval(env,
+                    "(#t 2 hex)",
+                    "(begin (dbg/step-over!) (list (var-expanded? (pos)) (child-count (pos)) (var-format (x))))");
 
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        /* Continuing changes pos.x. */
+        assert_true(env, "(begin (add-breakpoint! \"demo.c\" 12) (dbg/continue!))");
+        assert_eval(env,
+                    "(#t 2 hex #t #f)",
+                    "(list (var-expanded? (pos)) (child-count (pos)) (var-format (x)) (var-changed? (x))"
+                    "      (string=? before (var-raw (x))))");
 
-        BredDbgVar* pos = (BredDbgVar*)find_local(ed->dbg, "pos");
-        SUMMA_TEST_ASSERT(pos != nullptr && pos->has_children);
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, pos));
-        SUMMA_TEST_ASSERT(pos->expanded && pos->children_loaded);
-        SUMMA_TEST_ASSERT_EQ(2u, pos->child_count);
-        char prev_x[BRED_DBG_VALUE_CAP];
-        snprintf(prev_x, sizeof(prev_x), "%s", pos->children[0].raw_val);
-
-        /* Cycle format on nested child pos.x and confirm persistence */
-        SUMMA_TEST_ASSERT(bred_dbg_var_cycle_format(ed, &pos->children[0]));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_FMT_HEX, pos->children[0].fmt);
-
-        /* Step over preserves expansion & format on nested child pos.x */
-        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-        pos = (BredDbgVar*)find_local(ed->dbg, "pos");
-        SUMMA_TEST_ASSERT(pos != nullptr);
-        SUMMA_TEST_ASSERT(pos->expanded);
-        SUMMA_TEST_ASSERT(pos->children_loaded);
-        SUMMA_TEST_ASSERT_EQ(2u, pos->child_count);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_FMT_HEX, pos->children[0].fmt);
-
-        /* Continue to breakpoint mutates velocity_x: pos stays expanded and pos.x marked changed */
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr) != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
-        pos = (BredDbgVar*)find_local(ed->dbg, "pos");
-        SUMMA_TEST_ASSERT(pos != nullptr);
-        SUMMA_TEST_ASSERT(pos->expanded);
-        SUMMA_TEST_ASSERT(pos->children_loaded);
-        SUMMA_TEST_ASSERT_EQ(2u, pos->child_count);
-        SUMMA_TEST_ASSERT(strcmp(prev_x, pos->children[0].raw_val) != 0);
-        SUMMA_TEST_ASSERT(pos->children[0].changed);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_FMT_HEX, pos->children[0].fmt);
-
-        /* Switch away to frame 1 and back to frame 0: pos still stays expanded */
-        SUMMA_TEST_ASSERT(bred_dbg_select_frame(ed, 1u));
-        SUMMA_TEST_ASSERT(bred_dbg_select_frame(ed, 0u));
-        pos = (BredDbgVar*)find_local(ed->dbg, "pos");
-        SUMMA_TEST_ASSERT(pos != nullptr && pos->expanded && pos->child_count == 2u);
-
-        /* Collapse pos and step: stays collapsed */
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, pos));
-        SUMMA_TEST_ASSERT(!pos->expanded);
-        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-        pos = (BredDbgVar*)find_local(ed->dbg, "pos");
-        SUMMA_TEST_ASSERT(pos != nullptr && !pos->expanded);
+        assert_eval(
+            env,
+            "(#t 2)",
+            "(begin (dbg/select-frame! 1) (dbg/select-frame! 0) (list (var-expanded? (pos)) (child-count (pos))))");
+        assert_eval(env,
+                    "(#f #f)",
+                    "(begin (toggle-var! (pos))"
+                    "       (let ((now (var-expanded? (pos)))) (dbg/step-over!) (list now (var-expanded? (pos)))))");
     }
 }
 
 static void test_dbg_expandable_watches_and_host_scheme_watches(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
+        assert_true(env, "(mock!)");
 
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        ed->dbg->sidebar_visible = true;
-        bred_editor_ensure_layout(ed);
+        /* A struct expands in a watch as among the locals, and stays so. */
+        assert_eval(
+            env, "ok", "(begin (add-watch! \"pos\" #f) (define (w i) (watch-var (watch i))) (toggle-var! (w 0)) 'ok)");
+        assert_eval(env, "(1 1)", "(list (length (rows-with \"x:\")) (length (rows-with \"y:\")))");
+        assert_eval(env, "ok", "(begin (define before (var-raw (child (w 0) 0))) 'ok)");
+        assert_eval(env, "(#t 2)", "(begin (dbg/step-over!) (list (var-expanded? (w 0)) (child-count (w 0))))");
+        assert_eval(env,
+                    "(#t 2 #t #f)",
+                    "(begin (add-breakpoint! \"demo.c\" 12) (dbg/continue!)"
+                    "       (list (var-expanded? (w 0)) (child-count (w 0)) (var-changed? (child (w 0) 0))"
+                    "             (string=? before (var-raw (child (w 0) 0)))))");
 
-        /* Native struct watch expands & persists across steps */
-        uint32_t wid_pos = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "pos");
-        SUMMA_TEST_ASSERT(wid_pos != 0u);
-        BredDbgWatch* wp = &ed->dbg->watches[0];
-        SUMMA_TEST_ASSERT(wp->var.has_children);
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wp->var));
-        SUMMA_TEST_ASSERT(wp->var.expanded && wp->var.child_count == 2u);
-
-        SUMMA_TEST_SCOPED_VALUE(BredOwnedDrawList, dl, make_draw_list(), free_draw_list) {
-            BredTheme th = bred_theme_default(true);
-            bred_dbg_sidebar_render(ed, dl, &th);
-            SUMMA_TEST_ASSERT(draw_list_contains_text(dl, "x:"));
-            SUMMA_TEST_ASSERT(draw_list_contains_text(dl, "y:"));
-        }
-
-        char prev_wx[BRED_DBG_VALUE_CAP];
-        snprintf(prev_wx, sizeof(prev_wx), "%s", wp->var.children[0].raw_val);
-        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-        wp = &ed->dbg->watches[0];
-        SUMMA_TEST_ASSERT(wp->var.expanded && wp->var.children_loaded && wp->var.child_count == 2u);
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "demo.c", 12u, nullptr) != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_continue(ed));
-        wp = &ed->dbg->watches[0];
-        SUMMA_TEST_ASSERT(wp->var.expanded && wp->var.children_loaded && wp->var.child_count == 2u);
-        SUMMA_TEST_ASSERT(strcmp(prev_wx, wp->var.children[0].raw_val) != 0);
-        SUMMA_TEST_ASSERT(wp->var.children[0].changed);
-
-        /* Host Scheme watch: alist expands as struct */
-        uint32_t wid_alist = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "'((a . 1) (b . 2))");
-        SUMMA_TEST_ASSERT(wid_alist != 0u);
-        BredDbgWatch* wa = &ed->dbg->watches[1];
-        SUMMA_TEST_ASSERT(!wa->has_error);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_STRUCT, wa->var.val_kind);
-        SUMMA_TEST_ASSERT(wa->var.has_children);
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wa->var));
-        SUMMA_TEST_ASSERT_EQ(2u, wa->var.child_count);
-        SUMMA_TEST_ASSERT_EQ_STR("a", wa->var.children[0].name);
-        SUMMA_TEST_ASSERT_EQ_STR("1", wa->var.children[0].display_val);
-        SUMMA_TEST_ASSERT_EQ_STR("b", wa->var.children[1].name);
-        SUMMA_TEST_ASSERT_EQ_STR("2", wa->var.children[1].display_val);
-
-        /* Host Scheme watch: 70-element vector expands with pagination */
-        uint32_t wid_vec = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(make-vector 70 42)");
-        SUMMA_TEST_ASSERT(wid_vec != 0u);
-        BredDbgWatch* wv = &ed->dbg->watches[2];
-        SUMMA_TEST_ASSERT(!wv->has_error);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_ARRAY, wv->var.val_kind);
-        SUMMA_TEST_ASSERT_EQ(70u, wv->var.total_children);
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wv->var));
-        SUMMA_TEST_ASSERT_EQ(32u, wv->var.child_count);
-        SUMMA_TEST_ASSERT(wv->var.has_more_pages);
-        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, &wv->var));
-        SUMMA_TEST_ASSERT_EQ(32u, wv->var.page_offset);
-        SUMMA_TEST_ASSERT_EQ(32u, wv->var.child_count);
-        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, &wv->var));
-        SUMMA_TEST_ASSERT_EQ(64u, wv->var.page_offset);
-        SUMMA_TEST_ASSERT_EQ(6u, wv->var.child_count);
-        SUMMA_TEST_ASSERT(!wv->var.has_more_pages);
-
-        /* Removing watches cleans up cleanly */
-        SUMMA_TEST_ASSERT(bred_dbg_remove_watch(ed, wid_vec));
-        SUMMA_TEST_ASSERT(bred_dbg_remove_watch(ed, wid_alist));
-        SUMMA_TEST_ASSERT_EQ(1u, ed->dbg->watch_count);
+        /* What a Scheme watch returns expands too: an alist by its keys, and a vector page by page. */
+        assert_eval(env,
+                    "(struct (\"a\" \"b\") (\"1\" \"2\"))",
+                    "(begin (add-watch! \"'((a . 1) (b . 2))\" #t) (toggle-var! (w 1))"
+                    "       (list (var-kind (w 1)) (map var-name (var-children (w 1)))"
+                    "             (map var-display (var-children (w 1)))))");
+        assert_eval(env,
+                    "(array 70 (0 32 #t))",
+                    "(begin (add-watch! \"(make-vector 70 42)\" #t) (toggle-var! (w 2))"
+                    "       (list (var-kind (w 2)) (var-total (w 2)) (page (w 2))))");
+        assert_eval(env, "(32 32 #t)", "(begin (turn-page! (w 2) 1) (page (w 2)))");
+        assert_eval(env, "(64 6 #f)", "(begin (turn-page! (w 2) 1) (page (w 2)))");
+        assert_eval(env,
+                    "(#t #t (\"pos\"))",
+                    "(let* ((a (dbg/remove-watch! (watch-id (watch 2)))) (b (dbg/remove-watch! (watch-id (watch 1)))))"
+                    "  (list a b (map watch-expr (watch-list))))");
     }
 }
 
 static void test_dbg_array_pagination_mock_and_scheme(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
+        assert_true(env, "(mock!)");
+        assert_eval(env, "ok", "(begin (define (samples) (local 'samples)) (toggle-var! (samples)) 'ok)");
+        assert_eval(env,
+                    "(150 (0 32 #t) \"[0]\" \"[31]\")",
+                    "(list (var-total (samples)) (page (samples)) (var-name (child (samples) 0))"
+                    "      (var-name (child (samples) 31)))");
+        assert_eval(env,
+                    "((32 32 #t) \"[32]\")",
+                    "(begin (turn-page! (samples) 1) (list (page (samples)) (var-name (child (samples) 0))))");
 
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        /* A step keeps the page and shows which elements changed. */
+        assert_eval(
+            env,
+            "(#t (32 32 #t) #f #t)",
+            "(let ((before (var-raw (child (samples) 0))))"
+            "  (dbg/step-over!)"
+            "  (list (var-expanded? (samples)) (page (samples)) (string=? before (var-raw (child (samples) 0)))"
+            "        (var-changed? (child (samples) 0))))");
+        assert_eval(env, "(140 10 #f)", "(begin (page-var! (samples) 140) (page (samples)))");
+        assert_eval(env, "\"[149]\"", "(var-name (child (samples) 9))");
+        assert_eval(env, "(108 32 #t)", "(begin (turn-page! (samples) -1) (page (samples)))");
+        assert_eval(env, "(108 16 #t)", "(begin (dbg/set-page-size! 16) (page (samples)))");
+        assert_eval(env, "32", "(begin (dbg/stop!) (dbg/set-page-size! 32) (page-size))");
 
-        /* Mock fixed array samples[150] */
-        BredDbgVar* samples = (BredDbgVar*)find_local(ed->dbg, "samples");
-        SUMMA_TEST_ASSERT(samples != nullptr && samples->has_children);
-        SUMMA_TEST_ASSERT_EQ(150u, samples->total_children);
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, samples));
-        SUMMA_TEST_ASSERT_EQ(32u, samples->child_count);
-        SUMMA_TEST_ASSERT(samples->has_more_pages);
-        SUMMA_TEST_ASSERT_EQ_STR("[0]", samples->children[0].name);
-        SUMMA_TEST_ASSERT_EQ_STR("[31]", samples->children[31].name);
+        /* Lists, vectors and bytevectors of a Scheme target. */
+        assert_true(env, "(dbg/toggle-breakpoint! \"*big-scm*\" 8)");
+        launch_source(env,
+                      "*big-scm*",
+                      "(define (make-seq n acc)\n"
+                      "  (if (< n 0) acc (make-seq (- n 1) (cons n acc))))\n"
+                      "(let* ((big-list (make-seq 99 '()))\n"
+                      "       (big-vec  (list->vector big-list))\n"
+                      "       (big-bv   (make-bytevector 100 0)))\n"
+                      "  (bytevector-u8-set! big-bv 0 5)\n"
+                      "  (bytevector-u8-set! big-bv 99 99)\n"
+                      "  (+ (car big-list) (vector-ref big-vec 99) (bytevector-u8-ref big-bv 99)))\n");
+        SUMMA_TEST_ASSERT(dbg_poll_until(env, "stopped"));
+        assert_eval(
+            env,
+            "((100 (0 32 #t) \"[0]\" \"0\" \"[31]\" \"31\") (100 (0 32 #t) \"[0]\" \"0\" \"[31]\" \"31\")"
+            " (100 (0 32 #t) \"[0]\" \"5\" \"[31]\" \"0\"))",
+            "(map (lambda (name)"
+            "       (toggle-var! (local name))"
+            "       (let* ((v (local name)) (a (child v 0)) (b (child v 31)))"
+            "         (list (var-total v) (page v) (var-name a) (var-display a) (var-name b) (var-display b))))"
+            "     '(big-list big-vec big-bv))");
+        assert_eval(env,
+                    "(((96 4 #f) \"[99]\" \"99\") ((96 4 #f) \"[99]\" \"99\") ((96 4 #f) \"[99]\" \"99\"))",
+                    "(map (lambda (name)"
+                    "       (page-var! (local name) 96)"
+                    "       (let ((v (local name)))"
+                    "         (list (page v) (var-name (child v 3)) (var-display (child v 3)))))"
+                    "     '(big-list big-vec big-bv))");
 
-        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, samples));
-        SUMMA_TEST_ASSERT_EQ(32u, samples->page_offset);
-        SUMMA_TEST_ASSERT_EQ_STR("[32]", samples->children[0].name);
-        char prev32[BRED_DBG_VALUE_CAP];
-        snprintf(prev32, sizeof(prev32), "%s", samples->children[0].raw_val);
-
-        /* Step preserves page_offset=32 and highlights mutated element [32] */
-        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-        samples = (BredDbgVar*)find_local(ed->dbg, "samples");
-        SUMMA_TEST_ASSERT(samples != nullptr && samples->expanded);
-        SUMMA_TEST_ASSERT_EQ(32u, samples->page_offset);
-        SUMMA_TEST_ASSERT(strcmp(prev32, samples->children[0].raw_val) != 0);
-        SUMMA_TEST_ASSERT(samples->children[0].changed);
-
-        /* Jump to index 140 -> last partial page of 10 items */
-        SUMMA_TEST_ASSERT(bred_dbg_var_set_page(ed, samples, 140u));
-        SUMMA_TEST_ASSERT_EQ(140u, samples->page_offset);
-        SUMMA_TEST_ASSERT_EQ(10u, samples->child_count);
-        SUMMA_TEST_ASSERT(!samples->has_more_pages);
-        SUMMA_TEST_ASSERT_EQ_STR("[149]", samples->children[9].name);
-
-        SUMMA_TEST_ASSERT(bred_dbg_var_prev_page(ed, samples));
-        SUMMA_TEST_ASSERT_EQ(108u, samples->page_offset);
-        SUMMA_TEST_ASSERT_EQ(32u, samples->child_count);
-        SUMMA_TEST_ASSERT(samples->has_more_pages);
-
-        /* Change global page size to 16 */
-        bred_dbg_set_page_size(ed, 16u);
-        SUMMA_TEST_ASSERT_EQ(16u, bred_dbg_page_size(ed->dbg));
-        SUMMA_TEST_ASSERT(bred_dbg_stop(ed));
-
-        /* Scheme backend: 100-element list, vector, and bytevector (no 64 cap) */
-        bred_dbg_set_page_size(ed, 32u);
-        const char* src = "(define (make-seq n acc)\n"
-                          "  (if (< n 0) acc (make-seq (- n 1) (cons n acc))))\n"
-                          "(let* ((big-list (make-seq 99 '()))\n"
-                          "       (big-vec  (list->vector big-list))\n"
-                          "       (big-bv   (make-bytevector 100 0)))\n"
-                          "  (bytevector-u8-set! big-bv 0 5)\n"
-                          "  (bytevector-u8-set! big-bv 99 99)\n"
-                          "  (+ (car big-list) (vector-ref big-vec 99) (bytevector-u8-ref big-bv 99)))\n";
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "*big-scm*", 8u, nullptr) != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_launch_scheme_source(ed, "*big-scm*", src, false));
-        SUMMA_TEST_ASSERT(poll_until_state(ed, BRED_DBG_STOPPED, 2000));
-
-        const char* names[3] = {"big-list", "big-vec", "big-bv"};
-        for (int k = 0; k < 3; ++k) {
-            BredDbgVar* v = (BredDbgVar*)find_local(ed->dbg, names[k]);
-            SUMMA_TEST_ASSERT(v != nullptr && v->has_children);
-            SUMMA_TEST_ASSERT_EQ(100u, v->total_children);
-            SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, v));
-            SUMMA_TEST_ASSERT_EQ(32u, v->child_count);
-            SUMMA_TEST_ASSERT(v->has_more_pages);
-            SUMMA_TEST_ASSERT_EQ_STR("[0]", v->children[0].name);
-            SUMMA_TEST_ASSERT_EQ_STR("[31]", v->children[31].name);
-            if (k == 2) {
-                SUMMA_TEST_ASSERT_EQ_STR("5", v->children[0].display_val);
-                SUMMA_TEST_ASSERT_EQ_STR("0", v->children[31].display_val);
-            } else {
-                SUMMA_TEST_ASSERT_EQ_STR("31", v->children[31].display_val);
-            }
-            SUMMA_TEST_ASSERT(bred_dbg_var_set_page(ed, v, 96u));
-            SUMMA_TEST_ASSERT_EQ(96u, v->page_offset);
-            SUMMA_TEST_ASSERT_EQ(4u, v->child_count);
-            SUMMA_TEST_ASSERT(!v->has_more_pages);
-            SUMMA_TEST_ASSERT_EQ_STR("[99]", v->children[3].name);
-            SUMMA_TEST_ASSERT_EQ_STR("99", v->children[3].display_val);
-        }
-
-        /* Target Scheme watch returns an expandable paginated vector */
-        uint32_t wid = bred_dbg_add_watch(ed, BRED_DBG_WATCH_SCHEME, "(vector-copy big-vec 0 80)");
-        SUMMA_TEST_ASSERT(wid != 0u);
-        BredDbgWatch* sw = &ed->dbg->watches[ed->dbg->watch_count - 1u];
-        SUMMA_TEST_ASSERT(!sw->has_error);
-        SUMMA_TEST_ASSERT_EQ(80u, sw->var.total_children);
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &sw->var));
-        SUMMA_TEST_ASSERT_EQ(32u, sw->var.child_count);
-        SUMMA_TEST_ASSERT(sw->var.has_more_pages);
-        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, &sw->var));
-        SUMMA_TEST_ASSERT_EQ(32u, sw->var.page_offset);
-        SUMMA_TEST_ASSERT_EQ_STR("32", sw->var.children[0].display_val);
-
-        SUMMA_TEST_ASSERT(bred_dbg_stop(ed));
+        /* So does a watch that runs in the target. */
+        assert_eval(
+            env,
+            "(80 (32 32 #t) \"32\")",
+            "(begin (add-watch! \"(vector-copy big-vec 0 80)\" #t)"
+            "       (toggle-var! (watch-var (watch 0))) (turn-page! (watch-var (watch 0)) 1)"
+            "       (let ((v (watch-var (watch 0)))) (list (var-total v) (page v) (var-display (child v 0)))))");
     }
 }
 
 static void test_dbg_dynamic_array_pointer_int_pairing(void) {
     SCOPED_ENV(env) {
-        SUMMA_TEST_ASSERT(env && env->ok);
-        BredEditor* ed = &env->ed;
-        bred_dbg_use_mock_backend(ed);
+        assert_true(env, "(mock!)");
 
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "demo.c");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        /* Picking a length and a pointer, in either order, makes an array of them. */
+        assert_eval(env, "ok", "(begin (define (buf) (local 'dyn_buf)) 'ok)");
+        assert_eval(env,
+                    "(#t #f #t 1)",
+                    "(let ((ok (pair-var! (local 'dyn_len) #f)))"
+                    "  (list ok (and (car (pairing)) #t) (and (cdr (pairing)) #t) (length (rows-with \"Pair: "
+                    "len=dyn_len\"))))");
+        assert_eval(env, "(#t #f)", "(let ((ok (pair-var! (buf) #f))) (list ok (pairing)))");
+        assert_eval(env,
+                    "(#t 75 #t (0 32 #t) \"[0]\" \"1001\")",
+                    "(list (and (var-pair (buf)) #t) (var-total (buf)) (var-expanded? (buf)) (page (buf))"
+                    "      (var-name (child (buf) 0)) (var-display (child (buf) 0)))");
+        assert_eval(env, "\"[32]\"", "(begin (turn-page! (buf) 1) (var-name (child (buf) 0)))");
+        assert_eval(env,
+                    "((64 11 #f) \"[74]\")",
+                    "(begin (page-var! (buf) 64) (list (page (buf)) (var-name (child (buf) 10))))");
 
-        /* Interactive two-step pairing in reverse order: integer first, pointer second */
-        BredDbgVar* dyn_len = (BredDbgVar*)find_local(ed->dbg, "dyn_len");
-        BredDbgVar* dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
-        SUMMA_TEST_ASSERT(dyn_len != nullptr && dyn_buf != nullptr);
-        SUMMA_TEST_ASSERT(bred_dbg_pair_select_var(ed, dyn_len, nullptr));
-        SUMMA_TEST_ASSERT(ed->dbg->pair_select_active && ed->dbg->pair_has_len && !ed->dbg->pair_has_ptr);
-        SUMMA_TEST_ASSERT(bred_dbg_pair_select_var(ed, dyn_buf, nullptr));
-        SUMMA_TEST_ASSERT(!ed->dbg->pair_select_active);
+        /* A step keeps the pair and the page, and reads the elements again. */
+        assert_eval(env,
+                    "(#t #t (64 11 #f) #f #t)",
+                    "(let ((before (var-raw (child (buf) 10))))"
+                    "  (dbg/step-over!)"
+                    "  (list (and (var-pair (buf)) #t) (var-expanded? (buf)) (page (buf))"
+                    "        (string=? before (var-raw (child (buf) 10))) (var-changed? (child (buf) 10))))");
 
-        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
-        SUMMA_TEST_ASSERT(dyn_buf != nullptr && dyn_buf->is_dyn_array);
-        SUMMA_TEST_ASSERT_EQ(75u, dyn_buf->total_children);
-        SUMMA_TEST_ASSERT(dyn_buf->expanded);
-        SUMMA_TEST_ASSERT_EQ(32u, dyn_buf->child_count);
-        SUMMA_TEST_ASSERT(dyn_buf->has_more_pages);
-        SUMMA_TEST_ASSERT_EQ_STR("[0]", dyn_buf->children[0].name);
-        SUMMA_TEST_ASSERT_EQ_STR("1001", dyn_buf->children[0].display_val);
+        assert_eval(env,
+                    "(#t #f #f 0)",
+                    "(let ((ok (unpair! (var-pair (buf)))))"
+                    "  (list ok (var-pair (buf)) (has? (var-display (buf)) \"[len=\") (child-count (buf))))");
 
-        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, dyn_buf));
-        SUMMA_TEST_ASSERT_EQ(32u, dyn_buf->page_offset);
-        SUMMA_TEST_ASSERT_EQ_STR("[32]", dyn_buf->children[0].name);
-        SUMMA_TEST_ASSERT(bred_dbg_var_set_page(ed, dyn_buf, 64u));
-        SUMMA_TEST_ASSERT_EQ(11u, dyn_buf->child_count);
-        SUMMA_TEST_ASSERT(!dyn_buf->has_more_pages);
-        SUMMA_TEST_ASSERT_EQ_STR("[74]", dyn_buf->children[10].name);
+        /* Two fields of a struct are paired for its type, which holds for a watch too. */
+        assert_eval(env,
+                    "(#t #t 40 #t (0 32 #t))",
+                    "(begin"
+                    "  (toggle-var! (local 'pkt))"
+                    "  (pair-var! (child (local 'pkt) 0) (local 'pkt))"
+                    "  (pair-var! (child (local 'pkt) 1) (local 'pkt))"
+                    "  (let* ((pkt (local 'pkt)) (data (child pkt 0)))"
+                    "    (list (var-expanded? pkt) (and (var-pair data) #t) (var-total data) (var-expanded? data) "
+                    "(page data))))");
+        assert_eval(env,
+                    "(2 #t 40)",
+                    "(begin"
+                    "  (add-watch! \"pkt\" #f)"
+                    "  (toggle-var! (watch-var (watch 0)))"
+                    "  (let* ((pkt (watch-var (watch 0))) (data (child pkt 0)))"
+                    "    (list (child-count pkt) (and (var-pair data) #t) (var-total data))))");
 
-        /* Step preserves pairing, expansion, page, and updates element values */
-        char prev74[BRED_DBG_VALUE_CAP];
-        snprintf(prev74, sizeof(prev74), "%s", dyn_buf->children[10].raw_val);
-        SUMMA_TEST_ASSERT(bred_dbg_step_over(ed));
-        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
-        SUMMA_TEST_ASSERT(dyn_buf != nullptr && dyn_buf->is_dyn_array && dyn_buf->expanded);
-        SUMMA_TEST_ASSERT_EQ(64u, dyn_buf->page_offset);
-        SUMMA_TEST_ASSERT(strcmp(prev74, dyn_buf->children[10].raw_val) != 0);
-        SUMMA_TEST_ASSERT(dyn_buf->children[10].changed);
-
-        /* Unpair cleanly */
-        SUMMA_TEST_ASSERT(bred_dbg_unpair_array(ed, dyn_buf->dyn_assoc_id));
-        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
-        SUMMA_TEST_ASSERT(dyn_buf != nullptr && !dyn_buf->is_dyn_array);
-        SUMMA_TEST_ASSERT(strstr(dyn_buf->display_val, "[len=") == nullptr);
-        SUMMA_TEST_ASSERT_EQ(0u, dyn_buf->child_count);
-
-        /* Pair sibling struct fields pkt.data + pkt.count -> type rule applies to watch pkt too */
-        BredDbgVar* pkt = (BredDbgVar*)find_local(ed->dbg, "pkt");
-        SUMMA_TEST_ASSERT(pkt != nullptr && bred_dbg_toggle_var_expand(ed, pkt));
-        SUMMA_TEST_ASSERT_EQ(2u, pkt->child_count);
-        SUMMA_TEST_ASSERT(bred_dbg_pair_select_var(ed, &pkt->children[0], pkt));
-        SUMMA_TEST_ASSERT(bred_dbg_pair_select_var(ed, &pkt->children[1], pkt));
-        pkt = (BredDbgVar*)find_local(ed->dbg, "pkt");
-        SUMMA_TEST_ASSERT(pkt != nullptr && pkt->expanded && pkt->children[0].is_dyn_array);
-        SUMMA_TEST_ASSERT_EQ(40u, pkt->children[0].total_children);
-        SUMMA_TEST_ASSERT(pkt->children[0].expanded);
-        SUMMA_TEST_ASSERT_EQ(32u, pkt->children[0].child_count);
-        SUMMA_TEST_ASSERT(pkt->children[0].has_more_pages);
-
-        uint32_t wpkt_id = bred_dbg_add_watch(ed, BRED_DBG_WATCH_NATIVE, "pkt");
-        SUMMA_TEST_ASSERT(wpkt_id != 0u);
-        BredDbgWatch* wpkt = &ed->dbg->watches[ed->dbg->watch_count - 1u];
-        SUMMA_TEST_ASSERT(bred_dbg_toggle_var_expand(ed, &wpkt->var));
-        SUMMA_TEST_ASSERT_EQ(2u, wpkt->var.child_count);
-        SUMMA_TEST_ASSERT(wpkt->var.children[0].is_dyn_array);
-        SUMMA_TEST_ASSERT_EQ(40u, wpkt->var.children[0].total_children);
-
-        /* Scheme API smoke check */
-        char out[128] = {0}, err[128] = {0};
-        SUMMA_TEST_ASSERT(bred_dbg_eval_scheme_expr(
-            ed, "(dbg/pair-array! \"dyn_buf\" \"dyn_len\")", out, sizeof(out), err, sizeof(err)));
-        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
-        SUMMA_TEST_ASSERT(dyn_buf != nullptr && dyn_buf->is_dyn_array);
-        SUMMA_TEST_ASSERT(
-            bred_dbg_eval_scheme_expr(ed, "(dbg/unpair-array! \"dyn_buf\")", out, sizeof(out), err, sizeof(err)));
-        dyn_buf = (BredDbgVar*)find_local(ed->dbg, "dyn_buf");
-        SUMMA_TEST_ASSERT(dyn_buf != nullptr && !dyn_buf->is_dyn_array);
-        SUMMA_TEST_ASSERT(
-            bred_dbg_eval_scheme_expr(ed, "(dbg/set-page-size! 16)", out, sizeof(out), err, sizeof(err)));
-        SUMMA_TEST_ASSERT_EQ(16u, bred_dbg_page_size(ed->dbg));
+        assert_true(env, "(begin (dbg/pair-array! \"dyn_buf\" \"dyn_len\") (and (var-pair (buf)) #t))");
+        assert_eval(env, "#f", "(begin (dbg/unpair-array! \"dyn_buf\") (var-pair (buf)))");
+        assert_eval(env, "0", "(begin (dbg/clear-array-pairs!) (var-total (child (local 'pkt) 0)))");
+        assert_eval(env, "16", "(begin (dbg/set-page-size! 16) (page-size))");
     }
 }
 
@@ -1710,12 +1139,13 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_dbg_mock_lifecycle_and_stepping);
     SUMMA_TEST_RUN(test_dbg_console_and_output_buffers);
     SUMMA_TEST_RUN(test_dbg_var_meta_and_format);
-    SUMMA_TEST_RUN(test_dbg_proc_pipe_roundtrip);
     SUMMA_TEST_RUN(test_dbg_sourcemap_and_gutter_ui);
     SUMMA_TEST_RUN(test_dbg_scheme_watches_and_marshaling);
+    SUMMA_TEST_RUN(test_dbg_scheme_conditions);
     SUMMA_TEST_RUN(test_dbg_toolbar_hotkeys_and_minibuffer);
-    SUMMA_TEST_RUN(test_dbg_sidebar_interactions);
+    SUMMA_TEST_RUN(test_dbg_commands_with_prompts);
     SUMMA_TEST_RUN(test_dbg_gutter_circle_geometry_and_zoom_clicks);
+    SUMMA_TEST_RUN(test_dbg_sidebar_interactions);
     SUMMA_TEST_RUN(test_dbg_daybreak_map_parsing_and_formatting);
     SUMMA_TEST_RUN(test_dbg_daybreak_step_filtering);
     SUMMA_TEST_RUN(test_dbg_scheme_backend_file_stepping_and_spans);

@@ -241,6 +241,8 @@ A hook takes a procedure that accepts the arguments listed here. Lines count fro
 | `kill-buffer-hook`   | `name`                   | Before a buffer is killed                                                            |
 | `window-change-hook` | none                     | After a window opened, closed, moved, resized, was selected, or shows another buffer |
 | `window-scroll-hook` | none                     | After a window scrolled to another first line                                        |
+| `click-hook`         | `name line col button`   | After a click on text, or in the gutter, of a buffer; see below                      |
+| `after-init-hook`    | none                     | Once init files and extensions are loaded, and after `reload-init`; not with `-q`    |
 | `exit-hook`          | none                     | Before Bred exits; nothing can cancel the exit                                       |
 
 ```scheme
@@ -267,6 +269,8 @@ Timing:
 - Typing plain text is not a command; use `after-change-hook`. Commands run from another command, a hook, or a keyboard
   macro do not run the command hooks again.
 - Saving modified buffers as part of `compile` runs neither save hook.
+- `click-hook` gets the byte column, or `#f` for the gutter, and `'left`, `'right`, or `'shift-left`. Left clicks run it
+  once point has moved, but not the second click of a double click, a drag, or a click on a button, link, or panel.
 
 A hook is global unless `bred/add-hook!` gets a true third argument, which ties it to the active buffer. A local hook
 runs when its buffer is the one concerned: the one saved, changed, killed, or active. `exit-hook` runs them all. Killing
@@ -946,7 +950,9 @@ A download is saved under `ID/usfm/` with an `ID/manifest.json` that records eac
 
 Without a session, queries return an empty list or `#f`, and `dbg/state` returns `"idle"`. `backend` is a name such as
 `"auto"`, `"gdb-mi"`, `"dap"`, `"lldb-cli"`, or `"mock"`, or one registered as described in
-[Debug adapters](#debug-adapters); an unknown name means `"auto"`. `bred/README.md` covers the debugger UI.
+[Debug adapters](#debug-adapters); an unknown name means `"auto"`. `bred/README.md` covers the debugger UI. The session
+is in `(bred debug-session)` and what is on screen in `(bred debug-ui)`, whose `bred/install-debugger!` registers the
+commands, modes, and keymaps.
 
 Session and stepping:
 
@@ -1012,13 +1018,13 @@ Source maps and Daybreak:
 ### Debug adapters
 
 A debugger backend can be written in Scheme and registered from any file bred loads, such as an extension or
-`.bred-debug.scm`. Those that ship with bred are examples: `debug-gdb-mi.sld`, `debug-dap.sld`, and
-`debug-lldb-cli.sld` in `bred/lisp/bred/`. `(import (bred debug))` provides:
+`.bred-debug.scm`. Those that ship with bred are examples: `debug-gdb-mi.sld`, `debug-dap.sld`,
+`debug-lldb-cli.sld`, and, for the smallest, `debug-mock.sld` in `bred/lisp/bred/`. `(import (bred debug))` provides:
 
 - `(dbg/register-adapter! name label open-session)` → `#t`. `name` is what `backend` arguments select, and `label` what
   the toolbar shows. Registering a name again replaces it for the next launch, also for the adapters that ship with
-  bred: `"gdb-mi"`, `"dap"`, `"gdb-dap"` (what `"dap"` selects when it finds gdb), and `"lldb-cli"`. Raises for the
-  names of the other built-in backends. `"daybreak"` is taken by `debug-daybreak.sld`, which is no backend: it adds
+  bred: `"gdb-mi"`, `"dap"`, `"gdb-dap"` (what `"dap"` selects when it finds gdb), and `"lldb-cli"`. Raises for
+  `"mock"` and `"scheme"`. `"daybreak"` is taken by `debug-daybreak.sld`, which is no backend: it adds
   Daybreak's source files, values, and stepping to whichever backend runs the program.
 - `(dbg/notify-stopped! reason [thread-id])` → ok. Reports that the target stopped. `reason` is `'breakpoint`, `'step`,
   `'pause`, `'signal`, `'exception`, or `'entry`. This and the next two return `#f` when no adapter is active.
@@ -1055,7 +1061,9 @@ variable is an alist with `name`, `expr` (evaluates to it), `type`, `value` as t
 integer for a debugger that has its own handle for the children. The one given to `expand` also has `kind` (`'pointer`,
 `'array`, `'struct`, or `'scalar`) and the range of children to return, `start` and `count`. The result of `expand` can
 have `start` when its children begin elsewhere, and `more`, whether others follow, when `child-count` is not known. An
-address is an integer or a string such as `"0x401020"`.
+address is an integer or a string such as `"0x401020"`. A frame can end its expression at `end-line` and `end-col`, which
+is then highlighted, and `tail` counts the tail calls that replaced its caller. `restart` is an operation without
+arguments for a debugger that can start over in the same session; without it the program is launched again.
 
 ```scheme
 (import (scheme base) (bred debug))
@@ -1069,6 +1077,35 @@ address is an integer or a string such as `"0x401020"`.
 
 (dbg/launch! "main.toy" "" "toy")
 ```
+
+What the debugger keeps in C is in two libraries, which only an adapter or a replacement for the UI needs. From
+`(bred debug-native)`, sources and the marks beside them:
+
+- `(debug/source-map-add! from to)` → ok. Behind `dbg/add-source-map!`.
+- `(debug/source-maps)` → list of `(from to)`.
+- `(debug/source-maps-clear!)` → ok.
+- `(debug/source-local path)` → the local path for one in debug info, preferring the name of an open buffer.
+- `(debug/source-remote path cwd files)` → the path debug info uses for a local one. `cwd` is that of the target and
+  `files` a list of paths seen in its debug info.
+- `(debug/source-jump! path line [col])` → ok. Shows a source line, or returns `#f` when there is no such file.
+- `(debug/set-marks! marks)` → ok. Replaces the marks in the gutter and on lines. A mark is
+  `(kind file line [col end-line end-col])`, with `kind` one of `breakpoint`, `condition`, `unverified`, `disabled`, `pc`,
+  and `frame`.
+
+From `(bred debug-scheme-native)`, a Scheme program that runs on a thread of its own, for `debug-scheme.sld`:
+
+- `(debug/scheme-launch! name text stop-on-entry? breakpoints)` → ok. Runs `text`. A breakpoint is
+  `(file line col enabled? condition)`, with `col` 0 for any and `condition` a string or `#f`.
+- `(debug/scheme-stop!)` → ok. Ends the program and waits for its thread.
+- `(debug/scheme-poll!)` → alist of what happened since the last call, any of `output`, `stopped` with `note`, `exited`,
+  and `error`.
+- `(debug/scheme-resume! mode)` → ok. `mode` is `'continue`, `'step-over`, `'step-into`, or `'step-out`.
+- `(debug/scheme-pause!)` → ok.
+- `(debug/scheme-set-breakpoints! breakpoints)` → ok.
+- `(debug/scheme-stack)` → the frames, as the `stack` operation returns them.
+- `(debug/scheme-locals frame)` → the variables of a frame.
+- `(debug/scheme-expand ref start count)` → the children of a variable, as the `expand` operation returns them.
+- `(debug/scheme-eval frame text)` → a variable, or a string saying what went wrong.
 
 ### AI agent
 

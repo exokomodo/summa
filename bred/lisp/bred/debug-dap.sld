@@ -9,7 +9,7 @@
           (scheme char)
           (bred core)
           (bred debug-adapter)
-          (bred debug-native)
+          (bred debug-session)
           (only (summa base) base64-decode)
           (summa json)
           (summa regex))

@@ -635,6 +635,39 @@ static void test_dbg_callcc_dynamic_wind_and_abort(void) {
     }
 }
 
+static SummaSchemeStepMode
+count_pauses_hook(SummaSchemeDebugContext* ctx, const SummaSchemeDebugEvent* event, void* userdata) {
+    (void)ctx;
+    int* const pauses = userdata;
+    *pauses += event->stop_reason == SUMMA_SCHEME_STOP_PAUSE;
+    return SUMMA_SCHEME_STEP_CONTINUE;
+}
+
+/* Another thread can ask before the evaluation has begun. The request holds for that evaluation only. */
+static void test_dbg_requests_before_eval(void) {
+    SCOPED_GLOBAL_ENV(env)
+    SCOPED_SPANS(spans)
+    SCOPED_DBG(dbg, spans) {
+        int pauses = 0;
+        summa_scheme_debug_set_hook(dbg, count_pauses_hook, &pauses);
+        summa_scheme_debug_request_pause(dbg);
+        for (int i = 0; i < 2; ++i) {
+            SummaSchemeValue out = {};
+            SUMMA_TEST_ASSERT(!summa_scheme_eval_cstr_debug(env, "(+ 1 2)", "sum.scm", dbg, &out).had);
+            SUMMA_TEST_ASSERT_EQ(1, pauses);
+            summa_scheme_value_free(&out);
+        }
+
+        summa_scheme_debug_request_abort(dbg);
+        for (int i = 0; i < 2; ++i) {
+            SummaSchemeValue out = {};
+            SUMMA_TEST_ASSERT_EQ(i == 0, summa_scheme_eval_cstr_debug(env, "(+ 1 2)", "sum.scm", dbg, &out).had);
+            SUMMA_TEST_ASSERT_EQ(i == 0, summa_scheme_debug_was_aborted(dbg));
+            summa_scheme_value_free(&out);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("scheme_dbg", argc, argv);
     SUMMA_TEST_RUN(test_dbg_value_size_invariant_and_spans);
@@ -645,5 +678,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_dbg_macro_expansion_spans);
     SUMMA_TEST_RUN(test_dbg_breakpoints_col_and_conditional);
     SUMMA_TEST_RUN(test_dbg_callcc_dynamic_wind_and_abort);
+    SUMMA_TEST_RUN(test_dbg_requests_before_eval);
     return summa_test_end();
 }

@@ -1,3 +1,4 @@
+; The debugger as programs see it: the dbg/ procedures, which are also defined at the top level.
 (define-library (bred debug)
   (export dbg/state
           dbg/launch!
@@ -53,7 +54,7 @@
           dbg/ptr-null?
           dbg/slice)
   (import (scheme base)
-          (bred debug-native))
+          (bred debug-session))
   (begin
     (define (dbg/field alist key . default-opt)
       (if (list? alist)

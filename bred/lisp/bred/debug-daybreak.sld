@@ -3,30 +3,20 @@
 ; steps over code that is not Daybreak.
 ;
 ; Importing this library registers it as "daybreak". It is not a backend: its session has the operations at the end of
-; this file, which bred_dbg_adapter.c calls, and stays open until the editor closes. bred imports it the first time a
+; this file, which debug-session.sld calls, and stays open until the editor closes. bred imports it the first time a
 ; launch or a dbg/ procedure needs it, so it is not part of init.scm.
 (define-library (bred debug-daybreak)
   (export open-daybreak-session)
   (import (scheme base)
-          (scheme process-context)
           (scheme file)
           (bred core)
           (bred debug-adapter)
-          (bred debug-native)
+          (bred debug-session)
           (bred text)
           (summa json)
           (only (summa path) path-basename path-dirname)
           (summa regex))
   (begin
-    (define (find-first ok? xs)
-      (and (pair? xs) (if (ok? (car xs)) (car xs) (find-first ok? (cdr xs)))))
-
-    (define (filter keep? xs)
-      (let loop ((xs xs) (acc '()))
-        (cond ((null? xs) (reverse acc))
-              ((keep? (car xs)) (loop (cdr xs) (cons (car xs) acc)))
-              (else (loop (cdr xs) acc)))))
-
     (define (day-file? path) (string-suffix? ".day" path))
 
     ; ── Map ──
@@ -129,26 +119,6 @@
             (else #f)))
 
     ; ── Building ──
-
-    (define (file? path)
-      (let* ((real (bred/file-truename path))
-             (attributes (and real (bred/file-attributes real))))
-        (and attributes (not (field attributes 'directory?)) attributes)))
-
-    ; Whether anybody may run it, which is all the mode bits tell.
-    (define (program? path)
-      (let ((attributes (file? path)))
-        (and attributes
-             (let ((mode (field attributes 'mode)))
-               (or (odd? mode) (odd? (quotient mode 8)) (odd? (quotient mode 64)))))))
-
-    (define (env name)
-      (let ((value (get-environment-variable name))) (and value (not (string=? value "")) value)))
-
-    (define (in-path name)
-      (find-first program?
-                  (map (lambda (m) (string-append (car m) "/" name))
-                       (regex-find-all "[^:]+" (or (env "PATH") "")))))
 
     (define (under root path) (string-append root "/" path))
 

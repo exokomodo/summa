@@ -37534,6 +37534,12 @@ SummaSchemeError summa_scheme_evaluate_debug(const SummaSchemeEnvironment env,
     return err;
 }
 
+/* When an evaluation ends rather than when one begins, since another thread can ask before it has begun. */
+static void summa_scheme_debug_clear_requests(SummaSchemeDebugContext* dbg) {
+    SUMMA_SCHEME_ATOMIC_BOOL_STORE(&dbg->abort_requested, false);
+    SUMMA_SCHEME_ATOMIC_BOOL_STORE(&dbg->pause_requested, false);
+}
+
 SummaSchemeError summa_scheme_eval_cstr_debug(SummaSchemeEnvironment   env,
                                               const char*              input,
                                               const char*              filename,
@@ -37546,9 +37552,7 @@ SummaSchemeError summa_scheme_eval_cstr_debug(SummaSchemeEnvironment   env,
     if (!dbg) {
         return summa_scheme_eval_cstr(env, input, out);
     }
-    dbg->aborted = false;
-    SUMMA_SCHEME_ATOMIC_BOOL_STORE(&dbg->abort_requested, false);
-    SUMMA_SCHEME_ATOMIC_BOOL_STORE(&dbg->pause_requested, false);
+    dbg->aborted             = false;
     dbg->entry_stopped       = false;
     dbg->step_over_saw_after = false;
     dbg->last_bp_id          = 0u;
@@ -37588,6 +37592,7 @@ SummaSchemeError summa_scheme_eval_cstr_debug(SummaSchemeEnvironment   env,
     }
     summa_scheme_read_state_dispose(&rstate, err.had);
     if (err.had) {
+        summa_scheme_debug_clear_requests(dbg);
         summa_scheme_free_values(forms.value, forms.length);
         summa_list_dispose(&forms);
         return err;
@@ -37608,6 +37613,7 @@ SummaSchemeError summa_scheme_eval_cstr_debug(SummaSchemeEnvironment   env,
             break;
         }
     }
+    summa_scheme_debug_clear_requests(dbg);
     summa_scheme_free_values(forms.value, forms.length);
     summa_list_dispose(&forms);
     if (err.had) {

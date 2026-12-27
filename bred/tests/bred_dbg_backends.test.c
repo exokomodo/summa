@@ -4,69 +4,11 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
-#include <bred/bred_dbg.h>
-#include <bred/bred_editor.h>
-#include <dirent.h>
-#include <errno.h>
-#include <komodo/km_engine.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <summa/test/test.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
 
-typedef struct {
-    KmEngine   eng;
-    BredEditor ed;
-} DbgEnv;
+#include <dirent.h>
 
-typedef DbgEnv* DbgEnvPtr;
-
-static DbgEnvPtr dbg_env_create(void) {
-    DbgEnvPtr             env  = calloc(1u, sizeof(*env));
-    const BredInitOptions opts = {.no_init = true};
-    if (!env || !km_engine_init(&env->eng, 320u, 200u, 1u) ||
-        !bred_editor_init_with_options(&env->ed, &env->eng, &opts)) {
-        fprintf(stderr, "cannot create a test editor\n");
-        exit(1);
-    }
-    return env;
-}
-
-/* Every test ends by checking that closing the editor left neither a running debugger nor a zombie. */
-static void dbg_env_destroy(DbgEnvPtr env) {
-    bred_editor_free(&env->ed);
-    km_engine_free(&env->eng);
-    free(env);
-    SUMMA_TEST_ASSERT(waitpid(-1, nullptr, WNOHANG) < 0 && errno == ECHILD);
-}
-#define SCOPED_ENV(var) SUMMA_TEST_SCOPED_VALUE(DbgEnvPtr, var, dbg_env_create(), dbg_env_destroy)
-
-/* Evaluates `expr` and checks how its value prints. */
-static void assert_eval(DbgEnvPtr env, const char* want, const char* expr) {
-    char out[2048] = {0};
-    if (!bred_editor_eval_cstr(&env->ed, expr, out, sizeof(out)))
-        fprintf(stderr, "eval failed: %s\n", expr);
-    SUMMA_TEST_ASSERT_EQ_STR(want, out);
-}
-
-static void tmp_path(char* out, size_t cap, const char* name) {
-    const char* dir = getenv("TEST_TMPDIR");
-    snprintf(out, cap, "%.300s/bred_%ld_%s", dir ? dir : "/tmp", (long)getpid(), name);
-}
-
-static void write_file(const char* path, const char* text, mode_t mode) {
-    FILE* f = fopen(path, "w");
-    SUMMA_TEST_ASSERT_NOT_NULL(f);
-    if (!f)
-        return;
-    fputs(text, f);
-    fclose(f);
-    (void)chmod(path, mode);
-}
+#include "bred_dbg_testing.h"
 
 static bool file_contains(const char* path, const char* needle) {
     char  text[8192] = {0};
@@ -79,17 +21,6 @@ static bool file_contains(const char* path, const char* needle) {
     if (strstr(text, needle))
         return true;
     fprintf(stderr, "expected \"%s\" in:\n%s\n", needle, text);
-    return false;
-}
-
-static bool poll_until(BredEditor* ed, BredDbgStateKind want) {
-    for (int i = 0; i < 1000; ++i) {
-        (void)bred_dbg_poll(ed);
-        if (ed->dbg->state == want)
-            return true;
-        (void)nanosleep(&(struct timespec){.tv_nsec = 5000000L}, nullptr);
-    }
-    fprintf(stderr, "still %s: %s\n", bred_dbg_state_name(ed->dbg->state), ed->dbg->last_error);
     return false;
 }
 
@@ -175,98 +106,76 @@ static const char FAKE_GDB[] =
     "  esac\n"
     "done\n";
 
-/* A launch of `program` with `script` in place of the debugger. The script writes to `log`. */
-static BredDbgLaunchConfig
-fake_config(BredDbgBackendKind kind, const char* script, const char* program, char* log, size_t log_cap) {
-    BredDbgLaunchConfig cfg = {.backend = kind};
-    tmp_path(cfg.backend_exe, sizeof(cfg.backend_exe), "fake-debugger");
-    tmp_path(log, log_cap, "fake-debugger.log");
-    write_file(cfg.backend_exe, script, 0755);
-    snprintf(cfg.program, sizeof(cfg.program), "%s", program);
-    return cfg;
+/* Launches `program` with `script` in place of the debugger, which writes to `log`. */
+static bool
+fake_launch(DbgEnvPtr env, const char* backend, const char* script, const char* program, const char* args, char* log) {
+    char exe[BRED_PATH_CAP];
+    dbg_tmp_path(exe, sizeof(exe), "fake-debugger");
+    dbg_tmp_path(log, BRED_PATH_CAP, "fake-debugger.log");
+    dbg_write_file(exe, script, 0755);
+    dbg_define(env, "exe", exe);
+    dbg_define(env, "program", program);
+    dbg_define(env, "args", args);
+    dbg_define(env, "backend", backend);
+    char out[256];
+    SUMMA_TEST_ASSERT(
+        dbg_eval(env, "(launch-config! (cons (cons 'args args) (config program backend exe)))", out, sizeof(out)));
+    return strcmp(out, "#t") == 0;
 }
 
 static void test_gdb_mi_session(void) {
     char log[BRED_PATH_CAP];
     SCOPED_ENV(env) {
-        BredEditor*         ed  = &env->ed;
-        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_GDB_MI, FAKE_GDB, "/src/a \"b\"", log, sizeof(log));
-        snprintf(cfg.args, sizeof(cfg.args), "--fast 1");
-        const uint32_t bp = bred_dbg_add_breakpoint(ed, "/src/a.c", 14u, "n > 1");
-        SUMMA_TEST_ASSERT(
-            bred_dbg_set_breakpoint_enabled(ed, bred_dbg_add_breakpoint(ed, "/src/a.c", 20u, nullptr), false));
-        SUMMA_TEST_ASSERT(bp != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ_STR("", ed->dbg->last_error);
-        SUMMA_TEST_ASSERT_EQ_STR("GDB", ed->dbg->backend_label);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_GDB_MI, ed->dbg->active_backend_kind);
-        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_BREAKPOINT, ed->dbg->stop_reason);
-        SUMMA_TEST_ASSERT(ed->dbg->bps[0].verified && ed->dbg->bps[1].verified);
+        assert_true(env, "(set-breakpoint-condition! (add-breakpoint! \"/src/a.c\" 14) \"n > 1\" #f)");
+        assert_true(env, "(enable-breakpoint! (add-breakpoint! \"/src/a.c\" 20) #f)");
+        SUMMA_TEST_ASSERT(fake_launch(env, "gdb-mi", FAKE_GDB, "/src/a \"b\"", "--fast 1", log));
+        assert_eval(env, "(\"\" \"GDB\")", "(list (dbg/last-error) (backend-label))");
+        SUMMA_TEST_ASSERT(dbg_poll_until(env, "stopped"));
+        assert_eval(env, "(breakpoint #t #t)", "(cons (stop-reason) (map breakpoint-verified? (breakpoint-list)))");
         SUMMA_TEST_ASSERT(file_contains(log, "argv --nx --quiet --interpreter=mi3\n"));
         SUMMA_TEST_ASSERT(file_contains(log,
                                         "-file-exec-and-symbols \"/src/a \\\"b\\\"\"\n-exec-arguments --fast 1\n"
                                         "-break-delete\n-break-insert /src/a.c:14\n-break-condition 3 n > 1\n"
                                         "-break-insert -d /src/a.c:20\n-exec-run\n"));
 
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->thread_count);
-        SUMMA_TEST_ASSERT_EQ(2, ed->dbg->active_thread_id);
-        SUMMA_TEST_ASSERT_EQ_STR("main", ed->dbg->threads[0].name);
-        SUMMA_TEST_ASSERT_EQ_STR("thread", ed->dbg->threads[1].name);
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->frame_count);
-        SUMMA_TEST_ASSERT_EQ_STR("step", ed->dbg->frames[0].func);
-        SUMMA_TEST_ASSERT_EQ_STR("/src/a.c", ed->dbg->frames[0].raw_file);
-        SUMMA_TEST_ASSERT_EQ(14u, ed->dbg->frames[0].line);
-        SUMMA_TEST_ASSERT(ed->dbg->frames[0].addr == 0xffffffff81000010ULL);
-        SUMMA_TEST_ASSERT_EQ_STR("??", ed->dbg->frames[1].func);
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->local_count);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_INT, ed->dbg->locals[0].val_kind);
-        SUMMA_TEST_ASSERT_EQ(42, ed->dbg->locals[0].scalar.i64);
+        assert_eval(env,
+                    "(2 (1 \"main\") (2 \"thread\"))",
+                    "(cons (active-thread) (map (lambda (t) (list (field t 'id) (field t 'name))) (dbg/threads)))");
+        assert_eval(env, "(\"step\" \"??\")", "(map frame-func (frame-list))");
+        assert_eval(env,
+                    "(\"/src/a.c\" 14 #t)",
+                    "(list (frame-raw-file (top)) (frame-line (top)) (= (frame-address (top)) #xffffffff81000010))");
+        assert_eval(env, "((n p) int 42)", "(list (names) (var-kind (local 'n)) (var-scalar (local 'n)))");
 
-        BredDbgVar* point = &ed->dbg->locals[1];
-        SUMMA_TEST_ASSERT(bred_dbg_expand_var(ed, point));
-        SUMMA_TEST_ASSERT_EQ(2u, point->child_count);
-        SUMMA_TEST_ASSERT_EQ_STR("(p).x", point->children[0].eval_expr);
-        SUMMA_TEST_ASSERT_EQ(1, point->children[0].scalar.i64);
-        SUMMA_TEST_ASSERT(point->children[1].has_children);
-        SUMMA_TEST_ASSERT_EQ(3u, point->children[1].total_children);
-        SUMMA_TEST_ASSERT(!point->has_more_pages);
+        assert_eval(
+            env,
+            "((0 2 #f) \"(p).x\" 1 #t 3)",
+            "(begin (toggle-var! (local 'p))"
+            "  (let ((x (child (local 'p) 0)) (q (child (local 'p) 1)))"
+            "    (list (page (local 'p)) (var-expr x) (var-scalar x) (and (var-expandable? q) #t) (var-total q))))");
 
         assert_eval(env, "\"43\"", "(dbg/eval \"n + 1\")");
-        char out[256] = {0};
-        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(dbg/eval \"\\\"q\\\"\")", out, sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "No symbol") != nullptr);
+        assert_eval_fails(env, "No symbol", "(dbg/eval \"\\\"q\\\"\")");
         SUMMA_TEST_ASSERT(file_contains(log, "-data-evaluate-expression \"\\\"q\\\"\"\n"));
-        BredDbgVar var = {0};
-        SUMMA_TEST_ASSERT(bred_dbg_eval_var_native(ed, "p", &var, out, sizeof(out)));
-        SUMMA_TEST_ASSERT_EQ_STR("Point", var.type_name);
-        SUMMA_TEST_ASSERT_EQ(2u, var.total_children);
-        bred_dbg_var_cleanup(&var);
-        SUMMA_TEST_ASSERT(bred_dbg_eval_var_native(ed, "n + 1", &var, out, sizeof(out)));
-        SUMMA_TEST_ASSERT_EQ(43, var.scalar.i64);
-        bred_dbg_var_cleanup(&var);
+        /* A watch gets the type and the children, or just the value of what is no variable. */
+        assert_eval(
+            env,
+            "(\"Point\" 2 43)",
+            "(begin (add-watch! \"p\" #f) (add-watch! \"n + 1\" #f)"
+            "  (list (watch-type (watch 0)) (var-total (watch-var (watch 0))) (var-scalar (watch-var (watch 1)))))");
         assert_eval(env, "#u8(65 66 239)", "(dbg/mem \"&n\" 3)");
-        SUMMA_TEST_ASSERT(ed->dbg->mem.base_addr == 0x1000u);
-        assert_eval(env, "(\"0x3\" #f)", "(list (dbg/reg \"rip\") (dbg/reg \"nope\"))");
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->reg_count);
-        SUMMA_TEST_ASSERT(bred_dbg_refresh_disasm(ed, 0xffffffff81000010ULL, 8u));
-        SUMMA_TEST_ASSERT(file_contains(log, "-data-disassemble -s 0xffffffff81000010 -e 0xffffffff81000030 -- 0\n"));
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->disasm_count);
-        SUMMA_TEST_ASSERT(ed->dbg->disasm[0].is_pc && !ed->dbg->disasm[1].is_pc);
-        SUMMA_TEST_ASSERT_EQ_STR("ret", ed->dbg->disasm[1].text);
-        SUMMA_TEST_ASSERT(bred_dbg_send_console(ed, "p \"x\""));
+        assert_eval(env, "4096", "(memory-address)");
+        assert_eval(env, "(\"0x3\" #f 2)", "(list (dbg/reg \"rip\") (dbg/reg \"nope\") (length (register-list)))");
+        assert_eval(env, "(\"nop\" \"ret\")", "(begin (show-tab! 'disassembly) (map cdr (disassembly)))");
+        SUMMA_TEST_ASSERT(file_contains(log, "-data-disassemble -s 0xffffffff81000010 -e 0xffffffff81000050 -- 0\n"));
+        assert_true(env, "(send-console! \"p \\\"x\\\"\")");
         SUMMA_TEST_ASSERT(file_contains(log, "-interpreter-exec console \"p \\\"x\\\"\"\n"));
 
-        const uint64_t seq = ed->dbg->stop_seq;
-        assert_eval(env, "#t", "(dbg/step-over!)");
-        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
-        SUMMA_TEST_ASSERT(ed->dbg->stop_seq == seq + 1u);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_STEP, ed->dbg->stop_reason);
-        assert_eval(env, "#t", "(dbg/continue!)");
-        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_EXITED));
-        SUMMA_TEST_ASSERT_EQ(7, ed->dbg->exit_code);
-        SUMMA_TEST_ASSERT_EQ(0u, ed->dbg->frame_count);
-        assert_eval(env, "#t", "(dbg/stop!)");
+        assert_moves(env, "(dbg/step-over!)", "stopped");
+        assert_eval(env, "step", "(stop-reason)");
+        assert_moves(env, "(dbg/continue!)", "exited");
+        assert_eval(env, "(7 ())", "(list (exit-code) (frame-list))");
+        assert_true(env, "(dbg/stop!)");
         assert_eval(env, "\"idle\"", "(dbg/state)");
     }
 }
@@ -274,28 +183,21 @@ static void test_gdb_mi_session(void) {
 static void test_gdb_mi_failures(void) {
     char log[BRED_PATH_CAP];
     SCOPED_ENV(env) {
-        BredEditor*         ed  = &env->ed;
-        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_GDB_MI, FAKE_GDB, "/missing", log, sizeof(log));
-        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_ERROR, ed->dbg->state);
-        SUMMA_TEST_ASSERT_EQ_STR("no such file", ed->dbg->last_error);
+        SUMMA_TEST_ASSERT(!fake_launch(env, "gdb-mi", FAKE_GDB, "/missing", "", log));
+        assert_eval(env, "(\"error\" \"no such file\")", "(list (dbg/state) (dbg/last-error))");
 
         /* gdb itself going away ends the session, also in the middle of a command. */
-        cfg = fake_config(BRED_DBG_BACKEND_GDB_MI, FAKE_GDB, "/src/a", log, sizeof(log));
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
-        SUMMA_TEST_ASSERT(!bred_dbg_step_into(ed));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_EXITED, ed->dbg->state);
-        SUMMA_TEST_ASSERT_EQ(5, ed->dbg->exit_code);
-        SUMMA_TEST_ASSERT(!bred_dbg_step_into(ed));
+        SUMMA_TEST_ASSERT(fake_launch(env, "gdb-mi", FAKE_GDB, "/src/a", "", log));
+        SUMMA_TEST_ASSERT(dbg_poll_until(env, "stopped"));
+        assert_eval(env,
+                    "(#f \"exited\" 5 #f)",
+                    "(let ((ok (dbg/step-into!))) (list ok (dbg/state) (exit-code) (dbg/step-into!)))");
 
-        snprintf(cfg.backend_exe, sizeof(cfg.backend_exe), "/nonexistent/gdb");
-        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ_STR("failed to spawn gdb: /nonexistent/gdb", ed->dbg->last_error);
+        assert_eval(env, "#f", "(launch-config! (config \"/src/a\" \"gdb-mi\" \"/nonexistent/gdb\"))");
+        assert_eval(env, "\"failed to spawn gdb: /nonexistent/gdb\"", "(dbg/last-error)");
 
         /* Left running: closing the editor must end it. */
-        cfg = fake_config(BRED_DBG_BACKEND_GDB_MI, FAKE_GDB, "/src/a", log, sizeof(log));
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT(fake_launch(env, "gdb-mi", FAKE_GDB, "/src/a", "", log));
     }
 }
 
@@ -324,44 +226,37 @@ static const char TOY_ADAPTER[] =
 
 static void test_adapter_registered_from_scheme_file(void) {
     char path[BRED_PATH_CAP];
-    char call[BRED_PATH_CAP + 32];
-    char out[256] = {0};
-    tmp_path(path, sizeof(path), "toy.scm");
-    write_file(path, TOY_ADAPTER, 0644);
-    snprintf(call, sizeof(call), "(bred/load-file \"%s\")", path);
+    dbg_tmp_path(path, sizeof(path), "toy.scm");
+    dbg_write_file(path, TOY_ADAPTER, 0644);
     SCOPED_ENV(env) {
-        BredEditor* ed = &env->ed;
         /* A target may name an adapter before the file that registers it is loaded. */
-        assert_eval(env, "#t", "(dbg/define-target! \"t\" \"prog\" \"\" \"toy\")");
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_ADAPTER, ed->dbg->saved_targets[0].backend);
-        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, call, out, sizeof(out)));
+        assert_true(env, "(dbg/define-target! \"t\" \"prog\" \"\" \"toy\")");
+        dbg_define(env, "path", path);
+        assert_eval(env, "ok", "(begin (bred/load-file path) 'ok)");
 
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &ed->dbg->saved_targets[0]));
-        SUMMA_TEST_ASSERT_EQ_STR("TOY", ed->dbg->backend_label);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_ENTRY, ed->dbg->stop_reason);
-        SUMMA_TEST_ASSERT_EQ(9, ed->dbg->active_thread_id);
+        assert_true(env, "(launch-line! \"t\")");
+        assert_eval(env, "(\"TOY\" entry 9)", "(list (backend-label) (stop-reason) (active-thread))");
         assert_eval(env, "\"toy-main\"", "(cdr (assq 'func (car (dbg/stack))))");
         assert_eval(env, "((n . 5))", "(dbg/locals)");
         assert_eval(env, "(#t 2)", "(let ((ok (dbg/step-over!))) (list ok (cdr (assq 'line (car (dbg/stack))))))");
         assert_eval(env, "\"5\"", "(dbg/eval \"n\")");
-        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(dbg/eval \"m\")", out, sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "toy error") != nullptr);
+        assert_eval_fails(env, "toy error", "(dbg/eval \"m\")");
         /* Operations it does not have fail without disturbing the session. */
         assert_eval(env, "(#f #u8() \"stopped\")", "(list (dbg/step-out!) (dbg/mem \"0\") (dbg/state))");
 
         /* A handler that raises on every poll ends the session instead of repeating the error each frame. */
         assert_eval(
-            env, "ok", "(set! toy-poll (lambda () (toy-note 'poll) (error \"toy broke\"))) (set! toy-log '()) 'ok");
-        SUMMA_TEST_ASSERT(bred_dbg_poll(ed));
-        SUMMA_TEST_ASSERT(!bred_dbg_poll(ed));
-        assert_eval(env, "(\"error\" (poll))", "(list (dbg/state) toy-log)");
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->last_error, "toy broke") != nullptr);
+            env,
+            "ok",
+            "(begin (set! toy-poll (lambda () (toy-note 'poll) (error \"toy broke\"))) (set! toy-log '()) 'ok)");
+        assert_eval(env,
+                    "(\"error\" (poll) #t)",
+                    "(begin (poll!) (poll!) (list (dbg/state) toy-log (has? (dbg/last-error) \"toy broke\")))");
 
         assert_eval(
             env, "(#f \"toy says no\")", "(let ((ok (dbg/launch! \"bad\" \"\" \"toy\"))) (list ok (dbg/last-error)))");
-        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(dbg/register-adapter! \"mock\" \"X\" list)", out, sizeof(out)));
-        SUMMA_TEST_ASSERT(strstr(out, "already names") != nullptr);
-        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(dbg/register-adapter! \"x\" \"X\" 5)", out, sizeof(out)));
+        assert_eval_fails(env, "already names", "(dbg/register-adapter! \"mock\" \"X\" list)");
+        assert_eval_fails(env, "expects", "(dbg/register-adapter! \"x\" \"X\" 5)");
     }
 }
 
@@ -434,75 +329,59 @@ static const char FAKE_DAP[] =
     "done\n";
 
 /* The fake frames of both backends: step at /src/a.c:14 and start without a source. */
-static void assert_fake_frames(const BredEditor* ed) {
-    SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->thread_count);
-    SUMMA_TEST_ASSERT_EQ(2, ed->dbg->active_thread_id);
-    SUMMA_TEST_ASSERT_EQ_STR("worker", ed->dbg->threads[1].name);
-    SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->frame_count);
-    SUMMA_TEST_ASSERT_EQ_STR("step", ed->dbg->frames[0].func);
-    SUMMA_TEST_ASSERT_EQ_STR("/src/a.c", ed->dbg->frames[0].raw_file);
-    SUMMA_TEST_ASSERT_EQ(14u, ed->dbg->frames[0].line);
-    SUMMA_TEST_ASSERT_EQ(3u, ed->dbg->frames[0].col);
-    SUMMA_TEST_ASSERT(ed->dbg->frames[0].addr == 0xffffffff81000010ULL);
-    SUMMA_TEST_ASSERT_EQ_STR("start", ed->dbg->frames[1].func);
-    SUMMA_TEST_ASSERT_EQ_STR("", ed->dbg->frames[1].raw_file);
+static void assert_fake_frames(DbgEnvPtr env) {
+    assert_eval(env,
+                "(2 (1 2) \"worker\")",
+                "(list (active-thread) (map (lambda (t) (field t 'id)) (dbg/threads))"
+                "      (field (cadr (dbg/threads)) 'name))");
+    assert_eval(env,
+                "((\"step\" \"/src/a.c\") (\"start\" \"\"))",
+                "(map (lambda (f) (list (frame-func f) (frame-raw-file f))) (frame-list))");
+    assert_eval(
+        env, "(14 3 #t)", "(list (frame-line (top)) (frame-col (top)) (= (frame-address (top)) #xffffffff81000010))");
 }
 
 /* What both fakes answer about memory and code. */
 static void assert_fake_inspection(DbgEnvPtr env) {
-    BredEditor* ed       = &env->ed;
-    char        out[256] = {0};
     assert_eval(env, "\"43\"", "(dbg/eval \"n + 1\")");
-    SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(dbg/eval \"nope\")", out, sizeof(out)));
-    SUMMA_TEST_ASSERT(strstr(out, "No symbol") != nullptr);
+    assert_eval_fails(env, "No symbol", "(dbg/eval \"nope\")");
     assert_eval(env, "#u8(65 66 239)", "(dbg/mem \"&n\" 3)");
-    SUMMA_TEST_ASSERT(ed->dbg->mem.base_addr == 0x1000u);
-    SUMMA_TEST_ASSERT(bred_dbg_refresh_disasm(ed, 0xffffffff81000010ULL, 8u));
-    SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->disasm_count);
-    SUMMA_TEST_ASSERT(ed->dbg->disasm[0].is_pc && !ed->dbg->disasm[1].is_pc);
-    SUMMA_TEST_ASSERT_EQ_STR("ret", ed->dbg->disasm[1].text);
-    SUMMA_TEST_ASSERT(bred_dbg_send_console(ed, "print n"));
+    assert_eval(env, "4096", "(memory-address)");
+    assert_eval(env,
+                "((#t . \"nop\") (#f . \"ret\"))",
+                "(begin (show-tab! 'disassembly)"
+                "       (map (lambda (l) (cons (= (car l) (frame-address (top))) (cdr l))) (disassembly)))");
+    assert_true(env, "(send-console! \"print n\")");
 }
 
 /* Both fakes step once, then exit with status 7. */
 static void assert_fake_run(DbgEnvPtr env) {
-    BredEditor*    ed  = &env->ed;
-    const uint64_t seq = ed->dbg->stop_seq;
-    assert_eval(env, "#t", "(dbg/step-over!)");
-    SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
-    SUMMA_TEST_ASSERT(ed->dbg->stop_seq == seq + 1u);
-    SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_STEP, ed->dbg->stop_reason);
+    assert_moves(env, "(dbg/step-over!)", "stopped");
+    assert_eval(env, "step", "(stop-reason)");
     assert_eval(env, "(#f \"stopped\")", "(let ((ok (dbg/step-out!))) (list ok (dbg/state)))");
-    assert_eval(env, "#t", "(dbg/continue!)");
-    SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_EXITED));
-    SUMMA_TEST_ASSERT_EQ(7, ed->dbg->exit_code);
-    assert_eval(env, "#t", "(dbg/stop!)");
+    assert_moves(env, "(dbg/continue!)", "exited");
+    assert_eval(env, "7", "(exit-code)");
+    assert_true(env, "(dbg/stop!)");
     assert_eval(env, "\"idle\"", "(dbg/state)");
 }
 
 /* A program that is missing, a debugger that dies or does not exist, and closing the editor on a live session. */
-static void assert_fake_failures(BredDbgBackendKind kind, const char* script, const char* spawn_error) {
+static void assert_fake_failures(const char* backend, const char* script, const char* spawn_error) {
     char log[BRED_PATH_CAP];
     SCOPED_ENV(env) {
-        BredEditor*         ed  = &env->ed;
-        BredDbgLaunchConfig cfg = fake_config(kind, script, "/missing", log, sizeof(log));
-        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_ERROR, ed->dbg->state);
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->last_error, "no such file") != nullptr);
+        SUMMA_TEST_ASSERT(!fake_launch(env, backend, script, "/missing", "", log));
+        assert_eval(env, "(\"error\" #t)", "(list (dbg/state) (has? (dbg/last-error) \"no such file\"))");
 
-        cfg = fake_config(kind, script, "/src/a", log, sizeof(log));
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
-        SUMMA_TEST_ASSERT(!bred_dbg_step_into(ed));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_EXITED, ed->dbg->state);
-        SUMMA_TEST_ASSERT_EQ(5, ed->dbg->exit_code);
+        SUMMA_TEST_ASSERT(fake_launch(env, backend, script, "/src/a", "", log));
+        SUMMA_TEST_ASSERT(dbg_poll_until(env, "stopped"));
+        assert_eval(env, "(#f \"exited\" 5)", "(let ((ok (dbg/step-into!))) (list ok (dbg/state) (exit-code)))");
 
-        snprintf(cfg.backend_exe, sizeof(cfg.backend_exe), "/nonexistent/x");
-        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ_STR(spawn_error, ed->dbg->last_error);
+        assert_eval(env, "#f", "(launch-config! (config \"/src/a\" backend \"/nonexistent/x\"))");
+        char out[256];
+        SUMMA_TEST_ASSERT(dbg_eval(env, "(string->symbol (dbg/last-error))", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(strstr(out, spawn_error) != nullptr);
 
-        cfg = fake_config(kind, script, "/src/a", log, sizeof(log));
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT(fake_launch(env, backend, script, "/src/a", "", log));
     }
 }
 
@@ -510,57 +389,52 @@ static void test_dap_session(void) {
     char log[BRED_PATH_CAP];
     char real[BRED_PATH_CAP];
     char alias[BRED_PATH_CAP];
-    tmp_path(real, sizeof(real), "real.c");
-    tmp_path(alias, sizeof(alias), "alias.c");
-    write_file(real, "", 0644);
+    dbg_tmp_path(real, sizeof(real), "real.c");
+    dbg_tmp_path(alias, sizeof(alias), "alias.c");
+    dbg_write_file(real, "", 0644);
     SUMMA_TEST_ASSERT_EQ(0, symlink(real, alias));
     SCOPED_ENV(env) {
-        BredEditor*         ed  = &env->ed;
-        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_DAP, FAKE_DAP, "/src/a", log, sizeof(log));
-        snprintf(cfg.args, sizeof(cfg.args), "--fast  1");
         /* The adapter knows the file only by its other name, and cannot place the second breakpoint. */
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, alias, 14u, "n > 1") != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, alias, 99u, nullptr) != 0u);
-        SUMMA_TEST_ASSERT(
-            bred_dbg_set_breakpoint_enabled(ed, bred_dbg_add_breakpoint(ed, alias, 20u, nullptr), false));
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ_STR("", ed->dbg->last_error);
-        SUMMA_TEST_ASSERT_EQ_STR("LLDB", ed->dbg->backend_label);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_DAP, ed->dbg->active_backend_kind);
-        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_BREAKPOINT, ed->dbg->stop_reason);
-        SUMMA_TEST_ASSERT(ed->dbg->bps[0].verified && !ed->dbg->bps[1].verified);
+        dbg_define(env, "alias", alias);
+        assert_true(env, "(set-breakpoint-condition! (add-breakpoint! alias 14) \"n > 1\" #f)");
+        assert_true(env, "(dbg/toggle-breakpoint! alias 99)");
+        assert_true(env, "(enable-breakpoint! (add-breakpoint! alias 20) #f)");
+        SUMMA_TEST_ASSERT(fake_launch(env, "dap", FAKE_DAP, "/src/a", "--fast  1", log));
+        assert_eval(env, "(\"\" \"LLDB\")", "(list (dbg/last-error) (backend-label))");
+        SUMMA_TEST_ASSERT(dbg_poll_until(env, "stopped"));
+        assert_eval(env,
+                    "(breakpoint #t #f)",
+                    "(list (stop-reason) (breakpoint-verified? (bp 0)) (breakpoint-verified? (bp 1)))");
         SUMMA_TEST_ASSERT(file_contains(log, "\"args\":[\"--fast\",\"1\"]"));
         SUMMA_TEST_ASSERT(file_contains(log, "[{\"line\":14,\"condition\":\"n > 1\"},{\"line\":99}]"));
-        assert_fake_frames(ed);
+        assert_fake_frames(env);
 
-        SUMMA_TEST_ASSERT_EQ(3u, ed->dbg->local_count);
-        SUMMA_TEST_ASSERT_EQ(42, ed->dbg->locals[0].scalar.i64);
-        BredDbgVar* const point = &ed->dbg->locals[1];
-        SUMMA_TEST_ASSERT(bred_dbg_expand_var(ed, point));
-        SUMMA_TEST_ASSERT_EQ(2u, point->child_count);
-        SUMMA_TEST_ASSERT_EQ_STR("(p).x", point->children[0].eval_expr);
-        SUMMA_TEST_ASSERT_EQ_STR("p.q", point->children[1].eval_expr);
-        SUMMA_TEST_ASSERT(!point->children[0].has_children && point->children[1].has_children);
-        BredDbgVar* const array = &ed->dbg->locals[2];
-        SUMMA_TEST_ASSERT(bred_dbg_expand_var(ed, array));
-        SUMMA_TEST_ASSERT_EQ(40u, array->total_children);
-        SUMMA_TEST_ASSERT(array->has_more_pages);
-        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, array));
-        SUMMA_TEST_ASSERT_EQ_STR("(a)[32]", array->children[0].eval_expr);
+        assert_eval(env, "((n p a) 42)", "(list (names) (var-scalar (local 'n)))");
+        assert_eval(
+            env,
+            "((\"(p).x\" #f) (\"p.q\" #t))",
+            "(begin (toggle-var! (local 'p))"
+            "  (map (lambda (v) (list (var-expr v) (and (var-expandable? v) #t))) (var-children (local 'p))))");
+        assert_eval(env,
+                    "(40 #t \"(a)[32]\")",
+                    "(begin (toggle-var! (local 'a))"
+                    "  (let ((more (and (var-more? (local 'a)) #t)))"
+                    "    (turn-page! (local 'a) 1)"
+                    "    (list (var-total (local 'a)) more (var-expr (child (local 'a) 0)))))");
 
         assert_fake_inspection(env);
         assert_fake_run(env);
-        SUMMA_TEST_ASSERT(!ed->dbg->bps[0].verified);
+        assert_eval(env, "#f", "(breakpoint-verified? (bp 0))");
     }
     SCOPED_ENV(env) {
         /* gdb is told which protocol to speak. */
-        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_DAP, FAKE_DAP, "/src/a", log, sizeof(log));
-        tmp_path(cfg.backend_exe, sizeof(cfg.backend_exe), "fake-gdb");
-        tmp_path(log, sizeof(log), "fake-gdb.log");
-        write_file(cfg.backend_exe, FAKE_DAP, 0755);
-        SUMMA_TEST_ASSERT(bred_dbg_launch(&env->ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ_STR("GDB-DAP", env->ed.dbg->backend_label);
+        char exe[BRED_PATH_CAP];
+        dbg_tmp_path(exe, sizeof(exe), "fake-gdb");
+        dbg_tmp_path(log, sizeof(log), "fake-gdb.log");
+        dbg_write_file(exe, FAKE_DAP, 0755);
+        dbg_define(env, "exe", exe);
+        assert_true(env, "(launch-config! (config \"/src/a\" \"dap\" exe))");
+        assert_eval(env, "\"GDB-DAP\"", "(backend-label)");
         SUMMA_TEST_ASSERT(file_contains(log, "argv -i dap\n"));
     }
     (void)unlink(alias);
@@ -568,7 +442,7 @@ static void test_dap_session(void) {
 }
 
 static void test_dap_failures(void) {
-    assert_fake_failures(BRED_DBG_BACKEND_DAP, FAKE_DAP, "failed to spawn dap adapter: /nonexistent/x");
+    assert_fake_failures("dap", FAKE_DAP, "failed to spawn dap adapter: /nonexistent/x");
 }
 
 static void test_lldb_cli_parsers(void) {
@@ -671,20 +545,15 @@ static const char FAKE_LLDB[] =
 static void test_lldb_cli_session(void) {
     char log[BRED_PATH_CAP];
     SCOPED_ENV(env) {
-        BredEditor*         ed  = &env->ed;
-        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_LLDB_CLI, FAKE_LLDB, "/src/a b", log, sizeof(log));
-        snprintf(cfg.args, sizeof(cfg.args), "--fast 1");
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "/src/a.c", 14u, "s == \"x\"") != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "/src/a.c", 99u, nullptr) != 0u);
-        SUMMA_TEST_ASSERT(
-            bred_dbg_set_breakpoint_enabled(ed, bred_dbg_add_breakpoint(ed, "/src/a.c", 20u, nullptr), false));
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ_STR("", ed->dbg->last_error);
-        SUMMA_TEST_ASSERT_EQ_STR("LLDB", ed->dbg->backend_label);
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_LLDB_CLI, ed->dbg->active_backend_kind);
-        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_BREAKPOINT, ed->dbg->stop_reason);
-        SUMMA_TEST_ASSERT(ed->dbg->bps[0].verified && !ed->dbg->bps[1].verified);
+        assert_true(env, "(set-breakpoint-condition! (add-breakpoint! \"/src/a.c\" 14) \"s == \\\"x\\\"\" #f)");
+        assert_true(env, "(dbg/toggle-breakpoint! \"/src/a.c\" 99)");
+        assert_true(env, "(enable-breakpoint! (add-breakpoint! \"/src/a.c\" 20) #f)");
+        SUMMA_TEST_ASSERT(fake_launch(env, "lldb-cli", FAKE_LLDB, "/src/a b", "--fast 1", log));
+        assert_eval(env, "(\"\" \"LLDB\")", "(list (dbg/last-error) (backend-label))");
+        SUMMA_TEST_ASSERT(dbg_poll_until(env, "stopped"));
+        assert_eval(env,
+                    "(breakpoint #t #f)",
+                    "(list (stop-reason) (breakpoint-verified? (bp 0)) (breakpoint-verified? (bp 1)))");
         SUMMA_TEST_ASSERT(file_contains(log,
                                         "target create \"/src/a b\"\nbreakpoint delete -f\n"
                                         "breakpoint set --file \"/src/a.c\" --line 14\n"
@@ -692,15 +561,14 @@ static void test_lldb_cli_session(void) {
                                         "breakpoint set --file \"/src/a.c\" --line 99\n"
                                         "breakpoint set --file \"/src/a.c\" --line 20\nbreakpoint disable 4\n"
                                         "process launch -- --fast 1\n"));
-        assert_fake_frames(ed);
+        assert_fake_frames(env);
 
-        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->local_count);
-        SUMMA_TEST_ASSERT_EQ(42, ed->dbg->locals[0].scalar.i64);
-        BredDbgVar* const point = &ed->dbg->locals[1];
-        SUMMA_TEST_ASSERT(bred_dbg_expand_var(ed, point));
-        SUMMA_TEST_ASSERT_EQ(2u, point->child_count);
-        SUMMA_TEST_ASSERT_EQ_STR("(p).x", point->children[0].eval_expr);
-        SUMMA_TEST_ASSERT(point->children[1].has_children);
+        assert_eval(env, "((n p) 42)", "(list (names) (var-scalar (local 'n)))");
+        assert_eval(
+            env,
+            "((\"(p).x\" #f) (\"(p).q\" #t))",
+            "(begin (toggle-var! (local 'p))"
+            "  (map (lambda (v) (list (var-expr v) (and (var-expandable? v) #t))) (var-children (local 'p))))");
 
         assert_fake_inspection(env);
         assert_eval(env, "(\"0x3\" #f)", "(list (dbg/reg \"rip\") (dbg/reg \"nope\"))");
@@ -709,7 +577,7 @@ static void test_lldb_cli_session(void) {
 }
 
 static void test_lldb_cli_failures(void) {
-    assert_fake_failures(BRED_DBG_BACKEND_LLDB_CLI, FAKE_LLDB, "failed to spawn lldb: /nonexistent/x");
+    assert_fake_failures("lldb-cli", FAKE_LLDB, "failed to spawn lldb: /nonexistent/x");
 }
 
 /* ── Daybreak ────────────────────────────────────────────────────────────── */
@@ -797,29 +665,19 @@ static void make_day_project(DbgEnvPtr env, const char* dir) {
         snprintf(path, sizeof(path), "%.300s/%s", dir, FILES[i].path);
         snprintf(expr, sizeof(expr), "(bred/make-directory! \"%.*s\")", (int)(strrchr(path, '/') - path), path);
         assert_eval(env, "#t", expr);
-        write_file(path, FILES[i].text, FILES[i].mode);
+        dbg_write_file(path, FILES[i].text, FILES[i].mode);
     }
-}
-
-static const char* shown_local(const BredDbgState* dbg, const char* name) {
-    for (size_t i = 0; i < dbg->local_count; ++i) {
-        if (strcmp(dbg->locals[i].name, name) == 0)
-            return dbg->locals[i].display_val;
-    }
-    return "<missing>";
 }
 
 static void test_daybreak_builds_and_debugs_source(void) {
     char              dir[BRED_PATH_CAP], path[BRED_PATH_CAP], log[BRED_PATH_CAP], expr[2u * BRED_PATH_CAP];
-    char              out[256]  = {0};
     const char* const old_path  = getenv("PATH");
     char* const       saved     = strdup(old_path ? old_path : "/usr/bin:/bin");
     const char* const old_tmp   = getenv("TEST_TMPDIR");
     char* const       saved_tmp = old_tmp ? strdup(old_tmp) : nullptr;
-    tmp_path(dir, sizeof(dir), "day_project");
+    dbg_tmp_path(dir, sizeof(dir), "day_project");
     snprintf(log, sizeof(log), "%.300s/bin/tools.log", dir);
     SCOPED_ENV(env) {
-        BredEditor* ed = &env->ed;
         make_day_project(env, dir);
         char search[8192];
         snprintf(search, sizeof(search), "%.300s/bin:%s", dir, saved);
@@ -828,17 +686,15 @@ static void test_daybreak_builds_and_debugs_source(void) {
         (void)setenv("BRED_DAYBREAK_EXE", path, 1);
         (void)setenv("TEST_TMPDIR", dir, 1);
         (void)setenv("DAY_MODULE", "/built/elsewhere/main.day", 1);
-        snprintf(expr, sizeof(expr), "(bred/load-file \"%.300s/day.scm\")", dir);
-        SUMMA_TEST_ASSERT(bred_editor_eval_cstr(ed, expr, out, sizeof(out)));
-
-        BredDbgLaunchConfig cfg = {0};
-        bred_dbg_config_set_backend(&cfg, "day");
-        snprintf(cfg.program, sizeof(cfg.program), "%.300s/app/src/main.day", dir);
-        snprintf(cfg.daybreak_include_dir, sizeof(cfg.daybreak_include_dir), "/extra");
-        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, cfg.program, 2u, nullptr) != 0u);
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ_STR("", ed->dbg->last_error);
-        SUMMA_TEST_ASSERT_EQ_STR("DAY", ed->dbg->backend_label);
+        dbg_define(env, "dir", dir);
+        assert_true(env,
+                    "(begin (bred/load-file (string-append dir \"/day.scm\"))"
+                    "       (define main (string-append dir \"/app/src/main.day\"))"
+                    "       (define (day-config file) (list (cons 'program file) (cons 'backend \"day\") (cons "
+                    "'include-dir \"/extra\")))"
+                    "       (dbg/toggle-breakpoint! main 2)"
+                    "       (launch-config! (day-config main)))");
+        assert_eval(env, "(\"\" \"DAY\")", "(list (dbg/last-error) (backend-label))");
         SUMMA_TEST_ASSERT_EQ(1u, count_builds(dir));
 
         /* The compiler, then cc on what it wrote, then the debugger on that. */
@@ -854,32 +710,27 @@ static void test_daybreak_builds_and_debugs_source(void) {
         assert_eval(env, "#t", "(begin (import (scheme file)) (file-exists? day-program))");
 
         /* The breakpoint goes by the only module with the same name. */
-        SUMMA_TEST_ASSERT_EQ_STR("/built/elsewhere/main.day", ed->dbg->bps[0].remote_file);
+        assert_eval(env, "\"/built/elsewhere/main.day\"", "(field (car (dbg/adapter-breakpoints)) 'file)");
 
-        SUMMA_TEST_ASSERT_EQ(9u, ed->dbg->local_count);
-        SUMMA_TEST_ASSERT_EQ_STR("Mode.Active", shown_local(ed->dbg, "mode"));
-        SUMMA_TEST_ASSERT_EQ_STR("\"a, \\\"b\\\"\" (len=6)", shown_local(ed->dbg, "s"));
-        SUMMA_TEST_ASSERT_EQ_STR("<null>", shown_local(ed->dbg, "nil"));
-        SUMMA_TEST_ASSERT_EQ_STR("[0, 1, 4, 9, 16, 25, 36, 49, ...]", shown_local(ed->dbg, "xs"));
-        SUMMA_TEST_ASSERT_EQ_STR("DbIntList[len=0]", shown_local(ed->dbg, "none"));
-        SUMMA_TEST_ASSERT_EQ_STR("DbIntList[len=2]", shown_local(ed->dbg, "torn"));
-        SUMMA_TEST_ASSERT_EQ_STR("SummaArray[len=3]", shown_local(ed->dbg, "arr"));
-        SUMMA_TEST_ASSERT_EQ_STR("SummaArray[len=4]", shown_local(ed->dbg, "flat"));
-        SUMMA_TEST_ASSERT_EQ_STR("7", shown_local(ed->dbg, "n"));
+        assert_eval(env, "(mode s nil xs none torn arr flat n)", "(names)");
+        assert_eval(env,
+                    "(\"Mode.Active\" \"\"a, \\\"b\\\"\" (len=6)\" \"<null>\" \"[0, 1, 4, 9, 16, 25, 36, 49, ...]\""
+                    " \"DbIntList[len=0]\" \"DbIntList[len=2]\" \"SummaArray[len=3]\" \"SummaArray[len=4]\" \"7\")",
+                    "(map var-display (local-list))");
 
         assert_eval(env, "#t", "(dbg/stop!)");
         SUMMA_TEST_ASSERT_EQ(0u, count_builds(dir));
 
         /* A failed build says why, reaches no debugger, and leaves nothing behind. */
-        snprintf(cfg.program, sizeof(cfg.program), "%.300s/app/src/broken.day", dir);
-        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_ERROR, ed->dbg->state);
-        SUMMA_TEST_ASSERT(strstr(ed->dbg->last_error, "daybreak emit failed: broken.day:1: bad syntax") != nullptr);
+        assert_eval(env,
+                    "(#f \"error\" #t)",
+                    "(let ((ok (launch-config! (day-config (string-append dir \"/app/src/broken.day\")))))"
+                    "  (list ok (dbg/state)"
+                    "        (has? (dbg/last-error) \"daybreak emit failed: broken.day:1: bad syntax\")))");
         SUMMA_TEST_ASSERT_EQ(0u, count_builds(dir));
 
         /* Closing the editor removes the build of a session that is still open. */
-        snprintf(cfg.program, sizeof(cfg.program), "%.300s/app/src/main.day", dir);
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        assert_true(env, "(launch-config! (day-config main))");
         SUMMA_TEST_ASSERT_EQ(1u, count_builds(dir));
     }
     SUMMA_TEST_ASSERT_EQ(0u, count_builds(dir));
@@ -895,38 +746,34 @@ static void test_daybreak_builds_and_debugs_source(void) {
 
 /* Programs without a map do not load the library, and "daybreak" is no backend of its own. */
 static void test_daybreak_stays_out_of_other_sessions(void) {
+    char program[BRED_PATH_CAP];
     char path[BRED_PATH_CAP];
     SCOPED_ENV(env) {
-        BredEditor*         ed  = &env->ed;
-        BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_MOCK};
-        snprintf(cfg.program, sizeof(cfg.program), "/x/prog");
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        assert_true(env, "(mock!)");
         assert_eval(env, "(#f #f)", "(list (dbg/daybreak-active?) (dbg/daybreak-enum-name \"Mode\" 1))");
-        SUMMA_TEST_ASSERT(ed->dbg->daybreak == nullptr);
-        bred_dbg_config_set_backend(&cfg, "daybreak");
-        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_AUTO, cfg.backend);
+        assert_eval(env, "\"auto\"", "(canonical-backend \"daybreak\")");
 
         /* A map next to the program is found by itself; one that was asked for must load. */
-        cfg.backend = BRED_DBG_BACKEND_MOCK;
-        tmp_path(cfg.program, sizeof(cfg.program), "mapped");
-        snprintf(path, sizeof(path), "%.400s.daymap.json", cfg.program);
-        write_file(path, "{\"modules\": [\"/x/main.day\"]}", 0644);
-        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
-        assert_eval(env, "#t", "(dbg/daybreak-active?)");
-        snprintf(cfg.daybreak_map, sizeof(cfg.daybreak_map), "/nonexistent.json");
-        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
-        SUMMA_TEST_ASSERT_EQ_STR("failed to load daymap: /nonexistent.json", ed->dbg->last_error);
+        dbg_tmp_path(program, sizeof(program), "mapped");
+        snprintf(path, sizeof(path), "%.400s.daymap.json", program);
+        dbg_write_file(path, "{\"modules\": [\"/x/main.day\"]}", 0644);
+        dbg_define(env, "program", program);
+        assert_eval(
+            env, "(#t #t)", "(let ((ok (dbg/launch! program \"\" \"mock\"))) (list ok (dbg/daybreak-active?)))");
+        assert_eval(env,
+                    "(#f \"failed to load daymap: /nonexistent.json\")",
+                    "(let ((ok (launch-config! (config program \"mock\" #f (cons 'map \"/nonexistent.json\")))))"
+                    "  (list ok (dbg/last-error)))");
     }
 }
 
 static void test_backend_auto_select(void) {
-    char               exe[BRED_PATH_CAP] = {0};
-    BredDbgBackendKind k                  = bred_dbg_select_backend(BRED_DBG_BACKEND_AUTO, exe, sizeof(exe));
 #if defined(__APPLE__)
-    SUMMA_TEST_ASSERT(k == BRED_DBG_BACKEND_DAP || k == BRED_DBG_BACKEND_LLDB_CLI);
-    SUMMA_TEST_ASSERT(exe[0] != '\0');
-#else
-    (void)k;
+    SCOPED_ENV(env) {
+        assert_true(env,
+                    "(let ((found (find-backend \"auto\")))"
+                    "  (and (member (car found) '(\"dap\" \"lldb-cli\")) (string? (cdr found))))");
+    }
 #endif
 }
 

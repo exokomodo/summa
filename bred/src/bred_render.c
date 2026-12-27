@@ -1,6 +1,4 @@
-#include <bred/bred_dbg.h>
 #include <bred/bred_dbg_sourcemap.h>
-#include <bred/bred_dbg_ui.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_popup.h>
 #include <bred/bred_syntax.h>
@@ -37,26 +35,6 @@ static const char* bred_mini_prompt(const BredEditor* ed) {
         return "Eval: ";
     case BRED_MINI_QREPL_FROM:
         return ed->qrepl_regex ? "Query replace regexp: " : "Query replace: ";
-    case BRED_MINI_DBG_LAUNCH:
-        return "Debug launch (program [args] or target): ";
-    case BRED_MINI_DBG_ATTACH:
-        return "Debug attach PID: ";
-    case BRED_MINI_DBG_BP_COND:
-        return "BP condition (prefix scm: for Scheme): ";
-    case BRED_MINI_DBG_WATCH:
-        return "Watch expr: ";
-    case BRED_MINI_DBG_SCHEME_WATCH:
-        return "Scheme watch expr: ";
-    case BRED_MINI_DBG_EVAL:
-        return "Debug eval (scm: or C expr): ";
-    case BRED_MINI_DBG_MEM_ADDR:
-        return "Memory address expr: ";
-    case BRED_MINI_DBG_PAIR_ARRAY:
-        return "Pair dynamic array (ptr len): ";
-    case BRED_MINI_DBG_GOTO_INDEX:
-        return "Jump to array index: ";
-    case BRED_MINI_DBG_PAGE_SIZE:
-        return "Array page size (4-256): ";
     default:
         return "";
     }
@@ -399,49 +377,47 @@ static void bred_draw_runs(const BredEditor*   ed,
         free(near);
 }
 
-static void bred_draw_line_slice(const BredEditor*   ed,
-                                 KmDrawList*         dl,
-                                 const BredTheme*    th,
-                                 const BredBuffer*   buf,
-                                 const BredSpanList* spans,
-                                 size_t              col_start,
-                                 size_t              col_end,
-                                 float               text_x,
-                                 float               ly,
-                                 float               scale,
-                                 float               char_w,
-                                 float               glyph_h,
-                                 bool                has_region,
-                                 size_t              rl0,
-                                 size_t              rc0,
-                                 size_t              rl1,
-                                 size_t              rc1,
-                                 bool                has_paren,
-                                 bool                p_mismatch,
-                                 size_t              line_idx,
-                                 size_t              p_src_line,
-                                 size_t              p_src_col,
-                                 size_t              p_dst_line,
-                                 size_t              p_dst_col,
-                                 bool                draw_cursor,
-                                 bool                active,
-                                 size_t              cursor_col,
-                                 bool                has_dbg_span,
-                                 size_t              dbg_col0,
-                                 size_t              dbg_col1,
-                                 bool                dbg_span_top,
-                                 const SummaRegex*   search_re) {
+static void bred_draw_line_slice(const BredEditor*       ed,
+                                 KmDrawList*             dl,
+                                 const BredTheme*        th,
+                                 const BredBuffer*       buf,
+                                 const BredSpanList*     spans,
+                                 size_t                  col_start,
+                                 size_t                  col_end,
+                                 float                   text_x,
+                                 float                   ly,
+                                 float                   scale,
+                                 float                   char_w,
+                                 float                   glyph_h,
+                                 bool                    has_region,
+                                 size_t                  rl0,
+                                 size_t                  rc0,
+                                 size_t                  rl1,
+                                 size_t                  rc1,
+                                 bool                    has_paren,
+                                 bool                    p_mismatch,
+                                 size_t                  line_idx,
+                                 size_t                  p_src_line,
+                                 size_t                  p_src_col,
+                                 size_t                  p_dst_line,
+                                 size_t                  p_dst_col,
+                                 bool                    draw_cursor,
+                                 bool                    active,
+                                 size_t                  cursor_col,
+                                 const BredDbgLineMarks* marks,
+                                 const SummaRegex*       search_re) {
     const BredLine* line = &buf->lines[line_idx];
     bred_draw_runs(ed, dl, th, buf, line_idx, spans, col_start, col_end, text_x, ly, scale, char_w, glyph_h, true);
-    if (has_dbg_span && dbg_col1 > dbg_col0) {
-        size_t ds = dbg_col0 < col_start ? col_start : dbg_col0;
-        size_t de = dbg_col1 > col_end ? col_end : dbg_col1;
+    if (marks->has_span) {
+        size_t ds = marks->col_start < col_start ? col_start : marks->col_start;
+        size_t de = marks->col_end > col_end ? col_end : marks->col_end;
         if (de > ds) {
             float   x0  = bred_col_x(ed, buf, line_idx, col_start, ds, text_x, char_w);
             float   x1  = bred_col_x(ed, buf, line_idx, col_start, de, text_x, char_w);
-            KmColor sbg = dbg_span_top ? km_color_lerp(th->dbg_pc_bg, th->dbg_pc_fg, 0.35f) : th->dbg_frame_bg;
+            KmColor sbg = marks->is_pc_span ? km_color_lerp(th->dbg_pc_bg, th->dbg_pc_fg, 0.35f) : th->dbg_frame_bg;
             km_draw_rect(dl, (KmRect){x0, ly - 1.0f, x1 - x0, glyph_h + 2.0f}, sbg);
-            km_draw_rect(dl, (KmRect){x0, ly + glyph_h, x1 - x0, 1.5f}, dbg_span_top ? th->dbg_pc_fg : th->accent);
+            km_draw_rect(
+                dl, (KmRect){x0, ly + glyph_h, x1 - x0, 1.5f}, marks->is_pc_span ? th->dbg_pc_fg : th->accent);
         }
     }
     if (has_region && line_idx >= rl0 && line_idx <= rl1) {
@@ -550,32 +526,30 @@ static void bred_draw_gutter_decorations(const BredEditor*        ed,
                                          float                    text_area_x,
                                          float                    ly,
                                          size_t                   line_idx,
-                                         const BredDbgBreakpoint* dbg_bp,
-                                         bool                     is_pc_top,
-                                         bool                     is_pc_caller,
+                                         const BredDbgLineMarks*  marks,
                                          bool                     has_diag,
                                          const char*              diag_mark,
                                          KmColor                  diag_fg) {
     char lnum[32];
     snprintf(lnum, sizeof(lnum), "%*zu", gm->digits, line_idx + 1u);
     bred_draw_str(ed, dl, lnum, text_area_x + gm->lnum_x_off, ly, gm->scale, has_diag ? diag_fg : th->gutter_fg);
-    if (dbg_bp) {
-        float   bx = text_area_x + gm->bp_cx_off;
-        float   by = ly + gm->glyph_h * 0.5f;
-        float   br = gm->bp_r;
-        KmColor bc = !dbg_bp->enabled
-                         ? th->dbg_bp_disabled_fg
-                         : (dbg_bp->condition[0] ? th->dbg_bp_cond_fg
-                                                 : (dbg_bp->verified ? th->dbg_bp_fg : th->dbg_bp_disabled_fg));
-        if (dbg_bp->enabled)
+    if (marks->breakpoint != BRED_DBG_MARK_NONE) {
+        const float   bx      = text_area_x + gm->bp_cx_off;
+        const float   by      = ly + gm->glyph_h * 0.5f;
+        const float   br      = gm->bp_r;
+        const bool    enabled = marks->breakpoint != BRED_DBG_MARK_DISABLED;
+        const KmColor bc      = marks->breakpoint == BRED_DBG_MARK_BREAKPOINT  ? th->dbg_bp_fg
+                                : marks->breakpoint == BRED_DBG_MARK_CONDITION ? th->dbg_bp_cond_fg
+                                                                               : th->dbg_bp_disabled_fg;
+        if (enabled)
             km_draw_circle(dl, bx, by, br, bc);
         else
             km_draw_circle_lines(dl, bx, by, br, 1.5f, bc);
     }
-    if (is_pc_top || is_pc_caller) {
+    if (marks->is_pc || marks->is_frame) {
         float   ax = text_area_x + gm->gutter_w - 8.0f;
         float   ay = ly + gm->glyph_h * 0.5f;
-        KmColor ac = is_pc_top ? th->dbg_pc_fg : th->accent;
+        KmColor ac = marks->is_pc ? th->dbg_pc_fg : th->accent;
         km_draw_triangle(dl, ax - 4.0f, ay - 4.0f, ax + 3.0f, ay, ax - 4.0f, ay + 4.0f, ac);
     }
     if (has_diag) {
@@ -727,25 +701,19 @@ static void bred_render_pane(
         }
 
         if (!ed->soft_wrap) {
-            float                    ly           = text_area.y + 4.0f + (float)vis_row * line_h;
-            bool                     is_pc_top    = false;
-            bool                     is_pc_caller = false;
-            const BredDbgBreakpoint* dbg_bp =
-                ed->dbg ? bred_dbg_breakpoint_at_line(ed->dbg, buf->path[0] ? buf->path : buf->name, line_idx + 1u)
-                        : nullptr;
-            if (ed->dbg) {
-                (void)bred_dbg_buffer_line_role(ed->dbg, buf, line_idx + 1u, &is_pc_top, &is_pc_caller);
-            }
+            float            ly    = text_area.y + 4.0f + (float)vis_row * line_h;
+            BredDbgLineMarks marks = {};
+            (void)bred_dbg_line_marks(ed, buf, line_idx + 1u, &marks);
             if (diag) {
                 km_draw_rect(
                     dl, (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h}, diag_bg);
                 km_draw_rect(dl, (KmRect){text_area.x, ly - 1.0f, 3.0f, line_h}, diag_fg);
             }
-            if (is_pc_top) {
+            if (marks.is_pc) {
                 km_draw_rect(dl,
                              (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
                              th->dbg_pc_bg);
-            } else if (is_pc_caller) {
+            } else if (marks.is_frame) {
                 km_draw_rect(dl,
                              (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
                              th->dbg_frame_bg);
@@ -755,27 +723,11 @@ static void bred_render_pane(
                              (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
                              th->current_line_bg);
             }
-            bred_draw_gutter_decorations(ed,
-                                         dl,
-                                         th,
-                                         &gm,
-                                         text_area.x,
-                                         ly,
-                                         line_idx,
-                                         dbg_bp,
-                                         is_pc_top,
-                                         is_pc_caller,
-                                         diag != nullptr,
-                                         diag_mark,
-                                         diag_fg);
+            bred_draw_gutter_decorations(
+                ed, dl, th, &gm, text_area.x, ly, line_idx, &marks, diag != nullptr, diag_mark, diag_fg);
 
-            size_t dbg_col0     = 0u;
-            size_t dbg_col1     = 0u;
-            bool   dbg_span_top = false;
-            bool   has_dbg_span = ed->dbg && bred_dbg_buffer_active_span(
-                                                 ed->dbg, buf, line_idx + 1u, &dbg_col0, &dbg_col1, &dbg_span_top);
-            size_t col_start    = pane->scroll_col;
-            size_t col_end      = bred_buffer_visible_col(buf, line_idx, col_start, visible_cols) + 1u;
+            size_t col_start = pane->scroll_col;
+            size_t col_end   = bred_buffer_visible_col(buf, line_idx, col_start, visible_cols) + 1u;
             bool   draw_cursor =
                 (line_idx == pane->cursor_line && pane->cursor_col >= col_start && pane->cursor_col < col_end);
             bred_draw_line_slice(ed,
@@ -805,10 +757,7 @@ static void bred_render_pane(
                                  draw_cursor,
                                  active,
                                  pane->cursor_col,
-                                 has_dbg_span,
-                                 dbg_col0,
-                                 dbg_col1,
-                                 dbg_span_top,
+                                 &marks,
                                  search_re);
             bred_draw_buttons(ed, dl, th, buf, line_idx, col_start, col_end, text_x, ly, char_w, glyph_h);
             vis_row++;
@@ -820,27 +769,20 @@ static void bred_render_pane(
                 chunks++;
             }
             for (size_t ch = 0; ch < chunks && vis_row < visible_lines; ++ch) {
-                float                    ly           = text_area.y + 4.0f + (float)vis_row * line_h;
-                bool                     is_pc_top    = false;
-                bool                     is_pc_caller = false;
-                const BredDbgBreakpoint* dbg_bp =
-                    (ch == 0 && ed->dbg)
-                        ? bred_dbg_breakpoint_at_line(ed->dbg, buf->path[0] ? buf->path : buf->name, line_idx + 1u)
-                        : nullptr;
-                if (ed->dbg) {
-                    (void)bred_dbg_buffer_line_role(ed->dbg, buf, line_idx + 1u, &is_pc_top, &is_pc_caller);
-                }
+                float            ly    = text_area.y + 4.0f + (float)vis_row * line_h;
+                BredDbgLineMarks marks = {};
+                (void)bred_dbg_line_marks(ed, buf, line_idx + 1u, &marks);
                 if (diag) {
                     km_draw_rect(dl,
                                  (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
                                  diag_bg);
                     km_draw_rect(dl, (KmRect){text_area.x, ly - 1.0f, 3.0f, line_h}, diag_fg);
                 }
-                if (is_pc_top) {
+                if (marks.is_pc) {
                     km_draw_rect(dl,
                                  (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
                                  th->dbg_pc_bg);
-                } else if (is_pc_caller) {
+                } else if (marks.is_frame) {
                     km_draw_rect(dl,
                                  (KmRect){text_area.x + gutter_w, ly - 1.0f, text_area.w - gutter_w - sb_w, line_h},
                                  th->dbg_frame_bg);
@@ -851,30 +793,14 @@ static void bred_render_pane(
                                  th->current_line_bg);
                 }
                 if (ch == 0) {
-                    bred_draw_gutter_decorations(ed,
-                                                 dl,
-                                                 th,
-                                                 &gm,
-                                                 text_area.x,
-                                                 ly,
-                                                 line_idx,
-                                                 dbg_bp,
-                                                 is_pc_top,
-                                                 is_pc_caller,
-                                                 diag != nullptr,
-                                                 diag_mark,
-                                                 diag_fg);
+                    bred_draw_gutter_decorations(
+                        ed, dl, th, &gm, text_area.x, ly, line_idx, &marks, diag != nullptr, diag_mark, diag_fg);
                 }
-                size_t dbg_col0     = 0u;
-                size_t dbg_col1     = 0u;
-                bool   dbg_span_top = false;
-                bool   has_dbg_span = ed->dbg && bred_dbg_buffer_active_span(
-                                                     ed->dbg, buf, line_idx + 1u, &dbg_col0, &dbg_col1, &dbg_span_top);
-                size_t col_start    = ch * visible_cols;
-                size_t col_end      = col_start + visible_cols;
-                bool   is_last      = (ch + 1u == chunks);
-                bool   draw_cursor  = (line_idx == pane->cursor_line && pane->cursor_col >= col_start &&
-                                       (pane->cursor_col < col_end || (is_last && pane->cursor_col == col_end)));
+                size_t col_start   = ch * visible_cols;
+                size_t col_end     = col_start + visible_cols;
+                bool   is_last     = (ch + 1u == chunks);
+                bool   draw_cursor = (line_idx == pane->cursor_line && pane->cursor_col >= col_start &&
+                                      (pane->cursor_col < col_end || (is_last && pane->cursor_col == col_end)));
                 bred_draw_line_slice(ed,
                                      dl,
                                      th,
@@ -902,10 +828,7 @@ static void bred_render_pane(
                                      draw_cursor,
                                      active,
                                      pane->cursor_col,
-                                     has_dbg_span,
-                                     dbg_col0,
-                                     dbg_col1,
-                                     dbg_span_top,
+                                     &marks,
                                      search_re);
                 bred_draw_buttons(ed, dl, th, buf, line_idx, col_start, col_end, text_x, ly, char_w, glyph_h);
                 vis_row++;
@@ -1359,8 +1282,6 @@ void bred_editor_render_to_list(BredEditor* ed, KmEngine* engine, KmDrawList* dl
         km_draw_rect(dl, drop, (KmColor){th.accent.r, th.accent.g, th.accent.b, 64u});
         km_draw_rect_lines(dl, drop, 2.0f, th.accent);
     }
-    bred_dbg_toolbar_render(ed, dl, &th);
-    bred_dbg_sidebar_render(ed, dl, &th);
 
     if (bred_minibuffer_is_fuzzy(ed) && ed->mini_cand_count > 0) {
         size_t max_rows = 6u;

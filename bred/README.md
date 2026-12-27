@@ -249,7 +249,6 @@ Every command still registered in C (`REGS[]` in `src/bred_editor.c`), and why:
 | Help            | `theme-toggle`, `text-scale-increase`, `text-scale-decrease`, `text-scale-reset`, `toggle-word-wrap`                                                                                                                                                                                                                                                                                                                                                                                  | Rendering: theme colors, font rebaking, and line wrapping                                                                              |
 | Help            | `keyboard-quit`                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Input decoding: cancels whatever key sequence, prompt, or search is in progress                                                        |
 | Modes           | `show-paren-mode`                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Rendering and the highlighter: paren matching runs every frame; syntax modes are [#371](https://github.com/exokomodo/summa/issues/371) |
-| Debugger        | `dbg-start`, `dbg-attach`, `dbg-continue`, `dbg-pause`, `dbg-step-over`, `dbg-step-into`, `dbg-step-out`, `dbg-restart`, `dbg-stop`, `dbg-toggle-breakpoint`, `dbg-bp-condition`, `dbg-add-watch`, `dbg-add-scheme-watch`, `dbg-eval`, `dbg-toggle-sidebar`, `dbg-toggle-sidebar-side`, `dbg-toggle-toolbar`, `dbg-console`, `dbg-output`, `dbg-mem-view`, `dbg-focus-sidebar`, `dbg-load-config`, `dbg-pair-array`, `dbg-unpair-array`, `dbg-clear-array-pairs`, `dbg-set-page-size` | Tracked in [#376](https://github.com/exokomodo/summa/issues/376)                                                                       |
 | Git             | `bagit`, `bagit-status`, `bagit-refresh`, `bagit-log`, `bagit-diff`, `bagit-process`                                                                                                                                                                                                                                                                                                                                                                                                  | Tracked in [#372](https://github.com/exokomodo/summa/issues/372)                                                                       |
 | Bible           | `bible`, `bible-goto`, `bible-translation`, `bible-add-translation`, `bible-link`, `bible-unlink`, `bible-download`, `bible-search`, `bible-load-local`                                                                                                                                                                                                                                                                                                                               | Tracked in [#373](https://github.com/exokomodo/summa/issues/373)                                                                       |
 
@@ -262,24 +261,29 @@ Bred includes a zero-dependency, cross-platform visual debugger inspired by
 - **macOS backends**: `dap` via `xcrun -f lldb-dap` (default when available) and `lldb-cli`
   fallback (`/usr/bin/lldb`).
 - **Your own**: a backend can be written in Scheme and registered with `dbg/register-adapter!`, without recompiling;
-  `gdb-mi`, `dap`, and `lldb-cli` are written that way. See "Debug adapters" in `lisp/EXTENDING.md`.
+  all of those here are written that way. See "Debug adapters" in `lisp/EXTENDING.md`.
 - **Headless / CI backend**: built-in `mock` backend for deterministic UI, Scheme watch,
   DRON, and MCP tests.
 
 ### Toolbar & Mouse Ergonomics
 
-When a debug session starts, Bred docks a VS Code-style control bar along the top of the
-editor viewport (auto-shown while active, toggleable via `M-x dbg-toggle-toolbar` /
-`C-c d t`) with crisp vector icons for **Continue/Pause**, **Step Over**, **Step Into**,
-**Step Out**, **Restart**, **Stop**, and **Toggle Sidebar**, plus a live status pill
-showing `<backend> | <target> | <state>`.
+The debugger's interface is Scheme on the window, face, and mode APIs, in `lisp/bred/debug-ui.sld`, and so is the
+session behind it, in `debug-session.sld`. Only running Scheme programs under the debugger and mapping sources stay in
+C (`bred_dbg_scheme_backend.c` and `bred_dbg_sourcemap.c`).
+
+Starting a session opens two windows. One is a line of buttons along the top (toggled with `M-x dbg-toggle-toolbar` /
+`C-c d t`): **Continue/Pause**, **Over**, **Into**, **Out**, **Restart**, **Stop**, and **Sidebar**, with a status line
+that reads `<backend> | <target> | <state>`. The other is the inspector sidebar (`C-c d v`).
 
 - **Source gutter**: left-click toggles a breakpoint, `Shift`-click enables/disables it,
   and right-click opens the condition prompt (prefix `scm:` for a Scheme condition).
-- **Inspector sidebar**: drag the vertical divider to resize (15%–60%), scroll with the
-  mouse wheel, switch tabs (`Inspect`, `Regs`, `Mem`, `Disasm`, `Con`), expand/collapse
+- **Inspector sidebar**: a window like any other, so drag its divider to resize and scroll with the
+  mouse wheel. Click to switch tabs (`Inspect`, `Regs`, `Mem`, `Disasm`, `Con`), expand/collapse
   struct locals, promote locals to watches (`+W`), cycle formats (`a`/`d`/`x`/`b`/`s`),
   jump to stack frames, and toggle/delete breakpoints.
+- **Sidebar keys** (`M-x dbg-focus-sidebar`): `n`/`p` move, `RET` opens the row, `1`–`4` switch tabs, `+`/`S` add a
+  watch, `/` changes the number format, `a`/`u` pair and unpair a dynamic array, `[`/`]` turn its pages, `t` toggles a
+  breakpoint, `d` deletes a watch or breakpoint, and `ESC` goes back.
 - **Hover/point preview**: clicking an identifier while paused echoes its value.
 
 ### Debugger Keybindings
