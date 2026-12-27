@@ -49,9 +49,9 @@ typedef enum {
 
 typedef enum {
     BRED_DBG_BACKEND_AUTO = 0,
-    BRED_DBG_BACKEND_GDB_MI, /* the adapter in bred/lisp/bred/debug-gdb-mi.sld */
-    BRED_DBG_BACKEND_DAP,
-    BRED_DBG_BACKEND_LLDB_CLI,
+    BRED_DBG_BACKEND_GDB_MI,   /* the adapter in bred/lisp/bred/debug-gdb-mi.sld */
+    BRED_DBG_BACKEND_DAP,      /* debug-dap.sld */
+    BRED_DBG_BACKEND_LLDB_CLI, /* debug-lldb-cli.sld */
     BRED_DBG_BACKEND_SCHEME,
     BRED_DBG_BACKEND_MOCK,
     BRED_DBG_BACKEND_ADAPTER, /* registered with dbg/register-adapter! */

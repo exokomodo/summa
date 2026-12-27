@@ -88,11 +88,30 @@ static struct BredDbgAdapter* adapter_find(const BredDbgState* dbg, const char* 
     return a;
 }
 
+/* The import that registers an adapter that ships with bred, or null. */
+static const char* adapter_shipped(const char* name) {
+    static const struct {
+        const char* name;
+        const char* import;
+    } SHIPPED[] = {
+        {"gdb-mi", "(import (bred debug-gdb-mi))"},
+        {"dap", "(import (bred debug-dap))"},
+        {"gdb-dap", "(import (bred debug-dap))"},
+        {"lldb-cli", "(import (bred debug-lldb-cli))"},
+    };
+    for (size_t i = 0; i < sizeof(SHIPPED) / sizeof(SHIPPED[0]); ++i) {
+        if (strcmp(SHIPPED[i].name, name) == 0)
+            return SHIPPED[i].import;
+    }
+    return nullptr;
+}
+
 bool bred_dbg_adapter_available(BredDbgState* dbg, const char* name) {
     if (adapter_find(dbg, name))
         return true;
-    BredEditor* ed = dbg->host_editor;
-    if (strcmp(name, "gdb-mi") != 0)
+    BredEditor*       ed     = dbg->host_editor;
+    const char* const import = adapter_shipped(name);
+    if (!import)
         return false;
     if (!ed || !ed->scheme) {
         snprintf(dbg->last_error, sizeof(dbg->last_error), "the %s debugger needs the Scheme runtime", name);
@@ -100,9 +119,8 @@ bool bred_dbg_adapter_available(BredDbgState* dbg, const char* name) {
     }
     /* Not from init.scm, so that it works under `bred -q` and costs nothing until it is used. */
     char err[200] = {0};
-    if (!km_cartridge_eval_with_bindings(
-            ed->scheme, nullptr, 0u, "(import (bred debug-gdb-mi))", nullptr, 0u, err, sizeof(err)))
-        snprintf(dbg->last_error, sizeof(dbg->last_error), "cannot load (bred debug-gdb-mi): %s", err);
+    if (!km_cartridge_eval_with_bindings(ed->scheme, nullptr, 0u, import, nullptr, 0u, err, sizeof(err)))
+        snprintf(dbg->last_error, sizeof(dbg->last_error), "cannot load the %.40s debugger: %s", name, err);
     return adapter_find(dbg, name) != nullptr;
 }
 
@@ -334,6 +352,9 @@ static void adapter_fill_var(BredDbgVar* var, const KmHostValue* v) {
         var->has_children   = true;
         var->total_children = (size_t)children;
     }
+    var->var_ref = host_ref_u64(v, "ref");
+    if (var->var_ref > 0u)
+        var->has_children = true;
     bred_dbg_parse_value_meta(var);
 }
 
@@ -378,14 +399,15 @@ static const char* adapter_val_kind_name(BredDbgValKind kind) {
 }
 
 static bool adapter_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar* var) {
-    if (!var || !var->eval_expr[0])
+    if (!var || (!var->eval_expr[0] && var->var_ref == 0u))
         return false;
     const size_t psize = var->page_size ? var->page_size : bred_dbg_page_size(dbg);
-    KmHostValue  arg   = km_host_list_new(7u);
+    KmHostValue  arg   = km_host_list_new(8u);
     host_put(&arg, "name", km_host_string_dup(var->name));
     host_put(&arg, "expr", km_host_string_dup(var->eval_expr));
     host_put(&arg, "type", km_host_string_dup(var->type_name));
     host_put(&arg, "kind", km_host_symbol_dup(adapter_val_kind_name(var->val_kind)));
+    host_put(&arg, "ref", km_host_int((int64_t)var->var_ref));
     host_put(&arg, "child-count", km_host_int((int64_t)var->total_children));
     host_put(&arg, "start", km_host_int((int64_t)var->page_offset));
     host_put(&arg, "count", km_host_int((int64_t)psize));
@@ -394,6 +416,8 @@ static bool adapter_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar
     if (ok) {
         const KmHostValue children = host_ref(&res, "children");
         const uint64_t    total    = host_ref_u64(&res, "child-count");
+        const KmHostValue start    = host_ref(&res, "start");
+        const KmHostValue more     = host_ref(&res, "more");
         size_t            count    = 0u;
         BredDbgVar*       vars     = adapter_make_vars(&children, &count);
         if (vars) {
@@ -404,9 +428,13 @@ static bool adapter_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar
         }
         if (total > 0u)
             var->total_children = (size_t)total;
-        var->page_size      = psize;
-        var->has_more_pages = var->total_children > 0u ? var->page_offset + var->child_count < var->total_children
-                                                       : var->child_count >= psize;
+        if (start.kind == KM_HOST_INT && start.as.integer >= 0)
+            var->page_offset = (size_t)start.as.integer;
+        var->page_size = psize;
+        if (var->total_children > 0u)
+            var->has_more_pages = var->page_offset + var->child_count < var->total_children;
+        else
+            var->has_more_pages = more.kind == KM_HOST_BOOL ? more.as.boolean : var->child_count >= psize;
     }
     km_host_value_free(&res);
     km_host_value_free(&arg);
@@ -591,8 +619,22 @@ static void adapter_destroy(BredDbgBackend* be) {
         .destroy           = adapter_destroy,     \
     }
 
-static const BredDbgBackendVTable ADAPTER_VT = BRED_ADAPTER_VT("adapter", BRED_DBG_BACKEND_ADAPTER);
-static const BredDbgBackendVTable GDB_MI_VT  = BRED_ADAPTER_VT("gdb-mi", BRED_DBG_BACKEND_GDB_MI);
+static const BredDbgBackendVTable* adapter_vtable(BredDbgBackendKind kind) {
+    static const BredDbgBackendVTable ADAPTER  = BRED_ADAPTER_VT("adapter", BRED_DBG_BACKEND_ADAPTER);
+    static const BredDbgBackendVTable GDB_MI   = BRED_ADAPTER_VT("gdb-mi", BRED_DBG_BACKEND_GDB_MI);
+    static const BredDbgBackendVTable DAP      = BRED_ADAPTER_VT("dap", BRED_DBG_BACKEND_DAP);
+    static const BredDbgBackendVTable LLDB_CLI = BRED_ADAPTER_VT("lldb-cli", BRED_DBG_BACKEND_LLDB_CLI);
+    switch (kind) {
+    case BRED_DBG_BACKEND_GDB_MI:
+        return &GDB_MI;
+    case BRED_DBG_BACKEND_DAP:
+        return &DAP;
+    case BRED_DBG_BACKEND_LLDB_CLI:
+        return &LLDB_CLI;
+    default:
+        return &ADAPTER;
+    }
+}
 
 BredDbgBackend*
 bred_dbg_adapter_backend_create(BredDbgState* dbg, const char* name, BredDbgBackendKind kind, const char* exe) {
@@ -610,7 +652,7 @@ bred_dbg_adapter_backend_create(BredDbgState* dbg, const char* name, BredDbgBack
         free(ctx);
         return nullptr;
     }
-    be->vt  = kind == BRED_DBG_BACKEND_GDB_MI ? &GDB_MI_VT : &ADAPTER_VT;
+    be->vt  = adapter_vtable(kind);
     be->ctx = ctx;
     snprintf(ctx->exe, sizeof(ctx->exe), "%s", exe ? exe : "");
     snprintf(dbg->backend_label, sizeof(dbg->backend_label), "%s", adapter->label);
@@ -636,7 +678,7 @@ bool bred_scm_dbg_register_adapter(
         return false;
     }
     BredDbgBackendKind builtin = BRED_DBG_BACKEND_AUTO;
-    if (bred_dbg_backend_from_name(name, &builtin) && strcmp(name, "gdb-mi") != 0) {
+    if (bred_dbg_backend_from_name(name, &builtin) && !adapter_shipped(name)) {
         snprintf(err, err_cap, "dbg/register-adapter!: \"%s\" already names a backend built into bred", name);
         return false;
     }
@@ -782,14 +824,14 @@ bool bred_scm_dbg_adapter_breakpoints(
 bool bred_scm_dbg_breakpoint_verified(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     if (argc < 1u || argv[0].kind != KM_HOST_INT) {
-        snprintf(err, err_cap, "dbg/breakpoint-verified! expects a breakpoint id");
+        snprintf(err, err_cap, "dbg/breakpoint-verified! expects a breakpoint id, then an optional boolean");
         return false;
     }
     const BredEditor* ed    = ud;
     bool              found = false;
     for (size_t i = 0; ed->dbg && i < ed->dbg->bp_count; ++i) {
         if ((int64_t)ed->dbg->bps[i].id == argv[0].as.integer) {
-            ed->dbg->bps[i].verified = true;
+            ed->dbg->bps[i].verified = argc < 2u || host_truthy(&argv[1]);
             found                    = true;
         }
     }

@@ -69,6 +69,7 @@ void bred_project_free(struct BredEditor* ed);
 
 /* Scheme primitives, registered in bred_scheme.c. */
 bool bred_scm_file_attributes(size_t, const KmHostValue*, KmHostValue*, char*, size_t, void*);
+bool bred_scm_file_truename(size_t, const KmHostValue*, KmHostValue*, char*, size_t, void*);
 bool bred_scm_make_directory(size_t, const KmHostValue*, KmHostValue*, char*, size_t, void*);
 bool bred_scm_delete_file(size_t, const KmHostValue*, KmHostValue*, char*, size_t, void*);
 bool bred_scm_set_diagnostics(size_t, const KmHostValue*, KmHostValue*, char*, size_t, void*);
