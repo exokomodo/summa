@@ -1,5 +1,3 @@
-#include <bred/bred_dbg.h>
-#include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_extension.h>
 #include <bred/bred_kernel.h>
 #include <bred/bred_scheme.h>
@@ -105,6 +103,110 @@ static bool bred_k_save_file(void* ptr, const char* path, char* err_buf, size_t 
     return true;
 }
 
+/* Evaluates expr with the debugger's settings procedures in scope; settings is what the expression sees as such. */
+static bool
+bred_k_debugger_eval(const BredEditor* ed, const char* call, const KmHostValue* settings, KmHostValue* out) {
+    char expr[160];
+    snprintf(expr, sizeof(expr), "((eval '%s (environment '(bred debug-ui)))%s)", call, settings ? " settings" : "");
+    const KmHostBinding binding  = {.name = "settings", .value = settings ? *settings : km_host_nil()};
+    char                err[256] = {0};
+    return ed->scheme && km_cartridge_eval_with_bindings_value(
+                             ed->scheme, &binding, settings ? 1u : 0u, expr, out, nullptr, 0u, err, sizeof(err));
+}
+
+/* The key of an alist entry, or null. An entry whose value is a list arrives as a list that starts with the key. */
+static const char* bred_k_entry_key(const KmHostValue* v) {
+    const KmHostValue* const key = v->kind == KM_HOST_PAIR                            ? v->as.pair.car
+                                   : v->kind == KM_HOST_LIST && v->as.list.count > 0u ? &v->as.list.items[0]
+                                                                                      : nullptr;
+    return key && key->kind == KM_HOST_SYMBOL ? key->as.string : nullptr;
+}
+
+/* An alist becomes a map and any other list a list. */
+static SummaDron bred_k_dron_from_host(const KmHostValue* v) {
+    switch (v->kind) {
+    case KM_HOST_BOOL:
+        return summa_dron_make_bool(v->as.boolean);
+    case KM_HOST_INT:
+        return summa_dron_make_int(v->as.integer);
+    case KM_HOST_FLOAT:
+        return summa_dron_make_float(v->as.floating);
+    case KM_HOST_STRING:
+        return summa_dron_make_string(v->as.string);
+    case KM_HOST_LIST:
+        break;
+    default:
+        return summa_dron_make_list();
+    }
+    if (v->as.list.count > 0u && bred_k_entry_key(&v->as.list.items[0])) {
+        SummaDron map = summa_dron_make_map();
+        for (size_t i = 0; i < v->as.list.count; ++i) {
+            const KmHostValue* const item = &v->as.list.items[i];
+            const char* const        key  = bred_k_entry_key(item);
+            if (!key)
+                continue;
+            KmHostValue rest = *item;
+            if (item->kind == KM_HOST_LIST) {
+                rest.as.list.items++;
+                rest.as.list.count--;
+            } else {
+                rest = *item->as.pair.cdr;
+            }
+            summa_dron_map_set(&map, summa_dron_make_keyword(key), bred_k_dron_from_host(&rest));
+        }
+        return map;
+    }
+    SummaDron list = summa_dron_make_list();
+    for (size_t i = 0; i < v->as.list.count; ++i)
+        summa_dron_list_push(&list, bred_k_dron_from_host(&v->as.list.items[i]));
+    return list;
+}
+
+static char* bred_k_slice_dup(const char* data, size_t len) {
+    char* s = malloc(len + 1u);
+    if (!s)
+        return nullptr;
+    if (len > 0u)
+        memcpy(s, data, len);
+    s[len] = '\0';
+    return s;
+}
+
+static KmHostValue bred_k_host_from_dron(const SummaDron* d) {
+    switch (d->type) {
+    case SummaDronBool:
+        return km_host_bool(d->as.boolean);
+    case SummaDronInt:
+        return km_host_int(d->as.integer);
+    case SummaDronFloat:
+        return km_host_float(d->as.floating);
+    case SummaDronString:
+        return km_host_string_take(bred_k_slice_dup(d->as.slice.data, d->as.slice.len));
+    case SummaDronList: {
+        KmHostValue list = km_host_list_new(d->as.list.len);
+        for (size_t i = 0; i < d->as.list.len; ++i)
+            km_host_list_push(&list, bred_k_host_from_dron(&d->as.list.items[i]));
+        return list;
+    }
+    case SummaDronMap: {
+        KmHostValue alist = km_host_list_new(d->as.map.len);
+        for (size_t i = 0; i < d->as.map.len; ++i) {
+            const SummaDron* key = &d->as.map.entries[i].key;
+            if (key->type != SummaDronKeyword)
+                continue;
+            char* name = bred_k_slice_dup(key->as.slice.data, key->as.slice.len);
+            km_host_list_push(&alist,
+                              km_host_pair_new(km_host_symbol_dup(name ? name : ""),
+                                               bred_k_host_from_dron(&d->as.map.entries[i].value)));
+            free(name);
+        }
+        return alist;
+    }
+    default:
+        return km_host_bool(false);
+    }
+}
+
 static bool bred_k_serialize(const void* ptr, char** out_text, size_t* out_len) {
     const BredKernelState* st = ptr;
     if (!st || !out_text)
@@ -120,67 +222,10 @@ static bool bred_k_serialize(const void* ptr, char** out_text, size_t* out_len) 
         summa_dron_list_push(&blist, m);
     }
     summa_dron_map_set(&root, summa_dron_make_keyword("buffers"), blist);
-    if (st->editor.dbg) {
-        const BredDbgState* dbg = st->editor.dbg;
-        SummaDron           dm  = summa_dron_make_map();
-        summa_dron_map_set(
-            &dm, summa_dron_make_keyword("sidebar_visible"), summa_dron_make_bool(dbg->sidebar_visible));
-        summa_dron_map_set(&dm, summa_dron_make_keyword("sidebar_ratio"), summa_dron_make_float(dbg->sidebar_ratio));
-        summa_dron_map_set(
-            &dm, summa_dron_make_keyword("sidebar_dock_left"), summa_dron_make_bool(dbg->sidebar_dock_left));
-
-        SummaDron bps = summa_dron_make_list();
-        for (size_t i = 0; i < dbg->bp_count; ++i) {
-            const BredDbgBreakpoint* bp = &dbg->bps[i];
-            SummaDron                bm = summa_dron_make_map();
-            summa_dron_map_set(&bm, summa_dron_make_keyword("file"), summa_dron_make_string(bp->file));
-            summa_dron_map_set(&bm, summa_dron_make_keyword("line"), summa_dron_make_int((int64_t)bp->line));
-            summa_dron_map_set(&bm, summa_dron_make_keyword("condition"), summa_dron_make_string(bp->condition));
-            summa_dron_map_set(&bm, summa_dron_make_keyword("scheme"), summa_dron_make_bool(bp->is_scheme_cond));
-            summa_dron_map_set(&bm, summa_dron_make_keyword("enabled"), summa_dron_make_bool(bp->enabled));
-            summa_dron_list_push(&bps, bm);
-        }
-        summa_dron_map_set(&dm, summa_dron_make_keyword("breakpoints"), bps);
-
-        SummaDron ws = summa_dron_make_list();
-        for (size_t i = 0; i < dbg->watch_count; ++i) {
-            const BredDbgWatch* w  = &dbg->watches[i];
-            SummaDron           wm = summa_dron_make_map();
-            summa_dron_map_set(&wm,
-                               summa_dron_make_keyword("kind"),
-                               summa_dron_make_string(w->kind == BRED_DBG_WATCH_SCHEME ? "scheme" : "native"));
-            summa_dron_map_set(&wm, summa_dron_make_keyword("expr"), summa_dron_make_string(w->expr));
-            summa_dron_list_push(&ws, wm);
-        }
-        summa_dron_map_set(&dm, summa_dron_make_keyword("watches"), ws);
-
-        SummaDron sms = summa_dron_make_list();
-        for (size_t i = 0; i < dbg->source_map_count; ++i) {
-            const BredDbgSourceMapRule* r  = &dbg->source_maps[i];
-            SummaDron                   sm = summa_dron_make_map();
-            summa_dron_map_set(&sm, summa_dron_make_keyword("target"), summa_dron_make_string(r->target));
-            summa_dron_map_set(&sm, summa_dron_make_keyword("local"), summa_dron_make_string(r->local));
-            summa_dron_list_push(&sms, sm);
-        }
-        summa_dron_map_set(&dm, summa_dron_make_keyword("source_maps"), sms);
-        summa_dron_map_set(
-            &dm, summa_dron_make_keyword("array_page_size"), summa_dron_make_int((int64_t)bred_dbg_page_size(dbg)));
-        SummaDron pairs = summa_dron_make_list();
-        for (size_t i = 0; i < dbg->array_assoc_count; ++i) {
-            const BredDbgArrayAssoc* a  = &dbg->array_assocs[i];
-            SummaDron                am = summa_dron_make_map();
-            summa_dron_map_set(&am,
-                               summa_dron_make_keyword("kind"),
-                               summa_dron_make_string(a->kind == BRED_DBG_ARRAY_ASSOC_TYPE ? "type" : "expr"));
-            summa_dron_map_set(&am, summa_dron_make_keyword("parent_type"), summa_dron_make_string(a->parent_type));
-            summa_dron_map_set(&am, summa_dron_make_keyword("ptr"), summa_dron_make_string(a->ptr_name));
-            summa_dron_map_set(&am, summa_dron_make_keyword("len"), summa_dron_make_string(a->len_name));
-            summa_dron_map_set(&am, summa_dron_make_keyword("scope_func"), summa_dron_make_string(a->scope_func));
-            summa_dron_list_push(&pairs, am);
-        }
-        summa_dron_map_set(&dm, summa_dron_make_keyword("array_pairs"), pairs);
-        summa_dron_map_set(&root, summa_dron_make_keyword("debugger"), dm);
-    }
+    KmHostValue settings = km_host_nil();
+    if (bred_k_debugger_eval(&st->editor, "debugger-settings", nullptr, &settings))
+        summa_dron_map_set(&root, summa_dron_make_keyword("debugger"), bred_k_dron_from_host(&settings));
+    km_host_value_free(&settings);
     SummaDron            t   = summa_dron_make_tagged("BredSession", root);
     SummaDronBytesResult res = summa_dron_format_text(&t, true);
     summa_dron_free(&t);
@@ -196,17 +241,6 @@ static bool bred_k_serialize(const void* ptr, char** out_text, size_t* out_len) 
     if (out_len)
         *out_len = res.buffer.len;
     summa_dron_buffer_free(&res.buffer);
-    return true;
-}
-
-static bool bred_dron_copy_str(const SummaDron* val, char* out, size_t cap) {
-    if (!val || !out || cap == 0u || val->type != SummaDronString || !val->as.slice.data)
-        return false;
-    size_t n = val->as.slice.len;
-    if (n >= cap)
-        n = cap - 1u;
-    memcpy(out, val->as.slice.data, n);
-    out[n] = '\0';
     return true;
 }
 
@@ -227,108 +261,11 @@ static bool bred_k_deserialize(void* ptr, const char* text, char* err_buf, size_
     if (root->type == SummaDronMap) {
         const SummaDron* dm = summa_dron_map_get_keyword(root, "debugger");
         if (dm && dm->type == SummaDronMap) {
-            BredDbgState* dbg = bred_dbg_ensure(&st->editor);
-            if (dbg) {
-                const SummaDron* sv = summa_dron_map_get_keyword(dm, "sidebar_visible");
-                if (sv && sv->type == SummaDronBool)
-                    dbg->sidebar_visible = sv->as.boolean;
-                const SummaDron* sr = summa_dron_map_get_keyword(dm, "sidebar_ratio");
-                if (sr && sr->type == SummaDronFloat)
-                    dbg->sidebar_ratio = (float)sr->as.floating;
-                const SummaDron* sl = summa_dron_map_get_keyword(dm, "sidebar_dock_left");
-                if (sl && sl->type == SummaDronBool)
-                    dbg->sidebar_dock_left = sl->as.boolean;
-
-                const SummaDron* bps = summa_dron_map_get_keyword(dm, "breakpoints");
-                if (bps && bps->type == SummaDronList) {
-                    for (size_t i = 0; i < bps->as.list.len; ++i) {
-                        const SummaDron* bm = &bps->as.list.items[i];
-                        if (bm->type != SummaDronMap)
-                            continue;
-                        char             file[BRED_PATH_CAP]      = {0};
-                        char             cond[BRED_DBG_VALUE_CAP] = {0};
-                        const SummaDron* fv                       = summa_dron_map_get_keyword(bm, "file");
-                        const SummaDron* lv                       = summa_dron_map_get_keyword(bm, "line");
-                        const SummaDron* cv                       = summa_dron_map_get_keyword(bm, "condition");
-                        const SummaDron* scv                      = summa_dron_map_get_keyword(bm, "scheme");
-                        const SummaDron* env                      = summa_dron_map_get_keyword(bm, "enabled");
-                        if (!bred_dron_copy_str(fv, file, sizeof(file)) || !lv || lv->type != SummaDronInt ||
-                            lv->as.integer <= 0)
-                            continue;
-                        (void)bred_dron_copy_str(cv, cond, sizeof(cond));
-                        uint32_t id = bred_dbg_add_breakpoint(&st->editor, file, (size_t)lv->as.integer, nullptr);
-                        if (id != 0u) {
-                            if (cond[0])
-                                (void)bred_dbg_set_breakpoint_condition(
-                                    &st->editor, id, cond, scv && scv->type == SummaDronBool && scv->as.boolean);
-                            if (env && env->type == SummaDronBool)
-                                (void)bred_dbg_set_breakpoint_enabled(&st->editor, id, env->as.boolean);
-                        }
-                    }
-                }
-
-                const SummaDron* ws = summa_dron_map_get_keyword(dm, "watches");
-                if (ws && ws->type == SummaDronList) {
-                    for (size_t i = 0; i < ws->as.list.len; ++i) {
-                        const SummaDron* wm = &ws->as.list.items[i];
-                        if (wm->type != SummaDronMap)
-                            continue;
-                        char kind[32]            = {0};
-                        char expr[BRED_PATH_CAP] = {0};
-                        (void)bred_dron_copy_str(summa_dron_map_get_keyword(wm, "kind"), kind, sizeof(kind));
-                        if (!bred_dron_copy_str(summa_dron_map_get_keyword(wm, "expr"), expr, sizeof(expr)) ||
-                            !expr[0])
-                            continue;
-                        BredDbgWatchKind wk =
-                            (strcmp(kind, "scheme") == 0) ? BRED_DBG_WATCH_SCHEME : BRED_DBG_WATCH_NATIVE;
-                        (void)bred_dbg_add_watch(&st->editor, wk, expr);
-                    }
-                }
-
-                const SummaDron* sms = summa_dron_map_get_keyword(dm, "source_maps");
-                if (sms && sms->type == SummaDronList) {
-                    for (size_t i = 0; i < sms->as.list.len; ++i) {
-                        const SummaDron* sm = &sms->as.list.items[i];
-                        if (sm->type != SummaDronMap)
-                            continue;
-                        char target[BRED_PATH_CAP] = {0};
-                        char local[BRED_PATH_CAP]  = {0};
-                        if (bred_dron_copy_str(summa_dron_map_get_keyword(sm, "target"), target, sizeof(target)) &&
-                            bred_dron_copy_str(summa_dron_map_get_keyword(sm, "local"), local, sizeof(local))) {
-                            (void)bred_dbg_sourcemap_add(&st->editor, target, local);
-                        }
-                    }
-                }
-
-                const SummaDron* ps = summa_dron_map_get_keyword(dm, "array_page_size");
-                if (ps && ps->type == SummaDronInt && ps->as.integer >= 4 && ps->as.integer <= 256) {
-                    bred_dbg_set_page_size(&st->editor, (size_t)ps->as.integer);
-                }
-
-                const SummaDron* ap = summa_dron_map_get_keyword(dm, "array_pairs");
-                if (ap && ap->type == SummaDronList) {
-                    for (size_t i = 0; i < ap->as.list.len; ++i) {
-                        const SummaDron* am = &ap->as.list.items[i];
-                        if (am->type != SummaDronMap)
-                            continue;
-                        char kind[16]                  = {0};
-                        char ptype[BRED_DBG_SHORT_CAP] = {0};
-                        char ptr[BRED_DBG_VALUE_CAP]   = {0};
-                        char len[BRED_DBG_VALUE_CAP]   = {0};
-                        char scope[BRED_DBG_SHORT_CAP] = {0};
-                        (void)bred_dron_copy_str(summa_dron_map_get_keyword(am, "kind"), kind, sizeof(kind));
-                        (void)bred_dron_copy_str(summa_dron_map_get_keyword(am, "parent_type"), ptype, sizeof(ptype));
-                        if (!bred_dron_copy_str(summa_dron_map_get_keyword(am, "ptr"), ptr, sizeof(ptr)) ||
-                            !bred_dron_copy_str(summa_dron_map_get_keyword(am, "len"), len, sizeof(len)))
-                            continue;
-                        (void)bred_dron_copy_str(summa_dron_map_get_keyword(am, "scope_func"), scope, sizeof(scope));
-                        if (strcmp(kind, "type") == 0 && ptype[0])
-                            (void)bred_dbg_pair_array_fields(&st->editor, ptype, ptr, len);
-                        else
-                            (void)bred_dbg_pair_array_expr(&st->editor, ptr, len, scope);
-                    }
-                }
-            }
+            KmHostValue settings = bred_k_host_from_dron(dm);
+            KmHostValue done     = km_host_nil();
+            (void)bred_k_debugger_eval(&st->editor, "restore-debugger-settings!", &settings, &done);
+            km_host_value_free(&settings);
+            km_host_value_free(&done);
         }
     }
     summa_dron_free(&res.value);
@@ -448,14 +385,16 @@ static void bred_k_tick_and_draw(void* ptr, KmPaneSurface* surf, float dt, const
     bred_editor_ensure_layout(&st->editor);
     bred_editor_update(&st->editor, &ed_in);
     bred_editor_render_to_list(&st->editor, st->host_engine, &surf->dl, ed_vp);
-    const BredBuffer* ab = bred_editor_active_buffer(&st->editor);
-    if (bred_dbg_is_active(&st->editor)) {
+    const BredBuffer* ab        = bred_editor_active_buffer(&st->editor);
+    char              state[16] = {0};
+    if (st->editor.scheme && km_cartridge_eval(st->editor.scheme, "(dbg/state)", state, sizeof(state), nullptr, 0u) &&
+        (strcmp(state, "launching") == 0 || strcmp(state, "running") == 0 || strcmp(state, "stopped") == 0)) {
         snprintf(surf->status_line,
                  sizeof(surf->status_line),
                  "bred %s | %zu buffers | dbg:%s",
                  ab ? ab->name : "*scratch*",
                  st->editor.buffer_count,
-                 bred_dbg_state_name(st->editor.dbg->state));
+                 state);
     } else {
         snprintf(surf->status_line,
                  sizeof(surf->status_line),

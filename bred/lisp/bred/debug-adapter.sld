@@ -1,4 +1,5 @@
-; What the debug adapters that drive a debugger process share.
+; What debug adapters share: reading what bred and a debugger tell them, finding programs, and driving a debugger
+; process.
 (define-library (bred debug-adapter)
   (export field
           ref
@@ -10,6 +11,12 @@
           quoted
           bytes->text
           child-expr
+          find-first
+          filter
+          env
+          file?
+          program?
+          in-path
           make-debugger
           debugger-running?
           debugger-start!
@@ -19,8 +26,10 @@
           debugger-poll!
           debugger-kill!)
   (import (scheme base)
+          (scheme process-context)
           (scheme time)
-          (bred core))
+          (bred core)
+          (summa regex))
   (begin
     ; ── Values ──
 
@@ -79,6 +88,39 @@
               ((not (eq? kind 'pointer)) (string-append inside "." name))
               ((char=? (string-ref name 0) #\*) (string-append "*" inside))
               (else (string-append inside "->" name)))))
+
+    (define (find-first ok? xs)
+      (and (pair? xs) (if (ok? (car xs)) (car xs) (find-first ok? (cdr xs)))))
+
+    (define (filter keep? xs)
+      (let loop ((xs xs) (acc '()))
+        (cond ((null? xs) (reverse acc))
+              ((keep? (car xs)) (loop (cdr xs) (cons (car xs) acc)))
+              (else (loop (cdr xs) acc)))))
+
+    ; ── Files ──
+
+    ; The value of an environment variable that is not empty, or #f.
+    (define (env name)
+      (let ((value (get-environment-variable name))) (and value (not (string=? value "")) value)))
+
+    (define (file? path)
+      (let* ((real (bred/file-truename path))
+             (attributes (and real (bred/file-attributes real))))
+        (and attributes (not (field attributes 'directory?)) attributes)))
+
+    ; Whether anybody may run it, which is all the mode bits tell.
+    (define (program? path)
+      (let ((attributes (file? path)))
+        (and attributes
+             (let ((mode (field attributes 'mode)))
+               (or (odd? mode) (odd? (quotient mode 8)) (odd? (quotient mode 64)))))))
+
+    ; The path of a program in $PATH, or #f.
+    (define (in-path name)
+      (find-first program?
+                  (map (lambda (m) (string-append (car m) "/" name))
+                       (regex-find-all "[^:]+" (or (env "PATH") "")))))
 
     ; ── Process ──
 

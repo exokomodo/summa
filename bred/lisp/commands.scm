@@ -110,6 +110,13 @@
     ("makefile-mode" "Makefile" "Enable Makefile major mode")
     ("fundamental-mode" "Fundamental" "Enable plain Fundamental mode")))
 
+; The debugger, from bred/lisp/bred/debug-*.sld.
+(import (bred debug) (bred debug-ui))
+(bred/install-debugger! (interaction-environment))
+; Older names.
+(define bred/dbg-add-source-map! dbg/add-source-map!)
+(define bred/dbg-clear-source-maps! dbg/clear-source-maps!)
+
 ; The Bible reader: M-x bible and the other bible-* commands.
 (import (bible reader))
 

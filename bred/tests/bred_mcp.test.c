@@ -3,7 +3,6 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
-#include <bred/bred_dbg.h>
 #include <bred/bred_editor.h>
 #include <bred/bred_kernel.h>
 #include <komodo/km_mcp.h>
@@ -524,13 +523,12 @@ static void test_removed_dbg_launch(void) {
         SUMMA_TEST_ASSERT(
             eval_has(env, "(dbg/launch! \\\"demo.c\\\" \\\"--flag\\\" \\\"mock\\\" \\\"/tmp\\\" #t)", "#t"));
         SUMMA_TEST_ASSERT(eval_has(env, "(dbg/state)", "stopped"));
-        SUMMA_TEST_ASSERT_EQ_STR("demo.c", env->ed->dbg->launch_cfg.program);
-        SUMMA_TEST_ASSERT_EQ_STR("--flag", env->ed->dbg->launch_cfg.args);
-        SUMMA_TEST_ASSERT_EQ_STR("/tmp", env->ed->dbg->launch_cfg.cwd);
-        SUMMA_TEST_ASSERT(env->ed->dbg->launch_cfg.stop_on_entry);
+        SUMMA_TEST_ASSERT(eval_has(env,
+                                   "(begin (import (bred debug-session)) (launch-config))",
+                                   "((stop-on-entry . #t) (program . \"demo.c\") (args . \"--flag\")"
+                                   " (backend . \"mock\") (cwd . \"/tmp\"))"));
         SUMMA_TEST_ASSERT(eval_has(env, "(dbg/last-error)", "\"\""));
-        snprintf(env->ed->dbg->last_error, sizeof(env->ed->dbg->last_error), "no such program");
-        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/last-error)", "no such program"));
+        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/launch! \\\"x\\\" \\\"\\\" \\\"mock\\\")", "#t"));
     }
 }
 
@@ -539,20 +537,20 @@ static void test_removed_dbg_stop(void) {
         launch_mock(env);
         SCOPED_CALL(r, env, "bred/run_command", "{\"name\":\"dbg-stop\"}")
         SUMMA_TEST_ASSERT(!r.is_error);
-        SUMMA_TEST_ASSERT(!bred_dbg_is_active(env->ed));
+        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/state)", "idle"));
         launch_mock(env);
         SUMMA_TEST_ASSERT(eval_has(env, "(dbg/stop!)", "#t"));
-        SUMMA_TEST_ASSERT(!bred_dbg_is_active(env->ed));
+        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/state)", "idle"));
     }
 }
 
 static void test_removed_dbg_step(void) {
     SCOPED_MCP(env) {
         launch_mock(env);
-        const size_t before = env->ed->dbg->frames[0].line;
+        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/stack)", "(line . 12)"));
         SCOPED_CALL(r, env, "bred/run_command", "{\"name\":\"dbg-step-over\"}")
         SUMMA_TEST_ASSERT(!r.is_error);
-        SUMMA_TEST_ASSERT(env->ed->dbg->frames[0].line != before);
+        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/stack)", "(line . 13)"));
         SCOPED_CALL(r, env, "bred/run_command", "{\"name\":\"dbg-step-into\"}")
         SUMMA_TEST_ASSERT(!r.is_error);
         SCOPED_CALL(r, env, "bred/run_command", "{\"name\":\"dbg-step-out\"}")
@@ -565,17 +563,17 @@ static void test_removed_dbg_continue(void) {
         launch_mock(env);
         SCOPED_CALL(r, env, "bred/run_command", "{\"name\":\"dbg-continue\"}")
         SUMMA_TEST_ASSERT(!r.is_error);
-        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/state)", bred_dbg_state_name(env->ed->dbg->state)));
+        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/state)", "exited"));
     }
 }
 
 static void test_removed_dbg_toggle_breakpoint(void) {
     SCOPED_MCP(env) {
         SUMMA_TEST_ASSERT(eval_has(env, "(dbg/toggle-breakpoint! \\\"demo.c\\\" 12)", "#t"));
-        SUMMA_TEST_ASSERT_EQ(1u, env->ed->dbg->bp_count);
-        SUMMA_TEST_ASSERT_EQ(12u, env->ed->dbg->bps[0].line);
+        SUMMA_TEST_ASSERT(
+            eval_has(env, "(dbg/breakpoints)", "(((id . 1) (file . \"demo.c\") (line . 12) (enabled . #t)))"));
         SUMMA_TEST_ASSERT(eval_has(env, "(dbg/toggle-breakpoint! \\\"demo.c\\\" 12)", "#t"));
-        SUMMA_TEST_ASSERT_EQ(0u, env->ed->dbg->bp_count);
+        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/breakpoints)", "()"));
         SCOPED_CALL(r, env, "bred/eval_scheme", "{\"expr\":\"(dbg/toggle-breakpoint! \\\"demo.c\\\" -3)\"}")
         SUMMA_TEST_ASSERT(r.is_error);
     }
@@ -585,14 +583,11 @@ static void test_removed_dbg_locals(void) {
     SCOPED_MCP(env) {
         SUMMA_TEST_ASSERT(eval_has(env, "(dbg/describe-locals)", "()"));
         launch_mock(env);
-        const BredDbgState* dbg = env->ed->dbg;
-        SUMMA_TEST_ASSERT(dbg->local_count > 0u);
         /* Name, displayed value and type of every local, as the tool returned them. */
-        for (size_t i = 0; i < dbg->local_count; ++i) {
-            SUMMA_TEST_ASSERT(eval_has(env, "(dbg/describe-locals)", dbg->locals[i].name));
-            SUMMA_TEST_ASSERT(eval_has(env, "(dbg/describe-locals)", dbg->locals[i].display_val));
-            SUMMA_TEST_ASSERT(eval_has(env, "(dbg/describe-locals)", dbg->locals[i].type_name));
-        }
+        SUMMA_TEST_ASSERT(eval_has(env, "(length (dbg/describe-locals))", "9"));
+        SUMMA_TEST_ASSERT(
+            eval_has(env, "(car (dbg/describe-locals))", "((name . \"counter\") (type . \"int\") (value . \"1\"))"));
+        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/describe-locals)", "(type . \"struct Vec2\")"));
     }
 }
 
@@ -600,30 +595,17 @@ static void test_removed_dbg_stack(void) {
     SCOPED_MCP(env) {
         SUMMA_TEST_ASSERT(eval_has(env, "(dbg/stack)", "()"));
         launch_mock(env);
-        const BredDbgState* dbg = env->ed->dbg;
-        SUMMA_TEST_ASSERT(dbg->frame_count > 0u);
-        for (size_t i = 0; i < dbg->frame_count; ++i) {
-            const BredDbgFrame* f = &dbg->frames[i];
-            char                entry[BRED_PATH_CAP * 2u];
-            snprintf(entry,
-                     sizeof(entry),
-                     "((index . %zu) (func . \"%.120s\") (file . \"%.500s\") (line . %zu))",
-                     f->index,
-                     f->func,
-                     f->mapped_file[0] ? f->mapped_file : f->raw_file,
-                     f->line);
-            SUMMA_TEST_ASSERT(eval_has(env, "(dbg/stack)", entry));
-        }
+        SUMMA_TEST_ASSERT(eval_has(env,
+                                   "(dbg/stack)",
+                                   "(((index . 0) (func . \"compute_step\") (file . \"demo.c\") (line . 12))"
+                                   " ((index . 1) (func . \"main\") (file . \"demo.c\") (line . 42)))"));
     }
 }
 
 static void test_removed_dbg_watch_eval(void) {
     SCOPED_MCP(env) {
         launch_mock(env);
-        char val[BRED_DBG_VALUE_CAP] = {0}, type[BRED_DBG_SHORT_CAP] = {0}, err[BRED_DBG_MSG_CAP] = {0};
-        SUMMA_TEST_ASSERT(
-            bred_dbg_eval_native(env->ed, "counter * 2", val, sizeof(val), type, sizeof(type), err, sizeof(err)));
-        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/eval \\\"counter * 2\\\")", val));
+        SUMMA_TEST_ASSERT(eval_has(env, "(dbg/eval \\\"counter * 2\\\")", "2"));
         SUMMA_TEST_ASSERT(eval_has(env, "(dbg/eval-scheme \\\"(* vx vy)\\\")", "12"));
         SCOPED_CALL(r, env, "bred/eval_scheme", "{\"expr\":\"(dbg/eval-scheme \\\"(no-such-proc)\\\")\"}")
         SUMMA_TEST_ASSERT(r.is_error);

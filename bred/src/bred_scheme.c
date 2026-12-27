@@ -4,7 +4,8 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 
-#include <bred/bred_dbg_scheme.h>
+#include <bred/bred_dbg_scheme_backend.h>
+#include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_extension.h>
 #include <bred/bred_highlight.h>
 #include <bred/bred_popup.h>
@@ -431,11 +432,11 @@ bool bred_scheme_load_runtime(BredEditor* ed, const char* lisp_dir_override) {
         return false;
     const bool outer = bred_scheme_begin_init(ed);
     const bool ok    = bred_scheme_load_runtime_files(ed, lisp_dir_override);
-    ed->loading_init = false; /* reload-init does not re-run the project config */
+    ed->loading_init = false; /* what after-init-hook adds outlives a reload */
     if (ok)
         bred_ext_load_all(ed, false);
     if (ok && !ed->no_user_init)
-        (void)bred_dbg_load_project_config(ed);
+        bred_scheme_run_hooks(ed, BRED_HOOK_AFTER_INIT, bred_editor_active_buffer_idx(ed), 0u, nullptr);
     ed->loading_init = outer;
     return ok;
 }
@@ -485,6 +486,8 @@ static const char* const BRED_HOOK_NAMES[BRED_HOOK_COUNT] = {
     [BRED_HOOK_WINDOW_CHANGE] = "window-change-hook",
     [BRED_HOOK_WINDOW_SCROLL] = "window-scroll-hook",
     [BRED_HOOK_EXIT]          = "exit-hook",
+    [BRED_HOOK_CLICK]         = "click-hook",
+    [BRED_HOOK_AFTER_INIT]    = "after-init-hook",
 };
 
 const char* bred_scheme_hook_name(BredHookKind kind) {
@@ -3111,7 +3114,8 @@ void bred_scheme_attach(BredEditor* ed) {
     (void)km_cartridge_keep_native_args(ed->scheme, "bred/buffer-local-set!", 1u);
     (void)km_cartridge_keep_native_args(ed->scheme, "bred/put-text-property!", 5u);
     (void)km_cartridge_keep_native_args(ed->scheme, "bred/get-text-property", 3u);
-    bred_dbg_scheme_attach(ed);
+    bred_dbg_scheme_backend_attach(ed);
+    bred_dbg_sourcemap_attach(ed);
     bred_scheme_register_summa_libs(ed);
 }
 

@@ -5,14 +5,8 @@ cc_library(
     name = "core",
     srcs = [
         "src/bred_buffer.c",
-        "src/bred_dbg.c",
-        "src/bred_dbg_adapter.c",
-        "src/bred_dbg_proc.c",
-        "src/bred_dbg_scheme.c",
         "src/bred_dbg_scheme_backend.c",
-        "src/bred_dbg_sidebar.c",
         "src/bred_dbg_sourcemap.c",
-        "src/bred_dbg_toolbar.c",
         "src/bred_editor.c",
         "src/bred_extension.c",
         "src/bred_face.c",
@@ -39,12 +33,8 @@ cc_library(
     ],
     hdrs = [
         "include/bred/bred_buffer.h",
-        "include/bred/bred_dbg.h",
-        "include/bred/bred_dbg_adapter.h",
-        "include/bred/bred_dbg_scheme.h",
         "include/bred/bred_dbg_scheme_backend.h",
         "include/bred/bred_dbg_sourcemap.h",
-        "include/bred/bred_dbg_ui.h",
         "include/bred/bred_editor.h",
         "include/bred/bred_extension.h",
         "include/bred/bred_face.h",
@@ -275,7 +265,10 @@ cc_test(
 
 cc_test(
     name = "bred_dbg_test",
-    srcs = ["tests/bred_dbg.test.c"],
+    srcs = [
+        "tests/bred_dbg.test.c",
+        "tests/bred_dbg_testing.h",
+    ],
     copts = SUMMA_COPTS,
     data = glob([
         "lisp/**/*.scm",
@@ -292,7 +285,10 @@ cc_test(
 
 cc_test(
     name = "bred_dbg_backends_test",
-    srcs = ["tests/bred_dbg_backends.test.c"],
+    srcs = [
+        "tests/bred_dbg_backends.test.c",
+        "tests/bred_dbg_testing.h",
+    ],
     copts = SUMMA_COPTS,
     data = glob([
         "lisp/**/*.scm",
@@ -325,7 +321,10 @@ cc_test(
 
 cc_test(
     name = "bred_dbg_e2e_test",
-    srcs = ["tests/bred_dbg_e2e.test.c"],
+    srcs = [
+        "tests/bred_dbg_e2e.test.c",
+        "tests/bred_dbg_testing.h",
+    ],
     copts = SUMMA_COPTS,
     data = glob([
         "lisp/**/*.scm",

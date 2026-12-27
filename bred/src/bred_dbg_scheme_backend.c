@@ -5,32 +5,34 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_dbg_scheme_backend.h>
-#include <bred/bred_dbg_sourcemap.h>
 #include <bred/bred_editor.h>
-#include <ctype.h>
-#include <inttypes.h>
+#include <komodo/km_cartridge.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <summa/scheme/scheme.h>
-#include <sys/stat.h>
+
+enum {
+    SCM_DBG_VALUE_CAP    = 512,
+    SCM_DBG_NAME_CAP     = 128,
+    SCM_DBG_MSG_CAP      = 256,
+    SCM_DBG_DEFAULT_PAGE = 32,
+};
 
 typedef enum {
     SCM_REQ_NONE = 0,
     SCM_REQ_LOCALS,
     SCM_REQ_EVAL,
-    SCM_REQ_EVAL_VAR,
     SCM_REQ_EXPAND,
 } ScmDbgReqKind;
 
 typedef struct {
-    uint32_t id;
-    char     file[BRED_PATH_CAP];
-    size_t   line;
-    size_t   col;
-    char     condition[BRED_DBG_VALUE_CAP];
-    bool     enabled;
+    char   file[BRED_PATH_CAP];
+    size_t line;
+    size_t col;
+    char   condition[SCM_DBG_VALUE_CAP];
+    bool   enabled;
 } ScmDbgBpCopy;
 
 typedef struct {
@@ -45,7 +47,7 @@ typedef struct {
     uint64_t    next_ref;
 } ScmVarSlotTable;
 
-typedef struct {
+struct BredDbgSchemeCtx {
     pthread_mutex_t mu;
     pthread_cond_t  cond_cmd;
     pthread_cond_t  cond_reply;
@@ -61,16 +63,17 @@ typedef struct {
     bool            had_error;
     int             exit_code;
 
-    BredDbgStopReason   pending_stop_reason;
+    const char*         stop_reason; /* static */
     SummaSchemeStepMode resume_mode;
     bool                stop_on_entry;
 
     char  program[BRED_PATH_CAP];
     char* source_text;
-    char  last_error[BRED_DBG_MSG_CAP];
-    char  status_extra[BRED_DBG_MSG_CAP];
+    char  last_error[SCM_DBG_MSG_CAP];
+    char  status_extra[SCM_DBG_MSG_CAP];
 
     SummaSchemeDebugContext* live_dbg_ctx;
+    bool                     pause_req; /* paused before the program's thread had a context */
 
     char*  out_buf;
     size_t out_len;
@@ -78,32 +81,20 @@ typedef struct {
 
     ScmDbgBpCopy* bps;
     size_t        bp_count;
-    size_t        bp_cap;
     bool          bps_dirty;
 
-    BredDbgFrame* snap_frames;
-    size_t        snap_frame_count;
+    KmHostValue frames; /* at the last stop, as the stack operation of an adapter returns them */
 
-    BredDbgVar* snap_locals;
-    size_t      snap_local_count;
-    int64_t     snap_locals_frame_id;
-
+    /* One request at a time, answered by the paused worker, which alone may touch Scheme values. */
     ScmDbgReqKind req_kind;
     bool          req_done;
-    bool          req_ok;
     int64_t       req_frame_id;
     uint64_t      req_var_ref;
     size_t        req_page_start;
     size_t        req_page_count;
-    size_t        req_total_children;
     char          req_expr[BRED_PATH_CAP];
-    char          req_val[BRED_DBG_VALUE_CAP];
-    char          req_type[BRED_DBG_SHORT_CAP];
-    char          req_err[BRED_DBG_MSG_CAP];
-    BredDbgVar*   req_vars;
-    size_t        req_var_count;
-    BredDbgVar    req_single_var;
-} BredDbgSchemeCtx;
+    KmHostValue   req_answer; /* a string says what went wrong */
+};
 
 static char* scm_be_strdup(const char* s) {
     if (!s)
@@ -114,25 +105,6 @@ static char* scm_be_strdup(const char* s) {
         return nullptr;
     memcpy(p, s, n + 1u);
     return p;
-}
-
-static bool scm_be_has_ext_ci(const char* path, const char* ext) {
-    if (!path || !ext)
-        return false;
-    size_t plen = strlen(path);
-    size_t elen = strlen(ext);
-    if (plen < elen)
-        return false;
-    const char* tail = path + (plen - elen);
-    for (size_t i = 0; i < elen; i++) {
-        if (tolower((unsigned char)tail[i]) != tolower((unsigned char)ext[i]))
-            return false;
-    }
-    return true;
-}
-
-bool bred_dbg_is_scheme_program(const char* path) {
-    return scm_be_has_ext_ci(path, ".scm") || scm_be_has_ext_ci(path, ".sld");
 }
 
 static void scm_vars_slots_clear(ScmVarSlotTable* tbl) {
@@ -176,280 +148,173 @@ static const SummaSchemeValue* scm_vars_slots_find(const ScmVarSlotTable* tbl, u
     return nullptr;
 }
 
-static void scm_populate_var_from_value(
-    BredDbgVar* out, const char* name, const SummaSchemeValue* val, bool is_capture, ScmVarSlotTable* slots) {
-    memset(out, 0, sizeof(*out));
-    snprintf(out->name, sizeof(out->name), "%.127s", name ? name : "");
-    snprintf(out->eval_expr, sizeof(out->eval_expr), "%.255s", name ? name : "");
-    const char* tname = summa_scheme_value_type_name(val);
-    if (is_capture)
-        snprintf(out->type_name, sizeof(out->type_name), "%.64s [capture]", tname);
-    else
-        snprintf(out->type_name, sizeof(out->type_name), "%.127s", tname);
+static void scm_put(KmHostValue* alist, const char* key, KmHostValue value) {
+    km_host_list_push(alist, km_host_pair_new(km_host_symbol_dup(key), value));
+}
 
-    (void)summa_scheme_format_value(val, out->raw_val, sizeof(out->raw_val), false);
-    if (!val) {
-        bred_dbg_format_var(out);
-        return;
-    }
+/* A variable as debug adapters describe one. type is nullptr for the name of the value's own. */
+static KmHostValue
+scm_make_var(const char* name, const SummaSchemeValue* val, const char* type, ScmVarSlotTable* slots) {
+    const char* kind     = "none";
+    size_t      children = 0u;
+    bool        expand   = false;
     switch (val->type) {
     case SummaSchemeIntegerType:
-        out->val_kind   = BRED_DBG_VAL_INT;
-        out->scalar.i64 = val->value.integer.value;
-        break;
     case SummaSchemeFloatingType:
-        out->val_kind   = BRED_DBG_VAL_FLOAT;
-        out->scalar.f64 = val->value.floating.value;
-        break;
     case SummaSchemeBooleanType:
-        out->val_kind = BRED_DBG_VAL_BOOL;
-        out->scalar.b = val->value.boolean.value;
+        kind = "scalar";
         break;
     case SummaSchemeStringType:
-        out->val_kind = BRED_DBG_VAL_STRING;
+        kind = "string";
         break;
     case SummaSchemePairType:
         if (val->value.pair) {
-            size_t list_len = 0u;
-            bool   is_list  = summa_scheme_is_proper_list(val, &list_len);
-            out->val_kind   = is_list ? BRED_DBG_VAL_ARRAY : BRED_DBG_VAL_STRUCT;
-            if (is_list) {
-                out->total_children = list_len;
-                out->has_children   = (list_len > 0u);
-            } else {
-                out->total_children = 2u;
-                out->has_children   = true;
-            }
-            if (out->has_children && slots)
-                out->var_ref = scm_vars_slots_add(slots, val);
+            const bool is_list = summa_scheme_is_proper_list(val, &children);
+            kind               = is_list ? "array" : "struct";
+            children           = is_list ? children : 2u;
+            expand             = children > 0u;
         }
         break;
     case SummaSchemeVectorType:
-        out->val_kind = BRED_DBG_VAL_ARRAY;
-        if (val->value.vector.value && val->value.vector.value->length > 0u) {
-            out->total_children = val->value.vector.value->length;
-            out->has_children   = true;
-            if (slots)
-                out->var_ref = scm_vars_slots_add(slots, val);
-        }
+        kind     = "array";
+        children = val->value.vector.value ? val->value.vector.value->length : 0u;
+        expand   = children > 0u;
         break;
     case SummaSchemeBytevectorType:
-        out->val_kind = BRED_DBG_VAL_ARRAY;
-        if (val->value.bytevector.value && val->value.bytevector.value->length > 0u) {
-            out->total_children = val->value.bytevector.value->length;
-            out->has_children   = true;
-            if (slots)
-                out->var_ref = scm_vars_slots_add(slots, val);
-        }
+        kind     = "array";
+        children = val->value.bytevector.value ? val->value.bytevector.value->length : 0u;
+        expand   = children > 0u;
         break;
     case SummaSchemeProcedureType:
-        out->val_kind = BRED_DBG_VAL_STRUCT;
-        if (val->value.procedure && val->value.procedure->closure && val->value.procedure->closure->parent) {
-            out->has_children = true;
-            if (slots)
-                out->var_ref = scm_vars_slots_add(slots, val);
-        }
+        kind   = "procedure";
+        expand = val->value.procedure && val->value.procedure->closure && val->value.procedure->closure->parent;
         break;
     default:
-        out->val_kind = BRED_DBG_VAL_UNKNOWN;
         break;
     }
-    bred_dbg_format_var(out);
+    char text[SCM_DBG_VALUE_CAP] = {0};
+    (void)summa_scheme_format_value(val, text, sizeof(text), false);
+    KmHostValue var = km_host_list_new(7u);
+    scm_put(&var, "name", km_host_string_dup(name ? name : ""));
+    scm_put(&var, "expr", km_host_string_dup(name ? name : ""));
+    scm_put(&var, "type", km_host_string_dup(type ? type : summa_scheme_value_type_name(val)));
+    scm_put(&var, "value", km_host_string_dup(text));
+    scm_put(&var, "kind", km_host_symbol_dup(kind));
+    scm_put(&var, "child-count", km_host_int((int64_t)children));
+    if (expand)
+        scm_put(&var, "ref", km_host_int((int64_t)scm_vars_slots_add(slots, val)));
+    return var;
 }
 
-static BredDbgVar* scm_build_locals_snapshot(SummaSchemeDebugContext*     sctx,
-                                             const SummaSchemeDebugFrame* frames,
-                                             size_t                       nframes,
-                                             size_t                       frame_idx,
-                                             ScmVarSlotTable*             slots,
-                                             size_t*                      out_count) {
-    *out_count = 0u;
-    if (frame_idx >= nframes)
-        return nullptr;
-    SummaSchemeDebugBinding binds[128];
-    size_t                  nb =
-        summa_scheme_debug_collect_bindings(sctx, frames[frame_idx].env, frames[frame_idx].proc, false, binds, 128u);
+static KmHostValue scm_make_binding_var(const SummaSchemeDebugBinding* b, bool is_capture, ScmVarSlotTable* slots) {
+    char type[SCM_DBG_NAME_CAP];
+    snprintf(type, sizeof(type), "%.64s [capture]", summa_scheme_value_type_name(&b->value));
+    return scm_make_var(b->name, &b->value, is_capture ? type : nullptr, slots);
+}
 
-    SummaSchemeValue last_res = {};
-    const bool       has_res  = summa_scheme_debug_last_result(sctx, &last_res);
-    const size_t     total    = nb + (has_res ? 1u : 0u);
-    if (total == 0u) {
-        if (has_res)
-            summa_scheme_value_free(&last_res);
-        return nullptr;
+static KmHostValue scm_make_locals(SummaSchemeDebugContext*     sctx,
+                                   const SummaSchemeDebugFrame* frames,
+                                   size_t                       nframes,
+                                   size_t                       frame_idx,
+                                   ScmVarSlotTable*             slots) {
+    KmHostValue vars = km_host_list_new(8u);
+    if (frame_idx >= nframes)
+        return vars;
+    SummaSchemeValue last = {};
+    if (summa_scheme_debug_last_result(sctx, &last)) {
+        char type[SCM_DBG_NAME_CAP];
+        snprintf(type, sizeof(type), "result (%.96s)", summa_scheme_value_type_name(&last));
+        km_host_list_push(&vars, scm_make_var("$result", &last, type, slots));
+        summa_scheme_value_free(&last);
     }
-    BredDbgVar* vars = calloc(total, sizeof(BredDbgVar));
-    if (!vars) {
-        if (has_res)
-            summa_scheme_value_free(&last_res);
-        return nullptr;
-    }
-    size_t w = 0u;
-    if (has_res) {
-        scm_populate_var_from_value(&vars[w], "$result", &last_res, false, slots);
-        char rtype[BRED_DBG_SHORT_CAP];
-        snprintf(rtype, sizeof(rtype), "result (%.96s)", summa_scheme_value_type_name(&last_res));
-        snprintf(vars[w].type_name, sizeof(vars[w].type_name), "%s", rtype);
-        summa_scheme_value_free(&last_res);
-        w++;
-    }
-    for (size_t i = 0; i < nb; i++) {
-        scm_populate_var_from_value(&vars[w++], binds[i].name, &binds[i].value, binds[i].is_capture, slots);
-    }
-    *out_count = w;
+    SummaSchemeDebugBinding binds[128];
+    const size_t            nb =
+        summa_scheme_debug_collect_bindings(sctx, frames[frame_idx].env, frames[frame_idx].proc, false, binds, 128u);
+    for (size_t i = 0; i < nb; i++)
+        km_host_list_push(&vars, scm_make_binding_var(&binds[i], binds[i].is_capture, slots));
     return vars;
 }
 
-static BredDbgVar* scm_build_expand_children(SummaSchemeDebugContext* sctx,
-                                             const SummaSchemeValue*  val,
-                                             size_t                   start,
-                                             size_t                   page_count,
-                                             ScmVarSlotTable*         slots,
-                                             size_t*                  out_count,
-                                             size_t*                  out_total,
-                                             size_t*                  out_actual_start) {
-    *out_count = 0u;
-    if (out_total)
-        *out_total = 0u;
-    if (out_actual_start)
-        *out_actual_start = start;
-    if (!val)
-        return nullptr;
-    if (page_count == 0u)
-        page_count = BRED_DBG_DEFAULT_PAGE_SIZE;
+/* The page of children that contains start: what the expand operation of an adapter returns. */
+static KmHostValue scm_make_children(
+    SummaSchemeDebugContext* sctx, const SummaSchemeValue* val, size_t start, size_t count, ScmVarSlotTable* slots) {
+    KmHostValue              vars  = km_host_list_new(count);
+    SummaSchemeDebugBinding* binds = nullptr;
+    size_t                   total = 0u;
     if (val->type == SummaSchemePairType && val->value.pair) {
-        size_t list_len = 0u;
-        if (summa_scheme_is_proper_list(val, &list_len) && list_len > 0u) {
-            if (out_total)
-                *out_total = list_len;
-            if (start >= list_len)
-                start = ((list_len - 1u) / page_count) * page_count;
-            if (out_actual_start)
-                *out_actual_start = start;
-            size_t end = start + page_count;
-            if (end > list_len)
-                end = list_len;
-            size_t                  n    = end - start;
-            BredDbgVar*             vars = calloc(n, sizeof(BredDbgVar));
-            const SummaSchemeValue* cur  = val;
-            if (!vars)
-                return nullptr;
-            for (size_t s = 0; s < start && cur->type == SummaSchemePairType && cur->value.pair; s++) {
-                cur = &cur->value.pair->cdr;
-            }
-            size_t i = 0u;
-            while (cur->type == SummaSchemePairType && cur->value.pair && i < n) {
-                char idx_name[32];
-                snprintf(idx_name, sizeof(idx_name), "[%zu]", start + i);
-                scm_populate_var_from_value(&vars[i], idx_name, &cur->value.pair->car, false, slots);
-                cur = &cur->value.pair->cdr;
-                i++;
-            }
-            *out_count = i;
-            return vars;
+        if (!summa_scheme_is_proper_list(val, &total)) {
+            total = 2u;
+            start = 0u;
+            km_host_list_push(&vars, scm_make_var("car", &val->value.pair->car, nullptr, slots));
+            km_host_list_push(&vars, scm_make_var("cdr", &val->value.pair->cdr, nullptr, slots));
         }
-        BredDbgVar* vars = calloc(2u, sizeof(BredDbgVar));
-        if (!vars)
-            return nullptr;
-        if (out_total)
-            *out_total = 2u;
-        if (out_actual_start)
-            *out_actual_start = 0u;
-        scm_populate_var_from_value(&vars[0], "car", &val->value.pair->car, false, slots);
-        scm_populate_var_from_value(&vars[1], "cdr", &val->value.pair->cdr, false, slots);
-        *out_count = 2u;
-        return vars;
+    } else if (val->type == SummaSchemeVectorType && val->value.vector.value) {
+        total = val->value.vector.value->length;
+    } else if (val->type == SummaSchemeBytevectorType && val->value.bytevector.value) {
+        total = val->value.bytevector.value->length;
+    } else if (val->type == SummaSchemeProcedureType && val->value.procedure && val->value.procedure->closure) {
+        binds = calloc(256u, sizeof(*binds));
+        if (binds)
+            total = summa_scheme_debug_collect_bindings(
+                sctx, val->value.procedure->closure, val->value.procedure, false, binds, 256u);
     }
-    if (val->type == SummaSchemeVectorType && val->value.vector.value && val->value.vector.value->length > 0u) {
-        const SummaList vec   = val->value.vector.value;
-        size_t          total = vec->length;
-        if (out_total)
-            *out_total = total;
+    if (vars.as.list.count == 0u && total > 0u) {
         if (start >= total)
-            start = ((total - 1u) / page_count) * page_count;
-        if (out_actual_start)
-            *out_actual_start = start;
-        size_t end = start + page_count;
-        if (end > total)
-            end = total;
-        size_t      n    = end - start;
-        BredDbgVar* vars = calloc(n, sizeof(BredDbgVar));
-        if (!vars)
-            return nullptr;
-        for (size_t i = 0; i < n; i++) {
-            size_t idx = start + i;
-            char   idx_name[32];
-            snprintf(idx_name, sizeof(idx_name), "[%zu]", idx);
-            scm_populate_var_from_value(&vars[i], idx_name, &vec->value[idx], false, slots);
+            start = ((total - 1u) / count) * count;
+        const size_t            end = start + count < total ? start + count : total;
+        const SummaSchemeValue* cur = val;
+        for (size_t i = 0; val->type == SummaSchemePairType && i < start; i++)
+            cur = &cur->value.pair->cdr;
+        for (size_t i = start; i < end; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "[%zu]", i);
+            if (binds) {
+                km_host_list_push(&vars, scm_make_binding_var(&binds[i], true, slots));
+            } else if (val->type == SummaSchemePairType) {
+                km_host_list_push(&vars, scm_make_var(name, &cur->value.pair->car, nullptr, slots));
+                cur = &cur->value.pair->cdr;
+            } else if (val->type == SummaSchemeVectorType) {
+                km_host_list_push(&vars, scm_make_var(name, &val->value.vector.value->value[i], nullptr, slots));
+            } else {
+                KmHostValue var = km_host_list_new(4u);
+                char        text[8];
+                snprintf(text, sizeof(text), "%u", (unsigned)val->value.bytevector.value->data[i]);
+                scm_put(&var, "name", km_host_string_dup(name));
+                scm_put(&var, "type", km_host_string_dup("uint8"));
+                scm_put(&var, "value", km_host_string_dup(text));
+                scm_put(&var, "kind", km_host_symbol_dup("uint"));
+                km_host_list_push(&vars, var);
+            }
         }
-        *out_count = n;
-        return vars;
     }
-    if (val->type == SummaSchemeBytevectorType && val->value.bytevector.value &&
-        val->value.bytevector.value->length > 0u) {
-        const SummaSchemeBytevectorData bv    = val->value.bytevector.value;
-        size_t                          total = bv->length;
-        if (out_total)
-            *out_total = total;
-        if (start >= total)
-            start = ((total - 1u) / page_count) * page_count;
-        if (out_actual_start)
-            *out_actual_start = start;
-        size_t end = start + page_count;
-        if (end > total)
-            end = total;
-        size_t      n    = end - start;
-        BredDbgVar* vars = calloc(n, sizeof(BredDbgVar));
-        if (!vars)
-            return nullptr;
-        for (size_t i = 0; i < n; i++) {
-            size_t  idx = start + i;
-            uint8_t b   = bv->data ? bv->data[idx] : 0u;
-            snprintf(vars[i].name, sizeof(vars[i].name), "[%zu]", idx);
-            snprintf(vars[i].eval_expr, sizeof(vars[i].eval_expr), "[%zu]", idx);
-            snprintf(vars[i].type_name, sizeof(vars[i].type_name), "uint8");
-            snprintf(vars[i].raw_val, sizeof(vars[i].raw_val), "%u", (unsigned)b);
-            vars[i].val_kind   = BRED_DBG_VAL_UINT;
-            vars[i].scalar.u64 = (uint64_t)b;
-            bred_dbg_format_var(&vars[i]);
+    free(binds);
+    KmHostValue answer = km_host_list_new(3u);
+    scm_put(&answer, "child-count", km_host_int((int64_t)total));
+    scm_put(&answer, "start", km_host_int((int64_t)start));
+    scm_put(&answer, "children", vars);
+    return answer;
+}
+
+static KmHostValue scm_make_frames(const SummaSchemeDebugFrame* frames, size_t count, const char* program) {
+    KmHostValue list = km_host_list_new(count);
+    for (size_t i = 0; i < count; i++) {
+        const SummaSchemeDebugFrame* f    = &frames[i];
+        const bool                   span = f->has_span;
+        KmHostValue                  out  = km_host_list_new(8u);
+        scm_put(&out, "id", km_host_int((int64_t)(i + 1u)));
+        scm_put(&out, "func", km_host_string_dup(f->name ? f->name : "lambda"));
+        scm_put(&out, "file", km_host_string_dup(span && f->span.file ? f->span.file : program));
+        if (span) {
+            scm_put(&out, "line", km_host_int((int64_t)f->span.start_line));
+            scm_put(&out, "col", km_host_int((int64_t)f->span.start_col));
+            scm_put(&out, "end-line", km_host_int((int64_t)f->span.end_line));
+            scm_put(&out, "end-col", km_host_int((int64_t)f->span.end_col));
         }
-        *out_count = n;
-        return vars;
+        if (f->is_tail)
+            scm_put(&out, "tail", km_host_int((int64_t)(f->tail_count ? f->tail_count : 1u)));
+        km_host_list_push(&list, out);
     }
-    if (val->type == SummaSchemeProcedureType && val->value.procedure && val->value.procedure->closure) {
-        SummaSchemeDebugBinding* binds = calloc(256u, sizeof(*binds));
-        if (!binds)
-            return nullptr;
-        size_t nb = summa_scheme_debug_collect_bindings(
-            sctx, val->value.procedure->closure, val->value.procedure, false, binds, 256u);
-        if (nb == 0u) {
-            free(binds);
-            return nullptr;
-        }
-        if (out_total)
-            *out_total = nb;
-        if (start >= nb)
-            start = ((nb - 1u) / page_count) * page_count;
-        if (out_actual_start)
-            *out_actual_start = start;
-        size_t end = start + page_count;
-        if (end > nb)
-            end = nb;
-        size_t      n    = end - start;
-        BredDbgVar* vars = calloc(n, sizeof(BredDbgVar));
-        if (!vars) {
-            free(binds);
-            return nullptr;
-        }
-        for (size_t i = 0; i < n; i++) {
-            size_t idx = start + i;
-            scm_populate_var_from_value(&vars[i], binds[idx].name, &binds[idx].value, true, slots);
-        }
-        free(binds);
-        *out_count = n;
-        return vars;
-    }
-    return nullptr;
+    return list;
 }
 
 static void scm_out_append_locked(BredDbgSchemeCtx* ctx, const char* data, size_t n) {
@@ -518,17 +383,17 @@ typedef struct {
     ScmVarSlotTable   var_slots;
 } ScmWorkerState;
 
-static BredDbgStopReason scm_map_stop_reason(SummaSchemeDebugStopReason r) {
+static const char* scm_stop_reason_name(SummaSchemeDebugStopReason r) {
     switch (r) {
     case SUMMA_SCHEME_STOP_ENTRY:
-        return BRED_DBG_STOP_ENTRY;
+        return "entry";
     case SUMMA_SCHEME_STOP_BREAKPOINT:
-        return BRED_DBG_STOP_BREAKPOINT;
+        return "breakpoint";
     case SUMMA_SCHEME_STOP_PAUSE:
-        return BRED_DBG_STOP_PAUSE;
+        return "pause";
     case SUMMA_SCHEME_STOP_STEP:
     default:
-        return BRED_DBG_STOP_STEP;
+        return "step";
     }
 }
 
@@ -542,32 +407,11 @@ static SummaSchemeStepMode scm_worker_hook(SummaSchemeDebugContext* sctx, const 
     SummaSchemeDebugFrame raw_frames[64];
     size_t                nframes = summa_scheme_debug_get_stack(sctx, raw_frames, 64u);
 
-    BredDbgFrame* next_frames = nframes ? calloc(nframes, sizeof(BredDbgFrame)) : nullptr;
-    for (size_t i = 0; next_frames && i < nframes; i++) {
-        const SummaSchemeDebugFrame* rf = &raw_frames[i];
-        BredDbgFrame*                df = &next_frames[i];
-        df->index                       = i;
-        df->id                          = (int64_t)(i + 1u);
-        snprintf(df->func, sizeof(df->func), "%.127s", rf->name ? rf->name : "lambda");
-        if (rf->has_span) {
-            snprintf(df->raw_file, sizeof(df->raw_file), "%.511s", rf->span.file ? rf->span.file : ctx->program);
-            df->line     = rf->span.start_line;
-            df->col      = rf->span.start_col;
-            df->end_line = rf->span.end_line;
-            df->end_col  = rf->span.end_col;
-        } else {
-            snprintf(df->raw_file, sizeof(df->raw_file), "%.511s", ctx->program);
-        }
-        df->is_tail    = rf->is_tail;
-        df->tail_count = rf->tail_count;
-    }
-
-    size_t      nlocals     = 0u;
-    BredDbgVar* next_locals = scm_build_locals_snapshot(sctx, raw_frames, nframes, 0u, &ws->var_slots, &nlocals);
+    KmHostValue next_frames = scm_make_frames(raw_frames, nframes, ctx->program);
 
     const char* lform   = summa_scheme_debug_last_form(sctx);
     const char* lbranch = summa_scheme_debug_last_branch(sctx);
-    char        extra[BRED_DBG_MSG_CAP];
+    char        extra[SCM_DBG_MSG_CAP];
     if (lbranch && lbranch[0]) {
         snprintf(extra, sizeof(extra), "$form=%.140s [$branch=%.48s]", lform ? lform : "", lbranch);
     } else if (lform && lform[0]) {
@@ -577,18 +421,13 @@ static SummaSchemeStepMode scm_worker_hook(SummaSchemeDebugContext* sctx, const 
     }
 
     pthread_mutex_lock(&ctx->mu);
-    free(ctx->snap_frames);
-    ctx->snap_frames      = next_frames;
-    ctx->snap_frame_count = next_frames ? nframes : 0u;
-    bred_dbg_vars_free(ctx->snap_locals, ctx->snap_local_count);
-    ctx->snap_locals          = next_locals;
-    ctx->snap_local_count     = next_locals ? nlocals : 0u;
-    ctx->snap_locals_frame_id = 1;
+    km_host_value_free(&ctx->frames);
+    ctx->frames = next_frames;
     snprintf(ctx->status_extra, sizeof(ctx->status_extra), "%s", extra);
 
-    ctx->paused              = true;
-    ctx->stop_event_unread   = true;
-    ctx->pending_stop_reason = scm_map_stop_reason(ev->stop_reason);
+    ctx->paused            = true;
+    ctx->stop_event_unread = true;
+    ctx->stop_reason       = scm_stop_reason_name(ev->stop_reason);
     pthread_cond_broadcast(&ctx->cond_reply);
 
     while (ctx->paused && !ctx->abort_req) {
@@ -603,56 +442,32 @@ static SummaSchemeStepMode scm_worker_hook(SummaSchemeDebugContext* sctx, const 
             ctx->req_kind = SCM_REQ_NONE;
             pthread_mutex_unlock(&ctx->mu);
 
-            size_t      fidx          = (fid >= 1 && (size_t)(fid - 1) < nframes) ? (size_t)(fid - 1) : 0u;
-            bool        ok            = false;
-            BredDbgVar* rvs           = nullptr;
-            size_t      rvc           = 0u;
-            size_t      rtotal        = 0u;
-            size_t      ractual_start = pstart;
-            BredDbgVar  single        = {0};
-            char        val_buf[BRED_DBG_VALUE_CAP]  = {0};
-            char        type_buf[BRED_DBG_SHORT_CAP] = {0};
-            char        err_buf[BRED_DBG_MSG_CAP]    = {0};
-
+            const size_t fidx   = (fid >= 1 && (size_t)(fid - 1) < nframes) ? (size_t)(fid - 1) : 0u;
+            KmHostValue  answer = km_host_nil();
             if (kind == SCM_REQ_LOCALS) {
-                rvs = scm_build_locals_snapshot(sctx, raw_frames, nframes, fidx, &ws->var_slots, &rvc);
-                ok  = true;
-            } else if (kind == SCM_REQ_EVAL || kind == SCM_REQ_EVAL_VAR) {
+                answer = scm_make_locals(sctx, raw_frames, nframes, fidx, &ws->var_slots);
+            } else if (kind == SCM_REQ_EVAL) {
                 SummaSchemeEnvironment target_env = (fidx < nframes) ? raw_frames[fidx].env : ev->env;
                 SummaSchemeValue       res        = {};
                 SummaSchemeError       err        = summa_scheme_debug_eval_in_env(sctx, target_env, expr, &res);
-                if (err.had) {
-                    snprintf(err_buf, sizeof(err_buf), "%.240s", err.message ? err.message : "scheme eval error");
-                } else {
-                    ok = true;
-                    (void)summa_scheme_format_value(&res, val_buf, sizeof(val_buf), false);
-                    snprintf(type_buf, sizeof(type_buf), "%.120s", summa_scheme_value_type_name(&res));
-                    if (kind == SCM_REQ_EVAL_VAR) {
-                        scm_populate_var_from_value(&single, expr, &res, false, &ws->var_slots);
-                    }
-                }
+                answer = err.had ? km_host_string_dup(err.message ? err.message : "scheme eval error")
+                                 : scm_make_var(expr, &res, nullptr, &ws->var_slots);
                 summa_scheme_value_free(&res);
             } else if (kind == SCM_REQ_EXPAND) {
-                const SummaSchemeValue* slot_val = scm_vars_slots_find(&ws->var_slots, vref);
-                if (slot_val) {
-                    rvs = scm_build_expand_children(
-                        sctx, slot_val, pstart, pcount, &ws->var_slots, &rvc, &rtotal, &ractual_start);
-                    ok = (rvs != nullptr);
+                /* A copy, since adding the children can move the table. */
+                const SummaSchemeValue* slot = scm_vars_slots_find(&ws->var_slots, vref);
+                if (slot) {
+                    SummaSchemeValue val = {};
+                    (void)summa_scheme_value_copy(&val, slot);
+                    answer = scm_make_children(sctx, &val, pstart, pcount, &ws->var_slots);
+                    summa_scheme_value_free(&val);
                 }
             }
 
             pthread_mutex_lock(&ctx->mu);
-            bred_dbg_vars_free(ctx->req_vars, ctx->req_var_count);
-            ctx->req_vars           = rvs;
-            ctx->req_var_count      = rvc;
-            ctx->req_total_children = rtotal;
-            ctx->req_page_start     = ractual_start;
-            ctx->req_single_var     = single;
-            ctx->req_ok             = ok;
-            snprintf(ctx->req_val, sizeof(ctx->req_val), "%s", val_buf);
-            snprintf(ctx->req_type, sizeof(ctx->req_type), "%s", type_buf);
-            snprintf(ctx->req_err, sizeof(ctx->req_err), "%s", err_buf);
-            ctx->req_done = true;
+            km_host_value_free(&ctx->req_answer);
+            ctx->req_answer = answer;
+            ctx->req_done   = true;
             pthread_cond_broadcast(&ctx->cond_reply);
             continue;
         }
@@ -687,6 +502,9 @@ static void* scm_worker_main(void* arg) {
     ctx->live_dbg_ctx = dbg_ctx;
     summa_scheme_debug_set_stop_on_entry(dbg_ctx, ctx->stop_on_entry);
     scm_sync_bps_to_ctx_locked(ctx, dbg_ctx);
+    if (ctx->pause_req)
+        summa_scheme_debug_request_pause(dbg_ctx);
+    ctx->pause_req = false;
     char* src_copy = scm_be_strdup(ctx->source_text ? ctx->source_text : "");
     char  prog[BRED_PATH_CAP];
     snprintf(prog, sizeof(prog), "%s", ctx->program);
@@ -741,79 +559,37 @@ static void* scm_worker_main(void* arg) {
     return nullptr;
 }
 
-static char* scm_read_entire_file(const char* path) {
-    if (!path || !path[0])
-        return nullptr;
-    FILE* fp = fopen(path, "rb");
-    if (!fp)
-        return nullptr;
-    size_t len = 0u;
-    size_t cap = 4096u;
-    char*  buf = malloc(cap);
-    if (!buf) {
-        fclose(fp);
-        return nullptr;
-    }
-    for (;;) {
-        if (len + 4096u >= cap) {
-            cap *= 2u;
-            char* grown = realloc(buf, cap);
-            if (!grown) {
-                free(buf);
-                fclose(fp);
-                return nullptr;
-            }
-            buf = grown;
-        }
-        size_t n = fread(buf + len, 1u, 4096u, fp);
-        len += n;
-        if (n < 4096u)
-            break;
-    }
-    bool failed = ferror(fp) != 0;
-    fclose(fp);
-    if (failed) {
-        free(buf);
-        return nullptr;
-    }
-    buf[len] = '\0';
-    return buf;
-}
+/* ── Called by the editor ── */
 
-static bool scm_path_is_regular(const char* path) {
-    struct stat st = {0};
-    return path && path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode);
-}
-
-static void scm_copy_bps_from_dbg(BredDbgSchemeCtx* ctx, const BredDbgState* dbg) {
-    if (dbg->bp_count > ctx->bp_cap) {
-        size_t        next  = dbg->bp_count ? dbg->bp_count : 8u;
-        ScmDbgBpCopy* grown = realloc(ctx->bps, next * sizeof(*grown));
-        if (!grown)
-            return;
-        ctx->bps    = grown;
-        ctx->bp_cap = next;
+/* breakpoints is a list of (file line col enabled condition). */
+static void scm_set_breakpoints_locked(BredDbgSchemeCtx* ctx, const KmHostValue* breakpoints) {
+    const size_t  count = breakpoints->kind == KM_HOST_LIST ? breakpoints->as.list.count : 0u;
+    ScmDbgBpCopy* bps   = count ? calloc(count, sizeof(*bps)) : nullptr;
+    if (count && !bps)
+        return;
+    size_t used = 0u;
+    for (size_t i = 0; i < count; i++) {
+        const KmHostValue* b = &breakpoints->as.list.items[i];
+        if (b->kind != KM_HOST_LIST || b->as.list.count != 5u)
+            continue;
+        const KmHostValue* f = b->as.list.items;
+        if (f[0].kind != KM_HOST_STRING || f[1].kind != KM_HOST_INT || f[2].kind != KM_HOST_INT)
+            continue;
+        ScmDbgBpCopy* to = &bps[used++];
+        snprintf(to->file, sizeof(to->file), "%s", f[0].as.string);
+        to->line    = (size_t)f[1].as.integer;
+        to->col     = (size_t)f[2].as.integer;
+        to->enabled = f[3].kind == KM_HOST_BOOL && f[3].as.boolean;
+        if (f[4].kind == KM_HOST_STRING)
+            snprintf(to->condition, sizeof(to->condition), "%s", f[4].as.string);
     }
-    ctx->bp_count = 0u;
-    for (size_t i = 0; i < dbg->bp_count; i++) {
-        ScmDbgBpCopy c = {
-            .id      = dbg->bps[i].id,
-            .line    = dbg->bps[i].line,
-            .col     = dbg->bps[i].col,
-            .enabled = dbg->bps[i].enabled,
-        };
-        snprintf(c.file, sizeof(c.file), "%.511s", dbg->bps[i].file);
-        snprintf(c.condition, sizeof(c.condition), "%.255s", dbg->bps[i].condition);
-        ctx->bps[ctx->bp_count++] = c;
-    }
+    free(ctx->bps);
+    ctx->bps       = bps;
+    ctx->bp_count  = used;
     ctx->bps_dirty = true;
 }
 
-static void scm_be_stop(BredDbgBackend* be, BredDbgState* dbg) {
-    (void)dbg;
-    BredDbgSchemeCtx* ctx = be->ctx;
-    if (!ctx)
-        return;
+static void scm_stop(BredDbgSchemeCtx* ctx) {
     pthread_mutex_lock(&ctx->mu);
     ctx->abort_req = true;
     if (ctx->live_dbg_ctx) {
@@ -821,552 +597,298 @@ static void scm_be_stop(BredDbgBackend* be, BredDbgState* dbg) {
     }
     ctx->paused = false;
     pthread_cond_broadcast(&ctx->cond_cmd);
-    bool join_it        = ctx->worker_started;
+    const bool join_it  = ctx->worker_started;
     ctx->worker_started = false;
     pthread_mutex_unlock(&ctx->mu);
 
     if (join_it) {
         (void)pthread_join(ctx->worker, nullptr);
     }
-    pthread_mutex_lock(&ctx->mu);
     ctx->running           = false;
-    ctx->paused            = false;
     ctx->stop_event_unread = false;
     ctx->exit_event_unread = false;
-    free(ctx->snap_frames);
-    ctx->snap_frames      = nullptr;
-    ctx->snap_frame_count = 0u;
-    bred_dbg_vars_free(ctx->snap_locals, ctx->snap_local_count);
-    ctx->snap_locals      = nullptr;
-    ctx->snap_local_count = 0u;
-    bred_dbg_vars_free(ctx->req_vars, ctx->req_var_count);
-    ctx->req_vars      = nullptr;
-    ctx->req_var_count = 0u;
-    pthread_mutex_unlock(&ctx->mu);
+    km_host_value_free(&ctx->frames);
+    km_host_value_free(&ctx->req_answer);
+}
+
+static BredDbgSchemeCtx* scm_ctx(void* ud) {
+    BredEditor* ed = ud;
+    if (!ed->dbg_scheme) {
+        BredDbgSchemeCtx* ctx = calloc(1u, sizeof(*ctx));
+        if (!ctx)
+            return nullptr;
+        pthread_mutex_init(&ctx->mu, nullptr);
+        pthread_cond_init(&ctx->cond_cmd, nullptr);
+        pthread_cond_init(&ctx->cond_reply, nullptr);
+        ed->dbg_scheme = ctx;
+    }
+    return ed->dbg_scheme;
 }
 
 static bool
-scm_be_launch_internal(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLaunchConfig* cfg, bool reuse_src) {
-    BredDbgSchemeCtx* ctx = be->ctx;
-    char*             src = nullptr;
-
-    if (reuse_src && ctx->source_text) {
-        src = scm_be_strdup(ctx->source_text);
-    } else if (cfg->inline_source) {
-        src = scm_be_strdup(cfg->inline_source);
-    } else {
-        BredEditor* ed = dbg->host_editor;
-        if (ed) {
-            size_t bidx = bred_editor_find_buffer(ed, cfg->program);
-            if (bidx == BRED_INVALID_IDX) {
-                for (size_t i = 0; i < ed->buffer_count; i++) {
-                    if (ed->buffers[i].path[0] && strcmp(ed->buffers[i].path, cfg->program) == 0) {
-                        bidx = i;
-                        break;
-                    }
-                }
-            }
-            if (bidx != BRED_INVALID_IDX && (ed->buffers[bidx].dirty || !scm_path_is_regular(cfg->program))) {
-                src = bred_buffer_to_string(&ed->buffers[bidx], nullptr);
-            }
-        }
-        if (!src) {
-            src = scm_read_entire_file(cfg->program);
-        }
-    }
-    if (!src) {
-        snprintf(dbg->last_error, sizeof(dbg->last_error), "Unable to read Scheme source: %.180s", cfg->program);
+scm_nat_launch(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    if (argc != 4u || argv[0].kind != KM_HOST_STRING || argv[1].kind != KM_HOST_STRING ||
+        argv[2].kind != KM_HOST_BOOL) {
+        snprintf(err, err_cap, "debug/scheme-launch! expects (name source stop-on-entry breakpoints)");
         return false;
     }
-
-    scm_be_stop(be, dbg);
-
-    pthread_mutex_lock(&ctx->mu);
+    BredDbgSchemeCtx* ctx = scm_ctx(ud);
+    char*             src = scm_be_strdup(argv[1].as.string);
+    if (!ctx || !src) {
+        free(src);
+        return false;
+    }
+    scm_stop(ctx); /* no thread from here on, so no lock */
     free(ctx->source_text);
     ctx->source_text = src;
-    snprintf(ctx->program, sizeof(ctx->program), "%.511s", cfg->program);
-    ctx->stop_on_entry     = cfg->stop_on_entry;
-    ctx->abort_req         = false;
-    ctx->was_aborted       = false;
-    ctx->finished          = false;
-    ctx->paused            = false;
-    ctx->running           = true;
-    ctx->stop_event_unread = false;
-    ctx->exit_event_unread = false;
-    ctx->had_error         = false;
-    ctx->exit_code         = 0;
-    ctx->last_error[0]     = '\0';
-    ctx->status_extra[0]   = '\0';
-    ctx->out_len           = 0u;
-    if (ctx->out_buf)
-        ctx->out_buf[0] = '\0';
-    ctx->resume_mode = SUMMA_SCHEME_STEP_CONTINUE;
-    scm_copy_bps_from_dbg(ctx, dbg);
-
-    int rc = pthread_create(&ctx->worker, nullptr, scm_worker_main, ctx);
+    snprintf(ctx->program, sizeof(ctx->program), "%s", argv[0].as.string);
+    ctx->stop_on_entry   = argv[2].as.boolean;
+    ctx->abort_req       = false;
+    ctx->pause_req       = false;
+    ctx->was_aborted     = false;
+    ctx->finished        = false;
+    ctx->running         = true;
+    ctx->had_error       = false;
+    ctx->exit_code       = 0;
+    ctx->last_error[0]   = '\0';
+    ctx->status_extra[0] = '\0';
+    ctx->out_len         = 0u;
+    ctx->req_kind        = SCM_REQ_NONE;
+    ctx->resume_mode     = SUMMA_SCHEME_STEP_CONTINUE;
+    scm_set_breakpoints_locked(ctx, &argv[3]);
+    const int rc = pthread_create(&ctx->worker, nullptr, scm_worker_main, ctx);
     if (rc != 0) {
         ctx->running = false;
-        pthread_mutex_unlock(&ctx->mu);
-        snprintf(dbg->last_error, sizeof(dbg->last_error), "pthread_create failed (%d)", rc);
+        snprintf(err, err_cap, "pthread_create failed (%d)", rc);
         return false;
     }
     ctx->worker_started = true;
-    pthread_mutex_unlock(&ctx->mu);
-
-    for (size_t i = 0; i < dbg->bp_count; i++) {
-        dbg->bps[i].backend_id = (int64_t)(i + 1u);
-        dbg->bps[i].verified   = true;
-    }
-    bred_dbg_set_state(dbg, BRED_DBG_RUNNING, BRED_DBG_STOP_NONE);
+    *out                = km_host_bool(true);
     return true;
 }
 
-static bool scm_be_launch(BredDbgBackend* be, BredDbgState* dbg, const BredDbgLaunchConfig* cfg) {
-    return scm_be_launch_internal(be, dbg, cfg, false);
+static bool scm_nat_stop(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    const BredEditor* ed = ud;
+    if (ed->dbg_scheme)
+        scm_stop(ed->dbg_scheme);
+    *out = km_host_bool(true);
+    return true;
 }
 
-static bool scm_be_restart(BredDbgBackend* be, BredDbgState* dbg) {
-    BredDbgLaunchConfig cfg = dbg->launch_cfg;
-    return scm_be_launch_internal(be, dbg, &cfg, true);
-}
-
-static bool scm_be_poll(BredDbgBackend* be, BredDbgState* dbg) {
-    BredDbgSchemeCtx* ctx     = be->ctx;
-    bool              changed = false;
-
-    char*             out_chunk                 = nullptr;
-    size_t            out_n                     = 0u;
-    bool              got_stop                  = false;
-    bool              got_exit                  = false;
-    bool              had_err                   = false;
-    int               ecode                     = 0;
-    bool              join_it                   = false;
-    char              extra[BRED_DBG_MSG_CAP]   = {0};
-    char              err_txt[BRED_DBG_MSG_CAP] = {0};
-    BredDbgStopReason sreason                   = BRED_DBG_STOP_STEP;
-
+static bool scm_nat_poll(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredDbgSchemeCtx* ctx = scm_ctx(ud);
+    if (!ctx)
+        return false;
+    *out         = km_host_list_new(4u);
+    bool join_it = false;
     pthread_mutex_lock(&ctx->mu);
-    if (ctx->out_len > 0u && ctx->out_buf) {
-        out_chunk = malloc(ctx->out_len + 1u);
-        if (out_chunk) {
-            memcpy(out_chunk, ctx->out_buf, ctx->out_len + 1u);
-            out_n = ctx->out_len;
-        }
-        ctx->out_len    = 0u;
-        ctx->out_buf[0] = '\0';
+    if (ctx->out_len > 0u) {
+        scm_put(out, "output", km_host_string_dup(ctx->out_buf));
+        ctx->out_len = 0u;
     }
     if (ctx->stop_event_unread) {
         ctx->stop_event_unread = false;
-        got_stop               = true;
-        sreason                = ctx->pending_stop_reason;
-        snprintf(extra, sizeof(extra), "%s", ctx->status_extra);
+        scm_put(out, "stopped", km_host_symbol_dup(ctx->stop_reason));
+        scm_put(out, "note", km_host_string_dup(ctx->status_extra));
     }
     if (ctx->exit_event_unread) {
         ctx->exit_event_unread = false;
-        got_exit               = true;
-        had_err                = ctx->had_error;
-        ecode                  = ctx->exit_code;
-        snprintf(err_txt, sizeof(err_txt), "%s", ctx->last_error);
-        if (ctx->worker_started) {
-            join_it             = true;
-            ctx->worker_started = false;
-        }
+        if (ctx->had_error)
+            scm_put(out, "error", km_host_string_dup(ctx->last_error));
+        else
+            scm_put(out, "exited", km_host_int(ctx->exit_code));
+        join_it             = ctx->worker_started;
+        ctx->worker_started = false;
     }
     pthread_mutex_unlock(&ctx->mu);
-
-    if (out_chunk && out_n > 0u) {
-        if (dbg->host_editor) {
-            bred_dbg_output_append(dbg->host_editor, out_chunk, out_n);
-        }
-        changed = true;
-    }
-    free(out_chunk);
-
     if (join_it) {
         (void)pthread_join(ctx->worker, nullptr);
     }
+    return true;
+}
 
-    if (got_stop) {
-        bred_dbg_notify_stopped(dbg, sreason);
-        if (extra[0]) {
-            char note[BRED_DBG_MSG_CAP];
-            snprintf(note, sizeof(note), "%.48s %.180s", dbg->status_note, extra);
-            snprintf(dbg->status_note, sizeof(dbg->status_note), "%s", note);
+static bool
+scm_nat_resume(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    /* Symbols arrive as strings. */
+    static const struct {
+        const char*         name;
+        SummaSchemeStepMode mode;
+    } MODES[] = {
+        {"continue", SUMMA_SCHEME_STEP_CONTINUE},
+        {"step-over", SUMMA_SCHEME_STEP_OVER},
+        {"step-into", SUMMA_SCHEME_STEP_INTO},
+        {"step-out", SUMMA_SCHEME_STEP_OUT},
+    };
+    for (size_t i = 0; argc == 1u && argv[0].kind == KM_HOST_STRING && i < sizeof(MODES) / sizeof(MODES[0]); i++) {
+        if (strcmp(argv[0].as.string, MODES[i].name) != 0)
+            continue;
+        BredDbgSchemeCtx* ctx = scm_ctx(ud);
+        if (!ctx)
+            return false;
+        pthread_mutex_lock(&ctx->mu);
+        const bool ok = ctx->paused && !ctx->finished;
+        if (ok) {
+            ctx->resume_mode = MODES[i].mode;
+            ctx->paused      = false;
+            pthread_cond_broadcast(&ctx->cond_cmd);
         }
-        changed = true;
-    } else if (got_exit) {
-        if (had_err) {
-            snprintf(dbg->last_error, sizeof(dbg->last_error), "%s", err_txt);
-            bred_dbg_set_state(dbg, BRED_DBG_ERROR, BRED_DBG_STOP_EXCEPTION);
-        } else {
-            bred_dbg_notify_exited(dbg, ecode);
-        }
-        changed = true;
-    }
-    return changed;
-}
-
-static bool scm_be_resume(BredDbgBackend* be, BredDbgState* dbg, SummaSchemeStepMode mode) {
-    BredDbgSchemeCtx* ctx = be->ctx;
-    pthread_mutex_lock(&ctx->mu);
-    if (!ctx->paused || ctx->finished) {
         pthread_mutex_unlock(&ctx->mu);
+        *out = km_host_bool(ok);
+        return true;
+    }
+    snprintf(err, err_cap, "debug/scheme-resume! expects 'continue, 'step-over, 'step-into, or 'step-out");
+    return false;
+}
+
+static bool
+scm_nat_pause(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredDbgSchemeCtx* ctx = scm_ctx(ud);
+    if (!ctx)
+        return false;
+    pthread_mutex_lock(&ctx->mu);
+    const bool ok = ctx->running;
+    if (ok && ctx->live_dbg_ctx)
+        summa_scheme_debug_request_pause(ctx->live_dbg_ctx);
+    else
+        ctx->pause_req = ok;
+    pthread_mutex_unlock(&ctx->mu);
+    *out = km_host_bool(ok);
+    return true;
+}
+
+static bool
+scm_nat_set_breakpoints(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredDbgSchemeCtx* ctx = scm_ctx(ud);
+    if (!ctx || argc != 1u) {
+        snprintf(err, err_cap, "debug/scheme-set-breakpoints! expects a list of (file line col enabled condition)");
         return false;
     }
-    ctx->resume_mode = mode;
-    ctx->paused      = false;
-    pthread_cond_broadcast(&ctx->cond_cmd);
+    pthread_mutex_lock(&ctx->mu);
+    scm_set_breakpoints_locked(ctx, &argv[0]);
     pthread_mutex_unlock(&ctx->mu);
-    bred_dbg_set_state(dbg, BRED_DBG_RUNNING, BRED_DBG_STOP_NONE);
+    *out = km_host_bool(true);
     return true;
 }
 
-static bool scm_be_cont(BredDbgBackend* be, BredDbgState* dbg) {
-    return scm_be_resume(be, dbg, SUMMA_SCHEME_STEP_CONTINUE);
-}
-
-static bool scm_be_step_over(BredDbgBackend* be, BredDbgState* dbg) {
-    return scm_be_resume(be, dbg, SUMMA_SCHEME_STEP_OVER);
-}
-
-static bool scm_be_step_into(BredDbgBackend* be, BredDbgState* dbg) {
-    return scm_be_resume(be, dbg, SUMMA_SCHEME_STEP_INTO);
-}
-
-static bool scm_be_step_out(BredDbgBackend* be, BredDbgState* dbg) {
-    return scm_be_resume(be, dbg, SUMMA_SCHEME_STEP_OUT);
-}
-
-static bool scm_be_pause(BredDbgBackend* be, BredDbgState* dbg) {
-    (void)dbg;
-    BredDbgSchemeCtx* ctx = be->ctx;
-    pthread_mutex_lock(&ctx->mu);
-    if (!ctx->running || !ctx->live_dbg_ctx) {
-        pthread_mutex_unlock(&ctx->mu);
+static bool
+scm_nat_stack(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)argc;
+    (void)argv;
+    (void)err;
+    (void)err_cap;
+    BredDbgSchemeCtx* ctx = scm_ctx(ud);
+    if (!ctx)
         return false;
-    }
-    summa_scheme_debug_request_pause(ctx->live_dbg_ctx);
-    pthread_mutex_unlock(&ctx->mu);
-    return true;
-}
-
-static bool scm_be_sync_bps(BredDbgBackend* be, BredDbgState* dbg) {
-    BredDbgSchemeCtx* ctx = be->ctx;
     pthread_mutex_lock(&ctx->mu);
-    scm_copy_bps_from_dbg(ctx, dbg);
+    *out = km_host_value_clone(&ctx->frames);
     pthread_mutex_unlock(&ctx->mu);
-    for (size_t i = 0; i < dbg->bp_count; i++) {
-        dbg->bps[i].backend_id = (int64_t)(i + 1u);
-        dbg->bps[i].verified   = true;
-    }
     return true;
 }
 
-static bool scm_be_threads(BredDbgBackend* be, BredDbgState* dbg) {
-    (void)be;
-    free(dbg->threads);
-    dbg->threads = calloc(1u, sizeof(BredDbgThread));
-    if (!dbg->threads)
-        return false;
-    dbg->thread_count = 1u;
-    dbg->thread_cap   = 1u;
-    dbg->threads[0] =
-        (BredDbgThread){.id = 1, .stopped = (dbg->state == BRED_DBG_STOPPED), .stop_reason = dbg->stop_reason};
-    snprintf(dbg->threads[0].name, sizeof(dbg->threads[0].name), "scheme-main");
-    return true;
-}
-
-static bool scm_be_stack(BredDbgBackend* be, BredDbgState* dbg, int64_t thread_id) {
-    (void)thread_id;
-    BredDbgSchemeCtx* ctx = be->ctx;
-    pthread_mutex_lock(&ctx->mu);
-    size_t        n  = ctx->snap_frame_count;
-    BredDbgFrame* nf = n ? calloc(n, sizeof(BredDbgFrame)) : nullptr;
-    if (nf && ctx->snap_frames) {
-        memcpy(nf, ctx->snap_frames, n * sizeof(BredDbgFrame));
-    }
-    pthread_mutex_unlock(&ctx->mu);
-    free(dbg->frames);
-    dbg->frames      = nf;
-    dbg->frame_count = nf ? n : 0u;
-    dbg->frame_cap   = dbg->frame_count;
-    return true;
-}
-
-static bool scm_be_rpc_wait_locked(BredDbgSchemeCtx* ctx) {
+/* Has the paused worker answer what the caller put in ctx, under the lock. */
+static KmHostValue scm_ask_locked(BredDbgSchemeCtx* ctx, ScmDbgReqKind kind) {
+    if (!ctx->paused || ctx->abort_req)
+        return km_host_string_dup("target not paused");
+    ctx->req_kind = kind;
     ctx->req_done = false;
     pthread_cond_broadcast(&ctx->cond_cmd);
     while (!ctx->req_done && ctx->paused && !ctx->abort_req && !ctx->finished) {
         pthread_cond_wait(&ctx->cond_reply, &ctx->mu);
     }
-    return ctx->req_done;
+    const KmHostValue answer = ctx->req_answer;
+    ctx->req_answer          = km_host_nil();
+    return answer;
 }
 
-static bool scm_be_locals(BredDbgBackend* be, BredDbgState* dbg, int64_t frame_id) {
-    BredDbgSchemeCtx* ctx = be->ctx;
-    BredDbgVar*       old = dbg->locals;
-    size_t            oc  = dbg->local_count;
-    BredDbgVar*       nv  = nullptr;
-    size_t            nc  = 0u;
-
-    pthread_mutex_lock(&ctx->mu);
-    if (ctx->paused && !ctx->abort_req) {
-        ctx->req_kind     = SCM_REQ_LOCALS;
-        ctx->req_frame_id = frame_id;
-        if (scm_be_rpc_wait_locked(ctx)) {
-            nv                 = ctx->req_vars;
-            nc                 = ctx->req_var_count;
-            ctx->req_vars      = nullptr;
-            ctx->req_var_count = 0u;
-        }
+static bool
+scm_nat_locals(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredDbgSchemeCtx* ctx = scm_ctx(ud);
+    if (!ctx || argc != 1u || argv[0].kind != KM_HOST_INT) {
+        snprintf(err, err_cap, "debug/scheme-locals expects a frame id");
+        return false;
     }
+    pthread_mutex_lock(&ctx->mu);
+    ctx->req_frame_id = argv[0].as.integer;
+    *out              = scm_ask_locked(ctx, SCM_REQ_LOCALS);
     pthread_mutex_unlock(&ctx->mu);
-
-    bred_dbg_record_prev_locals(old, oc, nv, nc);
-    bred_dbg_vars_free(old, oc);
-    dbg->locals      = nv;
-    dbg->local_count = nc;
-    dbg->local_cap   = nc;
     return true;
 }
 
-static bool scm_be_expand_var(BredDbgBackend* be, BredDbgState* dbg, BredDbgVar* var) {
-    BredDbgSchemeCtx* ctx = be->ctx;
-    if (!var || var->var_ref == 0u)
+static bool
+scm_nat_expand(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredDbgSchemeCtx* ctx = scm_ctx(ud);
+    if (!ctx || argc != 3u || argv[0].kind != KM_HOST_INT || argv[1].kind != KM_HOST_INT || argv[1].as.integer < 0 ||
+        argv[2].kind != KM_HOST_INT) {
+        snprintf(err, err_cap, "debug/scheme-expand expects (ref start count)");
         return false;
-    size_t psize = var->page_size ? var->page_size : bred_dbg_page_size(dbg);
-    if (psize == 0u)
-        psize = BRED_DBG_DEFAULT_PAGE_SIZE;
-    bool        ok     = false;
-    BredDbgVar* rvs    = nullptr;
-    size_t      rvc    = 0u;
-    size_t      rtotal = 0u;
-    size_t      rstart = var->page_offset;
+    }
     pthread_mutex_lock(&ctx->mu);
-    if (ctx->paused && !ctx->abort_req) {
-        ctx->req_kind       = SCM_REQ_EXPAND;
-        ctx->req_var_ref    = var->var_ref;
-        ctx->req_page_start = var->page_offset;
-        ctx->req_page_count = psize;
-        if (scm_be_rpc_wait_locked(ctx)) {
-            ok                 = ctx->req_ok;
-            rvs                = ctx->req_vars;
-            rvc                = ctx->req_var_count;
-            rtotal             = ctx->req_total_children;
-            rstart             = ctx->req_page_start;
-            ctx->req_vars      = nullptr;
-            ctx->req_var_count = 0u;
-        }
-    }
+    ctx->req_var_ref    = (uint64_t)argv[0].as.integer;
+    ctx->req_page_start = (size_t)argv[1].as.integer;
+    ctx->req_page_count = argv[2].as.integer > 0 ? (size_t)argv[2].as.integer : SCM_DBG_DEFAULT_PAGE;
+    *out                = scm_ask_locked(ctx, SCM_REQ_EXPAND);
     pthread_mutex_unlock(&ctx->mu);
-    if (!ok || !rvs) {
-        bred_dbg_vars_free(rvs, rvc);
-        return false;
-    }
-    bred_dbg_var_free_children(var);
-    var->children       = rvs;
-    var->child_count    = rvc;
-    var->child_cap      = rvc;
-    var->total_children = rtotal;
-    var->page_offset    = rstart;
-    var->page_size      = psize;
-    var->has_more_pages = (rtotal > 0u) && (rstart + rvc < rtotal);
     return true;
 }
 
-static bool scm_be_eval_var(BredDbgBackend* be,
-                            BredDbgState*   dbg,
-                            int64_t         frame_id,
-                            const char*     expr,
-                            BredDbgVar*     out_var,
-                            char*           out_err,
-                            size_t          err_cap) {
-    (void)dbg;
-    BredDbgSchemeCtx* ctx = be->ctx;
-    if (!expr || !expr[0] || !out_var)
+static bool scm_nat_eval(size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    BredDbgSchemeCtx* ctx = scm_ctx(ud);
+    if (!ctx || argc != 2u || argv[0].kind != KM_HOST_INT || argv[1].kind != KM_HOST_STRING) {
+        snprintf(err, err_cap, "debug/scheme-eval expects (frame-id expression)");
         return false;
-    bool ok = false;
+    }
+    if (strlen(argv[1].as.string) >= sizeof(ctx->req_expr)) {
+        *out = km_host_string_dup("expression too long");
+        return true;
+    }
     pthread_mutex_lock(&ctx->mu);
-    if (ctx->paused && !ctx->abort_req) {
-        ctx->req_kind     = SCM_REQ_EVAL_VAR;
-        ctx->req_frame_id = frame_id;
-        snprintf(ctx->req_expr, sizeof(ctx->req_expr), "%.511s", expr);
-        if (scm_be_rpc_wait_locked(ctx)) {
-            ok = ctx->req_ok;
-            if (ok) {
-                *out_var = ctx->req_single_var;
-                memset(&ctx->req_single_var, 0, sizeof(ctx->req_single_var));
-            }
-            if (out_err && err_cap > 0u)
-                snprintf(out_err, err_cap, "%s", ctx->req_err);
-        }
-    } else if (out_err && err_cap > 0u) {
-        snprintf(out_err, err_cap, "target not paused");
-    }
+    ctx->req_frame_id = argv[0].as.integer;
+    snprintf(ctx->req_expr, sizeof(ctx->req_expr), "%s", argv[1].as.string);
+    *out = scm_ask_locked(ctx, SCM_REQ_EVAL);
     pthread_mutex_unlock(&ctx->mu);
-    return ok;
+    return true;
 }
 
-static bool scm_be_eval_expr(BredDbgBackend* be,
-                             BredDbgState*   dbg,
-                             int64_t         frame_id,
-                             const char*     expr,
-                             char*           out_val,
-                             size_t          val_cap,
-                             char*           out_type,
-                             size_t          type_cap,
-                             char*           out_err,
-                             size_t          err_cap) {
-    (void)dbg;
-    BredDbgSchemeCtx* ctx = be->ctx;
-    if (!expr || !expr[0])
-        return false;
-    bool ok = false;
-    pthread_mutex_lock(&ctx->mu);
-    if (ctx->paused && !ctx->abort_req) {
-        ctx->req_kind     = SCM_REQ_EVAL;
-        ctx->req_frame_id = frame_id;
-        snprintf(ctx->req_expr, sizeof(ctx->req_expr), "%.511s", expr);
-        if (scm_be_rpc_wait_locked(ctx)) {
-            ok = ctx->req_ok;
-            if (out_val && val_cap > 0u)
-                snprintf(out_val, val_cap, "%s", ctx->req_val);
-            if (out_type && type_cap > 0u)
-                snprintf(out_type, type_cap, "%s", ctx->req_type);
-            if (out_err && err_cap > 0u)
-                snprintf(out_err, err_cap, "%s", ctx->req_err);
-        }
-    } else if (out_err && err_cap > 0u) {
-        snprintf(out_err, err_cap, "target not paused");
-    }
-    pthread_mutex_unlock(&ctx->mu);
-    return ok;
-}
-
-static bool scm_be_send_console(BredDbgBackend* be, BredDbgState* dbg, const char* cmd) {
-    BredEditor* ed = dbg->host_editor;
-    if (!cmd || !cmd[0])
-        return false;
-    if (strcmp(cmd, "s") == 0 || strcmp(cmd, "step") == 0)
-        return scm_be_step_into(be, dbg);
-    if (strcmp(cmd, "n") == 0 || strcmp(cmd, "next") == 0)
-        return scm_be_step_over(be, dbg);
-    if (strcmp(cmd, "f") == 0 || strcmp(cmd, "out") == 0 || strcmp(cmd, "finish") == 0)
-        return scm_be_step_out(be, dbg);
-    if (strcmp(cmd, "c") == 0 || strcmp(cmd, "cont") == 0 || strcmp(cmd, "continue") == 0)
-        return scm_be_cont(be, dbg);
-    if (strcmp(cmd, "bt") == 0) {
-        for (size_t i = 0; i < dbg->frame_count && ed; i++) {
-            char line[320];
-            snprintf(line,
-                     sizeof(line),
-                     "#%zu %.80s %.160s:%zu:%zu%s\n",
-                     dbg->frames[i].index,
-                     dbg->frames[i].func,
-                     dbg->frames[i].raw_file,
-                     dbg->frames[i].line,
-                     dbg->frames[i].col,
-                     dbg->frames[i].is_tail ? " [tail]" : "");
-            bred_dbg_console_append(ed, line, strlen(line));
-        }
-        return true;
-    }
-    if (strcmp(cmd, "locals") == 0) {
-        for (size_t i = 0; i < dbg->local_count && ed; i++) {
-            char line[440];
-            snprintf(line, sizeof(line), "%.100s = %.300s\n", dbg->locals[i].name, dbg->locals[i].display_val);
-            bred_dbg_console_append(ed, line, strlen(line));
-        }
-        return true;
-    }
-    int64_t fid =
-        (dbg->frame_count > 0 && dbg->active_frame_idx < dbg->frame_count) ? dbg->frames[dbg->active_frame_idx].id : 0;
-    char val[BRED_DBG_VALUE_CAP]  = {0};
-    char type[BRED_DBG_SHORT_CAP] = {0};
-    char err[BRED_DBG_MSG_CAP]    = {0};
-    if (scm_be_eval_expr(be, dbg, fid, cmd, val, sizeof(val), type, sizeof(type), err, sizeof(err))) {
-        if (ed) {
-            char line[BRED_DBG_VALUE_CAP + 8u];
-            snprintf(line, sizeof(line), "=> %s\n", val);
-            bred_dbg_console_append(ed, line, strlen(line));
-        }
-        return true;
-    }
-    if (ed) {
-        char line[BRED_DBG_MSG_CAP + 16u];
-        snprintf(line, sizeof(line), "error: %s\n", err[0] ? err : "failed");
-        bred_dbg_console_append(ed, line, strlen(line));
-    }
-    return false;
-}
-
-static void scm_be_destroy(BredDbgBackend* be) {
-    if (!be)
+void bred_dbg_scheme_backend_free(BredEditor* ed) {
+    BredDbgSchemeCtx* ctx = ed ? ed->dbg_scheme : nullptr;
+    if (!ctx)
         return;
-    BredDbgSchemeCtx* ctx = be->ctx;
-    if (ctx) {
-        scm_be_stop(be, nullptr);
-        free(ctx->source_text);
-        free(ctx->out_buf);
-        free(ctx->bps);
-        pthread_cond_destroy(&ctx->cond_reply);
-        pthread_cond_destroy(&ctx->cond_cmd);
-        pthread_mutex_destroy(&ctx->mu);
-        free(ctx);
-    }
-    free(be);
+    scm_stop(ctx);
+    free(ctx->source_text);
+    free(ctx->out_buf);
+    free(ctx->bps);
+    pthread_cond_destroy(&ctx->cond_reply);
+    pthread_cond_destroy(&ctx->cond_cmd);
+    pthread_mutex_destroy(&ctx->mu);
+    free(ctx);
+    ed->dbg_scheme = nullptr;
 }
 
-static const BredDbgBackendVTable SCM_DBG_VTABLE = {
-    .name             = "scheme",
-    .kind             = BRED_DBG_BACKEND_SCHEME,
-    .launch           = scm_be_launch,
-    .stop             = scm_be_stop,
-    .restart          = scm_be_restart,
-    .poll             = scm_be_poll,
-    .cont             = scm_be_cont,
-    .pause            = scm_be_pause,
-    .step_over        = scm_be_step_over,
-    .step_into        = scm_be_step_into,
-    .step_out         = scm_be_step_out,
-    .sync_breakpoints = scm_be_sync_bps,
-    .refresh_threads  = scm_be_threads,
-    .refresh_stack    = scm_be_stack,
-    .refresh_locals   = scm_be_locals,
-    .expand_var       = scm_be_expand_var,
-    .eval_expr        = scm_be_eval_expr,
-    .eval_var         = scm_be_eval_var,
-    .send_console     = scm_be_send_console,
-    .destroy          = scm_be_destroy,
-};
-
-BredDbgBackend* bred_dbg_scheme_backend_create(void) {
-    BredDbgBackend*   be  = calloc(1u, sizeof(*be));
-    BredDbgSchemeCtx* ctx = calloc(1u, sizeof(*ctx));
-    if (!be || !ctx) {
-        free(be);
-        free(ctx);
-        return nullptr;
-    }
-    pthread_mutex_init(&ctx->mu, nullptr);
-    pthread_cond_init(&ctx->cond_cmd, nullptr);
-    pthread_cond_init(&ctx->cond_reply, nullptr);
-    be->vt  = &SCM_DBG_VTABLE;
-    be->ctx = ctx;
-    return be;
-}
-
-bool bred_dbg_launch_scheme_source(BredEditor* ed, const char* virtual_name, const char* source, bool stop_on_entry) {
-    if (!ed || !source)
-        return false;
-    BredDbgLaunchConfig cfg = {
-        .backend       = BRED_DBG_BACKEND_SCHEME,
-        .stop_on_entry = stop_on_entry,
-        .inline_source = source,
+void bred_dbg_scheme_backend_attach(BredEditor* ed) {
+    const KmHostNativeEntry entries[] = {
+        {"debug/scheme-launch!", scm_nat_launch, ed},
+        {"debug/scheme-stop!", scm_nat_stop, ed},
+        {"debug/scheme-poll!", scm_nat_poll, ed},
+        {"debug/scheme-resume!", scm_nat_resume, ed},
+        {"debug/scheme-pause!", scm_nat_pause, ed},
+        {"debug/scheme-set-breakpoints!", scm_nat_set_breakpoints, ed},
+        {"debug/scheme-stack", scm_nat_stack, ed},
+        {"debug/scheme-locals", scm_nat_locals, ed},
+        {"debug/scheme-expand", scm_nat_expand, ed},
+        {"debug/scheme-eval", scm_nat_eval, ed},
     };
-    snprintf(cfg.program,
-             sizeof(cfg.program),
-             "%.511s",
-             (virtual_name && virtual_name[0]) ? virtual_name : "*scheme-debug*");
-    return bred_dbg_launch(ed, &cfg);
+    const char* const name[] = {"bred", "debug-scheme-native"};
+    (void)km_cartridge_register_library(ed->scheme, name, 2u, entries, sizeof(entries) / sizeof(entries[0]));
 }

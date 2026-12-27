@@ -2,42 +2,67 @@
 #define BRED_BRED_DBG_SOURCEMAP_H
 
 /*
- * bred/bred_dbg_sourcemap.h — bidirectional debugger path mapping & visual source jumping.
- * Zero external dependencies. C23.
+ * bred/bred_dbg_sourcemap.h — bidirectional debugger path mapping, source jumping, and the marks drawn on source
+ * lines. The debugger itself is lisp/bred/debug-session.sld, which reaches this as (bred debug-native). Zero external
+ * dependencies. C23.
  */
 
-#include <bred/bred_dbg.h>
 #include <stdbool.h>
 #include <stddef.h>
 
 struct BredEditor;
 struct BredBuffer;
 
+/* Path rewrite rules and line marks, at BredEditor.dbg. */
+typedef struct BredDbgSource BredDbgSource;
+
+typedef enum {
+    BRED_DBG_MARK_NONE = 0,
+    BRED_DBG_MARK_BREAKPOINT,
+    BRED_DBG_MARK_CONDITION,
+    BRED_DBG_MARK_UNVERIFIED,
+    BRED_DBG_MARK_DISABLED,
+    BRED_DBG_MARK_PC,    /* where the target is stopped */
+    BRED_DBG_MARK_FRAME, /* the call shown in the selected frame, further up the stack */
+} BredDbgMarkKind;
+
+/* What to draw on one line. */
+typedef struct {
+    BredDbgMarkKind breakpoint; /* NONE, or one of the breakpoint kinds */
+    bool            is_pc;
+    bool            is_frame;
+    bool            has_span;   /* the expression at [col_start, col_end), 0-based, belongs to the selected frame */
+    bool            is_pc_span; /* and that frame is where the target is stopped */
+    size_t          col_start;
+    size_t          col_end;
+} BredDbgLineMarks;
+
+/* Registers (bred debug-native). */
+void bred_dbg_sourcemap_attach(struct BredEditor* ed);
+void bred_dbg_sourcemap_free(struct BredEditor* ed);
+
 bool bred_dbg_sourcemap_add(struct BredEditor* ed, const char* target_prefix, const char* local_prefix);
 void bred_dbg_sourcemap_clear(struct BredEditor* ed);
 void bred_dbg_sourcemap_set_comp_dir(struct BredEditor* ed, const char* comp_dir);
 
-bool bred_dbg_paths_same_file(const char* a, const char* b);
-bool bred_dbg_sourcemap_to_local(
-    const BredDbgState* dbg, const struct BredEditor* ed, const char* raw_path, char* out, size_t cap);
-bool bred_dbg_sourcemap_to_remote(const BredDbgState* dbg, const char* local_path, char* out, size_t cap);
+/* The path here for one in the debug info. Prefers the spelling of an open buffer. */
+bool bred_dbg_sourcemap_to_local(const struct BredEditor* ed, const char* raw_path, char* out, size_t cap);
+/* The path the debug info uses for one here. raw_files are paths seen in debug info, and cwd is that of the target. */
+bool bred_dbg_sourcemap_to_remote(const struct BredEditor* ed,
+                                  const char*              local_path,
+                                  const char*              cwd,
+                                  const char* const*       raw_files,
+                                  size_t                   raw_file_count,
+                                  char*                    out,
+                                  size_t                   cap);
 
-bool bred_dbg_jump_to_location(struct BredEditor* ed, const char* raw_path, size_t line_1based);
-bool bred_dbg_jump_to_frame(struct BredEditor* ed, size_t frame_idx);
+/* Shows a location in a pane with a source buffer; col_1based is 0 for the start of the line. */
+bool bred_dbg_jump_to_location(struct BredEditor* ed, const char* raw_path, size_t line_1based, size_t col_1based);
 
-/* Return true if buffer holds the selected frame or top PC line (setting *out_is_top). */
-bool bred_dbg_buffer_line_role(
-    const BredDbgState* dbg, const struct BredBuffer* buf, size_t line_1based, bool* out_is_top, bool* out_is_caller);
-
-/* Return true if line_1based intersects the active frame's S-form span, writing 0-based [start, end) columns. */
-bool bred_dbg_buffer_active_span(const BredDbgState*      dbg,
-                                 const struct BredBuffer* buf,
-                                 size_t                   line_1based,
-                                 size_t*                  out_col_start_0,
-                                 size_t*                  out_col_end_0,
-                                 bool*                    out_is_top);
-
-/* Extract identifier at (line, col) and echo value preview when stopped. */
-bool bred_dbg_preview_at_point(struct BredEditor* ed);
+/* False when the line has no marks. */
+bool bred_dbg_line_marks(const struct BredEditor* ed,
+                         const struct BredBuffer* buf,
+                         size_t                   line_1based,
+                         BredDbgLineMarks*        out);
 
 #endif /* BRED_BRED_DBG_SOURCEMAP_H */
