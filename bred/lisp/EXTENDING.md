@@ -756,6 +756,9 @@ is expanded. A program that cannot be started raises an error that names it.
 - `(bred/process-kill! handle)` → ok. Sends `SIGTERM`, then `SIGKILL` if it is still running two seconds later.
 - `(bred/process-interrupt! handle)` → ok. Sends `SIGINT` to the process and everything it started, like `C-c` in a
   terminal. `#f` when it is gone.
+- `(bred/process-wait! handle ms)` → `#t` as soon as output was delivered to its callbacks, its exit code once it has
+  ended and all output was delivered, or `#f` after `ms` milliseconds without either. The editor is frozen meanwhile.
+  `#:on-exit` still runs later, from the next update.
 - `(bred/process-alive? handle)` → `#t` until the exit is delivered.
 - `(bred/process-list)` → list of the handles that are still alive.
 
@@ -773,7 +776,8 @@ Options for `bred/process-start` only:
 - `#:on-stderr proc` receives error output separately. Without it, error output goes to `#:on-output`.
 - `#:on-exit proc` is called once with the exit code, after all output.
 
-Callbacks run on the UI thread during editor updates, never while your own code is running. `bred --mcp` has no update
+Callbacks run on the UI thread during editor updates, never while your own code is running, unless that code calls
+`bred/process-wait!`. `bred --mcp` has no update
 loop, so there they run at the start of each `bred/eval_scheme` call. Dropping a handle does not stop the process.
 Quitting Bred kills whatever is still running. That includes the end of a `--headless` run, so pass `--frames N` to allow
 time: while a process is running, each frame waits 16 ms.
@@ -940,7 +944,8 @@ A download is saved under `ID/usfm/` with an `ID/manifest.json` that records eac
 ### Debugger
 
 Without a session, queries return an empty list or `#f`, and `dbg/state` returns `"idle"`. `backend` is a name such as
-`"auto"`, `"gdb-mi"`, `"dap"`, `"lldb-cli"`, or `"mock"`. `bred/README.md` covers the debugger UI.
+`"auto"`, `"gdb-mi"`, `"dap"`, `"lldb-cli"`, or `"mock"`, or one registered as described in
+[Debug adapters](#debug-adapters); an unknown name means `"auto"`. `bred/README.md` covers the debugger UI.
 
 Session and stepping:
 
@@ -1001,6 +1006,62 @@ Source maps and Daybreak:
 - `(dbg/daybreak-active?)` → `#t` when the session has a Daybreak map.
 - `(dbg/daybreak-step-filter! on?)` → ok. `on?` must be a boolean.
 - `(dbg/daybreak-enum-name enum value)` → variant name, or `#f`.
+
+### Debug adapters
+
+A debugger backend can be written in Scheme and registered from any file bred loads, such as an extension or
+`.bred-debug.scm`. The `gdb-mi` backend is one: `bred/lisp/bred/debug-gdb-mi.sld`. `(import (bred debug))` provides:
+
+- `(dbg/register-adapter! name label open-session)` → `#t`. `name` is what `backend` arguments select, and `label` what
+  the toolbar shows. Registering a name again replaces it for the next launch. Raises for the names of the built-in
+  backends other than `"gdb-mi"`.
+- `(dbg/notify-stopped! reason [thread-id])` → ok. Reports that the target stopped. `reason` is `'breakpoint`, `'step`,
+  `'pause`, `'signal`, `'exception`, or `'entry`. This and the next two return `#f` when no adapter is active.
+- `(dbg/notify-running!)` → ok. Reports that it runs again.
+- `(dbg/notify-exited! code)` → ok. Reports that it exited.
+- `(dbg/console-append! text)` → `#t`. Adds to `*dbg-console*`.
+- `(dbg/output-append! text)` → `#t`. Adds to the target's output buffer.
+- `(dbg/adapter-breakpoints)` → what to set: alists with `id`, `file` as the debug info names it, `line`, `col`,
+  `enabled`, and `condition`, a string or `#f`.
+- `(dbg/breakpoint-verified! id)` → ok. Marks a breakpoint as set.
+
+`open-session` takes no arguments and is called for each launch or attach. It returns an alist from operation to
+procedure. Leave out what the debugger cannot do. bred waits for each one, so use `bred/process-wait!` with a time limit
+when the answer comes from a process, and return `#f` on failure.
+
+| Operation                                                                        | Arguments        | Returns                                                                                               |
+| -------------------------------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
+| `launch`, `attach`                                                               | config           | ok, or a string saying what went wrong                                                                |
+| `stop`                                                                           |                  | anything. Ends the debugger; may be called more than once                                             |
+| `poll`                                                                           |                  | `#t` if anything happened. Called on every update; it is where to notify, and it must not wait        |
+| `continue`, `pause`, `step-over`, `step-into`, `step-out`, `sync-breakpoints`    |                  | ok                                                                                                    |
+| `console`                                                                        | command          | ok                                                                                                    |
+| `threads`                                                                        |                  | list of alists: `id`, `name`, `stopped`, `current`                                                    |
+| `stack`                                                                          | thread id        | list of alists: `id`, `func`, `file`, `line`, `col`, `address`                                        |
+| `locals`                                                                         | frame id         | list of variables                                                                                     |
+| `expand`                                                                         | variable         | alist: `child-count`, and `children`, a list of variables                                             |
+| `eval`, `eval-var`                                                               | frame id, string | a variable, or a string saying what went wrong. Without `eval-var`, `eval` is used for both           |
+| `memory`                                                                         | string, size     | alist: `address`, and `bytes`, a bytevector or a string of hexadecimal digits                         |
+| `registers`                                                                      |                  | list of alists: `name`, `value`                                                                       |
+| `disassemble`                                                                    | address, count   | list of alists: `address`, `text`                                                                     |
+
+`config` is an alist with `program`, `args`, `cwd`, `exe`, `pid`, and `stop-on-entry`; `cwd` and `exe` can be `#f`. A
+variable is an alist with `name`, `expr` (evaluates to it), `type`, `value` as text, and `child-count`. The one given to
+`expand` also has `kind` (`'pointer`, `'array`, `'struct`, or `'scalar`) and the range of children to return, `start`
+and `count`. An address is an integer or a string such as `"0x401020"`.
+
+```scheme
+(import (scheme base) (bred debug))
+
+; Pretends that every program stops at line 1.
+(dbg/register-adapter! "toy" "TOY"
+  (lambda ()
+    (list (cons 'launch (lambda (config) (dbg/notify-stopped! 'entry) #t))
+          (cons 'stack (lambda (thread) '(((id . 0) (func . "main") (file . "/src/main.toy") (line . 1)))))
+          (cons 'eval (lambda (frame expr) "toy cannot evaluate anything")))))
+
+(dbg/launch! "main.toy" "" "toy")
+```
 
 ### AI agent
 

@@ -3008,6 +3008,8 @@ static KmHostValue km_scm_to_host_val_rich(SummaSchemeValue v, int depth) {
         SummaSchemeBytevectorData bv = v.value.bytevector.value;
         return km_host_bytevector_dup(bv ? bv->data : nullptr, bv ? bv->length : 0u);
     }
+    case SummaSchemeProcedureType:
+        return km_host_retain(KM_HOST_PROC, &v);
     default:
         return km_host_nil();
     }

@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <bred/bred_dbg.h>
+#include <bred/bred_dbg_adapter.h>
 #include <bred/bred_dbg_backends.h>
 #include <bred/bred_dbg_daybreak.h>
 #include <bred/bred_dbg_scheme.h>
@@ -93,6 +94,8 @@ const char* bred_dbg_backend_name(BredDbgBackendKind k) {
         return "scheme";
     case BRED_DBG_BACKEND_MOCK:
         return "mock";
+    case BRED_DBG_BACKEND_ADAPTER:
+        return "adapter";
     case BRED_DBG_BACKEND_AUTO:
     default:
         return "auto";
@@ -127,6 +130,13 @@ bool bred_dbg_backend_from_name(const char* name, BredDbgBackendKind* out) {
         return true;
     }
     return false;
+}
+
+void bred_dbg_config_set_backend(BredDbgLaunchConfig* cfg, const char* name) {
+    if (bred_dbg_backend_from_name(name, &cfg->backend) || !name || !name[0])
+        return;
+    cfg->backend = BRED_DBG_BACKEND_ADAPTER;
+    snprintf(cfg->adapter, sizeof(cfg->adapter), "%s", name);
 }
 
 const char* bred_dbg_format_name(BredDbgFormat fmt) {
@@ -568,6 +578,7 @@ void bred_dbg_free(BredEditor* ed) {
     free(dbg->saved_targets);
     bred_dbg_daybreak_free(dbg);
     bred_dbg_scheme_free(dbg);
+    bred_dbg_adapters_free(dbg);
     free(dbg);
     ed->dbg = nullptr;
 }
@@ -733,10 +744,16 @@ static bool bred_dbg_prepare_backend(BredDbgState* dbg, const BredDbgLaunchConfi
     }
     char               exe[BRED_PATH_CAP] = {0};
     BredDbgBackendKind kind               = cfg->backend;
+    if (kind == BRED_DBG_BACKEND_ADAPTER && !bred_dbg_adapter_available(dbg, cfg->adapter)) {
+        char msg[BRED_DBG_ADAPTER_CAP + 64u];
+        snprintf(msg, sizeof(msg), "No debug adapter named %s is registered; using auto", cfg->adapter);
+        bred_editor_log(dbg->host_editor, msg);
+        kind = BRED_DBG_BACKEND_AUTO;
+    }
     if (kind == BRED_DBG_BACKEND_AUTO && bred_dbg_is_scheme_program(cfg->program)) {
         kind = BRED_DBG_BACKEND_SCHEME;
-    } else if (!cfg->backend_exe[0]) {
-        kind = bred_dbg_select_backend(cfg->backend, exe, sizeof(exe));
+    } else if (kind != BRED_DBG_BACKEND_ADAPTER && !cfg->backend_exe[0]) {
+        kind = bred_dbg_select_backend(kind, exe, sizeof(exe));
     }
     if (cfg->backend_exe[0]) {
         snprintf(exe, sizeof(exe), "%s", cfg->backend_exe);
@@ -761,10 +778,12 @@ static bool bred_dbg_prepare_backend(BredDbgState* dbg, const BredDbgLaunchConfi
         snprintf(dbg->backend_label, sizeof(dbg->backend_label), "MOCK");
         return dbg->backend != nullptr;
     }
-    if (kind == BRED_DBG_BACKEND_GDB_MI) {
-        dbg->backend             = bred_dbg_gdb_mi_backend_create(exe);
-        dbg->active_backend_kind = BRED_DBG_BACKEND_GDB_MI;
-        snprintf(dbg->backend_label, sizeof(dbg->backend_label), "GDB");
+    if (kind == BRED_DBG_BACKEND_GDB_MI || kind == BRED_DBG_BACKEND_ADAPTER) {
+        const char* name         = kind == BRED_DBG_BACKEND_GDB_MI ? "gdb-mi" : cfg->adapter;
+        dbg->backend             = bred_dbg_adapter_backend_create(dbg, name, kind, exe);
+        dbg->active_backend_kind = kind;
+        if (!dbg->backend)
+            bred_dbg_set_state(dbg, BRED_DBG_ERROR, BRED_DBG_STOP_NONE);
         return dbg->backend != nullptr;
     }
     if (kind == BRED_DBG_BACKEND_DAP) {

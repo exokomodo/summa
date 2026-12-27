@@ -16,12 +16,14 @@
 struct BredEditor;
 struct BredDbgState;
 struct BredDbgBackend;
+struct BredDbgAdapter;
 struct BredDbgDaybreakState;
 
 enum {
     BRED_DBG_SHORT_CAP         = 128,
     BRED_DBG_VALUE_CAP         = 256,
     BRED_DBG_MSG_CAP           = 256,
+    BRED_DBG_ADAPTER_CAP       = 64,
     BRED_DBG_DEFAULT_PAGE_SIZE = 32,
 };
 
@@ -47,11 +49,12 @@ typedef enum {
 
 typedef enum {
     BRED_DBG_BACKEND_AUTO = 0,
-    BRED_DBG_BACKEND_GDB_MI,
+    BRED_DBG_BACKEND_GDB_MI, /* the adapter in bred/lisp/bred/debug-gdb-mi.sld */
     BRED_DBG_BACKEND_DAP,
     BRED_DBG_BACKEND_LLDB_CLI,
     BRED_DBG_BACKEND_SCHEME,
     BRED_DBG_BACKEND_MOCK,
+    BRED_DBG_BACKEND_ADAPTER, /* registered with dbg/register-adapter! */
 } BredDbgBackendKind;
 
 typedef enum {
@@ -88,6 +91,7 @@ typedef struct {
     char               daybreak_map[BRED_PATH_CAP];
     char               daybreak_include_dir[BRED_PATH_CAP];
     BredDbgBackendKind backend;
+    char               adapter[BRED_DBG_ADAPTER_CAP]; /* for BRED_DBG_BACKEND_ADAPTER */
     int64_t            attach_pid;
     bool               stop_on_entry;
     const char*        inline_source;
@@ -422,6 +426,8 @@ typedef struct BredDbgState {
     struct BredDbgDaybreakState* daybreak;
     void*                        host_editor; /* BredEditor* */
 
+    struct BredDbgAdapter* adapters; /* owned by bred_dbg_adapter.c */
+
     /* Launch config target presets */
     BredDbgLaunchConfig* saved_targets;
     char**               saved_target_names;
@@ -467,6 +473,8 @@ const char*   bred_dbg_backend_name(BredDbgBackendKind k);
 const char*   bred_dbg_format_name(BredDbgFormat fmt);
 BredDbgFormat bred_dbg_format_cycle(BredDbgFormat fmt);
 bool          bred_dbg_backend_from_name(const char* name, BredDbgBackendKind* out);
+/* Any name that is not a built-in backend is taken as a Scheme adapter's, looked up when the target is launched. */
+void bred_dbg_config_set_backend(BredDbgLaunchConfig* cfg, const char* name);
 
 BredDbgBackendKind bred_dbg_select_backend(BredDbgBackendKind requested, char* out_exe, size_t exe_cap);
 bool               bred_dbg_launch(struct BredEditor* ed, const BredDbgLaunchConfig* cfg);

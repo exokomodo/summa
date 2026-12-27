@@ -3084,6 +3084,7 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/process-close-stdin!", bred_scm_process_close_stdin},
         {"bred/process-kill!", bred_scm_process_kill},
         {"bred/process-interrupt!", bred_scm_process_interrupt},
+        {"bred/process-wait!", bred_scm_process_wait},
         {"bred/process-alive?", bred_scm_process_alive},
         {"bred/process-list", bred_scm_process_list},
         {"bred/file-attributes", bred_scm_file_attributes},

@@ -40,6 +40,14 @@
           dbg/unpair-array!
           dbg/clear-array-pairs!
           dbg/set-page-size!
+          dbg/register-adapter!
+          dbg/notify-stopped!
+          dbg/notify-running!
+          dbg/notify-exited!
+          dbg/console-append!
+          dbg/output-append!
+          dbg/adapter-breakpoints
+          dbg/breakpoint-verified!
           dbg/field
           dbg/ptr-addr
           dbg/ptr-null?

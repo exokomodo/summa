@@ -7,6 +7,7 @@
 #include <bred/bred_http.h>
 #include <bred/bred_process.h>
 #include <bred/bred_subprocess.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 enum {
     BRED_PROCESS_CHUNK_BYTES   = 64 * 1024, /* per stream and update, so a noisy child cannot stall a frame */
     BRED_PROCESS_KILL_GRACE_MS = 2000,
+    BRED_PROCESS_WAIT_SLICE_MS = 20, /* how late bred/process-wait! may notice an exit whose pipes stay open */
 };
 
 typedef struct {
@@ -240,8 +242,8 @@ static void bred_process_flush_stdin(struct BredProcess* p) {
         bred_subprocess_close(&p->sub.stdin_fd);
 }
 
-/* Delivers at most one chunk. False when nothing more is waiting. */
-static bool bred_process_pump_stream(BredEditor* ed, BredProcessStream* s, bool binary, bool last) {
+/* Delivers at most one chunk, and sets *delivered if it did. False when nothing more is waiting. */
+static bool bred_process_pump_stream(BredEditor* ed, BredProcessStream* s, bool binary, bool last, bool* delivered) {
     static char  data[sizeof(s->held) + BRED_PROCESS_CHUNK_BYTES];
     const size_t had = s->held_len;
     size_t       len = had;
@@ -254,9 +256,25 @@ static bool bred_process_pump_stream(BredEditor* ed, BredProcessStream* s, bool 
     s->held_len     = (binary || done) ? 0u : bred_process_partial_utf8(data, len);
     memcpy(s->held, data + len - s->held_len, s->held_len);
     const size_t ready = len - s->held_len;
-    if (ready > 0u && (done || len > had))
+    if (ready > 0u && (done || len > had)) {
+        *delivered = true;
         bred_process_call(ed, &s->callback, bred_process_output_value(data, ready, binary));
+    }
     return full;
+}
+
+/* One step for one process, short of its on-exit callback. True once it is gone and all it wrote was delivered. */
+static bool bred_process_pump(BredEditor* ed, struct BredProcess* p, bool* updated) {
+    bred_process_flush_stdin(p);
+    if (p->kill_sent && p->sub.pid > 0 && bred_process_now_ms() >= p->kill_deadline_ms)
+        (void)kill(-p->sub.pid, SIGKILL);
+    /* Reap first: everything the child wrote is then already in the pipes. Not waiting for end of file means a
+     * grandchild that keeps them open cannot hold back the exit. */
+    const bool gone     = bred_http_reap(&p->http, &p->exit_code) && bred_subprocess_reap(&p->sub.pid, &p->exit_code);
+    const bool more_out = bred_process_pump_stream(ed, &p->out, p->binary, gone, updated);
+    const bool more_err = bred_process_pump_stream(ed, &p->err, p->binary, gone, updated);
+    *updated            = *updated || gone;
+    return gone && !more_out && !more_err;
 }
 
 bool bred_process_poll(BredEditor* ed) {
@@ -269,16 +287,7 @@ bool bred_process_poll(BredEditor* ed) {
     bool                 updated = false;
     while (*link && (*link)->id <= last_id) {
         struct BredProcess* p = *link;
-        bred_process_flush_stdin(p);
-        if (p->kill_sent && p->sub.pid > 0 && bred_process_now_ms() >= p->kill_deadline_ms)
-            (void)kill(-p->sub.pid, SIGKILL);
-        /* Reap first: everything the child wrote is then already in the pipes. Not waiting for end of file means a
-         * grandchild that keeps them open cannot hold back the exit. */
-        const bool gone = bred_http_reap(&p->http, &p->exit_code) && bred_subprocess_reap(&p->sub.pid, &p->exit_code);
-        const bool more_out = bred_process_pump_stream(ed, &p->out, p->binary, gone);
-        const bool more_err = bred_process_pump_stream(ed, &p->err, p->binary, gone);
-        updated             = updated || gone || more_out || more_err;
-        if (!gone || more_out || more_err) {
+        if (!bred_process_pump(ed, p, &updated)) {
             link = &p->next;
             continue;
         }
@@ -497,6 +506,42 @@ bool bred_scm_process_interrupt(
     if (!bred_process_find("bred/process-interrupt!", argc, argv, ud, &p, err, err_cap))
         return false;
     *out = km_host_bool(p && p->sub.pid > 0 && kill(-p->sub.pid, SIGINT) == 0);
+    return true;
+}
+
+/* Leaves the entry in the table: bred_process_poll, which may be what called us, removes it and runs on-exit. */
+bool bred_scm_process_wait(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    struct BredProcess* p = nullptr;
+    if (!bred_process_find("bred/process-wait!", argc, argv, ud, &p, err, err_cap))
+        return false;
+    if (argc < 2u || argv[1].kind != KM_HOST_INT || argv[1].as.integer < 0) {
+        snprintf(err, err_cap, "bred/process-wait! expects (handle milliseconds)");
+        return false;
+    }
+    const int64_t start = bred_process_now_ms();
+    *out                = km_host_bool(false);
+    while (p) {
+        bool updated = false;
+        if (bred_process_pump(ud, p, &updated)) {
+            *out = km_host_int(p->exit_code);
+            return true;
+        }
+        if (updated) {
+            *out = km_host_bool(true);
+            return true;
+        }
+        const int64_t left = argv[1].as.integer - (bred_process_now_ms() - start);
+        if (left <= 0)
+            return true;
+        /* poll ignores entries whose fd is negative */
+        struct pollfd fds[] = {
+            {.fd = p->out.fd, .events = POLLIN},
+            {.fd = p->err.fd, .events = POLLIN},
+            {.fd = p->to_send.len > 0u ? p->sub.stdin_fd : -1, .events = POLLOUT},
+        };
+        (void)poll(fds, 3u, (int)(left < BRED_PROCESS_WAIT_SLICE_MS ? left : BRED_PROCESS_WAIT_SLICE_MS));
+    }
     return true;
 }
 

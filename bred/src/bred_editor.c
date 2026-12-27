@@ -2656,8 +2656,8 @@ void bred_editor_free(BredEditor* ed) {
     bred_timer_list_free(ed->timers);
     ed->timers = nullptr;
     bred_popup_close(ed);
+    bred_dbg_free(ed); /* before the processes: a debug adapter ends its debugger through one */
     bred_process_free(ed);
-    bred_dbg_free(ed);
     bred_ext_free(ed);
     for (size_t i = 0; i < ed->buffer_count; ++i) {
         bred_buffer_free(&ed->buffers[i]);
