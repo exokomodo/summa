@@ -5,7 +5,6 @@
 
 #include <bred/bred_dbg.h>
 #include <bred/bred_dbg_adapter.h>
-#include <bred/bred_dbg_backends.h>
 #include <bred/bred_dbg_daybreak.h>
 #include <bred/bred_dbg_scheme.h>
 #include <bred/bred_dbg_scheme_backend.h>
@@ -778,25 +777,15 @@ static bool bred_dbg_prepare_backend(BredDbgState* dbg, const BredDbgLaunchConfi
         snprintf(dbg->backend_label, sizeof(dbg->backend_label), "MOCK");
         return dbg->backend != nullptr;
     }
-    if (kind == BRED_DBG_BACKEND_GDB_MI || kind == BRED_DBG_BACKEND_ADAPTER) {
-        const char* name         = kind == BRED_DBG_BACKEND_GDB_MI ? "gdb-mi" : cfg->adapter;
+    if (kind == BRED_DBG_BACKEND_GDB_MI || kind == BRED_DBG_BACKEND_DAP || kind == BRED_DBG_BACKEND_LLDB_CLI ||
+        kind == BRED_DBG_BACKEND_ADAPTER) {
+        const char* name = kind == BRED_DBG_BACKEND_ADAPTER ? cfg->adapter : bred_dbg_backend_name(kind);
+        if (kind == BRED_DBG_BACKEND_DAP && strstr(exe, "gdb") && !strstr(exe, "lldb"))
+            name = "gdb-dap";
         dbg->backend             = bred_dbg_adapter_backend_create(dbg, name, kind, exe);
         dbg->active_backend_kind = kind;
         if (!dbg->backend)
             bred_dbg_set_state(dbg, BRED_DBG_ERROR, BRED_DBG_STOP_NONE);
-        return dbg->backend != nullptr;
-    }
-    if (kind == BRED_DBG_BACKEND_DAP) {
-        bool is_gdb_dap          = (strstr(exe, "gdb") != nullptr && strstr(exe, "lldb") == nullptr);
-        dbg->backend             = bred_dbg_dap_backend_create(exe, is_gdb_dap);
-        dbg->active_backend_kind = BRED_DBG_BACKEND_DAP;
-        snprintf(dbg->backend_label, sizeof(dbg->backend_label), "%s", is_gdb_dap ? "GDB-DAP" : "LLDB");
-        return dbg->backend != nullptr;
-    }
-    if (kind == BRED_DBG_BACKEND_LLDB_CLI) {
-        dbg->backend             = bred_dbg_lldb_cli_backend_create(exe);
-        dbg->active_backend_kind = BRED_DBG_BACKEND_LLDB_CLI;
-        snprintf(dbg->backend_label, sizeof(dbg->backend_label), "LLDB");
         return dbg->backend != nullptr;
     }
     snprintf(dbg->last_error, sizeof(dbg->last_error), "No compatible debugger backend available");

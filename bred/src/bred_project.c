@@ -1318,6 +1318,18 @@ bool bred_scm_file_attributes(
     return true;
 }
 
+bool bred_scm_file_truename(
+    size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
+    (void)ud;
+    char path[BRED_PATH_CAP] = {};
+    if (!bred_proj_arg_path("bred/file-truename", argc, argv, 0u, path, err, err_cap))
+        return false;
+    char* const resolved = realpath(path, nullptr);
+    *out                 = resolved ? km_host_string_dup(resolved) : km_host_bool(false);
+    free(resolved);
+    return true;
+}
+
 bool bred_scm_make_directory(
     size_t argc, const KmHostValue* argv, KmHostValue* out, char* err, size_t err_cap, void* ud) {
     (void)ud;

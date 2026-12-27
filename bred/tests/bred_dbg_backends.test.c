@@ -4,8 +4,7 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 #define SUMMA_TEST_IMPLEMENTATION
-#include <bred/bred_dbg_backends.h>
-#include <bred/bred_dbg_backends.h> /* verify include guard */
+#include <bred/bred_dbg.h>
 #include <bred/bred_editor.h>
 #include <errno.h>
 #include <komodo/km_engine.h>
@@ -17,12 +16,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-
-typedef char* BredOwnedStr;
-static void   free_str(BredOwnedStr s) {
-    free(s);
-}
-#define SCOPED_STR(var, init) SUMMA_TEST_SCOPED_VALUE(BredOwnedStr, var, init, free_str)
 
 typedef struct {
     KmEngine   eng;
@@ -104,7 +97,7 @@ static void test_gdb_mi_parser_transcript(void) {
         assert_eval(
             env,
             "ok",
-            "(import (bred debug-gdb-mi)) (define (mi s) (mi-parse-line s))"
+            "(import (bred debug-gdb-mi) (bred debug-adapter)) (define mi mi-parse-line) (define mi-ref ref)"
             "(define r (mi \"*stopped,reason=\\\"breakpoint-hit\\\",bkptno=\\\"1\\\",frame={addr=\\\"0x00401020\\\","
             "func=\\\"main\\\",args=[],fullname=\\\"/src/app.c\\\",line=\\\"14\\\"},thread-id=\\\"1\\\"\")) 'ok");
         assert_eval(env, "(#\\* #f \"stopped\")", "(list (mi-type r) (mi-token r) (mi-class r))");
@@ -133,16 +126,16 @@ static void test_gdb_mi_parser_transcript(void) {
     }
 }
 
-/* Answers what the adapter sends and records it in $LOG. It runs to a breakpoint, steps once, then exits. */
+/* Answers what the adapter sends and records it in "$0.log". It runs to a breakpoint, steps once, then exits. */
 static const char FAKE_GDB[] =
     "#!/bin/sh\n"
-    "LOG='%s'\n"
+    "LOG=\"$0.log\"\n"
     "echo \"argv $*\" >\"$LOG\"\n"
     "echo '=thread-group-added,id=\"i1\"'\n"
     "echo '(gdb) '\n"
     "echo 'gdb warning' >&2\n"
     "while read -r line; do\n"
-    "  t=\"${line%%%%[!0-9]*}\"; c=\"${line#\"$t\"}\"\n"
+    "  t=\"${line%%[!0-9]*}\"; c=\"${line#\"$t\"}\"\n"
     "  echo \"$c\" >>\"$LOG\"\n"
     "  case \"$c\" in\n"
     "  -file-exec-and-symbols*missing*) echo \"$t^error,msg=\\\"no such file\\\"\" ;;\n"
@@ -181,12 +174,12 @@ static const char FAKE_GDB[] =
     "  esac\n"
     "done\n";
 
-static BredDbgLaunchConfig fake_gdb_config(const char* program, char* log, size_t log_cap) {
-    BredDbgLaunchConfig cfg = {.backend = BRED_DBG_BACKEND_GDB_MI};
-    char                script[sizeof(FAKE_GDB) + BRED_PATH_CAP];
-    tmp_path(log, log_cap, "gdb.log");
-    tmp_path(cfg.backend_exe, sizeof(cfg.backend_exe), "fake-gdb");
-    snprintf(script, sizeof(script), FAKE_GDB, log);
+/* A launch of `program` with `script` in place of the debugger. The script writes to `log`. */
+static BredDbgLaunchConfig
+fake_config(BredDbgBackendKind kind, const char* script, const char* program, char* log, size_t log_cap) {
+    BredDbgLaunchConfig cfg = {.backend = kind};
+    tmp_path(cfg.backend_exe, sizeof(cfg.backend_exe), "fake-debugger");
+    tmp_path(log, log_cap, "fake-debugger.log");
     write_file(cfg.backend_exe, script, 0755);
     snprintf(cfg.program, sizeof(cfg.program), "%s", program);
     return cfg;
@@ -196,7 +189,7 @@ static void test_gdb_mi_session(void) {
     char log[BRED_PATH_CAP];
     SCOPED_ENV(env) {
         BredEditor*         ed  = &env->ed;
-        BredDbgLaunchConfig cfg = fake_gdb_config("/src/a \"b\"", log, sizeof(log));
+        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_GDB_MI, FAKE_GDB, "/src/a \"b\"", log, sizeof(log));
         snprintf(cfg.args, sizeof(cfg.args), "--fast 1");
         const uint32_t bp = bred_dbg_add_breakpoint(ed, "/src/a.c", 14u, "n > 1");
         SUMMA_TEST_ASSERT(
@@ -281,13 +274,13 @@ static void test_gdb_mi_failures(void) {
     char log[BRED_PATH_CAP];
     SCOPED_ENV(env) {
         BredEditor*         ed  = &env->ed;
-        BredDbgLaunchConfig cfg = fake_gdb_config("/missing", log, sizeof(log));
+        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_GDB_MI, FAKE_GDB, "/missing", log, sizeof(log));
         SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
         SUMMA_TEST_ASSERT_EQ(BRED_DBG_ERROR, ed->dbg->state);
         SUMMA_TEST_ASSERT_EQ_STR("no such file", ed->dbg->last_error);
 
         /* gdb itself going away ends the session, also in the middle of a command. */
-        cfg = fake_gdb_config("/src/a", log, sizeof(log));
+        cfg = fake_config(BRED_DBG_BACKEND_GDB_MI, FAKE_GDB, "/src/a", log, sizeof(log));
         SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
         SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
         SUMMA_TEST_ASSERT(!bred_dbg_step_into(ed));
@@ -300,7 +293,7 @@ static void test_gdb_mi_failures(void) {
         SUMMA_TEST_ASSERT_EQ_STR("failed to spawn gdb: /nonexistent/gdb", ed->dbg->last_error);
 
         /* Left running: closing the editor must end it. */
-        cfg = fake_gdb_config("/src/a", log, sizeof(log));
+        cfg = fake_config(BRED_DBG_BACKEND_GDB_MI, FAKE_GDB, "/src/a", log, sizeof(log));
         SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
     }
 }
@@ -365,97 +358,357 @@ static void test_adapter_registered_from_scheme_file(void) {
 
         assert_eval(
             env, "(#f \"toy says no\")", "(let ((ok (dbg/launch! \"bad\" \"\" \"toy\"))) (list ok (dbg/last-error)))");
-        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(dbg/register-adapter! \"dap\" \"X\" list)", out, sizeof(out)));
+        SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(dbg/register-adapter! \"mock\" \"X\" list)", out, sizeof(out)));
         SUMMA_TEST_ASSERT(strstr(out, "already names") != nullptr);
         SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(dbg/register-adapter! \"x\" \"X\" 5)", out, sizeof(out)));
     }
 }
 
-static void test_dap_framing_and_stop_reasons(void) {
-    char        buf[256];
-    const char* body =
-        "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"breakpoint\",\"threadId\":1}}";
-    snprintf(buf, sizeof(buf), "Content-Length: %zu\r\n\r\n%s", strlen(body), body);
-    size_t blen = strlen(buf);
-    char*  json = nullptr;
-    size_t jlen = 0;
-    SUMMA_TEST_ASSERT(bred_dap_extract_frame(buf, &blen, &json, &jlen));
-    SCOPED_STR(owned, json) {
-        SUMMA_TEST_ASSERT_EQ(strlen(body), jlen);
-        SUMMA_TEST_ASSERT_EQ_STR(body, owned);
-        SUMMA_TEST_ASSERT_EQ(0u, blen);
+static void test_dap_framing(void) {
+    SCOPED_ENV(env) {
+        assert_eval(env,
+                    "ok",
+                    "(import (bred debug-dap)) (define (frame s start) (dap-frame (string->utf8 s) start))"
+                    "(define two \"Content-Length: 2\\r\\n\\r\\n{}content-length:3\\n\\n[1]\") 'ok");
+        assert_eval(env, "((21 . 23) (41 . 44))", "(list (frame two 0) (frame two 23))");
+        /* A body still to come, a header cut short, and one without a length. */
+        assert_eval(env,
+                    "((22 . 72) #f #f (#f . 8))",
+                    "(list (frame \"Content-Length: 50\\r\\n\\r\\n{\" 0) (frame \"Content-Length: 5\\r\\n\" 0)"
+                    "      (frame \"\" 0) (frame \"X: y\\r\\n\\r\\n\" 0))");
     }
+}
 
-    /* Partial frame waits cleanly */
-    snprintf(buf, sizeof(buf), "Content-Length: 50\r\n\r\n{\"short\":true}");
-    blen = strlen(buf);
-    SUMMA_TEST_ASSERT(!bred_dap_extract_frame(buf, &blen, &json, &jlen));
-    SUMMA_TEST_ASSERT(json == nullptr);
+/* Speaks DAP as lldb-dap does: launch is answered last. It runs to a breakpoint, steps once, then exits. */
+static const char FAKE_DAP[] =
+    "#!/bin/sh\n"
+    "LOG=\"$0.log\"\n"
+    "echo \"argv $*\" >\"$LOG\"\n"
+    "echo 'dap warning' >&2\n"
+    "send() { printf 'Content-Length: %d\\r\\n\\r\\n%s' \"${#1}\" \"$1\"; }\n"
+    "ok() { send '{\"type\":\"response\",\"request_seq\":'\"$id\"',\"success\":true,\"body\":'\"$1\"'}'; }\n"
+    "no() { send '{\"type\":\"response\",\"request_seq\":'\"$id\"',\"success\":false,\"message\":\"'\"$1\"'\"}'; }\n"
+    "event() { send '{\"type\":\"event\",\"event\":\"'\"$1\"'\",\"body\":'\"$2\"'}'; }\n"
+    "while read -r header; do\n"
+    "  size=\"${header#*: }\"; read -r blank\n"
+    "  msg=\"$(dd bs=1 count=\"${size%?}\" 2>/dev/null)\"\n"
+    "  id=\"${msg#*\\\"seq\\\":}\"; id=\"${id%%[!0-9]*}\"\n"
+    "  msg=\"${msg#*\\\"command\\\":}\"; echo \"$msg\" >>\"$LOG\"\n"
+    "  case \"$msg\" in\n"
+    "  '\"initialize\"'*) ok '{}' ;;\n"
+    "  '\"launch\"'*missing*) no 'no such file' ;;\n"
+    "  '\"launch\"'*) launch=\"$id\"; event initialized '{}' ;;\n"
+    "  '\"setBreakpoints\"'*real.c*) ok '{\"breakpoints\":[{\"verified\":true},{\"verified\":false}]}' ;;\n"
+    "  '\"setBreakpoints\"'*) ok '{\"breakpoints\":[{\"verified\":false},{\"verified\":false}]}' ;;\n"
+    "  '\"configurationDone\"'*) ok '{}'; id=\"$launch\"; ok '{}'; printf 'X-Junk: 1\\r\\n\\r\\n'\n"
+    "     event output '{\"category\":\"stdout\",\"output\":\"out\\n\"}'\n"
+    "     event stopped '{\"reason\":\"breakpoint\",\"threadId\":2}' ;;\n"
+    "  '\"threads\"'*) ok '{\"threads\":[{\"id\":1,\"name\":\"main\"},{\"id\":2,\"name\":\"worker\"}]}' ;;\n"
+    "  '\"stackTrace\"'*) ok '{\"stackFrames\":[{\"id\":7,\"name\":\"step\",\"line\":14,\"column\":3,\"source\":'\\\n"
+    "'{\"path\":\"/src/a.c\"},\"instructionPointerReference\":\"0xffffffff81000010\"},'\\\n"
+    "'{\"id\":8,\"name\":\"start\",\"line\":5,\"source\":{\"path\":\"start\",\"sourceReference\":9}}]}' ;;\n"
+    "  '\"scopes\"'*) ok '{\"scopes\":[{\"name\":\"Registers\",\"variablesReference\":1},'\\\n"
+    "'{\"name\":\"Locals\",\"variablesReference\":2}]}' ;;\n"
+    "  '\"variables\"'*'\"variablesReference\":2}'*) ok '{\"variables\":['\\\n"
+    "'{\"name\":\"n\",\"value\":\"42\",\"type\":\"int\"},'\\\n"
+    "'{\"name\":\"p\",\"value\":\"Point @ 0x1\",\"type\":\"Point\",\"variablesReference\":3},'\\\n"
+    "'{\"name\":\"a\",\"value\":\"int[40]\",\"type\":\"int[40]\",\"variablesReference\":4,\"indexedVariables\":40}'"
+    "\\\n"
+    "']}' ;;\n"
+    "  '\"variables\"'*'\"variablesReference\":3}'*) ok '{\"variables\":[{\"name\":\"x\",\"value\":\"1\"},'\\\n"
+    "'{\"name\":\"q\",\"evaluateName\":\"p.q\",\"value\":\"Q\",\"variablesReference\":5}]}' ;;\n"
+    "  '\"variables\"'*'\"start\":32'*) ok '{\"variables\":[{\"name\":\"[32]\",\"value\":\"64\"}]}' ;;\n"
+    "  '\"variables\"'*'\"start\":0'*) ok '{\"variables\":[{\"name\":\"[0]\",\"value\":\"0\"}]}' ;;\n"
+    "  '\"evaluate\"'*'\"n + 1\"'* | '\"evaluate\"'*'\"print n\"'*) ok '{\"result\":\"43\",\"type\":\"int\"}' ;;\n"
+    "  '\"evaluate\"'*) no 'No symbol' ;;\n"
+    "  '\"readMemory\"'*) ok '{\"address\":\"0x1000\",\"data\":\"QULv\"}' ;;\n"
+    "  '\"disassemble\"'*) ok '{\"instructions\":[{\"address\":\"0xffffffff81000010\",\"instruction\":\"nop\"},'\\\n"
+    "'{\"address\":\"0xffffffff81000011\",\"instruction\":\"ret\"}]}' ;;\n"
+    "  '\"next\"'*) ok '{}'; event stopped '{\"reason\":\"step\",\"threadId\":2}' ;;\n"
+    "  '\"continue\"'*) ok '{}'; event exited '{\"exitCode\":7}'; event terminated '{}' ;;\n"
+    "  '\"stepIn\"'*) exit 5 ;;\n"
+    "  '\"disconnect\"'*) ok '{}'; exit 0 ;;\n"
+    "  *) no unsupported ;;\n"
+    "  esac\n"
+    "done\n";
 
-    BredDbgStopReason sr = BRED_DBG_STOP_NONE;
-    SUMMA_TEST_ASSERT(bred_dap_parse_stop_reason("breakpoint", &sr));
-    SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_BREAKPOINT, sr);
-    SUMMA_TEST_ASSERT(bred_dap_parse_stop_reason("step", &sr));
-    SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_STEP, sr);
+/* The fake frames of both backends: step at /src/a.c:14 and start without a source. */
+static void assert_fake_frames(const BredEditor* ed) {
+    SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->thread_count);
+    SUMMA_TEST_ASSERT_EQ(2, ed->dbg->active_thread_id);
+    SUMMA_TEST_ASSERT_EQ_STR("worker", ed->dbg->threads[1].name);
+    SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->frame_count);
+    SUMMA_TEST_ASSERT_EQ_STR("step", ed->dbg->frames[0].func);
+    SUMMA_TEST_ASSERT_EQ_STR("/src/a.c", ed->dbg->frames[0].raw_file);
+    SUMMA_TEST_ASSERT_EQ(14u, ed->dbg->frames[0].line);
+    SUMMA_TEST_ASSERT_EQ(3u, ed->dbg->frames[0].col);
+    SUMMA_TEST_ASSERT(ed->dbg->frames[0].addr == 0xffffffff81000010ULL);
+    SUMMA_TEST_ASSERT_EQ_STR("start", ed->dbg->frames[1].func);
+    SUMMA_TEST_ASSERT_EQ_STR("", ed->dbg->frames[1].raw_file);
+}
+
+/* What both fakes answer about memory and code. */
+static void assert_fake_inspection(DbgEnvPtr env) {
+    BredEditor* ed       = &env->ed;
+    char        out[256] = {0};
+    assert_eval(env, "\"43\"", "(dbg/eval \"n + 1\")");
+    SUMMA_TEST_ASSERT(!bred_editor_eval_cstr(ed, "(dbg/eval \"nope\")", out, sizeof(out)));
+    SUMMA_TEST_ASSERT(strstr(out, "No symbol") != nullptr);
+    assert_eval(env, "#u8(65 66 239)", "(dbg/mem \"&n\" 3)");
+    SUMMA_TEST_ASSERT(ed->dbg->mem.base_addr == 0x1000u);
+    SUMMA_TEST_ASSERT(bred_dbg_refresh_disasm(ed, 0xffffffff81000010ULL, 8u));
+    SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->disasm_count);
+    SUMMA_TEST_ASSERT(ed->dbg->disasm[0].is_pc && !ed->dbg->disasm[1].is_pc);
+    SUMMA_TEST_ASSERT_EQ_STR("ret", ed->dbg->disasm[1].text);
+    SUMMA_TEST_ASSERT(bred_dbg_send_console(ed, "print n"));
+}
+
+/* Both fakes step once, then exit with status 7. */
+static void assert_fake_run(DbgEnvPtr env) {
+    BredEditor*    ed  = &env->ed;
+    const uint64_t seq = ed->dbg->stop_seq;
+    assert_eval(env, "#t", "(dbg/step-over!)");
+    SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
+    SUMMA_TEST_ASSERT(ed->dbg->stop_seq == seq + 1u);
+    SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_STEP, ed->dbg->stop_reason);
+    assert_eval(env, "(#f \"stopped\")", "(let ((ok (dbg/step-out!))) (list ok (dbg/state)))");
+    assert_eval(env, "#t", "(dbg/continue!)");
+    SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_EXITED));
+    SUMMA_TEST_ASSERT_EQ(7, ed->dbg->exit_code);
+    assert_eval(env, "#t", "(dbg/stop!)");
+    assert_eval(env, "\"idle\"", "(dbg/state)");
+}
+
+/* A program that is missing, a debugger that dies or does not exist, and closing the editor on a live session. */
+static void assert_fake_failures(BredDbgBackendKind kind, const char* script, const char* spawn_error) {
+    char log[BRED_PATH_CAP];
+    SCOPED_ENV(env) {
+        BredEditor*         ed  = &env->ed;
+        BredDbgLaunchConfig cfg = fake_config(kind, script, "/missing", log, sizeof(log));
+        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_ERROR, ed->dbg->state);
+        SUMMA_TEST_ASSERT(strstr(ed->dbg->last_error, "no such file") != nullptr);
+
+        cfg = fake_config(kind, script, "/src/a", log, sizeof(log));
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
+        SUMMA_TEST_ASSERT(!bred_dbg_step_into(ed));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_EXITED, ed->dbg->state);
+        SUMMA_TEST_ASSERT_EQ(5, ed->dbg->exit_code);
+
+        snprintf(cfg.backend_exe, sizeof(cfg.backend_exe), "/nonexistent/x");
+        SUMMA_TEST_ASSERT(!bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ_STR(spawn_error, ed->dbg->last_error);
+
+        cfg = fake_config(kind, script, "/src/a", log, sizeof(log));
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+    }
+}
+
+static void test_dap_session(void) {
+    char log[BRED_PATH_CAP];
+    char real[BRED_PATH_CAP];
+    char alias[BRED_PATH_CAP];
+    tmp_path(real, sizeof(real), "real.c");
+    tmp_path(alias, sizeof(alias), "alias.c");
+    write_file(real, "", 0644);
+    SUMMA_TEST_ASSERT_EQ(0, symlink(real, alias));
+    SCOPED_ENV(env) {
+        BredEditor*         ed  = &env->ed;
+        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_DAP, FAKE_DAP, "/src/a", log, sizeof(log));
+        snprintf(cfg.args, sizeof(cfg.args), "--fast  1");
+        /* The adapter knows the file only by its other name, and cannot place the second breakpoint. */
+        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, alias, 14u, "n > 1") != 0u);
+        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, alias, 99u, nullptr) != 0u);
+        SUMMA_TEST_ASSERT(
+            bred_dbg_set_breakpoint_enabled(ed, bred_dbg_add_breakpoint(ed, alias, 20u, nullptr), false));
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ_STR("", ed->dbg->last_error);
+        SUMMA_TEST_ASSERT_EQ_STR("LLDB", ed->dbg->backend_label);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_DAP, ed->dbg->active_backend_kind);
+        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_BREAKPOINT, ed->dbg->stop_reason);
+        SUMMA_TEST_ASSERT(ed->dbg->bps[0].verified && !ed->dbg->bps[1].verified);
+        SUMMA_TEST_ASSERT(file_contains(log, "\"args\":[\"--fast\",\"1\"]"));
+        SUMMA_TEST_ASSERT(file_contains(log, "[{\"line\":14,\"condition\":\"n > 1\"},{\"line\":99}]"));
+        assert_fake_frames(ed);
+
+        SUMMA_TEST_ASSERT_EQ(3u, ed->dbg->local_count);
+        SUMMA_TEST_ASSERT_EQ(42, ed->dbg->locals[0].scalar.i64);
+        BredDbgVar* const point = &ed->dbg->locals[1];
+        SUMMA_TEST_ASSERT(bred_dbg_expand_var(ed, point));
+        SUMMA_TEST_ASSERT_EQ(2u, point->child_count);
+        SUMMA_TEST_ASSERT_EQ_STR("(p).x", point->children[0].eval_expr);
+        SUMMA_TEST_ASSERT_EQ_STR("p.q", point->children[1].eval_expr);
+        SUMMA_TEST_ASSERT(!point->children[0].has_children && point->children[1].has_children);
+        BredDbgVar* const array = &ed->dbg->locals[2];
+        SUMMA_TEST_ASSERT(bred_dbg_expand_var(ed, array));
+        SUMMA_TEST_ASSERT_EQ(40u, array->total_children);
+        SUMMA_TEST_ASSERT(array->has_more_pages);
+        SUMMA_TEST_ASSERT(bred_dbg_var_next_page(ed, array));
+        SUMMA_TEST_ASSERT_EQ_STR("(a)[32]", array->children[0].eval_expr);
+
+        assert_fake_inspection(env);
+        assert_fake_run(env);
+        SUMMA_TEST_ASSERT(!ed->dbg->bps[0].verified);
+    }
+    SCOPED_ENV(env) {
+        /* gdb is told which protocol to speak. */
+        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_DAP, FAKE_DAP, "/src/a", log, sizeof(log));
+        tmp_path(cfg.backend_exe, sizeof(cfg.backend_exe), "fake-gdb");
+        tmp_path(log, sizeof(log), "fake-gdb.log");
+        write_file(cfg.backend_exe, FAKE_DAP, 0755);
+        SUMMA_TEST_ASSERT(bred_dbg_launch(&env->ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ_STR("GDB-DAP", env->ed.dbg->backend_label);
+        SUMMA_TEST_ASSERT(file_contains(log, "argv -i dap\n"));
+    }
+    (void)unlink(alias);
+    (void)unlink(real);
+}
+
+static void test_dap_failures(void) {
+    assert_fake_failures(BRED_DBG_BACKEND_DAP, FAKE_DAP, "failed to spawn dap adapter: /nonexistent/x");
 }
 
 static void test_lldb_cli_parsers(void) {
-    const char*    threads_txt = "* thread #1, queue = 'com.apple.main-thread', stop reason = breakpoint 1.1\n"
-                                 "  thread #2, name = 'worker', stop reason = signal SIGSTOP\n";
-    BredDbgThread* th          = nullptr;
-    size_t         tc          = 0;
-    SUMMA_TEST_ASSERT(bred_lldb_parse_threads(threads_txt, &th, &tc));
-    SUMMA_TEST_ASSERT_EQ(2u, tc);
-    SUMMA_TEST_ASSERT_EQ(1, th[0].id);
-    SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_BREAKPOINT, th[0].stop_reason);
-    SUMMA_TEST_ASSERT_EQ_STR("worker", th[1].name);
-    free(th);
+    SCOPED_ENV(env) {
+        assert_eval(env, "ok", "(import (bred debug-lldb-cli) (bred debug-adapter)) 'ok");
 
-    const char*   bt_txt = "  * frame #0: 0x0000000100003f20 demo`step(x=3) at /tmp/demo.c:18:5\n"
-                           "    frame #1: 0x0000000100003fa0 demo`main at /tmp/demo.c:30:9\n";
-    BredDbgFrame* fr     = nullptr;
-    size_t        fc     = 0;
-    SUMMA_TEST_ASSERT(bred_lldb_parse_frames(bt_txt, &fr, &fc));
-    SUMMA_TEST_ASSERT_EQ(2u, fc);
-    SUMMA_TEST_ASSERT_EQ_STR("step", fr[0].func);
-    SUMMA_TEST_ASSERT_EQ_STR("/tmp/demo.c", fr[0].raw_file);
-    SUMMA_TEST_ASSERT_EQ(18u, fr[0].line);
-    SUMMA_TEST_ASSERT_EQ(5u, fr[0].col);
-    SUMMA_TEST_ASSERT_EQ_STR("main", fr[1].func);
-    free(fr);
+        /* An answer ends at its marker. What came before the previous one is late, and one without a prompt was read
+         * by the target. */
+        assert_eval(env,
+                    "(\"a\nb\n\" #f \"error: x\n\")",
+                    "(list (lldb-answer \"bt\" 3 \"late\n(bred-lldb) # 2\n(bred-lldb) bt\na\nb\n(bred-lldb) # 3\n\")"
+                    "      (lldb-answer \"bt\" 3 \"(bred-lldb) # 2\nbt\n# 3\n\")"
+                    "      (lldb-answer \"bt\" 3 \"(bred-lldb)bt\nerror: x\n(bred-lldb)# 3\r\n\"))");
 
-    const char* vars_txt = "(int) count = 42\n"
-                           "(double) speed = 3.5\n"
-                           "(const char *) name = \"bred\"\n";
-    BredDbgVar* vs       = nullptr;
-    size_t      vc       = 0;
-    SUMMA_TEST_ASSERT(bred_lldb_parse_vars(vars_txt, &vs, &vc));
-    SUMMA_TEST_ASSERT_EQ(3u, vc);
-    SUMMA_TEST_ASSERT_EQ_STR("count", vs[0].name);
-    SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_INT, vs[0].val_kind);
-    SUMMA_TEST_ASSERT_EQ(42, vs[0].scalar.i64);
-    SUMMA_TEST_ASSERT_EQ_STR("speed", vs[1].name);
-    SUMMA_TEST_ASSERT_EQ(BRED_DBG_VAL_FLOAT, vs[1].val_kind);
-    bred_dbg_vars_free(vs, vc);
+        assert_eval(env,
+                    "((breakpoint . 2) (step . 1) (exception . 1) (#f . 1) (exited . 7) #f)",
+                    "(map lldb-parse-stop"
+                    " '(\"* thread #2, queue = 'q', stop reason = breakpoint 1.1\n\" \"stop reason = step over\""
+                    "   \"stop reason = EXC_BAD_ACCESS (code=1)\" \"stop reason = trace\""
+                    "   \"Process 1 exited with status = 7 (0x00000007)\" \"Process 1 resuming\"))");
+        assert_eval(env,
+                    "((1 \"thread-1\") (2 \"worker\"))",
+                    "(map (lambda (t) (list (field t 'id) (field t 'name)))"
+                    "     (lldb-parse-threads \"Process 1 stopped\n* thread #1: tid = 0x1, 0x2 a`main, queue = 'q'\n"
+                    "  thread #2: tid = 0x3, 0x4 a`f, name = 'worker', stop reason = signal SIGSTOP\n\"))");
+        assert_eval(
+            env,
+            "((0 \"0x0000000100003f20\" \"step\" \"/tmp/my demo.c\" 18 5) (1 \"0x01\" \"start\" \"\" 0 0))",
+            "(map (lambda (f) (map (lambda (k) (field f k)) '(id address func file line col)))"
+            "     (lldb-parse-frames \"  * frame #0: 0x0000000100003f20 demo`step(x=3) at /tmp/my demo.c:18:5\n"
+            "    frame #1: 0x01 dyld`start + 6992\n\"))");
+        assert_eval(
+            env,
+            "((\"count\" \"int\" \"42\") (\"name\" \"const char *\" \"0x01 \"bred\"\") (\"p\" \"Point\" \"{...}\"))",
+            "(map (lambda (v) (map (lambda (k) (field v k)) '(name type value)))"
+            "     (lldb-parse-variables \"(int) count = 42\n(const char *) name = 0x01 \\\"bred\\\"\n"
+            "(Point) p = {...}\n\"))");
+        assert_eval(env,
+                    "(\"{ x = 3 y = 4 }\" #f)",
+                    "(list (field (lldb-parse-value \"(Point) $0 = {\n  x = 3\n  y = 4\n}\n\") 'value)"
+                    "      (lldb-parse-value \"error: nope\n\"))");
+        assert_eval(
+            env,
+            "(((name . \"x0\") (value . \"0x2a\")) ((name . \"sp\") (value . \"0x01  a`x\")))",
+            "(lldb-parse-registers \"General Purpose Registers:\n        x0 = 0x2a\n        sp = 0x01  a`x\n\")");
+        assert_eval(env,
+                    "((address . \"0x100004000\") (bytes . \"414243de\"))",
+                    "(lldb-parse-memory \"0x100004000: 0x41 0x42\n0x100004002: 43 de\n\")");
+        assert_eval(env,
+                    "((\"0x10\" \"nop\") (\"0x14\" \"b 0x20 ; <+8>\"))",
+                    "(map (lambda (i) (list (field i 'address) (field i 'text)))"
+                    "     (lldb-parse-instructions \"a`f:\n->  0x10 <+0>: nop\n    0x14 <+4>: b 0x20 ; <+8>\n\"))");
+    }
+}
 
-    const char*      regs_txt = "  x0 = 0x000000000000002a\n  sp = 0x000000016fdfe800\n";
-    BredDbgRegister* rs       = nullptr;
-    size_t           rc       = 0;
-    SUMMA_TEST_ASSERT(bred_lldb_parse_registers(regs_txt, &rs, &rc));
-    SUMMA_TEST_ASSERT_EQ(2u, rc);
-    SUMMA_TEST_ASSERT_EQ_STR("x0", rs[0].name);
-    free(rs);
+/* Prints what lldb does when it reads commands from a pipe. For a moment after a stop, the target gets them instead.
+ */
+static const char FAKE_LLDB[] =
+    "#!/bin/sh\n"
+    "LOG=\"$0.log\"\n"
+    "echo \"argv $*\" >\"$LOG\"\n"
+    "echo '(lldb) settings set prompt (bred-lldb) '\n"
+    "stop() {\n"
+    "  echo 'Process 1 stopped'; echo \"* thread #2, name = 'worker', stop reason = $1\"\n"
+    "  echo 'Target 0: (a) stopped.'\n"
+    "}\n"
+    "lose() { read -r line; echo \"$line\"; }\n"
+    "while read -r line; do\n"
+    "  printf '(bred-lldb) %s\\n' \"$line\"\n"
+    "  case \"$line\" in '#'*) continue ;; esac\n"
+    "  echo \"$line\" >>\"$LOG\"\n"
+    "  case \"$line\" in\n"
+    "  'target create'*missing*) echo 'error: no such file' ;;\n"
+    "  'breakpoint set'*' 14') echo 'Breakpoint 3: where = a`step + 4 at a.c:14:3, address = 0x1' ;;\n"
+    "  'breakpoint set'*' 20') echo 'Breakpoint 4: where = a`step + 8 at a.c:20:3, address = 0x2' ;;\n"
+    "  'breakpoint set'*) echo 'Breakpoint 5: no locations (pending).' ;;\n"
+    "  'process launch'*) stop 'breakpoint 3.1'; echo \"Process 1 launched: '/src/a' (arm64)\"; lose ;;\n"
+    "  'thread step-over') stop 'step over'; lose ;;\n"
+    "  'thread step-out') echo 'error: cannot step out' ;;\n"
+    "  'thread step-in') exit 5 ;;\n"
+    "  'process continue') echo 'Process 1 resuming'\n"
+    "     echo 'no newlineProcess 1 exited with status = 7 (0x00000007) ' ;;\n"
+    "  'thread list') echo 'Process 1 stopped'; echo '  thread #1: tid = 0x1, 0x2 a`main'\n"
+    "     echo \"* thread #2: tid = 0x3, 0x4 a\\`step, name = 'worker', stop reason = x\" ;;\n"
+    "  bt) echo '  * frame #0: 0xffffffff81000010 a`step(n=42) at /src/a.c:14:3'\n"
+    "     echo '    frame #1: 0x0000000000000020 a`start + 4' ;;\n"
+    "  'frame variable --depth 0') echo '(int) n = 42'; echo '(Point) p = {...}' ;;\n"
+    "  'frame variable '*' p') echo '(Point) p = {'; echo '  (int) x = 1'; echo '  (Q) q = {...}'; echo '}' ;;\n"
+    "  'expression -- n + 1') echo '(int) $0 = 43' ;;\n"
+    "  expression*) echo 'error: No symbol' ;;\n"
+    "  'print n') echo '(int) 42' ;;\n"
+    "  'memory read'*) echo '0x1000: 0x41 0x42 0xef' ;;\n"
+    "  'register read') echo 'General Purpose Registers:'; echo '  rax = 0x1'; echo '  rip = 0x3' ;;\n"
+    "  disassemble*) echo 'a`step:'; echo '->  0xffffffff81000010 <+0>: nop'\n"
+    "     echo '    0xffffffff81000011 <+1>: ret' ;;\n"
+    "  quit) exit 0 ;;\n"
+    "  esac\n"
+    "done\n";
 
-    const char* mem_txt = "0x100004000: 41 42 43 44 de ad be ef\n";
-    uint8_t*    bytes   = nullptr;
-    size_t      blen    = 0;
-    uint64_t    base    = 0;
-    SUMMA_TEST_ASSERT(bred_lldb_parse_memory(mem_txt, &bytes, &blen, &base));
-    SUMMA_TEST_ASSERT_EQ(0x100004000ULL, base);
-    SUMMA_TEST_ASSERT_EQ(8u, blen);
-    SUMMA_TEST_ASSERT_EQ(0x41u, bytes[0]);
-    SUMMA_TEST_ASSERT_EQ(0xefu, bytes[7]);
-    free(bytes);
+static void test_lldb_cli_session(void) {
+    char log[BRED_PATH_CAP];
+    SCOPED_ENV(env) {
+        BredEditor*         ed  = &env->ed;
+        BredDbgLaunchConfig cfg = fake_config(BRED_DBG_BACKEND_LLDB_CLI, FAKE_LLDB, "/src/a b", log, sizeof(log));
+        snprintf(cfg.args, sizeof(cfg.args), "--fast 1");
+        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "/src/a.c", 14u, "s == \"x\"") != 0u);
+        SUMMA_TEST_ASSERT(bred_dbg_add_breakpoint(ed, "/src/a.c", 99u, nullptr) != 0u);
+        SUMMA_TEST_ASSERT(
+            bred_dbg_set_breakpoint_enabled(ed, bred_dbg_add_breakpoint(ed, "/src/a.c", 20u, nullptr), false));
+        SUMMA_TEST_ASSERT(bred_dbg_launch(ed, &cfg));
+        SUMMA_TEST_ASSERT_EQ_STR("", ed->dbg->last_error);
+        SUMMA_TEST_ASSERT_EQ_STR("LLDB", ed->dbg->backend_label);
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_BACKEND_LLDB_CLI, ed->dbg->active_backend_kind);
+        SUMMA_TEST_ASSERT(poll_until(ed, BRED_DBG_STOPPED));
+        SUMMA_TEST_ASSERT_EQ(BRED_DBG_STOP_BREAKPOINT, ed->dbg->stop_reason);
+        SUMMA_TEST_ASSERT(ed->dbg->bps[0].verified && !ed->dbg->bps[1].verified);
+        SUMMA_TEST_ASSERT(file_contains(log,
+                                        "target create \"/src/a b\"\nbreakpoint delete -f\n"
+                                        "breakpoint set --file \"/src/a.c\" --line 14\n"
+                                        "breakpoint modify -c \"s == \\\"x\\\"\" 3\n"
+                                        "breakpoint set --file \"/src/a.c\" --line 99\n"
+                                        "breakpoint set --file \"/src/a.c\" --line 20\nbreakpoint disable 4\n"
+                                        "process launch -- --fast 1\n"));
+        assert_fake_frames(ed);
+
+        SUMMA_TEST_ASSERT_EQ(2u, ed->dbg->local_count);
+        SUMMA_TEST_ASSERT_EQ(42, ed->dbg->locals[0].scalar.i64);
+        BredDbgVar* const point = &ed->dbg->locals[1];
+        SUMMA_TEST_ASSERT(bred_dbg_expand_var(ed, point));
+        SUMMA_TEST_ASSERT_EQ(2u, point->child_count);
+        SUMMA_TEST_ASSERT_EQ_STR("(p).x", point->children[0].eval_expr);
+        SUMMA_TEST_ASSERT(point->children[1].has_children);
+
+        assert_fake_inspection(env);
+        assert_eval(env, "(\"0x3\" #f)", "(list (dbg/reg \"rip\") (dbg/reg \"nope\"))");
+        assert_fake_run(env);
+    }
+}
+
+static void test_lldb_cli_failures(void) {
+    assert_fake_failures(BRED_DBG_BACKEND_LLDB_CLI, FAKE_LLDB, "failed to spawn lldb: /nonexistent/x");
 }
 
 static void test_backend_auto_select(void) {
@@ -475,8 +728,12 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_gdb_mi_session);
     SUMMA_TEST_RUN(test_gdb_mi_failures);
     SUMMA_TEST_RUN(test_adapter_registered_from_scheme_file);
-    SUMMA_TEST_RUN(test_dap_framing_and_stop_reasons);
+    SUMMA_TEST_RUN(test_dap_framing);
+    SUMMA_TEST_RUN(test_dap_session);
+    SUMMA_TEST_RUN(test_dap_failures);
     SUMMA_TEST_RUN(test_lldb_cli_parsers);
+    SUMMA_TEST_RUN(test_lldb_cli_session);
+    SUMMA_TEST_RUN(test_lldb_cli_failures);
     SUMMA_TEST_RUN(test_backend_auto_select);
     return summa_test_end();
 }

@@ -3088,6 +3088,7 @@ void bred_scheme_attach(BredEditor* ed) {
         {"bred/process-alive?", bred_scm_process_alive},
         {"bred/process-list", bred_scm_process_list},
         {"bred/file-attributes", bred_scm_file_attributes},
+        {"bred/file-truename", bred_scm_file_truename},
         {"bred/delete-file!", bred_scm_delete_file},
         {"bred/set-diagnostics!", bred_scm_set_diagnostics},
         {"bred/modified-buffers", bred_scm_modified_buffers},

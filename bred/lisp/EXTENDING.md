@@ -731,6 +731,7 @@ Color slots:
 - `(bred/file-attributes path)` → alist about the file itself, not what a link points to, or `#f` when it does not
   exist. Keys: `directory?` (also true for a link to a directory), `symlink?`, `size` in bytes, `mode` (the
   permission bits, such as `#o644`), and `mtime` in seconds since 1970.
+- `(bred/file-truename path)` → absolute path with every symbolic link resolved, or `#f` when it does not exist.
 - `(bred/make-directory! dir)` → ok. Creates missing parents too.
 - `(bred/delete-file! path)` → ok. Removes a file, or a directory that is empty.
 - `(bred/modified-buffers)` → list of the names of file buffers with unsaved changes.
@@ -1010,11 +1011,13 @@ Source maps and Daybreak:
 ### Debug adapters
 
 A debugger backend can be written in Scheme and registered from any file bred loads, such as an extension or
-`.bred-debug.scm`. The `gdb-mi` backend is one: `bred/lisp/bred/debug-gdb-mi.sld`. `(import (bred debug))` provides:
+`.bred-debug.scm`. Those that ship with bred are examples: `debug-gdb-mi.sld`, `debug-dap.sld`, and
+`debug-lldb-cli.sld` in `bred/lisp/bred/`. `(import (bred debug))` provides:
 
 - `(dbg/register-adapter! name label open-session)` → `#t`. `name` is what `backend` arguments select, and `label` what
-  the toolbar shows. Registering a name again replaces it for the next launch. Raises for the names of the built-in
-  backends other than `"gdb-mi"`.
+  the toolbar shows. Registering a name again replaces it for the next launch, also for the adapters that ship with
+  bred: `"gdb-mi"`, `"dap"`, `"gdb-dap"` (what `"dap"` selects when it finds gdb), and `"lldb-cli"`. Raises for the
+  names of the other built-in backends.
 - `(dbg/notify-stopped! reason [thread-id])` → ok. Reports that the target stopped. `reason` is `'breakpoint`, `'step`,
   `'pause`, `'signal`, `'exception`, or `'entry`. This and the next two return `#f` when no adapter is active.
 - `(dbg/notify-running!)` → ok. Reports that it runs again.
@@ -1023,7 +1026,7 @@ A debugger backend can be written in Scheme and registered from any file bred lo
 - `(dbg/output-append! text)` → `#t`. Adds to the target's output buffer.
 - `(dbg/adapter-breakpoints)` → what to set: alists with `id`, `file` as the debug info names it, `line`, `col`,
   `enabled`, and `condition`, a string or `#f`.
-- `(dbg/breakpoint-verified! id)` → ok. Marks a breakpoint as set.
+- `(dbg/breakpoint-verified! id [verified?])` → ok. Marks a breakpoint as set, or with `#f` as not set.
 
 `open-session` takes no arguments and is called for each launch or attach. It returns an alist from operation to
 procedure. Leave out what the debugger cannot do. bred waits for each one, so use `bred/process-wait!` with a time limit
@@ -1046,9 +1049,11 @@ when the answer comes from a process, and return `#f` on failure.
 | `disassemble`                                                                    | address, count   | list of alists: `address`, `text`                                                                     |
 
 `config` is an alist with `program`, `args`, `cwd`, `exe`, `pid`, and `stop-on-entry`; `cwd` and `exe` can be `#f`. A
-variable is an alist with `name`, `expr` (evaluates to it), `type`, `value` as text, and `child-count`. The one given to
-`expand` also has `kind` (`'pointer`, `'array`, `'struct`, or `'scalar`) and the range of children to return, `start`
-and `count`. An address is an integer or a string such as `"0x401020"`.
+variable is an alist with `name`, `expr` (evaluates to it), `type`, `value` as text, `child-count`, and `ref`, a positive
+integer for a debugger that has its own handle for the children. The one given to `expand` also has `kind` (`'pointer`,
+`'array`, `'struct`, or `'scalar`) and the range of children to return, `start` and `count`. The result of `expand` can
+have `start` when its children begin elsewhere, and `more`, whether others follow, when `child-count` is not known. An
+address is an integer or a string such as `"0x401020"`.
 
 ```scheme
 (import (scheme base) (bred debug))

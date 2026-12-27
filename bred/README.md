@@ -262,7 +262,7 @@ Bred includes a zero-dependency, cross-platform visual debugger inspired by
 - **macOS backends**: `dap` via `xcrun -f lldb-dap` (default when available) and `lldb-cli`
   fallback (`/usr/bin/lldb`).
 - **Your own**: a backend can be written in Scheme and registered with `dbg/register-adapter!`, without recompiling;
-  `gdb-mi` is one. See "Debug adapters" in `lisp/EXTENDING.md`.
+  `gdb-mi`, `dap`, and `lldb-cli` are written that way. See "Debug adapters" in `lisp/EXTENDING.md`.
 - **Headless / CI backend**: built-in `mock` backend for deterministic UI, Scheme watch,
   DRON, and MCP tests.
 
