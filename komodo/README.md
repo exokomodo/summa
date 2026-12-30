@@ -11,6 +11,10 @@ and `SDL-Game-Engine`) into a Raylib/Love2D-style C23 + `summa/scheme` runtime.
   engine (`km_engine`), software rasterizer + zero-dep PNG writer (`km_raster`), and DRON snapshots.
 - **`//komodo:scheme`**: Embedded `summa/scheme` cartridge host (`km/*` FFI bindings), live shader compilation via
   `summa/spirv`, generic `km/host-call` embedding hook, and stdio JSON-RPC 2.0 MCP server (`km_mcp`).
+- **Console**: `~` opens a Scheme console inside any running cartridge (`km_console`). See
+  [DOCS.md](DOCS.md#console).
+- **`//komodo:lib`**: Scheme libraries for cartridges: `(komodo world)` for maps and entities in DRON files, and
+  `(komodo editor)`, an in-game editor for them. See [DOCS.md](DOCS.md#world-editor).
 - **`//komodo:sdl3`**: SDL3 windowing, `SDL_AudioStream` output, and `SDL_GPUDevice` renderer compiling Scheme
   vertex/fragment shaders (including samplers and uniform buffers) into SPIR-V 1.3 or Metal Shading Language (`MSL`).
 - **`//komodo:komodo`**: CLI supporting `paint`, `run`, `mcp`, `--headless --seed --frames --capture --dump-dron`, and
