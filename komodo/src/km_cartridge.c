@@ -1,4 +1,5 @@
 #include "km_console.h"
+#include "km_world.h"
 #include <komodo/km_cartridge.h>
 #include <komodo/km_jobs.h>
 #include <math.h>
@@ -15,6 +16,8 @@
 #define SUMMA_DRON_SCHEME_IMPLEMENTATION
 #include <summa/dron/dron_scheme.h>
 #include <summa/spirv/spirv.h>
+/* KM_LISP_WORLD and KM_LISP_EDITOR: the lines of the files in komodo/lisp/komodo, from the :lisp genrule. */
+#include "komodo/src/km_lisp.inc"
 
 typedef struct KmHostNativeNode {
     KmCartridge*             cart;
@@ -2829,6 +2832,25 @@ typedef struct {
     SummaSchemeNativeFn fn;
 } KmNativeReg;
 
+static SummaSchemeValue km_make_library_name(const char* const* parts, size_t part_count);
+
+/* The engine's own libraries, compiled in as source and loaded by the first import. */
+static const char* const            KM_LIB_WORLD[]  = {"komodo", "world"};
+static const char* const            KM_LIB_EDITOR[] = {"komodo", "editor"};
+static const SummaSchemeEmbeddedLib KM_LIBS[]       = {
+    {KM_LIB_WORLD, 2u, KM_LISP_WORLD},
+    {KM_LIB_EDITOR, 2u, KM_LISP_EDITOR},
+    {},
+};
+
+static void km_register_natives(KmCartridge* cart, const char* const* name, size_t parts, SummaSchemeEnvironment env) {
+    env->immutable       = true;
+    SummaSchemeValue lib = km_make_library_name(name, parts);
+    summa_scheme_lib_registry_put(summa_scheme_env_get_registry(cart->env), &lib, env, nullptr);
+    summa_scheme_value_free(&lib);
+    summa_scheme_environment_release(env);
+}
+
 KmCartridge* km_cartridge_create(KmEngine* engine) {
     if (!engine)
         return nullptr;
@@ -2943,10 +2965,20 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/audio-volume!", km_ffi_audio_volume},
         {"km/audio-voices", km_ffi_audio_voices},
     };
+    /* A library body cannot see the cartridge's globals, so (komodo) exports the km/ bindings to it. */
+    const SummaSchemeEnvironment km = summa_scheme_environment_make(nullptr);
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
         summa_scheme_environment_define_native(cart->env, NATIVES[i].name, NATIVES[i].fn, cart);
+        if (strncmp(NATIVES[i].name, "km/", 3u) == 0)
+            summa_scheme_environment_define_native(km, NATIVES[i].name, NATIVES[i].fn, cart);
     }
-    static const char* const DRON_LIB[] = {"summa", "dron"};
+    static const char* const INTERNAL_LIB[] = {"komodo", "internal"};
+    km_register_natives(cart, INTERNAL_LIB, 1u, km);
+    const SummaSchemeEnvironment internal = summa_scheme_environment_make(nullptr);
+    km_world_register(internal, engine);
+    km_register_natives(cart, INTERNAL_LIB, 2u, internal);
+    summa_scheme_env_get_registry(cart->env)->host_libs = KM_LIBS;
+    static const char* const DRON_LIB[]                 = {"summa", "dron"};
     km_cartridge_register_binding(cart, DRON_LIB, 2, summa_dron_scheme_register, false);
     return cart;
 }

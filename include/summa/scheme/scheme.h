@@ -4508,6 +4508,12 @@ typedef struct {
     SummaSchemeEnvironment body_env;
 } SummaSchemeLibEntry;
 
+typedef struct {
+    const char* const* name_parts;
+    size_t             part_count;
+    const char* const* chunks;
+} SummaSchemeEmbeddedLib;
+
 struct SummaSchemeLibRegistry_t {
     SummaSchemeGCNode    gc;
     SummaSchemeParameter std_in_param;
@@ -4522,6 +4528,8 @@ struct SummaSchemeLibRegistry_t {
     SummaSchemeValue*    loading_names;
     size_t               loading_len;
     size_t               loading_cap;
+    /* Libraries the host ships as source, loaded on first import. Borrowed; ends with a null name_parts. */
+    const SummaSchemeEmbeddedLib* host_libs;
 };
 
 struct SummaSchemeRecordDesc_t {
@@ -18290,12 +18298,6 @@ static SummaSchemeCekIntrinsic summa_scheme_cek_intrinsic_for_proc(const SummaSc
 
 #pragma region Standard Libraries, Features, Include, and Modules
 
-typedef struct {
-    const char* const* name_parts;
-    size_t             part_count;
-    const char* const* chunks;
-} SummaSchemeEmbeddedLib;
-
 #include <summa/scheme/r7rs_large_core.h>
 #include <summa/scheme/r7rs_large_red.h>
 #include <summa/scheme/r7rs_large_tangerine.h>
@@ -19900,9 +19902,14 @@ static const SummaSchemeEmbeddedLib* summa_scheme_match_embedded_table(const Sum
     return nullptr;
 }
 
-static const SummaSchemeEmbeddedLib* summa_scheme_find_embedded_lib(const SummaSchemeValue* stripped_name) {
+static const SummaSchemeEmbeddedLib* summa_scheme_find_embedded_lib(SummaSchemeLibRegistry  reg,
+                                                                    const SummaSchemeValue* stripped_name) {
     const SummaSchemeEmbeddedLib* found =
-        summa_scheme_match_embedded_table(stripped_name, SUMMA_SCHEME_R7RS_LARGE_CORE_LIBS);
+        summa_scheme_match_embedded_table(stripped_name, reg ? reg->host_libs : nullptr);
+    if (found) {
+        return found;
+    }
+    found = summa_scheme_match_embedded_table(stripped_name, SUMMA_SCHEME_R7RS_LARGE_CORE_LIBS);
     if (found) {
         return found;
     }
@@ -20178,7 +20185,7 @@ static SummaSchemeError summa_scheme_lib_resolve(SummaSchemeLibRegistry  reg,
             }
         }
         char*                         sld_path = summa_scheme_lib_find_sld_file(reg, &stripped);
-        const SummaSchemeEmbeddedLib* emb      = sld_path ? nullptr : summa_scheme_find_embedded_lib(&stripped);
+        const SummaSchemeEmbeddedLib* emb      = sld_path ? nullptr : summa_scheme_find_embedded_lib(reg, &stripped);
         if (!sld_path && !emb) {
             char desc[SUMMA_SCHEME_DESCRIPTION_LENGTH];
             summa_scheme_describe(&stripped, desc, sizeof(desc));
@@ -20296,7 +20303,7 @@ static bool summa_scheme_lib_exists(SummaSchemeLibRegistry reg, const SummaSchem
     }
     if (!found &&
         (summa_scheme_is_r7rs_large_internal_lib(&stripped) || summa_scheme_find_std_lib(&stripped) != nullptr ||
-         summa_scheme_find_embedded_lib(&stripped) != nullptr)) {
+         summa_scheme_find_embedded_lib(reg, &stripped) != nullptr)) {
         found = true;
     }
     if (!found) {
