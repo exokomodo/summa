@@ -55,11 +55,12 @@ error. Handles are not garbage collected, so close them.
 ## Updating
 
 `.github/workflows/sqlite-update.yml` runs `update.py` every day. When sqlite.org has a newer release, it opens a pull
-request that merges itself once the required checks pass. It stops without one if the release would remove a binding.
-Closing the pull request declines that version.
+request, runs the CI and code quality workflows on it, and merges it if they pass. It stops without one if the release
+would remove a binding. If the checks fail, the pull request stays open for someone to fix or close. Closing it declines
+that version.
 
-The workflow needs a repository secret named `SQLITE_UPDATE_TOKEN`: a fine-grained personal access token for this
-repository with read and write access to Contents and Pull requests.
+The workflow needs the repository setting "Allow GitHub Actions to create and approve pull requests". GitHub also shows
+those pull requests as waiting for approval to run workflows. Ignore that: the same checks run in the update workflow.
 
 Since nobody reads those pull requests first, the generator binds a new function only if a rule in `update.py` covers
 all of it. To bind one that was skipped, add it to the table there that applies, or write it in `src/sqlite_scheme.c`.

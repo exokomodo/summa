@@ -6,6 +6,11 @@ on:
     - main
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to check, when it is not the caller's own
+        type: string
 
 jobs:
   ci:
@@ -25,6 +30,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install Linux X11, Wayland & Vulkan development dependencies
         run: |
@@ -95,6 +102,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install SDL3 (Linux)
         if: runner.os == 'Linux'
@@ -118,6 +127,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install Linux X11, Wayland, Weston & Mesa Vulkan dependencies
         run: |
