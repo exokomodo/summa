@@ -1,0 +1,133 @@
+name: Update SQLite
+
+on:
+  schedule:
+  - cron: '17 6 * * *'
+  workflow_dispatch:
+
+# GitHub holds the checks of a pull request opened with the built-in token until someone approves them. So this runs
+# the same checks itself, reports them on the commit, and merges.
+permissions: {}
+
+concurrency:
+  group: sqlite-update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      version: ${{ steps.open.outputs.version }}
+      sha: ${{ steps.open.outputs.sha }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Vendor the current release
+        run: python3 sqlite/update.py
+
+      - name: Open a pull request
+        id: open
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            exit 0
+          fi
+          version="$(sed -n 's/^#define SQLITE_VERSION  *"\(.*\)".*/\1/p' sqlite/vendor/sqlite3.h)"
+          branch="update/sqlite-${version}"
+
+          # In any state, so that closing one by hand declines that version. Forks can use the same branch name.
+          existing="$(gh pr list --head "${branch}" --state all --json isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not)) | length')"
+          if [ "${existing}" -gt 0 ]; then
+            echo "::notice::SQLite ${version} already has a pull request from ${branch}"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "${branch}"
+          git add sqlite
+          git commit -s -m "sqlite: update to ${version}"
+          git push --force origin "${branch}"
+          if ! gh pr create --base main --head "${branch}" \
+            --title "sqlite: update to ${version}" \
+            --body "Vendors [SQLite ${version}](https://sqlite.org/releaselog/${version//./_}.html) and regenerates \`(summa sqlite)\`. Merges when [its checks](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) pass."; then
+            echo "::error::Could not open the pull request. If Actions is not permitted to, turn on \"Allow GitHub Actions to create and approve pull requests\" in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/settings/actions, then run this again."
+            exit 1
+          fi
+
+          # Last, because the jobs below need both, and tomorrow's run skips a version that has a pull request.
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+  ci:
+    needs: update
+    if: needs.update.outputs.sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.update.outputs.sha }}
+
+  check:
+    needs: update
+    if: needs.update.outputs.sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check.yml
+    with:
+      ref: ${{ needs.update.outputs.sha }}
+
+  merge:
+    needs: [update, ci, check]
+    if: ${{ !cancelled() && needs.update.outputs.sha != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ needs.update.outputs.sha }}
+      VERSION: ${{ needs.update.outputs.version }}
+      STATE: ${{ needs.ci.result == 'success' && needs.check.result == 'success' && 'success' || 'failure' }}
+    steps:
+      - name: Report the checks on the commit
+        run: |
+          # The merge is refused unless this has every check that the ruleset of main requires. List only what ran above.
+          for context in 'check' 'ci (Debug)' 'ci (Release)' \
+            'make (Linux, Debug)' 'make (Linux, Release)' 'make (macOS, Release)'; do
+            gh api "repos/${GH_REPO}/statuses/${SHA}" --silent -f state="${STATE}" -f context="${context}" \
+              -f description="Ran in the Update SQLite workflow" \
+              -f target_url="${GITHUB_SERVER_URL}/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}"
+          done
+
+      - name: Merge
+        if: env.STATE == 'success'
+        run: |
+          branch="update/sqlite-${VERSION}"
+          # GitHub can take a moment to see the new statuses.
+          for delay in 10 20 40 0; do
+            if gh pr merge "${branch}" --squash --match-head-commit "${SHA}"; then
+              merged=true
+              break
+            fi
+            sleep "${delay}"
+          done
+          if [ -z "${merged:-}" ]; then
+            echo "::error::The checks passed but GitHub refused the merge. See the message above, then merge ${branch} by hand or re-run this job."
+            exit 1
+          fi
+
+          gh pr list --state open --limit 100 --json number,headRefName,isCrossRepository \
+            --jq '.[] | select((.isCrossRepository | not) and (.headRefName | startswith("update/sqlite-"))) | "\(.number) \(.headRefName)"' |
+            while read -r number head; do
+              if [ "${head}" != "${branch}" ]; then
+                gh pr close "${number}" --delete-branch --comment "Replaced by SQLite ${VERSION}."
+              fi
+            done

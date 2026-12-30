@@ -15,6 +15,7 @@
 
 #include <bred/bred_scheme.h>
 #include <stdio.h>
+#include <sqlite/sqlite_scheme.h>
 #include <summa/scheme/scheme.h>
 
 #include <summa/base/base_scheme.h>
@@ -151,6 +152,7 @@ static const BredSummaLib SUMMA_LIBS[] = {
     {{"summa", "rhema"}, summa_rhema_scheme_register, false},
     {{"summa", "semver"}, summa_semver_scheme_register, false},
     {{"summa", "sql"}, summa_sql_scheme_register, false},
+    {{"summa", "sqlite"}, sqlite_scheme_register, false},
     {{"summa", "stats"}, summa_stats_scheme_register, false},
     {{"summa", "tar"}, summa_tar_scheme_register, false},
     {{"summa", "template"}, summa_tpl_scheme_register, false},
@@ -196,4 +198,5 @@ void bred_scheme_shutdown_summa_libs(void) {
     summa_log_scheme_shutdown_all();
     summa_kv_scheme_shutdown_all();
     summa_usfm_scheme_close_all();
+    sqlite_scheme_close_all();
 }

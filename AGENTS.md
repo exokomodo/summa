@@ -24,6 +24,8 @@ Two distinct kinds of output live here:
 - Library tests, examples, and benchmarks stay zero-dep against `//:summa`.
 - Hardware-facing applications (`komodo/`, `bred/`) may depend on `@sdl3//:sdl3`
   exclusively for OS windowing, input, and SDL3 GPU backend access.
+- [`sqlite/`](sqlite/README.md) vendors SQLite. It is the only vendored code, and stays out of `include/summa/`: no
+  header there may include `sqlite3.h`. Never edit `sqlite/vendor/` or `sqlite/src/sqlite_bindings.inc` by hand.
 - Do not add other external dependencies. The answer to "can I pull in utility
   lib X?" is always "write it as a summa header instead."
 - The test framework is `summa/test/test.h` — in-repo, zero external deps.
@@ -45,6 +47,7 @@ include/summa/          # Public headers — one .h per library
 tests/                  # Test files — one .test.c per library
 examples/               # Usage examples — one subdir per library
 benchmarks/             # Benchmarks — built by the normal build, never run by `bazel test`
+sqlite/                 # Vendored SQLite and its generated Scheme bindings
 docs/                   # Reference docs (e.g. r7rs-small.pdf)
 git/hooks/              # Dev hooks (install via make setup/hooks)
 <app>/                  # Application subdirectories (scheme/, engine/, …)
@@ -59,7 +62,7 @@ make setup       # Install tools (bazelisk, clang-format) + git hooks (run once)
 make build       # bazel build --config=asan //...
 make test        # bazel test --config=asan //...
 make format      # clang-format -i all .h/.c files
-make check       # clang-format --dry-run --Werror (runs in pre-commit hook)
+make check       # clang-format, markdownlint, and generated files (runs in pre-commit hook)
 make benchmark   # bazel run //benchmarks:scheme (add CONFIG=release for real numbers)
 make native      # build everything without Bazel, into out/<config>/
 make native/test # ...and run every test
@@ -271,5 +274,6 @@ like any other CLI here.
 - Do not hand-add `cc_test` entries for a library test —
   `tests/BUILD.bazel` discovers `tests/**/*.test.c` automatically.
 - Do not commit without running `make check` (the pre-commit hook enforces this).
-- Do not open a PR without a linked issue (`Closes #N` in the description).
+- Do not open a PR without a linked issue (`Closes #N` in the description). The scheduled SQLite updates are the
+  exception.
 - Do not merge your own PRs.

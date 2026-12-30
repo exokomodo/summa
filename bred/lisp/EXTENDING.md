@@ -113,6 +113,7 @@ documents its procedures.
 | `(summa rhema)`       | Datalog queries                                                            |
 | `(summa semver)`      | Semantic version parsing and ranges                                        |
 | `(summa sql)`         | Embedded SQL database                                                      |
+| `(summa sqlite)`      | SQLite, through its C API (`sqlite/README.md`)                             |
 | `(summa stats)`       | Descriptive statistics and regression                                      |
 | `(summa tar)`         | tar and tar.gz archives                                                    |
 | `(summa template)`    | Mustache-style templates                                                   |

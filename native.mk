@@ -155,9 +155,12 @@ $(OBJ)/%.o: $(GEN)/%.c native.mk
 
 # Objects that belong to, or link with, an application.
 APP_OBJS := $(filter $(APPS:%=$(OBJ)/%/%.o) $(APP_DEMOS:$(M)/%=$(OBJ)/%/main.o),$(OBJS))
-$(APP_OBJS): INCLUDES += $(APPS:%=-I%/include) -DSUMMA_SCHEME_THREADSAFE
+$(APP_OBJS): INCLUDES += $(APPS:%=-I%/include) -isystem sqlite/vendor -DSUMMA_SCHEME_THREADSAFE
 $(OBJ)/komodo/src/km_sdl3.o $(GUI:%.c=$(OBJ)/%.o): INCLUDES += $(SDL_CFLAGS)
 $(OBJ)/komodo/src/km_cartridge.o: $(GEN)/komodo/src/km_lisp.inc
+# Upstream code, with the flags sqlite/BUILD.bazel gives it, for the reasons there.
+$(OBJ)/sqlite/src/sqlite3_impl.o: WARNINGS := -w -fwrapv
+$(OBJ)/sqlite/src/sqlite3_impl.o: SANITIZE += -fno-sanitize=nonnull-attribute
 
 $(GEN)/komodo/src/km_lisp.inc: komodo/embed_lisp.sh $(wildcard komodo/lisp/komodo/*.sld)
 	$(call say,GEN)

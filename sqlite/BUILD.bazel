@@ -1,0 +1,51 @@
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("//:defs.bzl", "SUMMA_COPTS")
+
+# Upstream code, so it builds without our warnings. Its options are in src/sqlite3_impl.c.
+# -fwrapv: a few functions subtract from an int the caller passes, such as a column index.
+# nonnull-attribute: it calls memcpy with a null pointer and a length of 0, which glibc declares invalid.
+cc_library(
+    name = "sqlite3",
+    srcs = ["src/sqlite3_impl.c"],
+    hdrs = ["vendor/sqlite3.h"],
+    copts = [
+        "-fno-sanitize=nonnull-attribute",
+        "-fwrapv",
+        "-w",
+    ],
+    includes = ["vendor"],
+    linkopts = [
+        "-lm",
+        "-pthread",
+    ],
+    textual_hdrs = ["vendor/sqlite3.c"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "scheme",
+    srcs = ["src/sqlite_scheme.c"],
+    hdrs = ["include/sqlite/sqlite_scheme.h"],
+    copts = SUMMA_COPTS,
+    defines = ["SUMMA_SCHEME_THREADSAFE"],
+    includes = ["include"],
+    # The scheme implementation comes from the binary that links this.
+    linkstatic = True,
+    textual_hdrs = ["src/sqlite_bindings.inc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":sqlite3",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "sqlite_scheme_test",
+    srcs = ["tests/sqlite_scheme.test.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        ":scheme",
+        ":sqlite3",
+        "//:summa",
+    ],
+)
