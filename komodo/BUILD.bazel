@@ -8,6 +8,7 @@ cc_library(
     srcs = [
         "src/km_audio.c",
         "src/km_draw.c",
+        "src/km_dron.c",
         "src/km_engine.c",
         "src/km_bundle.c",
         "src/km_jobs.c",
@@ -22,6 +23,7 @@ cc_library(
     hdrs = [
         "include/komodo/km_audio.h",
         "include/komodo/km_draw.h",
+        "include/komodo/km_dron.h",
         "include/komodo/km_engine.h",
         "include/komodo/km_font.h",
         "include/komodo/km_bundle.h",

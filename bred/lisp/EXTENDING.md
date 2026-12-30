@@ -91,6 +91,7 @@ documents its procedures.
 | `(summa csv)`         | CSV and TSV                                                                |
 | `(summa diff)`        | Line diffs, unified patches, and three-way merge                           |
 | `(summa dns)`         | DNS messages and `dns-resolve`                                             |
+| `(summa dron)`        | DRON text and binary, and `.dron`/`.dronb` files                           |
 | `(summa expr)`        | Arithmetic expression evaluator                                            |
 | `(summa fuzzy)`       | Fuzzy matching, ranking, and edit distance                                 |
 | `(summa glob)`        | Glob and gitignore matching                                                |

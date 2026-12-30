@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static void free_dron(SummaDron v) {
     summa_dron_free(&v);
@@ -361,6 +362,136 @@ void test_corrupt_and_truncated_binary(void) {
     SUMMA_TEST_ASSERT(!summa_dron_encode_binary(&nanv).ok);
 }
 
+/* The bytes of `path`, NUL-terminated. */
+static SummaDronBuffer slurp(const char* const path) {
+    FILE* const f = fopen(path, "rb");
+    SUMMA_TEST_ASSERT(f != nullptr);
+    if (!f) {
+        return (SummaDronBuffer){};
+    }
+    uint8_t* const data = calloc(1u, 4096u);
+    const size_t   len  = fread(data, 1u, 4095u, f);
+    fclose(f);
+    return (SummaDronBuffer){.data = data, .len = len};
+}
+
+static void spit(const char* const path, const void* const data, const size_t len) {
+    FILE* const f = fopen(path, "wb");
+    SUMMA_TEST_ASSERT(f != nullptr);
+    if (f) {
+        SUMMA_TEST_ASSERT_EQ(len, fwrite(data, 1u, len, f));
+        fclose(f);
+    }
+}
+
+static void tmp_path(char* const out, const size_t cap, const char* const name) {
+    const char* const dir = getenv("TEST_TMPDIR");
+    snprintf(out, cap, "%s/%s", dir ? dir : "/tmp", name);
+}
+
+static const char CANONICAL[] = "^Scene {\n"
+                                "  :title \"Sector 1\"\n"
+                                "  :gravity 0.1\n"
+                                "  :none nil\n"
+                                "  :raw #x\"00ff\"\n"
+                                "  :rows (\"#..#\" \"....\")\n"
+                                "  :hero @hero/1\n"
+                                "}\n";
+
+void test_files_detect_format_and_round_trip(void) {
+    char text_path[512];
+    char bin_path[512];
+    char back_path[512];
+    tmp_path(text_path, sizeof(text_path), "c_a.dron");
+    tmp_path(bin_path, sizeof(bin_path), "c_a.dronb");
+    tmp_path(back_path, sizeof(back_path), "c_b.dron");
+
+    spit(text_path, CANONICAL, strlen(CANONICAL));
+    SummaDronError err = {};
+    SCOPED_DRON(v, summa_dron_read_file(text_path).value) {
+        SUMMA_TEST_ASSERT(summa_dron_write_file(bin_path, &v, &err));
+    }
+    SCOPED_DRON(v, summa_dron_read_file(bin_path).value) {
+        SUMMA_TEST_ASSERT(summa_dron_write_file(back_path, &v, &err));
+    }
+    SCOPED_BUF(bin, slurp(bin_path))
+    SCOPED_BUF(back, slurp(back_path)) {
+        SUMMA_TEST_ASSERT(memcmp(bin.data, "DRON\x01", 5u) == 0);
+        SUMMA_TEST_ASSERT_EQ_STR(CANONICAL, (const char*)back.data);
+        /* The name does not decide how a file is read. */
+        spit(text_path, bin.data, bin.len);
+        const SummaDronResult misnamed = summa_dron_read_file(text_path);
+        SUMMA_TEST_ASSERT(misnamed.ok);
+        SCOPED_DRON(v, misnamed.value) {
+            SUMMA_TEST_ASSERT_EQ(SummaDronTagged, v.type);
+        }
+    }
+
+    /* Text whose root is a symbol that starts like the binary magic. */
+    static const char* const SYMBOLS[] = {"DRON", "DRONE", "DRON\n", "DRON ; note"};
+    for (size_t i = 0u; i < sizeof(SYMBOLS) / sizeof(SYMBOLS[0]); i++) {
+        const SummaDronResult r = summa_dron_parse_any((const uint8_t*)SYMBOLS[i], strlen(SYMBOLS[i]));
+        SUMMA_TEST_ASSERT(r.ok);
+        SCOPED_DRON(v, r.value) {
+            SUMMA_TEST_ASSERT_EQ(SummaDronSymbol, v.type);
+        }
+    }
+    SUMMA_TEST_ASSERT_EQ(SummaDronErrInvalidFormat,
+                         summa_dron_parse_any((const uint8_t*)"DRON\x02\0\0\0\0\0\0\0\0", 13u).error.code);
+
+    spit(text_path, "{:a 1\n :b", 9u);
+    const SummaDronResult bad = summa_dron_read_file(text_path);
+    SUMMA_TEST_ASSERT(!bad.ok);
+    char msg[192];
+    summa_dron_error_describe(&bad.error, msg, sizeof(msg));
+    SUMMA_TEST_ASSERT_EQ_STR("line 1, column 1: unterminated map '{'", msg);
+    SUMMA_TEST_ASSERT_EQ(SummaDronErrIo, summa_dron_read_file("/no/such/file.dron").error.code);
+}
+
+void test_failed_write_keeps_old_file(void) {
+    char path[512];
+    char dir_path[512];
+    char leftover[600];
+    tmp_path(path, sizeof(path), "c_keep.dron");
+    spit(path, "42\n", 3u);
+
+    SummaDronError err = {};
+    SCOPED_DRON(bad_name, summa_dron_make_symbol("two words")) {
+        SUMMA_TEST_ASSERT(!summa_dron_write_file(path, &bad_name, &err));
+        SUMMA_TEST_ASSERT_EQ(SummaDronErrInvalidFormat, err.code);
+    }
+    const SummaDron nan_value = summa_dron_make_float(NAN);
+    SUMMA_TEST_ASSERT(!summa_dron_write_file(path, &nan_value, &err));
+    SCOPED_BUF(kept, slurp(path)) {
+        SUMMA_TEST_ASSERT_EQ_STR("42\n", (const char*)kept.data);
+    }
+
+    const SummaDron one = summa_dron_make_int(1);
+    SUMMA_TEST_ASSERT(!summa_dron_write_file("x.txt", &one, &err));
+    SUMMA_TEST_ASSERT_EQ(SummaDronErrInvalidArg, err.code);
+
+    /* The final move fails when the target is a directory; the temporary file must go too. */
+    tmp_path(dir_path, sizeof(dir_path), "c_dir.dron");
+    mkdir(dir_path, 0755);
+    SUMMA_TEST_ASSERT(!summa_dron_write_file(dir_path, &one, &err));
+    SUMMA_TEST_ASSERT_EQ(SummaDronErrIo, err.code);
+    snprintf(leftover, sizeof(leftover), "%s.0.tmp", dir_path);
+    FILE* const f = fopen(leftover, "rb");
+    SUMMA_TEST_ASSERT(f == nullptr);
+    if (f) {
+        fclose(f);
+    }
+
+    /* A temporary file left by a crash does not block the next save. */
+    snprintf(leftover, sizeof(leftover), "%s.0.tmp", path);
+    spit(leftover, "junk", 4u);
+    SUMMA_TEST_ASSERT(summa_dron_write_file(path, &one, &err));
+    SCOPED_BUF(replaced, slurp(path)) {
+        SUMMA_TEST_ASSERT_EQ_STR("1\n", (const char*)replaced.data);
+    }
+    remove(leftover);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("dron", argc, argv);
     SUMMA_TEST_RUN(test_scalars_and_edges);
@@ -370,5 +501,7 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_parse_errors_and_line_tracking);
     SUMMA_TEST_RUN(test_depth_limits_text_and_binary);
     SUMMA_TEST_RUN(test_corrupt_and_truncated_binary);
+    SUMMA_TEST_RUN(test_files_detect_format_and_round_trip);
+    SUMMA_TEST_RUN(test_failed_write_keeps_old_file);
     return summa_test_end();
 }
