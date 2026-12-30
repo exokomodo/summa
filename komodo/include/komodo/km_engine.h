@@ -7,6 +7,7 @@
 
 #include <komodo/km_audio.h>
 #include <komodo/km_draw.h>
+#include <komodo/km_mesh.h>
 #include <komodo/km_raster.h>
 #include <komodo/km_texture.h>
 #include <komodo/km_ttf.h>
@@ -42,6 +43,7 @@ struct KmEngine {
     KmFramebuffer  fb;
     KmTextureStore textures;
     KmFontStore    fonts;
+    KmMeshStore    meshes;
     KmAudioMixer   audio;
     KmAudioRing*   stream_ring;
     SummaDron      world_state;

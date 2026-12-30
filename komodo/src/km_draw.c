@@ -51,6 +51,7 @@ void km_draw_init(KmDrawList* dl) {
         return;
     memset(dl, 0, sizeof(*dl));
     dl->active_instance_cmd = SIZE_MAX;
+    km_scene_reset(&dl->scene);
 }
 
 void km_draw_free(KmDrawList* dl) {
@@ -59,6 +60,7 @@ void km_draw_free(KmDrawList* dl) {
     free(dl->cmds);
     free(dl->str_buf);
     free(dl->instances);
+    km_scene_free(&dl->scene);
     memset(dl, 0, sizeof(*dl));
     dl->active_instance_cmd = SIZE_MAX;
 }
@@ -71,6 +73,7 @@ void km_draw_reset(KmDrawList* dl) {
     dl->instance_count      = 0;
     dl->clip_depth          = 0;
     dl->active_instance_cmd = SIZE_MAX;
+    km_scene_reset(&dl->scene);
 }
 
 void km_clear(KmDrawList* dl, KmColor color) {

@@ -82,6 +82,32 @@ typedef struct {
     uint64_t        last_used_frame;
 } KmDefaultFontSlot;
 
+typedef struct {
+    SDL_GPUBuffer* vertices;
+    SDL_GPUBuffer* indices;
+    Uint32         vertex_cap_bytes;
+    Uint32         index_cap_bytes;
+    uint64_t       version;
+} KmGpuMesh;
+
+/* Everything the 3D scene needs. The pipelines and depth texture are made by the first frame that draws a mesh. */
+typedef struct {
+    SDL_GPUGraphicsPipeline* solid_pipeline;
+    SDL_GPUGraphicsPipeline* see_through_pipeline;
+    SDL_GPUTexture*          depth_tex;
+    SDL_GPUTextureFormat     depth_format;
+    Uint32                   depth_w;
+    Uint32                   depth_h;
+    SDL_GPUSampler*          nearest_repeat;
+    SDL_GPUSampler*          linear_repeat;
+    KmGpuMesh*               meshes; /* one per slot of the engine's mesh store */
+    size_t                   mesh_count;
+    SDL_GPUBuffer*           instance_buf;
+    SDL_GPUTransferBuffer*   instance_transfer_buf;
+    Uint32                   instance_cap_bytes;
+    KmSceneFrame             frame;
+} KmGpuScene;
+
 struct KmWindow {
     SDL_Window*              window;
     SDL_GPUDevice*           gpu;
@@ -109,6 +135,7 @@ struct KmWindow {
     bool                     mouse_captured;
     SDL_AudioStream*         audio_stream;
     KmTessellator            tess;
+    KmGpuScene               scene;
     float                    pixel_scale;
     uint64_t                 present_frame;
     uint8_t*                 default_ttf_bytes;
@@ -902,6 +929,354 @@ static SDL_GPUShader* km_compile_gpu_shader(SDL_GPUDevice*     gpu,
     return nullptr;
 }
 
+/* ── 3D scene ── */
+
+static void km_gpu_mesh_release(SDL_GPUDevice* gpu, KmGpuMesh* m) {
+    if (m->vertices)
+        SDL_ReleaseGPUBuffer(gpu, m->vertices);
+    if (m->indices)
+        SDL_ReleaseGPUBuffer(gpu, m->indices);
+    *m = (KmGpuMesh){0};
+}
+
+static void km_gpu_scene_release(SDL_GPUDevice* gpu, KmGpuScene* s) {
+    for (size_t i = 0; i < s->mesh_count; ++i)
+        km_gpu_mesh_release(gpu, &s->meshes[i]);
+    if (s->instance_buf)
+        SDL_ReleaseGPUBuffer(gpu, s->instance_buf);
+    if (s->instance_transfer_buf)
+        SDL_ReleaseGPUTransferBuffer(gpu, s->instance_transfer_buf);
+    if (s->depth_tex)
+        SDL_ReleaseGPUTexture(gpu, s->depth_tex);
+    if (s->nearest_repeat)
+        SDL_ReleaseGPUSampler(gpu, s->nearest_repeat);
+    if (s->linear_repeat)
+        SDL_ReleaseGPUSampler(gpu, s->linear_repeat);
+    if (s->solid_pipeline)
+        SDL_ReleaseGPUGraphicsPipeline(gpu, s->solid_pipeline);
+    if (s->see_through_pipeline)
+        SDL_ReleaseGPUGraphicsPipeline(gpu, s->see_through_pipeline);
+}
+
+static SDL_GPUGraphicsPipeline*
+km_create_mesh_pipeline(KmWindow* win, SDL_GPUShader* vs, SDL_GPUShader* fs, bool see_through) {
+    const SDL_GPUVertexBufferDescription buffers[2] = {
+        {.slot = 0, .pitch = (Uint32)sizeof(KmMeshVertex), .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX},
+        {.slot = 1, .pitch = (Uint32)sizeof(KmMeshInstance), .input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE},
+    };
+    const SDL_GPUVertexElementFormat f2        = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    const SDL_GPUVertexElementFormat f3        = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    const SDL_GPUVertexElementFormat f4        = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    const SDL_GPUVertexElementFormat u4        = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+    const Uint32                     row_bytes = (Uint32)(sizeof(float) * 4u);
+    const Uint32                     rows      = (Uint32)offsetof(KmMeshInstance, rows);
+    const SDL_GPUVertexAttribute     attrs[8]  = {
+        {.location = 0, .buffer_slot = 0, .format = f3, .offset = (Uint32)offsetof(KmMeshVertex, position)},
+        {.location = 1, .buffer_slot = 0, .format = f3, .offset = (Uint32)offsetof(KmMeshVertex, normal)},
+        {.location = 2, .buffer_slot = 0, .format = f2, .offset = (Uint32)offsetof(KmMeshVertex, uv)},
+        {.location = 3, .buffer_slot = 0, .format = u4, .offset = (Uint32)offsetof(KmMeshVertex, color)},
+        {.location = 4, .buffer_slot = 1, .format = f4, .offset = rows},
+        {.location = 5, .buffer_slot = 1, .format = f4, .offset = rows + row_bytes},
+        {.location = 6, .buffer_slot = 1, .format = f4, .offset = rows + row_bytes * 2u},
+        {.location = 7, .buffer_slot = 1, .format = u4, .offset = (Uint32)offsetof(KmMeshInstance, tint)},
+    };
+    const SDL_GPUColorTargetDescription target = {
+        .format = SDL_GetGPUSwapchainTextureFormat(win->gpu, win->window),
+        .blend_state =
+            {
+                .enable_blend          = see_through,
+                .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+                .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                .color_blend_op        = SDL_GPU_BLENDOP_ADD,
+                .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
+                .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                .alpha_blend_op        = SDL_GPU_BLENDOP_ADD,
+            },
+    };
+    const SDL_GPUGraphicsPipelineCreateInfo info = {
+        .vertex_shader   = vs,
+        .fragment_shader = fs,
+        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+        .vertex_input_state =
+            {
+                .vertex_buffer_descriptions = buffers,
+                .num_vertex_buffers         = 2,
+                .vertex_attributes          = attrs,
+                .num_vertex_attributes      = 8,
+            },
+        .rasterizer_state = {.fill_mode = SDL_GPU_FILLMODE_FILL, .cull_mode = SDL_GPU_CULLMODE_NONE},
+        .depth_stencil_state =
+            {
+                .compare_op         = SDL_GPU_COMPAREOP_GREATER, /* nearer is larger; see KM_CAMERA_NEAR */
+                .enable_depth_test  = true,
+                .enable_depth_write = !see_through,
+            },
+        .target_info =
+            {
+                .color_target_descriptions = &target,
+                .num_color_targets         = 1,
+                .depth_stencil_format      = win->scene.depth_format,
+                .has_depth_stencil_target  = true,
+            },
+    };
+    return SDL_CreateGPUGraphicsPipeline(win->gpu, &info);
+}
+
+static SDL_GPUSampler* km_create_repeat_sampler(SDL_GPUDevice* gpu, SDL_GPUFilter filter) {
+    return SDL_CreateGPUSampler(gpu,
+                                &(SDL_GPUSamplerCreateInfo){
+                                    .min_filter     = filter,
+                                    .mag_filter     = filter,
+                                    .mipmap_mode    = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+                                    .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+                                    .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+                                    .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+                                });
+}
+
+static bool km_gpu_scene_init(KmWindow* win, char* err_buf, size_t err_cap) {
+    KmGpuScene* s = &win->scene;
+    if (s->solid_pipeline && s->see_through_pipeline && s->nearest_repeat && s->linear_repeat)
+        return true;
+    /* Only float depth is precise enough at a distance; every Metal and nearly every Vulkan device has one of these.
+     */
+    const SDL_GPUTextureFormat formats[] = {SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT};
+    s->depth_format                      = SDL_GPU_TEXTUREFORMAT_INVALID;
+    for (int i = 0; i < 2 && s->depth_format == SDL_GPU_TEXTUREFORMAT_INVALID; ++i) {
+        if (SDL_GPUTextureSupportsFormat(
+                win->gpu, formats[i], SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
+            s->depth_format = formats[i];
+    }
+    if (s->depth_format == SDL_GPU_TEXTUREFORMAT_INVALID) {
+        km_sdl_set_err(err_buf, err_cap, "this GPU has no 32-bit float depth buffer, which 3D meshes need");
+        return false;
+    }
+    if (!s->nearest_repeat)
+        s->nearest_repeat = km_create_repeat_sampler(win->gpu, SDL_GPU_FILTER_NEAREST);
+    if (!s->linear_repeat)
+        s->linear_repeat = km_create_repeat_sampler(win->gpu, SDL_GPU_FILTER_LINEAR);
+    SDL_GPUShader* vs = km_compile_gpu_shader(
+        win->gpu, SDL_GPU_SHADERSTAGE_VERTEX, km_mesh_vert_shader_scm(), 1u, 0u, err_buf, err_cap);
+    SDL_GPUShader* fs = km_compile_gpu_shader(
+        win->gpu, SDL_GPU_SHADERSTAGE_FRAGMENT, km_mesh_frag_shader_scm(), 1u, 1u, err_buf, err_cap);
+    const bool compiled = vs && fs;
+    if (compiled) {
+        if (!s->solid_pipeline)
+            s->solid_pipeline = km_create_mesh_pipeline(win, vs, fs, false);
+        if (!s->see_through_pipeline)
+            s->see_through_pipeline = km_create_mesh_pipeline(win, vs, fs, true);
+    }
+    const bool ok = compiled && s->solid_pipeline && s->see_through_pipeline && s->nearest_repeat && s->linear_repeat;
+    if (compiled && !ok)
+        km_sdl_set_err(err_buf, err_cap, SDL_GetError());
+    if (vs)
+        SDL_ReleaseGPUShader(win->gpu, vs);
+    if (fs)
+        SDL_ReleaseGPUShader(win->gpu, fs);
+    return ok;
+}
+
+/* Makes `*buf` hold at least `need` bytes, dropping what it held if it has to grow. */
+static bool km_gpu_buffer_reserve(
+    SDL_GPUDevice* gpu, SDL_GPUBuffer** buf, Uint32* cap, SDL_GPUBufferUsageFlags usage, size_t need) {
+    if (*buf && need <= *cap)
+        return true;
+    if (need > UINT32_MAX)
+        return false;
+    if (*buf)
+        SDL_ReleaseGPUBuffer(gpu, *buf);
+    *buf = SDL_CreateGPUBuffer(gpu, &(SDL_GPUBufferCreateInfo){.usage = usage, .size = (Uint32)need});
+    *cap = *buf ? (Uint32)need : 0u;
+    return *buf != nullptr;
+}
+
+static bool km_gpu_upload_mesh(SDL_GPUDevice* gpu, SDL_GPUCopyPass* copy, KmGpuMesh* dst, const KmMesh* src) {
+    const size_t vertex_bytes = (size_t)src->vertex_count * sizeof(KmMeshVertex);
+    const size_t index_bytes  = (size_t)src->index_count * sizeof(uint32_t);
+    if (vertex_bytes + index_bytes > UINT32_MAX ||
+        !km_gpu_buffer_reserve(
+            gpu, &dst->vertices, &dst->vertex_cap_bytes, SDL_GPU_BUFFERUSAGE_VERTEX, vertex_bytes) ||
+        !km_gpu_buffer_reserve(gpu, &dst->indices, &dst->index_cap_bytes, SDL_GPU_BUFFERUSAGE_INDEX, index_bytes))
+        return false;
+    SDL_GPUTransferBuffer* tb =
+        SDL_CreateGPUTransferBuffer(gpu,
+                                    &(SDL_GPUTransferBufferCreateInfo){.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                                                                       .size  = (Uint32)(vertex_bytes + index_bytes)});
+    Uint8* mapped = tb ? SDL_MapGPUTransferBuffer(gpu, tb, false) : nullptr;
+    if (mapped) {
+        memcpy(mapped, src->vertices, vertex_bytes);
+        memcpy(mapped + vertex_bytes, src->indices, index_bytes);
+        SDL_UnmapGPUTransferBuffer(gpu, tb);
+        SDL_UploadToGPUBuffer(
+            copy,
+            &(SDL_GPUTransferBufferLocation){.transfer_buffer = tb, .offset = 0},
+            &(SDL_GPUBufferRegion){.buffer = dst->vertices, .offset = 0, .size = (Uint32)vertex_bytes},
+            true);
+        SDL_UploadToGPUBuffer(copy,
+                              &(SDL_GPUTransferBufferLocation){.transfer_buffer = tb, .offset = (Uint32)vertex_bytes},
+                              &(SDL_GPUBufferRegion){.buffer = dst->indices, .offset = 0, .size = (Uint32)index_bytes},
+                              true);
+        dst->version = src->version;
+    }
+    if (tb)
+        SDL_ReleaseGPUTransferBuffer(gpu, tb);
+    return mapped != nullptr;
+}
+
+/* Frees the buffers of freed meshes and makes room for new ones. */
+static bool km_gpu_scene_sync_slots(KmWindow* win, const KmMeshStore* store) {
+    KmGpuScene* s = &win->scene;
+    if (store->count > s->mesh_count) {
+        KmGpuMesh* grown = realloc(s->meshes, store->count * sizeof(KmGpuMesh));
+        if (!grown)
+            return false;
+        memset(grown + s->mesh_count, 0, (store->count - s->mesh_count) * sizeof(KmGpuMesh));
+        s->meshes     = grown;
+        s->mesh_count = store->count;
+    }
+    for (size_t i = 0; i < s->mesh_count; ++i) {
+        if (i >= store->count || !store->slots[i].in_use)
+            km_gpu_mesh_release(win->gpu, &s->meshes[i]);
+    }
+    return true;
+}
+
+static KmGpuMesh* km_gpu_mesh_slot(KmWindow* win, const KmMeshStore* store, const KmMesh* mesh) {
+    return &win->scene.meshes[mesh - store->slots];
+}
+
+/* Fills win->scene.frame and uploads what it needs. True with an empty frame when there is nothing to draw. */
+static bool km_gpu_scene_prepare(KmWindow*             win,
+                                 const KmEngine*       eng,
+                                 SDL_GPUCommandBuffer* cmd,
+                                 Uint32                target_w,
+                                 Uint32                target_h,
+                                 char*                 err_buf,
+                                 size_t                err_cap) {
+    KmGpuScene*        s     = &win->scene;
+    const KmMeshStore* store = &eng->meshes;
+    if (!km_gpu_scene_sync_slots(win, store) || !km_scene_build_frame(&eng->draw.scene, store, &s->frame)) {
+        km_sdl_set_err(err_buf, err_cap, "out of memory for the 3D scene");
+        return false;
+    }
+    if (s->frame.instance_count == 0u)
+        return true;
+    if (!km_gpu_scene_init(win, err_buf, err_cap))
+        return false;
+
+    if (!s->depth_tex || s->depth_w != target_w || s->depth_h != target_h) {
+        if (s->depth_tex)
+            SDL_ReleaseGPUTexture(win->gpu, s->depth_tex);
+        s->depth_tex = SDL_CreateGPUTexture(win->gpu,
+                                            &(SDL_GPUTextureCreateInfo){
+                                                .type                 = SDL_GPU_TEXTURETYPE_2D,
+                                                .format               = s->depth_format,
+                                                .usage                = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+                                                .width                = target_w,
+                                                .height               = target_h,
+                                                .layer_count_or_depth = 1,
+                                                .num_levels           = 1,
+                                                .sample_count         = SDL_GPU_SAMPLECOUNT_1,
+                                            });
+        s->depth_w   = target_w;
+        s->depth_h   = target_h;
+    }
+
+    const size_t need = s->frame.instance_count * sizeof(KmMeshInstance);
+    if (need > s->instance_cap_bytes && need <= UINT32_MAX / 2u) {
+        if (s->instance_transfer_buf)
+            SDL_ReleaseGPUTransferBuffer(win->gpu, s->instance_transfer_buf);
+        const Uint32 bytes       = (Uint32)(need * 2u);
+        s->instance_transfer_buf = SDL_CreateGPUTransferBuffer(
+            win->gpu, &(SDL_GPUTransferBufferCreateInfo){.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes});
+        if (!s->instance_transfer_buf ||
+            !km_gpu_buffer_reserve(
+                win->gpu, &s->instance_buf, &s->instance_cap_bytes, SDL_GPU_BUFFERUSAGE_VERTEX, bytes))
+            s->instance_cap_bytes = 0u;
+    }
+    void* mapped =
+        need <= s->instance_cap_bytes ? SDL_MapGPUTransferBuffer(win->gpu, s->instance_transfer_buf, true) : nullptr;
+    if (!s->depth_tex || !mapped) {
+        km_sdl_set_err(err_buf, err_cap, SDL_GetError());
+        return false;
+    }
+    memcpy(mapped, s->frame.instances, need);
+    SDL_UnmapGPUTransferBuffer(win->gpu, s->instance_transfer_buf);
+
+    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+    SDL_UploadToGPUBuffer(copy,
+                          &(SDL_GPUTransferBufferLocation){.transfer_buffer = s->instance_transfer_buf, .offset = 0},
+                          &(SDL_GPUBufferRegion){.buffer = s->instance_buf, .offset = 0, .size = (Uint32)need},
+                          true);
+    bool ok = true;
+    for (size_t b = 0; ok && b < s->frame.batch_count; ++b) {
+        const KmMesh* mesh = km_mesh_get(store, s->frame.batches[b].mesh);
+        KmGpuMesh*    dst  = km_gpu_mesh_slot(win, store, mesh);
+        ok                 = dst->version == mesh->version || km_gpu_upload_mesh(win->gpu, copy, dst, mesh);
+    }
+    SDL_EndGPUCopyPass(copy);
+    if (!ok)
+        km_sdl_set_err(err_buf, err_cap, SDL_GetError());
+    return ok;
+}
+
+static void km_gpu_scene_draw(
+    KmWindow* win, const KmEngine* eng, SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, float aspect) {
+    const KmGpuScene*  s     = &win->scene;
+    const KmScene*     scene = &eng->draw.scene;
+    const KmMeshStore* store = &eng->meshes;
+    struct {
+        float view_proj[16];
+        float sun_dir[4];
+        float sun_color[4];
+        float ambient[4];
+    } vert_u = {
+        .sun_dir   = {scene->sun_dir.x, scene->sun_dir.y, scene->sun_dir.z, 0.0f},
+        .sun_color = {scene->sun_color.x, scene->sun_color.y, scene->sun_color.z, 0.0f},
+        .ambient   = {scene->ambient.x, scene->ambient.y, scene->ambient.z, 0.0f},
+    };
+    km_camera_matrix(&scene->camera, aspect, vert_u.view_proj);
+    SDL_PushGPUVertexUniformData(cmd, 0, &vert_u, sizeof(vert_u));
+
+    int bound_see_through = -1;
+    for (size_t b = 0; b < s->frame.batch_count; ++b) {
+        const KmMeshBatch* batch = &s->frame.batches[b];
+        const KmMesh*      mesh  = km_mesh_get(store, batch->mesh);
+        const KmGpuMesh*   gm    = km_gpu_mesh_slot(win, store, mesh);
+        if (bound_see_through != (int)batch->see_through) {
+            bound_see_through = (int)batch->see_through;
+            SDL_BindGPUGraphicsPipeline(pass, batch->see_through ? s->see_through_pipeline : s->solid_pipeline);
+            const float haze_scale = scene->has_haze ? 1.0f / (scene->haze_end - scene->haze_start) : 0.0f;
+            const float frag_u[8]  = {
+                scene->haze_color.x,
+                scene->haze_color.y,
+                scene->haze_color.z,
+                0.0f,
+                scene->haze_start,
+                haze_scale,
+                batch->see_through ? 0.0f : 1.0f,
+                0.0f,
+            };
+            SDL_PushGPUFragmentUniformData(cmd, 0, frag_u, sizeof(frag_u));
+        }
+        const SDL_GPUBufferBinding buffers[2] = {
+            {.buffer = gm->vertices, .offset = 0},
+            {.buffer = s->instance_buf, .offset = (Uint32)(batch->first * sizeof(KmMeshInstance))},
+        };
+        SDL_BindGPUVertexBuffers(pass, 0, buffers, 2);
+        SDL_BindGPUIndexBuffer(
+            pass, &(SDL_GPUBufferBinding){.buffer = gm->indices, .offset = 0}, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        const KmTexture*                   tex     = km_texture_get(&eng->textures, mesh->texture);
+        SDL_GPUTexture*                    gpu_tex = tex ? win->gpu_textures[mesh->texture - 1u].gpu_tex : nullptr;
+        const SDL_GPUTextureSamplerBinding binding = {
+            .texture = gpu_tex ? gpu_tex : win->white_tex,
+            .sampler = gpu_tex && tex->filter == KM_FILTER_LINEAR ? s->linear_repeat : s->nearest_repeat,
+        };
+        SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
+        SDL_DrawGPUIndexedPrimitives(pass, mesh->index_count, (Uint32)batch->count, 0, 0, 0);
+    }
+}
+
 KmWindow* km_window_open(const char* title, uint32_t width, uint32_t height, char* err_buf, size_t err_cap) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -1167,6 +1542,7 @@ void km_window_close(KmWindow* win) {
             if (win->gpu_textures[i].gpu_tex)
                 SDL_ReleaseGPUTexture(win->gpu, win->gpu_textures[i].gpu_tex);
         }
+        km_gpu_scene_release(win->gpu, &win->scene);
         if (win->white_tex)
             SDL_ReleaseGPUTexture(win->gpu, win->white_tex);
         if (win->nearest_sampler)
@@ -1201,6 +1577,8 @@ void km_window_close(KmWindow* win) {
     win->default_ttf_bytes = nullptr;
     if (win->window)
         SDL_DestroyWindow(win->window);
+    free(win->scene.meshes);
+    km_scene_frame_free(&win->scene.frame);
     free(win->tess.verts);
     free(win->tess.instances);
     free(win->tess.batches);
@@ -1501,6 +1879,20 @@ void km_window_poll(KmWindow* win, KmEngine* eng) {
                 break;
         }
     }
+}
+
+bool km_window_set_vsync(KmWindow* win, bool on) {
+    if (!win || !win->gpu || !win->window)
+        return false;
+    SDL_GPUPresentMode mode = SDL_GPU_PRESENTMODE_VSYNC;
+    if (!on) {
+        mode = SDL_WindowSupportsGPUPresentMode(win->gpu, win->window, SDL_GPU_PRESENTMODE_IMMEDIATE)
+                   ? SDL_GPU_PRESENTMODE_IMMEDIATE
+                   : SDL_GPU_PRESENTMODE_MAILBOX;
+        if (!SDL_WindowSupportsGPUPresentMode(win->gpu, win->window, mode))
+            return false;
+    }
+    return SDL_SetGPUSwapchainParameters(win->gpu, win->window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode);
 }
 
 bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t err_cap) {
@@ -1824,6 +2216,26 @@ bool km_window_present(KmWindow* win, const KmEngine* eng, char* err_buf, size_t
         .load_op     = SDL_GPU_LOADOP_CLEAR,
         .store_op    = SDL_GPU_STOREOP_STORE,
     };
+    if (!km_gpu_scene_prepare(win, eng, cmd, swap_w, swap_h, err_buf, err_cap)) {
+        SDL_SubmitGPUCommandBuffer(cmd);
+        return false;
+    }
+    if (win->scene.frame.instance_count > 0u) {
+        const SDL_GPUDepthStencilTargetInfo depth_target = {
+            .texture          = win->scene.depth_tex,
+            .clear_depth      = 0.0f,
+            .load_op          = SDL_GPU_LOADOP_CLEAR,
+            .store_op         = SDL_GPU_STOREOP_DONT_CARE,
+            .stencil_load_op  = SDL_GPU_LOADOP_DONT_CARE,
+            .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE,
+            .cycle            = true,
+        };
+        SDL_GPURenderPass* scene_pass = SDL_BeginGPURenderPass(cmd, &color_target, 1, &depth_target);
+        SDL_SetGPUViewport(scene_pass, &(SDL_GPUViewport){0.0f, 0.0f, (float)swap_w, (float)swap_h, 0.0f, 1.0f});
+        km_gpu_scene_draw(win, eng, cmd, scene_pass, w / h);
+        SDL_EndGPURenderPass(scene_pass);
+        color_target.load_op = SDL_GPU_LOADOP_LOAD; /* the 2D commands go on top */
+    }
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color_target, 1, nullptr);
     SDL_BindGPUGraphicsPipeline(pass, win->pipeline);
     SDL_SetGPUViewport(pass, &(SDL_GPUViewport){0.0f, 0.0f, (float)swap_w, (float)swap_h, 0.0f, 1.0f});
