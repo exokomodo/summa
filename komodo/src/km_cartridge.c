@@ -1,3 +1,4 @@
+#include "km_console.h"
 #include <komodo/km_cartridge.h>
 #include <math.h>
 #include <stddef.h>
@@ -41,6 +42,9 @@ struct KmCartridge {
     bool                   host_locked;
     bool                   exited;
     int                    exit_code;
+    KmConsole*             console;
+    bool                   console_used; /* has evaluated a line, so hook errors may be the user's doing */
+    char                   hook_err[256];
 };
 
 static char* km_cstr_dup(const char* s) {
@@ -507,6 +511,18 @@ km_ffi_mouse_captured(const SummaSchemeEnvironment env, const SummaList args, vo
     (void)args;
     KmCartridge* c = ud;
     *out           = summa_make_scheme_boolean(c->engine->mouse_captured);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_console_close(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* const c    = ud;
+    const bool         open = km_console_is_open(c->console);
+    if (open)
+        km_console_request_close(c->console);
+    *out = summa_make_scheme_boolean(open);
     return summa_success();
 }
 
@@ -2389,6 +2405,7 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/mouse-released?", km_ffi_mouse_released},
         {"km/mouse-capture!", km_ffi_mouse_capture},
         {"km/mouse-captured?", km_ffi_mouse_captured},
+        {"km/console-close!", km_ffi_console_close},
         {"km/key-down?", km_ffi_key_down},
         {"km/key-pressed?", km_ffi_key_pressed},
         {"km/key-released?", km_ffi_key_released},
@@ -2456,6 +2473,7 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
 void km_cartridge_destroy(KmCartridge* cart) {
     if (!cart)
         return;
+    km_console_free(cart->console);
     free(cart->custom_vert_scm);
     free(cart->custom_frag_scm);
     if (cart->env) {
@@ -3139,21 +3157,120 @@ bool km_cartridge_eval_capture(KmCartridge* cart,
     return true;
 }
 
+static void km_define_unless_bound(KmCartridge* cart, const char* name, const char* source) {
+    SummaSchemeBinding found = {};
+    if (!summa_scheme_environment_get_name(cart->env, summa_scheme_symbol_intern(name), &found).had)
+        return;
+    SummaSchemeValue out = {};
+    (void)summa_scheme_eval_cstr(cart->env, source, &out);
+    summa_scheme_value_free(&out);
+}
+
+bool km_cartridge_enable_console(KmCartridge* cart) {
+    if (!cart)
+        return false;
+    if (cart->console)
+        return true;
+    cart->console = km_console_create();
+    if (!cart->console)
+        return false;
+    km_define_unless_bound(cart,
+                           "help",
+                           "(define (help)\n"
+                           "  (display \""
+                           "Enter                evaluate the line in the running game\n"
+                           "Up, Down             recall earlier lines\n"
+                           "Page Up, Page Down   scroll the log\n"
+                           "~, Escape            close the console\n"
+                           "(help)               show this list\n"
+                           "(editor)             open the cartridge's editor, if it has one\n"
+                           "(km/console-close!)  close the console\n"
+                           "(exit)               quit the game\"))");
+    km_define_unless_bound(
+        cart, "editor", "(define (editor) (display \"This cartridge has no editor. It can define (editor).\"))");
+    return true;
+}
+
+bool km_cartridge_console_is_open(const KmCartridge* cart) {
+    return cart && km_console_is_open(cart->console);
+}
+
+const char* km_cartridge_console_log(const KmCartridge* cart) {
+    return km_console_log_text(cart ? cart->console : nullptr);
+}
+
+const char* km_cartridge_console_line(const KmCartridge* cart) {
+    return km_console_line(cart ? cart->console : nullptr);
+}
+
+static void km_console_eval(KmCartridge* cart, const char* line) {
+    char       result[8192]  = {};
+    char       printed[8192] = {};
+    char       warned[1024]  = {};
+    char       err[1024]     = {};
+    const bool ok            = km_cartridge_eval_capture(
+        cart, line, result, sizeof(result), printed, sizeof(printed), warned, sizeof(warned), err, sizeof(err));
+    km_latch_exit(cart);
+    cart->console_used = true;
+    cart->hook_err[0]  = '\0';
+    if (printed[0])
+        km_console_log(cart->console, "", printed);
+    if (warned[0])
+        km_console_log(cart->console, "", warned);
+    if (!ok)
+        km_console_log(cart->console, "error: ", err);
+    else if (strcmp(result, "#<unspecified>") != 0)
+        km_console_log(cart->console, "", result);
+}
+
+/* Shows a hook's error in the console, once, and pauses the game there. */
+static void km_console_hook_error(KmCartridge* cart, const char* hook, const char* err) {
+    if (strcmp(cart->hook_err, err) != 0) {
+        km_set_err(cart->hook_err, sizeof(cart->hook_err), err);
+        char prefix[64];
+        snprintf(prefix, sizeof(prefix), "error: %s: ", hook);
+        km_console_log(cart->console, prefix, err);
+    }
+    km_console_open(cart->console, cart->engine);
+}
+
 bool km_cartridge_step(KmCartridge* cart, float dt, bool rasterize, char* err_buf, size_t err_cap) {
     if (!cart || !cart->engine) {
         km_set_err(err_buf, err_cap, "invalid cartridge");
         return false;
     }
+    KmConsole* const con = cart->console;
+    if (con)
+        km_console_begin_frame(con, cart->engine);
     km_engine_begin_step(cart->engine, dt);
-    bool ok = true;
+    if (con) {
+        const char* const line = km_console_edit(con, cart->engine);
+        if (line)
+            km_console_eval(cart, line);
+    }
+    char        err[sizeof(cart->hook_err)] = {};
+    const char* hook                        = "km-update";
+    bool        ok                          = true;
     if (!cart->engine->paused) {
-        ok = km_call_optional_proc(cart, cart->sym_update, true, (double)dt, err_buf, err_cap);
+        ok = km_call_optional_proc(cart, cart->sym_update, true, (double)dt, err, sizeof(err));
     }
     if (ok) {
-        ok = km_call_optional_proc(cart, cart->sym_draw, false, 0.0, err_buf, err_cap);
+        hook = "km-draw";
+        ok   = km_call_optional_proc(cart, cart->sym_draw, false, 0.0, err, sizeof(err));
     }
+    if (con)
+        km_console_draw(con, cart->engine);
     km_engine_end_step(cart->engine, rasterize);
-    return ok;
+    if (con)
+        km_console_end_frame(con, cart->engine);
+    if (ok)
+        return true;
+    if (con && cart->console_used) {
+        km_console_hook_error(cart, hook, err);
+        return true;
+    }
+    km_set_err(err_buf, err_cap, err);
+    return false;
 }
 
 bool km_cartridge_exit_requested(const KmCartridge* cart, int* out_code) {

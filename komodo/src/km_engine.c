@@ -241,46 +241,49 @@ bool km_replay_record_frame(KmReplayLog* log, const KmInputState* in) {
         log->frames   = grown;
         log->capacity = next;
     }
-    KmReplayFrame f = {.mouse_x = in->mouse_x, .mouse_y = in->mouse_y, .text_len = in->text_len};
-    memcpy(f.mouse_down, in->mouse_down, sizeof(f.mouse_down));
-    memcpy(f.keys_down, in->keys_down, sizeof(f.keys_down));
-    if (in->text_len > 0)
-        memcpy(f.text, in->text_input, in->text_len);
-    log->frames[log->count++] = f;
+    log->frames[log->count++] = *in;
     return true;
 }
 
 void km_replay_apply_frame(const KmReplayLog* log, size_t idx, KmEngine* eng) {
     if (!log || !eng || idx >= log->count)
         return;
-    const KmReplayFrame* f = &log->frames[idx];
-    eng->input.mouse_dx += f->mouse_x - eng->input.mouse_x;
-    eng->input.mouse_dy += f->mouse_y - eng->input.mouse_y;
-    eng->input.mouse_x = f->mouse_x;
-    eng->input.mouse_y = f->mouse_y;
-    for (int b = 0; b < KM_MOUSE_BUTTON_COUNT; ++b) {
-        bool was = eng->input.mouse_down[b];
-        bool cur = f->mouse_down[b];
-        if (cur && !was)
-            eng->input.mouse_pressed[b] = true;
-        if (!cur && was)
-            eng->input.mouse_released[b] = true;
-        eng->input.mouse_down[b] = cur;
+    eng->input = log->frames[idx];
+}
+
+static SummaDron km_replay_flags(const bool* flags, int count) {
+    SummaDron list = summa_dron_make_list();
+    for (int i = 0; i < count; ++i) {
+        if (flags[i])
+            summa_dron_list_push(&list, summa_dron_make_int(i));
     }
-    for (int k = 0; k < KM_KEY_COUNT; ++k) {
-        bool was = eng->input.keys_down[k];
-        bool cur = f->keys_down[k];
-        if (cur && !was)
-            eng->input.keys_pressed[k] = true;
-        if (!cur && was)
-            eng->input.keys_released[k] = true;
-        eng->input.keys_down[k] = cur;
+    return list;
+}
+
+static void km_replay_read_flags(const SummaDron* frame, const char* key, bool* flags, int count) {
+    const SummaDron* list = summa_dron_map_get_keyword(frame, key);
+    if (!list || list->type != SummaDronList)
+        return;
+    for (size_t i = 0; i < list->as.list.len; ++i) {
+        const SummaDron* item = &list->as.list.items[i];
+        if (item->type == SummaDronInt && item->as.integer >= 0 && item->as.integer < count)
+            flags[item->as.integer] = true;
     }
-    if (f->text_len > 0) {
-        size_t copy = f->text_len < (KM_INPUT_TEXT_CAP - 1u) ? f->text_len : (KM_INPUT_TEXT_CAP - 1u);
-        memcpy(eng->input.text_input, f->text, copy);
-        eng->input.text_input[copy] = '\0';
-        eng->input.text_len         = copy;
+}
+
+static float km_replay_read_float(const SummaDron* frame, const char* key) {
+    const SummaDron* v = summa_dron_map_get_keyword(frame, key);
+    if (v && v->type == SummaDronFloat)
+        return (float)v->as.floating;
+    if (v && v->type == SummaDronInt)
+        return (float)v->as.integer;
+    return 0.0f;
+}
+
+static void km_replay_derive_edges(const bool* was, const bool* down, bool* pressed, bool* released, int count) {
+    for (int i = 0; i < count; ++i) {
+        pressed[i]  = down[i] && !was[i];
+        released[i] = !down[i] && was[i];
     }
 }
 
@@ -289,25 +292,38 @@ bool km_replay_save_dron(const KmReplayLog* log, const char* path) {
         return false;
     SummaDron root = summa_dron_make_map();
     summa_dron_map_set(&root, summa_dron_make_keyword("seed"), summa_dron_make_int((int64_t)log->seed));
+    summa_dron_map_set(&root, summa_dron_make_keyword("version"), summa_dron_make_int(2));
     SummaDron frames = summa_dron_make_list();
     for (size_t i = 0; i < log->count; ++i) {
         const KmReplayFrame* fr = &log->frames[i];
         SummaDron            fm = summa_dron_make_map();
         summa_dron_map_set(&fm, summa_dron_make_keyword("mx"), summa_dron_make_float((double)fr->mouse_x));
         summa_dron_map_set(&fm, summa_dron_make_keyword("my"), summa_dron_make_float((double)fr->mouse_y));
-        SummaDron mb = summa_dron_make_list();
-        for (int b = 0; b < KM_MOUSE_BUTTON_COUNT; ++b) {
-            if (fr->mouse_down[b])
-                summa_dron_list_push(&mb, summa_dron_make_int(b));
-        }
-        summa_dron_map_set(&fm, summa_dron_make_keyword("mb"), mb);
-        SummaDron ks = summa_dron_make_list();
-        for (int k = 0; k < KM_KEY_COUNT; ++k) {
-            if (fr->keys_down[k])
-                summa_dron_list_push(&ks, summa_dron_make_int(k));
-        }
-        summa_dron_map_set(&fm, summa_dron_make_keyword("keys"), ks);
-        summa_dron_map_set(&fm, summa_dron_make_keyword("text"), summa_dron_make_string_len(fr->text, fr->text_len));
+        summa_dron_map_set(&fm, summa_dron_make_keyword("dx"), summa_dron_make_float((double)fr->mouse_dx));
+        summa_dron_map_set(&fm, summa_dron_make_keyword("dy"), summa_dron_make_float((double)fr->mouse_dy));
+        summa_dron_map_set(&fm, summa_dron_make_keyword("scroll"), summa_dron_make_float((double)fr->scroll_y));
+        summa_dron_map_set(&fm, summa_dron_make_keyword("mods"), summa_dron_make_int(fr->mods));
+        SummaDron clicks = summa_dron_make_list();
+        for (int b = 0; b < KM_MOUSE_BUTTON_COUNT; ++b)
+            summa_dron_list_push(&clicks, summa_dron_make_int(fr->mouse_clicks[b]));
+        summa_dron_map_set(&fm, summa_dron_make_keyword("clicks"), clicks);
+        const struct {
+            const char* key;
+            const bool* flags;
+            int         count;
+        } sets[] = {
+            {"mb", fr->mouse_down, KM_MOUSE_BUTTON_COUNT},
+            {"mb-pressed", fr->mouse_pressed, KM_MOUSE_BUTTON_COUNT},
+            {"mb-released", fr->mouse_released, KM_MOUSE_BUTTON_COUNT},
+            {"keys", fr->keys_down, KM_KEY_COUNT},
+            {"keys-pressed", fr->keys_pressed, KM_KEY_COUNT},
+            {"keys-released", fr->keys_released, KM_KEY_COUNT},
+        };
+        for (size_t j = 0; j < sizeof(sets) / sizeof(sets[0]); ++j)
+            summa_dron_map_set(
+                &fm, summa_dron_make_keyword(sets[j].key), km_replay_flags(sets[j].flags, sets[j].count));
+        summa_dron_map_set(
+            &fm, summa_dron_make_keyword("text"), summa_dron_make_string_len(fr->text_input, fr->text_len));
         summa_dron_list_push(&frames, fm);
     }
     summa_dron_map_set(&root, summa_dron_make_keyword("frames"), frames);
@@ -364,38 +380,45 @@ bool km_replay_load_dron(KmReplayLog* log, const char* path) {
     const SummaDron* seed_d = summa_dron_map_get_keyword(&parsed.value, "seed");
     km_replay_init(log, (seed_d && seed_d->type == SummaDronInt) ? (uint64_t)seed_d->as.integer : 1ULL);
 
+    /* Before version 2, frames held only the pointer, what was down, and the text. */
+    const bool       full     = summa_dron_map_get_keyword(&parsed.value, "version") != nullptr;
+    KmInputState     prev     = {0};
     const SummaDron* frames_d = summa_dron_map_get_keyword(&parsed.value, "frames");
     if (frames_d && frames_d->type == SummaDronList) {
         for (size_t i = 0; i < frames_d->as.list.len; ++i) {
             const SummaDron* fm = &frames_d->as.list.items[i];
             if (fm->type != SummaDronMap)
                 continue;
-            KmInputState     tmp = {0};
-            const SummaDron* mx  = summa_dron_map_get_keyword(fm, "mx");
-            const SummaDron* my  = summa_dron_map_get_keyword(fm, "my");
-            if (mx && mx->type == SummaDronFloat)
-                tmp.mouse_x = (float)mx->as.floating;
-            else if (mx && mx->type == SummaDronInt)
-                tmp.mouse_x = (float)mx->as.integer;
-            if (my && my->type == SummaDronFloat)
-                tmp.mouse_y = (float)my->as.floating;
-            else if (my && my->type == SummaDronInt)
-                tmp.mouse_y = (float)my->as.integer;
-            const SummaDron* mb = summa_dron_map_get_keyword(fm, "mb");
-            if (mb && mb->type == SummaDronList) {
-                for (size_t j = 0; j < mb->as.list.len; ++j) {
-                    int64_t b = mb->as.list.items[j].as.integer;
-                    if (b >= 0 && b < KM_MOUSE_BUTTON_COUNT)
-                        tmp.mouse_down[b] = true;
+            KmInputState tmp = {0};
+            tmp.mouse_x      = km_replay_read_float(fm, "mx");
+            tmp.mouse_y      = km_replay_read_float(fm, "my");
+            km_replay_read_flags(fm, "mb", tmp.mouse_down, KM_MOUSE_BUTTON_COUNT);
+            km_replay_read_flags(fm, "keys", tmp.keys_down, KM_KEY_COUNT);
+            if (full) {
+                tmp.mouse_dx = km_replay_read_float(fm, "dx");
+                tmp.mouse_dy = km_replay_read_float(fm, "dy");
+                tmp.scroll_y = km_replay_read_float(fm, "scroll");
+                km_replay_read_flags(fm, "mb-pressed", tmp.mouse_pressed, KM_MOUSE_BUTTON_COUNT);
+                km_replay_read_flags(fm, "mb-released", tmp.mouse_released, KM_MOUSE_BUTTON_COUNT);
+                km_replay_read_flags(fm, "keys-pressed", tmp.keys_pressed, KM_KEY_COUNT);
+                km_replay_read_flags(fm, "keys-released", tmp.keys_released, KM_KEY_COUNT);
+                const SummaDron* mods = summa_dron_map_get_keyword(fm, "mods");
+                if (mods && mods->type == SummaDronInt)
+                    tmp.mods = (uint32_t)mods->as.integer;
+                const SummaDron* clicks = summa_dron_map_get_keyword(fm, "clicks");
+                if (clicks && clicks->type == SummaDronList) {
+                    for (size_t j = 0; j < clicks->as.list.len && j < KM_MOUSE_BUTTON_COUNT; ++j) {
+                        if (clicks->as.list.items[j].type == SummaDronInt)
+                            tmp.mouse_clicks[j] = (uint8_t)clicks->as.list.items[j].as.integer;
+                    }
                 }
-            }
-            const SummaDron* ks = summa_dron_map_get_keyword(fm, "keys");
-            if (ks && ks->type == SummaDronList) {
-                for (size_t j = 0; j < ks->as.list.len; ++j) {
-                    int64_t k = ks->as.list.items[j].as.integer;
-                    if (k >= 0 && k < KM_KEY_COUNT)
-                        tmp.keys_down[k] = true;
-                }
+            } else {
+                tmp.mouse_dx = tmp.mouse_x - prev.mouse_x;
+                tmp.mouse_dy = tmp.mouse_y - prev.mouse_y;
+                km_replay_derive_edges(
+                    prev.mouse_down, tmp.mouse_down, tmp.mouse_pressed, tmp.mouse_released, KM_MOUSE_BUTTON_COUNT);
+                km_replay_derive_edges(
+                    prev.keys_down, tmp.keys_down, tmp.keys_pressed, tmp.keys_released, KM_KEY_COUNT);
             }
             const SummaDron* tx = summa_dron_map_get_keyword(fm, "text");
             if (tx && tx->type == SummaDronString && tx->as.slice.data && tx->as.slice.len > 0) {
@@ -406,6 +429,7 @@ bool km_replay_load_dron(KmReplayLog* log, const char* path) {
                 tmp.text_len         = copy;
             }
             km_replay_record_frame(log, &tmp);
+            prev = tmp;
         }
     }
     summa_dron_free(&parsed.value);

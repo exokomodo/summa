@@ -208,6 +208,9 @@ int main(int argc, char** argv) {
         km_cartridge_add_library_path(cart, lib_paths[i]);
     }
 
+    if (!is_mcp)
+        km_cartridge_enable_console(cart);
+
     char err[256] = {0};
     if (is_paint) {
         if (!load_paint_cartridge(cart, err, sizeof(err))) {

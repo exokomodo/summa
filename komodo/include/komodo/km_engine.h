@@ -78,14 +78,7 @@ void  km_engine_set_clipboard_hooks(KmEngine* eng, KmClipboardGetFn get_fn, KmCl
 char* km_engine_clipboard_get(const KmEngine* eng);
 bool  km_engine_clipboard_set(const KmEngine* eng, const char* text);
 
-typedef struct {
-    float  mouse_x;
-    float  mouse_y;
-    bool   mouse_down[KM_MOUSE_BUTTON_COUNT];
-    bool   keys_down[KM_KEY_COUNT];
-    char   text[KM_INPUT_TEXT_CAP];
-    size_t text_len;
-} KmReplayFrame;
+typedef KmInputState KmReplayFrame;
 
 typedef struct {
     uint64_t       seed;
