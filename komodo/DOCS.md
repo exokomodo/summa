@@ -24,7 +24,9 @@ Results, printed output, and errors go to the log.
 - Up and Down recall earlier lines. Page Up and Page Down scroll the log. A half-typed line is still there after closing.
 - While it is open, `km-update` is not called, `(km/time)` and `(km/frame)` stand still, and the game gets no keys,
   clicks, or text. `km-draw` still runs. A captured mouse is released until the console closes.
-- `(help)` lists the console's commands. `(editor)` says there is no editor, unless the cartridge defines `editor`.
+- `(help)` lists the console's commands. `(km/console-help! "(spawn n)" "add n monsters")` in a cartridge adds a line
+  for one of its own, and `(km/console-help)` returns the added lines.
+- `(editor)` says there is no editor, unless the cartridge defines `editor`.
 - An error at the console never stops the game. If a hook fails after a line has been evaluated, the console opens with
   the error, so a bad redefinition can be fixed. `(exit)` does end the run, and a line that never finishes hangs it.
 - The key is the console's, so games do not see it, and `` ` `` and `~` cannot be typed. Write `(quasiquote ...)`.
@@ -34,9 +36,44 @@ A program that embeds cartridges calls `km_cartridge_enable_console(cart)` befor
 without it the key is ordinary input. `--record` stores everything the console reads, so a recorded session replays to
 the same result.
 
+### Speed, stepping, and stats
+
+These work at the console and in a cartridge, so a game's own menu can use them.
+
+- `(km/speed! 0.5)` sets how fast the game runs, from 0.1 to 8, and `(km/speed)` returns it. `dt` stays the same;
+  `km-update` runs more or less often. At 2 it runs twice for each frame drawn, at 0.5 on every other one. `(km/frame)`
+  and `(km/time)` count updates. Each key press, click, wheel turn, and typed character reaches exactly one `km-update`,
+  at any speed. `km-draw` runs once for each frame drawn. Sound plays at its normal speed.
+- `(km/step! 1)` runs `km-update` that many more times before the next `km-draw`, even while the game is paused or the
+  console is open. The game sees no keys or clicks from the console. Speed makes no difference to it. In a running game
+  it skips ahead by that much. At most 10000 steps can wait at once.
+- `(km/stats)` returns a list about the last finished frame, such as
+  `((frame-ms . 16.7) (script-ms . 2.1) (draw-commands . 240) (draw-instances . 0))`. `frame-ms` is the time from one
+  frame to the next, and `script-ms` is the time in `km-update` and `km-draw`. The console's own drawing is not counted.
+  The times are real, so they differ from run to run: show them, but do not let the game depend on them.
+
+A recording that changes the speed or steps replays to the same result.
+
+### Running a line at launch
+
+`--eval EXPR` runs a line once the cartridge has loaded, as if it were typed at the console. The console stays closed,
+and the result goes to its log.
+
+```sh
+bazel run //komodo:komodo -- run game.scm --eval "(editor)"
+bazel run //komodo:komodo -- run game.scm --headless --eval "(km/step! 60)" --capture /tmp/game.png
+```
+
+It can be given more than once, and the lines run in order. An error is printed and the program exits with a failure
+before the first frame. If a line breaks a hook, the run stops with that error too. A recording does not store these
+lines, so give `--replay` the same `--eval` that `--record` had. `komodo mcp` does not take it. A program that embeds
+cartridges calls `km_cartridge_console_eval`.
+
 ## Core Bindings
 
-- **Engine**: `(km/width)`, `(km/height)`, `(km/frame)`, `(km/dt)`, `(km/time)`, `(km/seed)`
+- **Engine**: `(km/width)`, `(km/height)`, `(km/frame)`, `(km/dt)`, `(km/time)`, `(km/seed)`, `(km/speed)`,
+  `(km/speed! x)`, `(km/step! n)`, `(km/stats)`
+- **Console**: `(km/console-close!)`, `(km/console-help)`, `(km/console-help! command description)`
 - **Deterministic RNG**: `(km/rand)`, `(km/rand-range lo hi)`
 - **Input**: `(km/mouse-x)`, `(km/mouse-y)`, `(km/mouse-dx)`, `(km/mouse-dy)`, `(km/scroll-y)`, `(km/mouse-down? btn)`,
   `(km/mouse-pressed? btn)`, `(km/mouse-released? btn)`, `(km/key-down? code)`, `(km/key-pressed? code)`,

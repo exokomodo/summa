@@ -88,6 +88,7 @@ static void print_usage(void) {
     printf("  --dump-dron      Print DRON state snapshot to stdout\n");
     printf("  --record FILE    Record frame inputs to DRON file\n");
     printf("  --replay FILE    Replay frame inputs from DRON file\n");
+    printf("  --eval EXPR      Run EXPR at the ~ console once the cartridge has loaded (repeatable; run and paint)\n");
     printf("  --lib-path DIR   Add an R7RS .sld library search directory (repeatable)\n");
 }
 
@@ -147,6 +148,8 @@ int main(int argc, char** argv) {
     const char* replay_path    = nullptr;
     const char* lib_paths[16]  = {};
     size_t      lib_path_count = 0;
+    char**      evals          = argv; /* reuses the front of argv, which has been read by then */
+    size_t      eval_count     = 0;
 
     for (int i = arg_start; i < argc; ++i) {
         if (strcmp(argv[i], "--headless") == 0) {
@@ -171,6 +174,11 @@ int main(int argc, char** argv) {
             replay_path = argv[++i];
         } else if (strcmp(argv[i], "--cartridge") == 0 && i + 1 < argc) {
             cart_path = argv[++i];
+        } else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) {
+            evals[eval_count++] = argv[++i];
+        } else if (strcmp(argv[i], "--eval") == 0) {
+            fprintf(stderr, "--eval needs an expression, such as --eval \"(help)\"\n");
+            return 1;
         } else if (strcmp(argv[i], "--lib-path") == 0 && i + 1 < argc) {
             if (lib_path_count < sizeof(lib_paths) / sizeof(lib_paths[0])) {
                 lib_paths[lib_path_count++] = argv[++i];
@@ -181,6 +189,11 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return 1;
         }
+    }
+
+    if (is_mcp && eval_count > 0) {
+        fprintf(stderr, "--eval works with komodo run and komodo paint, not komodo mcp\n");
+        return 1;
     }
 
     KmReplayLog replay_log = {0};
@@ -246,6 +259,17 @@ int main(int argc, char** argv) {
     int  exit_code   = 0;
     int  cart_code   = 0;
     bool cart_exited = km_cartridge_exit_requested(cart, &cart_code);
+    for (size_t i = 0; i < eval_count && !cart_exited; ++i) {
+        if (!km_cartridge_console_eval(cart, evals[i], err, sizeof(err))) {
+            fprintf(stderr, "--eval %s: %s\n", evals[i], err);
+            km_replay_free(&rec_log);
+            km_replay_free(&replay_log);
+            km_cartridge_destroy(cart);
+            km_engine_free(&engine);
+            return 1;
+        }
+        cart_exited = km_cartridge_exit_requested(cart, &cart_code);
+    }
     if (headless) {
         if (frames <= 0)
             frames = 1;

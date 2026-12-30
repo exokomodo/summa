@@ -1,5 +1,6 @@
 #include "km_console.h"
 #include <komodo/km_cartridge.h>
+#include <komodo/km_jobs.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -47,6 +48,25 @@ struct KmCartridge {
     KmConsole*             console;
     bool                   console_used; /* has evaluated a line, so hook errors may be the user's doing */
     char                   hook_err[256];
+    char*                  help_lines; /* what the cartridge added to (help); nullptr when nothing */
+
+    double       speed;
+    double       updates_due; /* the part of an update that a speed other than a whole number leaves over */
+    uint32_t     steps;       /* asked for with km/step!, run by the next frame */
+    KmInputState held;        /* presses, motion, and text that no km-update has seen yet */
+
+    /* The last finished frame. */
+    uint64_t frame_start_us;
+    uint64_t frame_us;
+    uint64_t script_us;
+    size_t   draw_commands;
+    size_t   draw_instances;
+};
+
+static const double KM_SPEED_MIN = 0.1;
+static const double KM_SPEED_MAX = 8.0;
+enum {
+    KM_STEPS_MAX = 10000
 };
 
 static char* km_cstr_dup(const char* s) {
@@ -525,6 +545,93 @@ km_ffi_console_close(const SummaSchemeEnvironment env, const SummaList args, voi
     if (open)
         km_console_request_close(c->console);
     *out = summa_make_scheme_boolean(open);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_speed(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    const KmCartridge* const c = ud;
+    *out                       = summa_make_scheme_floating(c->speed);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_set_speed(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    KmCartridge* const c     = ud;
+    double             speed = 0.0;
+    if (args->length != 1 || !km_scm_num(args->value[0], &speed) || !(speed >= KM_SPEED_MIN && speed <= KM_SPEED_MAX))
+        return summa_make_error("km/speed! expects a speed from 0.1 to 8");
+    c->speed = speed;
+    return km_ffi_speed(env, args, ud, out);
+}
+
+static SummaSchemeError
+km_ffi_step(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* const c = ud;
+    int64_t            n = 0;
+    if (args->length != 1 || !km_scm_int(args->value[0], &n) || n < 1 || n > KM_STEPS_MAX - (int64_t)c->steps)
+        return summa_make_error("km/step! expects a number of frames from 1, with at most 10000 waiting to run");
+    c->steps += (uint32_t)n;
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeValue km_scm_make_alist_entry(const char* key, SummaSchemeValue val);
+
+static SummaSchemeError
+km_ffi_stats(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    const KmCartridge* const c         = ud;
+    SummaSchemeValue         entries[] = {
+        km_scm_make_alist_entry("frame-ms", summa_make_scheme_floating((double)c->frame_us / 1000.0)),
+        km_scm_make_alist_entry("script-ms", summa_make_scheme_floating((double)c->script_us / 1000.0)),
+        km_scm_make_alist_entry("draw-commands", summa_make_scheme_integer((int64_t)c->draw_commands)),
+        km_scm_make_alist_entry("draw-instances", summa_make_scheme_integer((int64_t)c->draw_instances)),
+    };
+    *out = summa_scheme_list_from_array(entries, sizeof(entries) / sizeof(entries[0]));
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_console_help(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    const KmCartridge* const c = ud;
+    *out                       = summa_make_scheme_string(c->help_lines ? c->help_lines : "");
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_add_console_help(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* const c       = ud;
+    const char* const  command = args->length == 2 ? km_scm_cstr(args->value[0]) : nullptr;
+    const char* const  about   = args->length == 2 ? km_scm_cstr(args->value[1]) : nullptr;
+    if (!command || !about)
+        return summa_make_error("km/console-help! expects (command description)");
+    *out                = summa_scheme_unspecified();
+    const size_t cap    = strlen(command) + strlen(about) + 32u;
+    const size_t len    = c->help_lines ? strlen(c->help_lines) : 0u;
+    char* const  joined = malloc(len + cap);
+    if (!joined)
+        return summa_make_error("km/console-help!: out of memory");
+    if (len > 0u)
+        memcpy(joined, c->help_lines, len);
+    char* const line = joined + len;
+    snprintf(line, cap, "%-20s %s\n", command, about);
+    /* A cartridge that is loaded again adds the same lines. */
+    for (const char* at = c->help_lines; at && (at = strstr(at, line)) != nullptr; ++at) {
+        if (at == c->help_lines || at[-1] == '\n') {
+            free(joined);
+            return summa_success();
+        }
+    }
+    free(c->help_lines);
+    c->help_lines = joined;
     return summa_success();
 }
 
@@ -2729,6 +2836,7 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
     if (!cart)
         return nullptr;
     cart->engine     = engine;
+    cart->speed      = 1.0;
     cart->env        = summa_scheme_environment_make_global();
     cart->sym_init   = summa_scheme_symbol_intern("km-init");
     cart->sym_update = summa_scheme_symbol_intern("km-update");
@@ -2762,6 +2870,12 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/mouse-capture!", km_ffi_mouse_capture},
         {"km/mouse-captured?", km_ffi_mouse_captured},
         {"km/console-close!", km_ffi_console_close},
+        {"km/console-help", km_ffi_console_help},
+        {"km/console-help!", km_ffi_add_console_help},
+        {"km/speed", km_ffi_speed},
+        {"km/speed!", km_ffi_set_speed},
+        {"km/step!", km_ffi_step},
+        {"km/stats", km_ffi_stats},
         {"km/key-down?", km_ffi_key_down},
         {"km/key-pressed?", km_ffi_key_pressed},
         {"km/key-released?", km_ffi_key_released},
@@ -2841,6 +2955,7 @@ void km_cartridge_destroy(KmCartridge* cart) {
     if (!cart)
         return;
     km_console_free(cart->console);
+    free(cart->help_lines);
     free(cart->custom_vert_scm);
     free(cart->custom_frag_scm);
     if (cart->env) {
@@ -3552,7 +3667,11 @@ bool km_cartridge_enable_console(KmCartridge* cart) {
                            "(help)               show this list\n"
                            "(editor)             open the cartridge's editor, if it has one\n"
                            "(km/console-close!)  close the console\n"
-                           "(exit)               quit the game\"))");
+                           "(km/speed! 0.5)      set the game's speed, from 0.1 to 8\n"
+                           "(km/step! 1)         run the paused game for that many frames\n"
+                           "(km/stats)           show frame time, script time, and how much was drawn\n"
+                           "(exit)               quit the game\n\")\n"
+                           "  (display (km/console-help)))");
     km_define_unless_bound(
         cart, "editor", "(define (editor) (display \"This cartridge has no editor. It can define (editor).\"))");
     return true;
@@ -3570,16 +3689,13 @@ const char* km_cartridge_console_line(const KmCartridge* cart) {
     return km_console_line(cart ? cart->console : nullptr);
 }
 
-static void km_console_eval(KmCartridge* cart, const char* line) {
+static bool km_console_eval(KmCartridge* cart, const char* line, char* err, size_t err_cap) {
     char       result[8192]  = {};
     char       printed[8192] = {};
     char       warned[1024]  = {};
-    char       err[1024]     = {};
     const bool ok            = km_cartridge_eval_capture(
-        cart, line, result, sizeof(result), printed, sizeof(printed), warned, sizeof(warned), err, sizeof(err));
+        cart, line, result, sizeof(result), printed, sizeof(printed), warned, sizeof(warned), err, err_cap);
     km_latch_exit(cart);
-    cart->console_used = true;
-    cart->hook_err[0]  = '\0';
     if (printed[0])
         km_console_log(cart->console, "", printed);
     if (warned[0])
@@ -3588,6 +3704,73 @@ static void km_console_eval(KmCartridge* cart, const char* line) {
         km_console_log(cart->console, "error: ", err);
     else if (strcmp(result, "#<unspecified>") != 0)
         km_console_log(cart->console, "", result);
+    return ok;
+}
+
+bool km_cartridge_console_eval(KmCartridge* cart, const char* line, char* err_buf, size_t err_cap) {
+    if (!cart || !cart->console || !line) {
+        km_set_err(err_buf, err_cap, "no console: call km_cartridge_enable_console first");
+        return false;
+    }
+    char err[1024] = {};
+    km_console_log(cart->console, "> ", line);
+    if (km_console_eval(cart, line, err, sizeof(err)))
+        return true;
+    km_set_err(err_buf, err_cap, err);
+    return false;
+}
+
+/* Adds the frame's presses, motion, and text to those still waiting for a km-update. */
+static void km_hold_input(KmInputState* held, const KmInputState* in) {
+    KmInputState next = *in;
+    next.mouse_dx += held->mouse_dx;
+    next.mouse_dy += held->mouse_dy;
+    next.scroll_y += held->scroll_y;
+    for (size_t b = 0; b < KM_MOUSE_BUTTON_COUNT; ++b) {
+        next.mouse_pressed[b]  = next.mouse_pressed[b] || held->mouse_pressed[b];
+        next.mouse_released[b] = next.mouse_released[b] || held->mouse_released[b];
+        if (held->mouse_clicks[b] > next.mouse_clicks[b])
+            next.mouse_clicks[b] = held->mouse_clicks[b];
+    }
+    for (size_t k = 0; k < KM_KEY_COUNT; ++k) {
+        next.keys_pressed[k]  = next.keys_pressed[k] || held->keys_pressed[k];
+        next.keys_released[k] = next.keys_released[k] || held->keys_released[k];
+    }
+    memcpy(next.text_input, held->text_input, sizeof(next.text_input));
+    next.text_len = held->text_len;
+    km_input_push_text(&next, in->text_input);
+    *held = next;
+}
+
+/* Runs km-update as often as the speed and km/step! ask for this frame. Each one covers the same time, so a game does
+ * the same thing at any speed, and sees each press once. */
+static bool km_run_updates(KmCartridge* cart, char* err, size_t err_cap) {
+    KmEngine* const eng     = cart->engine;
+    uint32_t        updates = cart->steps;
+    cart->steps             = 0u;
+    if (!eng->paused) {
+        cart->updates_due += cart->speed;
+        const double whole = floor(cart->updates_due + 1e-9); /* ten times 0.1 is one */
+        cart->updates_due -= whole;
+        updates += (uint32_t)whole;
+    } else if (updates == 0u) {
+        return true;
+    }
+    km_hold_input(&cart->held, &eng->input);
+    if (updates == 0u)
+        return true;
+
+    const KmInputState drawn = eng->input;
+    bool               ok    = true;
+    eng->input               = cart->held;
+    for (uint32_t i = 0; i < updates && ok && !cart->exited; ++i) {
+        km_engine_advance(eng);
+        ok = km_call_optional_proc(cart, cart->sym_update, true, (double)eng->dt, err, err_cap);
+        km_input_begin_frame(&eng->input);
+    }
+    eng->input = drawn;
+    km_input_begin_frame(&cart->held);
+    return ok;
 }
 
 /* Shows a hook's error in the console, once, and pauses the game there. */
@@ -3606,25 +3789,33 @@ bool km_cartridge_step(KmCartridge* cart, float dt, bool rasterize, char* err_bu
         km_set_err(err_buf, err_cap, "invalid cartridge");
         return false;
     }
+    const uint64_t now   = km_time_now_us();
+    cart->frame_us       = cart->frame_start_us ? now - cart->frame_start_us : 0u;
+    cart->frame_start_us = now;
     KmConsole* const con = cart->console;
     if (con)
         km_console_begin_frame(con, cart->engine);
-    km_engine_begin_step(cart->engine, dt);
+    km_engine_begin_frame(cart->engine, dt);
     if (con) {
         const char* const line = km_console_edit(con, cart->engine);
-        if (line)
-            km_console_eval(cart, line);
+        if (line) {
+            char line_err[1024] = {};
+            (void)km_console_eval(cart, line, line_err, sizeof(line_err));
+            cart->console_used = true;
+            cart->hook_err[0]  = '\0';
+        }
     }
-    char        err[sizeof(cart->hook_err)] = {};
-    const char* hook                        = "km-update";
-    bool        ok                          = true;
-    if (!cart->engine->paused) {
-        ok = km_call_optional_proc(cart, cart->sym_update, true, (double)dt, err, sizeof(err));
-    }
+    char           err[sizeof(cart->hook_err)] = {};
+    const char*    hook                        = "km-update";
+    const uint64_t script_start                = km_time_now_us();
+    bool           ok                          = km_run_updates(cart, err, sizeof(err));
     if (ok) {
         hook = "km-draw";
         ok   = km_call_optional_proc(cart, cart->sym_draw, false, 0.0, err, sizeof(err));
     }
+    cart->script_us      = km_time_now_us() - script_start;
+    cart->draw_commands  = cart->engine->draw.count;
+    cart->draw_instances = cart->engine->draw.instance_count;
     if (con)
         km_console_draw(con, cart->engine);
     km_engine_end_step(cart->engine, rasterize);

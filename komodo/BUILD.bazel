@@ -177,6 +177,7 @@ cc_test(
     name = "komodo_console",
     srcs = ["tests/komodo_console.test.c"],
     copts = SUMMA_COPTS,
+    data = [":komodo"],
     deps = [
         ":core",
         ":scheme",

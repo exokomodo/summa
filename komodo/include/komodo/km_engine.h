@@ -62,6 +62,9 @@ void km_engine_free(KmEngine* eng);
 void km_engine_reset_seed(KmEngine* eng, uint64_t seed);
 void km_engine_resize(KmEngine* eng, uint32_t width, uint32_t height);
 
+/* km_engine_begin_step is km_engine_begin_frame, then km_engine_advance unless paused. */
+void km_engine_begin_frame(KmEngine* eng, float dt);
+void km_engine_advance(KmEngine* eng);
 void km_engine_begin_step(KmEngine* eng, float dt);
 void km_engine_end_step(KmEngine* eng, bool rasterize);
 bool km_engine_step(KmEngine* eng, float dt, bool rasterize);
