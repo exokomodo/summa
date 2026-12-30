@@ -10,6 +10,8 @@
 /* hash_map instantiates hash_set, which scheme.h already does here, so no other TU can host it. */
 #define SUMMA_HASH_MAP_IMPLEMENTATION
 #include <summa/hash_map/hash_map.h>
+#define SUMMA_DRON_SCHEME_IMPLEMENTATION
+#include <summa/dron/dron_scheme.h>
 #include <summa/spirv/spirv.h>
 
 typedef struct KmHostNativeNode {
@@ -2450,6 +2452,8 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
         summa_scheme_environment_define_native(cart->env, NATIVES[i].name, NATIVES[i].fn, cart);
     }
+    static const char* const DRON_LIB[] = {"summa", "dron"};
+    km_cartridge_register_binding(cart, DRON_LIB, 2, summa_dron_scheme_register, false);
     return cart;
 }
 

@@ -1,7 +1,10 @@
-/* Benchmark for summa/dron text & binary codecs on a 500-entity scene. */
+/* Benchmark for summa/dron text & binary codecs on a 500-entity scene, and for loading a
+ * 2,560x2,560 grid from a binary file into Scheme. */
 
 #define SUMMA_DRON_IMPLEMENTATION
-#include <summa/dron/dron.h>
+#define SUMMA_SCHEME_IMPLEMENTATION
+#define SUMMA_DRON_SCHEME_IMPLEMENTATION
+#include <summa/dron/dron_scheme.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -40,9 +43,54 @@ static SummaDron build_scene(const size_t entity_count) {
     return summa_dron_make_tagged("Scene", root);
 }
 
+#define GRID_SIDE 2560u
+
+/* `cells` makes every character its own value. Otherwise each row is one string. */
+static SummaDron build_grid(const bool cells) {
+    SummaDron grid = summa_dron_make_list();
+    for (size_t y = 0u; y < GRID_SIDE; y++) {
+        char row[GRID_SIDE];
+        for (size_t x = 0u; x < GRID_SIDE; x++) {
+            row[x] = (x * 7u + y * 13u) % 5u == 0u ? '#' : '.';
+        }
+        SummaDron line = cells ? summa_dron_make_list() : summa_dron_make_string_len(row, sizeof(row));
+        for (size_t x = 0u; cells && x < GRID_SIDE; x++) {
+            summa_dron_list_push(&line, summa_dron_make_string_len(&row[x], 1u));
+        }
+        summa_dron_list_push(&grid, line);
+    }
+    return grid;
+}
+
+static bool bench_grid_load(const SummaSchemeEnvironment env, const char* const name, const bool cells) {
+    static const char PATH[] = "dron_bench_grid.dronb";
+    SummaDron         grid   = build_grid(cells);
+    SummaDronError    err    = {};
+    const bool        saved  = summa_dron_write_file(PATH, &grid, &err);
+    summa_dron_free(&grid);
+    if (!saved) {
+        fprintf(stderr, "%s: %s\n", PATH, err.message);
+        return false;
+    }
+    SummaSchemeValue value = summa_make_scheme_unspecified();
+    struct timespec  t0, t1;
+    timespec_get(&t0, TIME_UTC);
+    const SummaSchemeError res = summa_scheme_eval_cstr(env, "(dron-read-file \"dron_bench_grid.dronb\")", &value);
+    timespec_get(&t1, TIME_UTC);
+    remove(PATH);
+    summa_scheme_value_free(&value);
+    if (res.had) {
+        fprintf(stderr, "%s\n", res.message);
+        return false;
+    }
+    printf("%-18s side=%u  ms=%.3f\n", name, GRID_SIDE, elapsed_ms(t0, t1));
+    return true;
+}
+
 static void print_help(const char* const argv0) {
     printf("Usage: %s [--iterations N] [--help]\n", argv0);
-    printf("Benchmarks DRON text parse/format and binary encode/decode on 500 entities.\n");
+    printf("Benchmarks DRON text parse/format and binary encode/decode on 500 entities, and loads a 2560x2560 grid "
+           "into Scheme.\n");
 }
 
 int main(int argc, char** argv) {
@@ -113,5 +161,10 @@ int main(int argc, char** argv) {
     summa_dron_buffer_free(&text_res.buffer);
     summa_dron_buffer_free(&bin_res.buffer);
     summa_dron_free(&scene);
-    return 0;
+
+    const SummaSchemeEnvironment env = summa_scheme_environment_make_global();
+    const bool ok = summa_dron_scheme_register(env) && bench_grid_load(env, "dron/grid_rows", false) &&
+                    bench_grid_load(env, "dron/grid_cells", true);
+    summa_scheme_environment_release(env);
+    return ok ? 0 : 1;
 }

@@ -14,7 +14,8 @@ and `SDL-Game-Engine`) into a Raylib/Love2D-style C23 + `summa/scheme` runtime.
 - **`//komodo:sdl3`**: SDL3 windowing, `SDL_AudioStream` output, and `SDL_GPUDevice` renderer compiling Scheme
   vertex/fragment shaders (including samplers and uniform buffers) into SPIR-V 1.3 or Metal Shading Language (`MSL`).
 - **`//komodo:komodo`**: CLI supporting `paint`, `run`, `mcp`, `--headless --seed --frames --capture --dump-dron`, and
-  deterministic `--record`/`--replay`.
+  deterministic `--record`/`--replay`. `komodo dron <in> [out]` converts between DRON text (`.dron`) and binary
+  (`.dronb`), and prints text when there is no `out`.
 
 ## Quick Start
 
