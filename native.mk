@@ -53,8 +53,11 @@ endif
 ifdef SDL_PREFIX
 ifneq ($(wildcard $(SDL_PREFIX)/include/SDL3/SDL.h),)
 # The compiler searches /usr by itself, and must do so in its own order.
-SDL_CFLAGS := $(patsubst %,-isystem%/include,$(filter-out /usr,$(SDL_PREFIX)))
-SDL_LIBS   := $(patsubst %,-L%/lib -Wl$(comma)-rpath$(comma)%/lib,$(filter-out /usr,$(SDL_PREFIX))) -lSDL3
+SDL_LIBS   := -lSDL3
+ifneq ($(SDL_PREFIX),/usr)
+SDL_CFLAGS := -isystem$(SDL_PREFIX)/include
+SDL_LIBS   += -L$(SDL_PREFIX)/lib -Wl,-rpath,$(SDL_PREFIX)/lib
+endif
 endif
 endif
 ifeq ($(SDL_LIBS),)
