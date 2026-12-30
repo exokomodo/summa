@@ -1,3 +1,6 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* fsync in dron.h */
+#endif
 #define SUMMA_DRON_IMPLEMENTATION
 #include <komodo/km_engine.h>
 #include <stdio.h>

@@ -1,5 +1,6 @@
 #include <SDL3/SDL.h>
 #include <komodo/km_cartridge.h>
+#include <komodo/km_dron.h>
 #include <komodo/km_engine.h>
 #include <komodo/km_mcp.h>
 #include <komodo/km_sdl3.h>
@@ -75,6 +76,7 @@ static void print_usage(void) {
     printf("  komodo run <cartridge.scm> [options]\n");
     printf("  komodo paint [options]\n");
     printf("  komodo mcp [--cartridge <file.scm>] [--seed N] [--width W] [--height H]\n");
+    printf("  komodo dron <in> [out]   Convert DRON between text (.dron) and binary (.dronb)\n");
     printf("Options:\n");
     printf("  --headless       Run without opening an SDL3 window\n");
     printf("  --seed N         Deterministic RNG seed (default: 1)\n");
@@ -110,10 +112,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const char* cmd      = argv[1];
-    bool        is_paint = (strcmp(cmd, "paint") == 0);
-    bool        is_run   = (strcmp(cmd, "run") == 0);
-    bool        is_mcp   = (strcmp(cmd, "mcp") == 0);
+    const char* cmd = argv[1];
+    if (strcmp(cmd, "dron") == 0) {
+        return km_dron_command(argc - 2, (const char* const*)(argv + 2), stdout, stderr);
+    }
+    bool is_paint = (strcmp(cmd, "paint") == 0);
+    bool is_run   = (strcmp(cmd, "run") == 0);
+    bool is_mcp   = (strcmp(cmd, "mcp") == 0);
     if (!is_paint && !is_run && !is_mcp) {
         print_usage();
         return 1;

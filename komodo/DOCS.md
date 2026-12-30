@@ -91,6 +91,7 @@ the same result.
   - `(km/compile-spirv src)`, `(km/compile-msl src)`, `(km/set-shader! vs fs)`
   - `(shader ... (samplers (0 tex)) ... (sample tex uv) ...)` supported by `summa/spirv` (`SPIR-V 1.3` and `MSL`)
   - `(km/set-state! k v)`, `(km/host-call cmd [arg])`
+  - `(import (summa dron))` reads and writes `.dron` and `.dronb` files. See `include/summa/dron/DOCS.md`.
 - **R7RS Library Hosting (C & CLI)**:
   - `km_cartridge_add_library_path(cart, dir_path)` or `--lib-path DIR` registers `.sld` library search directories.
   - `km_cartridge_register_library(cart, parts, part_count, entries, entry_count)` exposes native host functions as an

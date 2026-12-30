@@ -56,6 +56,7 @@ static const LibCase LIBS[] = {
     {"(summa csv)", "(equal? (csv-parse \"a,b\\n1,2\\n\") '((\"a\" \"b\") (\"1\" \"2\")))"},
     {"(summa diff)", "(string? (diff-unified \"a\\n\" \"b\\n\"))"},
     {"(summa dns)", "(= (dns-type->number 'AAAA) 28)"},
+    {"(summa dron)", "(equal? (dron-decode (dron-encode '(1 2))) '(1 2))"},
     {"(summa expr)", "(= (expr-eval \"2 + 3 * 4\") 14)"},
     {"(summa fuzzy)", "(= (fuzzy-levenshtein \"kitten\" \"sitting\") 3)"},
     {"(summa glob)", "(glob-match? \"src/**/*.c\" \"src/core/app.c\")"},

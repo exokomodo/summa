@@ -83,6 +83,7 @@ typedef enum {
     SummaDronErrInvalidFormat,
     SummaDronErrAlloc,
     SummaDronErrInvalidArg,
+    SummaDronErrIo,
 } SummaDronErrorCode;
 
 typedef struct {
@@ -151,6 +152,26 @@ SummaDronBytesResult summa_dron_format_text(const SummaDron* val, bool pretty);
 SummaDronBytesResult summa_dron_encode_binary(const SummaDron* val);
 SummaDronResult      summa_dron_decode_binary(const uint8_t* data, size_t len);
 
+/* Decodes binary when `data` starts with the binary magic, and parses text otherwise. */
+SummaDronResult summa_dron_parse_any(const uint8_t* data, size_t len);
+
+/* Binary can hold any name, but text can only hold those that read back as the same type. Returns
+ * SummaDronErrInvalidFormat naming the first symbol, keyword, ref, or tag in `val` that would not. */
+SummaDronError summa_dron_check_names(const SummaDron* val);
+
+/* Writes "line L, column C: message", "byte N: message" for binary input, or just the message. */
+void summa_dron_error_describe(const SummaDronError* err, char* out, size_t cap);
+
+/* ── Files ───────────────────────────────────────────────────────────────── */
+
+/* Reads text or binary, told apart by content and never by name. */
+SummaDronResult summa_dron_read_file(const char* path);
+
+/* Writes binary to a path ending in ".dronb" and pretty text to one ending in ".dron". The data goes to a
+ * temporary file beside `path`, is read back and compared, and only then renamed over `path`. On failure
+ * returns false, fills `err` (may be null), and leaves any existing file as it was. */
+bool summa_dron_write_file(const char* path, const SummaDron* val, SummaDronError* err);
+
 #endif /* SUMMA_DRON_H */
 
 #ifdef SUMMA_DRON_IMPLEMENTATION
@@ -158,6 +179,8 @@ SummaDronResult      summa_dron_decode_binary(const uint8_t* data, size_t len);
 #define SUMMA_DRON_IMPLEMENTATION_ONCE
 
 #include <ctype.h>
+#include <errno.h>
+#include <float.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -165,6 +188,11 @@ SummaDronResult      summa_dron_decode_binary(const uint8_t* data, size_t len);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* Strict ISO mode hides fsync on glibc unless the including file asked for POSIX. */
+#if defined(__APPLE__) || defined(__USE_XOPEN2K)
+#include <unistd.h>
+#define SUMMA_DRON__HAS_FSYNC 1
+#endif
 
 #define SUMMA_DRON_BINARY_MAGIC_0 'D'
 #define SUMMA_DRON_BINARY_MAGIC_1 'R'
@@ -1401,8 +1429,15 @@ static SummaDronError summa_dron__format_node(
             return summa_dron__make_error(
                 SummaDronErrInvalidFormat, 0u, 0u, 0u, "non-finite float cannot be formatted");
         }
+        /* The fewest digits that read back exactly, so 0.1 stays 0.1. Up to 15 always do, except for
+         * subnormals, which hold fewer. */
         char buf[64];
-        snprintf(buf, sizeof(buf), "%.17g", v->as.floating);
+        for (int digits = fabs(v->as.floating) < DBL_MIN ? 1 : 15; digits <= 17; digits++) {
+            snprintf(buf, sizeof(buf), "%.*g", digits, v->as.floating);
+            if (strtod(buf, nullptr) == v->as.floating) {
+                break;
+            }
+        }
         if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) {
             const size_t n = strlen(buf);
             if (n + 2u < sizeof(buf)) {
@@ -2206,6 +2241,241 @@ SummaDronResult summa_dron_decode_binary(const uint8_t* const data, const size_t
             SummaDronErrTrailingInput, pos, 0u, 0u, "trailing bytes after binary root value");
     }
     return res;
+}
+
+SummaDronResult summa_dron_parse_any(const uint8_t* const data, const size_t len) {
+    /* Text may be the symbol DRON, but there the next byte is never a control character other than a
+     * line break or tab. In binary it is the version. */
+    if (data && len > 4u && memcmp(data, "DRON", 4u) == 0 && data[4] < 0x20u && data[4] != '\t' && data[4] != '\n' &&
+        data[4] != '\r') {
+        return summa_dron_decode_binary(data, len);
+    }
+    return summa_dron_parse_text((const char*)data, len);
+}
+
+static bool summa_dron__name_is_textual(const SummaDronType type, const char* const name, const size_t len) {
+    if (len == 0u || !summa_dron__is_ident_start((unsigned char)name[0])) {
+        return false;
+    }
+    for (size_t i = 1u; i < len; i++) {
+        if (!summa_dron__is_ident_cont((unsigned char)name[i])) {
+            return false;
+        }
+    }
+    return type != SummaDronSymbol ||
+           (!summa_dron__is_number_start(name, 0u, len) && !(len == 3u && memcmp(name, "nil", 3u) == 0));
+}
+
+static SummaDronError summa_dron__check_names_depth(const SummaDron* const v, const size_t depth) {
+    if (!v) {
+        return summa_dron__make_error(SummaDronErrInvalidArg, 0u, 0u, 0u, "null DRON value");
+    }
+    if (depth > SUMMA_DRON_MAX_DEPTH) {
+        return summa_dron__make_error(SummaDronErrDepthExceeded, 0u, 0u, 0u, "maximum nesting depth exceeded");
+    }
+    const char* kind = nullptr;
+    const char* name = nullptr;
+    size_t      len  = 0u;
+    switch (v->type) {
+    case SummaDronNil:
+    case SummaDronBool:
+    case SummaDronInt:
+    case SummaDronFloat:
+    case SummaDronString:
+    case SummaDronBytes:
+        return (SummaDronError){.code = SummaDronOk};
+    case SummaDronSymbol:
+    case SummaDronKeyword:
+    case SummaDronRef:
+        kind = v->type == SummaDronSymbol ? "symbol" : (v->type == SummaDronKeyword ? "keyword" : "ref");
+        name = v->as.slice.data;
+        len  = v->as.slice.len;
+        break;
+    case SummaDronList:
+        for (size_t i = 0u; i < v->as.list.len; i++) {
+            const SummaDronError err = summa_dron__check_names_depth(&v->as.list.items[i], depth + 1u);
+            if (err.code != SummaDronOk) {
+                return err;
+            }
+        }
+        return (SummaDronError){.code = SummaDronOk};
+    case SummaDronMap:
+        for (size_t i = 0u; i < v->as.map.len; i++) {
+            SummaDronError err = summa_dron__check_names_depth(&v->as.map.entries[i].key, depth + 1u);
+            if (err.code == SummaDronOk) {
+                err = summa_dron__check_names_depth(&v->as.map.entries[i].value, depth + 1u);
+            }
+            if (err.code != SummaDronOk) {
+                return err;
+            }
+        }
+        return (SummaDronError){.code = SummaDronOk};
+    case SummaDronTagged: {
+        const SummaDronError err = summa_dron__check_names_depth(v->as.tagged.inner, depth + 1u);
+        if (err.code != SummaDronOk) {
+            return err;
+        }
+        kind = "tag";
+        name = v->as.tagged.tag;
+        len  = v->as.tagged.tag_len;
+        break;
+    }
+    }
+    if (kind && !summa_dron__name_is_textual(v->type, name, len)) {
+        return summa_dron__make_error(SummaDronErrInvalidFormat,
+                                      0u,
+                                      0u,
+                                      0u,
+                                      "%s \"%.*s\" cannot be written as text",
+                                      kind,
+                                      (int)(len < 48u ? len : 48u),
+                                      name);
+    }
+    return (SummaDronError){.code = SummaDronOk};
+}
+
+SummaDronError summa_dron_check_names(const SummaDron* const val) {
+    return summa_dron__check_names_depth(val, 0u);
+}
+
+void summa_dron_error_describe(const SummaDronError* const err, char* const out, const size_t cap) {
+    if (!err || !out || cap == 0u) {
+        return;
+    }
+    if (err->line > 0u) {
+        snprintf(out, cap, "line %zu, column %zu: %s", err->line, err->column, err->message);
+    } else if (err->offset > 0u) {
+        snprintf(out, cap, "byte %zu: %s", err->offset, err->message);
+    } else {
+        snprintf(out, cap, "%s", err->message);
+    }
+}
+
+/* ── Files ───────────────────────────────────────────────────────────────── */
+
+SummaDronResult summa_dron_read_file(const char* const path) {
+    if (!path) {
+        return summa_dron__err_result(SummaDronErrInvalidArg, 0u, 0u, 0u, "null path");
+    }
+    FILE* const f = fopen(path, "rb");
+    if (!f) {
+        return summa_dron__err_result(SummaDronErrIo, 0u, 0u, 0u, "cannot open: %s", strerror(errno));
+    }
+    SummaDronWriter w = {};
+    while (!ferror(f) && !feof(f)) {
+        if (!summa_dron__writer_reserve(&w, 65536u)) {
+            free(w.data);
+            fclose(f);
+            return summa_dron__err_result(SummaDronErrAlloc, 0u, 0u, 0u, "out of memory");
+        }
+        w.len += fread(w.data + w.len, 1u, w.cap - w.len, f);
+    }
+    const bool failed = ferror(f) != 0;
+    const int  code   = errno;
+    fclose(f);
+    if (failed) {
+        free(w.data);
+        return summa_dron__err_result(SummaDronErrIo, 0u, 0u, 0u, "cannot read: %s", strerror(code));
+    }
+    const SummaDronResult res = summa_dron_parse_any(w.data, w.len);
+    free(w.data);
+    return res;
+}
+
+static bool summa_dron__write_synced(FILE* const f, const SummaDronBuffer* const buf, const bool newline) {
+    bool ok = fwrite(buf->data, 1u, buf->len, f) == buf->len;
+    ok      = ok && (!newline || fputc('\n', f) != EOF);
+    ok      = ok && fflush(f) == 0;
+#ifdef SUMMA_DRON__HAS_FSYNC
+    /* Without this a power cut after the rename could leave an empty file. EINVAL: the target cannot sync. */
+    ok = ok && (fsync(fileno(f)) == 0 || errno == EINVAL);
+#endif
+    const int code = errno;
+    const int rc   = fclose(f);
+    if (!ok) {
+        errno = code;
+    }
+    return ok && rc == 0;
+}
+
+static bool summa_dron__has_suffix(const char* const s, const char* const suffix) {
+    const size_t n = strlen(s);
+    const size_t m = strlen(suffix);
+    return n >= m && strcmp(s + n - m, suffix) == 0;
+}
+
+static SummaDronError summa_dron__write_file(const char* const path, const SummaDron* const val) {
+    if (!path || !val) {
+        return summa_dron__make_error(SummaDronErrInvalidArg, 0u, 0u, 0u, "null path or value");
+    }
+    const bool binary = summa_dron__has_suffix(path, ".dronb");
+    if (!binary && !summa_dron__has_suffix(path, ".dron")) {
+        return summa_dron__make_error(
+            SummaDronErrInvalidArg, 0u, 0u, 0u, "output path must end in .dron for text or .dronb for binary");
+    }
+    if (!binary) {
+        const SummaDronError names = summa_dron_check_names(val);
+        if (names.code != SummaDronOk) {
+            return names;
+        }
+    }
+    SummaDronBytesResult bytes = binary ? summa_dron_encode_binary(val) : summa_dron_format_text(val, true);
+    if (!bytes.ok) {
+        return bytes.error;
+    }
+
+    const size_t tmp_cap = strlen(path) + 16u;
+    char* const  tmp     = (char*)malloc(tmp_cap);
+    if (!tmp) {
+        summa_dron_buffer_free(&bytes.buffer);
+        return summa_dron__make_error(SummaDronErrAlloc, 0u, 0u, 0u, "out of memory");
+    }
+    /* Exclusive creation, so two writers never share a file. Names are only taken by those and by crashes. */
+    FILE* f = nullptr;
+    for (unsigned i = 0u; !f && i < 1000u; i++) {
+        snprintf(tmp, tmp_cap, "%s.%u.tmp", path, i);
+        f = fopen(tmp, "wbx");
+        if (!f && errno != EEXIST) {
+            break;
+        }
+    }
+    if (!f) {
+        const int code = errno;
+        free(tmp);
+        summa_dron_buffer_free(&bytes.buffer);
+        return summa_dron__make_error(
+            SummaDronErrIo, 0u, 0u, 0u, "cannot create a temporary file: %s", strerror(code));
+    }
+
+    SummaDronError err = {.code = SummaDronOk};
+    if (!summa_dron__write_synced(f, &bytes.buffer, !binary)) {
+        err = summa_dron__make_error(SummaDronErrIo, 0u, 0u, 0u, "cannot write: %s", strerror(errno));
+    }
+    summa_dron_buffer_free(&bytes.buffer);
+    if (err.code == SummaDronOk) {
+        SummaDronResult check = summa_dron_read_file(tmp);
+        if (!check.ok || !summa_dron_equals(val, &check.value)) {
+            err = summa_dron__make_error(SummaDronErrIo, 0u, 0u, 0u, "the written file does not read back the same");
+        }
+        summa_dron_free(&check.value);
+    }
+    /* ponytail: the new file gets default permissions and replaces a symlink rather than its target. */
+    if (err.code == SummaDronOk && rename(tmp, path) != 0) {
+        err = summa_dron__make_error(SummaDronErrIo, 0u, 0u, 0u, "cannot replace the file: %s", strerror(errno));
+    }
+    if (err.code != SummaDronOk) {
+        remove(tmp);
+    }
+    free(tmp);
+    return err;
+}
+
+bool summa_dron_write_file(const char* const path, const SummaDron* const val, SummaDronError* const err) {
+    const SummaDronError result = summa_dron__write_file(path, val);
+    if (err) {
+        *err = result;
+    }
+    return result.code == SummaDronOk;
 }
 
 #endif /* SUMMA_DRON_IMPLEMENTATION_ONCE */

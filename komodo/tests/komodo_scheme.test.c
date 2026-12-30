@@ -1,5 +1,6 @@
 #define SUMMA_TEST_IMPLEMENTATION
 #include <komodo/km_cartridge.h>
+#include <komodo/km_dron.h>
 #include <komodo/km_engine.h>
 #include <komodo/km_mcp.h>
 #include <komodo/km_raster.h>
@@ -888,6 +889,76 @@ static void test_cartridge_exit_stops_run_and_sets_code(void) {
     }
 }
 
+static void
+run_dron_command(int argc, const char* const* argv, int want_code, const char* want_out, const char* want_err) {
+    FILE* out = tmpfile();
+    FILE* err = tmpfile();
+    SUMMA_TEST_ASSERT(out && err);
+    if (out && err) {
+        SUMMA_TEST_ASSERT_EQ(want_code, km_dron_command(argc, argv, out, err));
+        char text[2048] = {0};
+        rewind(out);
+        SUMMA_TEST_ASSERT(fread(text, 1, sizeof(text) - 1, out) < sizeof(text));
+        if (want_out)
+            SUMMA_TEST_ASSERT_EQ_STR(want_out, text);
+        memset(text, 0, sizeof(text));
+        rewind(err);
+        SUMMA_TEST_ASSERT(fread(text, 1, sizeof(text) - 1, err) < sizeof(text));
+        SUMMA_TEST_ASSERT(strstr(text, want_err) != nullptr);
+    }
+    if (out)
+        fclose(out);
+    if (err)
+        fclose(err);
+}
+
+static void test_dron_library_and_command(void) {
+    const char* dir = getenv("TEST_TMPDIR") ? getenv("TEST_TMPDIR") : "/tmp";
+    char        text_path[512];
+    char        bin_path[512];
+    char        bad_path[512];
+    char        src[2048];
+    snprintf(text_path, sizeof(text_path), "%s/km_level.dron", dir);
+    snprintf(bin_path, sizeof(bin_path), "%s/km_level.dronb", dir);
+    snprintf(bad_path, sizeof(bad_path), "%s/km_bad.dron", dir);
+
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 32, 32, 1));
+    KmCartridge* cart = km_cartridge_create(&eng);
+    SUMMA_TEST_ASSERT(cart != nullptr);
+    snprintf(src,
+             sizeof(src),
+             "(import (summa dron))\n"
+             "(dron-write-file \"%s\" (dron-map (cons (dron-keyword 'hp) 7)))\n"
+             "(define hp (dron-map-ref (dron-read-file \"%s\") (dron-keyword 'hp)))\n",
+             bin_path,
+             bin_path);
+    char err[256] = {0};
+    char out[128] = {0};
+    SUMMA_TEST_ASSERT(km_cartridge_load_cstr(cart, src, err, sizeof(err)));
+    SUMMA_TEST_ASSERT(km_cartridge_eval(cart, "hp", out, sizeof(out), err, sizeof(err)));
+    SUMMA_TEST_ASSERT_EQ_STR("7", out);
+    km_cartridge_destroy(cart);
+    km_engine_free(&eng);
+
+    run_dron_command(1, (const char* const[]){bin_path}, 0, "{:hp 7}\n", "");
+    run_dron_command(2, (const char* const[]){bin_path, text_path}, 0, "", "");
+    run_dron_command(1, (const char* const[]){text_path}, 0, "{:hp 7}\n", "");
+    run_dron_command(2, (const char* const[]){text_path, bin_path}, 0, "", "");
+    run_dron_command(2, (const char* const[]){text_path, "out.json"}, 1, "", ".dronb");
+    run_dron_command(1, (const char* const[]){"absent.dron"}, 1, "", "absent.dron: cannot open");
+    run_dron_command(1, (const char* const[]){"--help"}, 0, nullptr, "");
+    run_dron_command(0, nullptr, 1, "", "Usage: komodo dron");
+
+    FILE* bad = fopen(bad_path, "wb");
+    SUMMA_TEST_ASSERT(bad != nullptr);
+    if (bad) {
+        fputs("{:a 1\n :b )}\n", bad);
+        fclose(bad);
+    }
+    run_dron_command(1, (const char* const[]){bad_path}, 1, "", "km_bad.dron: line 2, column 5: unexpected closing");
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_scheme", argc, argv);
     SUMMA_TEST_RUN(test_deterministic_seeded_replay);
@@ -904,5 +975,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_scheme_instanced_and_new_ui_ffi);
     SUMMA_TEST_RUN(test_native_args_by_reference);
     SUMMA_TEST_RUN(test_cartridge_exit_stops_run_and_sets_code);
+    SUMMA_TEST_RUN(test_dron_library_and_command);
     return summa_test_end();
 }
