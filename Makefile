@@ -15,6 +15,9 @@ UNAME_S := $(shell uname -s)
 # asan (debug + ASan/UBSan, the default) or release. See .bazelrc.
 CONFIG ?= asan
 
+# Parallel jobs for the native targets. Bazel picks its own.
+JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
+
 PREFIX ?= $(HOME)/.local/bin
 DEBUG_CONFIG ?= asan
 APPS ?= bred daw daybreak komodo modeler pixelart sfx simplogic spitball studio terminal texture
@@ -113,6 +116,18 @@ install/all: ## Build (if missing) & symlink both release and *-debug apps into 
 	./scripts/install.sh --mode all --prefix "$(PREFIX)" --debug-config "$(DEBUG_CONFIG)" --apps "$(APPS)" $(if $(filter 1 true yes,$(REBUILD)),--rebuild) $(if $(filter 1 true yes,$(NO_BUILD)),--no-build) $(if $(filter 1 true yes,$(FORCE)),--force)
 
 install-all: install/all
+
+.PHONY: native
+native: ## Build everything without Bazel (SDL=0 leaves out the windowed apps)
+	$(MAKE) -f native.mk -j$(JOBS) build CONFIG=$(CONFIG)
+
+.PHONY: native/clean
+native/clean: ## Remove the output of the native build
+	$(MAKE) -f native.mk clean
+
+.PHONY: native/test
+native/test: ## Build everything and run every test without Bazel
+	$(MAKE) -f native.mk -j$(JOBS) test CONFIG=$(CONFIG)
 
 .PHONY: test
 test: ## Build and run all tests

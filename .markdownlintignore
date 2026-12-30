@@ -4,3 +4,4 @@ node_modules
 .ccls-cache
 .claude
 bazel-*
+out

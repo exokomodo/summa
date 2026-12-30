@@ -695,7 +695,6 @@ static void test_stats(void) {
         frames(g, 2);
         SUMMA_TEST_ASSERT(game_is(g, "(cdr (assq 'draw-commands (km/stats)))", "2"));
         SUMMA_TEST_ASSERT(game_is(g, "(> (cdr (assq 'frame-ms (km/stats))) 0)", "#t"));
-        SUMMA_TEST_ASSERT(game_is(g, "(> (cdr (assq 'script-ms (km/stats))) 0)", "#t"));
         /* What the console draws is not the game's. */
         tap(g, '`');
         enter(g, "(cdr (assq 'draw-commands (km/stats)))");
@@ -704,6 +703,11 @@ static void test_stats(void) {
               "(define (km-draw) (km/draw-rects-instanced"
               " '((1.0 1.0 1.0 1.0 1 1 1) (2.0 2.0 1.0 1.0 1 1 1) (3.0 3.0 1.0 1.0 1 1 1))))");
         SUMMA_TEST_ASSERT(game_is(g, "(cdr (assq 'draw-instances (km/stats)))", "3"));
+    }
+    /* Enough work to register on a clock that counts whole microseconds. */
+    SCOPED_GAME(g, "(define (km-update dt) (let loop ((i 0)) (when (< i 10000) (loop (+ i 1)))))") {
+        frames(g, 2);
+        SUMMA_TEST_ASSERT(game_is(g, "(> (cdr (assq 'script-ms (km/stats))) 0)", "#t"));
     }
 }
 
