@@ -155,6 +155,10 @@ make uninstall      # Remove symlinks pointing into this repo
 # Release mode
 make test CONFIG=release
 
+# Without Bazel (see below)
+make native         # Build
+make native/test    # Build and run every test
+
 # Launch Summa Studio or standalone modular tools
 bazel run --config=release //studio:studio -- --layout quad
 bazel run --config=release //komodo:komodo -- paint
@@ -181,6 +185,23 @@ bazel run --config=release //benchmarks:utf8
 bazel run --config=release //benchmarks:worker_pool
 make benchmark CONFIG=release
 ```
+
+### Without Bazel
+
+`make native` builds the same libraries, examples, benchmarks, applications, and tests as Bazel does, using only GNU
+make, a C23 compiler, and SDL3:
+
+```sh
+brew install sdl3 pkgconf                                       # macOS
+sudo apt-get install build-essential libsdl3-dev pkg-config     # Ubuntu 26.04
+
+make native/test CONFIG=release
+out/release/_main/bred/bred       # run an application from the repository root
+make -f native.mk run/tests/array # one test; `make -f native.mk list` names them all
+```
+
+`CONFIG`, `CC`, and `JOBS` can be set on the command line. `SDL=0` leaves out the windowed applications, so SDL3 is not
+needed. CI runs this path on every pull request, on Linux and macOS.
 
 ## License
 

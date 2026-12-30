@@ -72,6 +72,46 @@ jobs:
           name: summa-examples
           path: dist/*
 
+  # The same targets and tests without Bazel. See native.mk.
+  make:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux, Debug
+            os: ubuntu-latest
+            config: asan
+          - label: Linux, Release
+            os: ubuntu-latest
+            config: release
+          - label: macOS, Release
+            os: macos-latest
+            config: release
+    runs-on: ${{ matrix.os }}
+    name: make (${{ matrix.label }})
+    timeout-minutes: 90
+    env:
+      CONFIG: ${{ matrix.config }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install SDL3 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libsdl3-dev pkg-config
+
+      - name: Install SDL3 (macOS)
+        if: runner.os == 'macOS'
+        run: brew install sdl3 pkgconf
+
+      - name: Build
+        run: make native
+
+      - name: Test
+        run: make native/test
+
   linux-gui-smoke:
     runs-on: ubuntu-latest
     name: ci (Linux X11 + Wayland GUI Smoke)

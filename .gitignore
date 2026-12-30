@@ -3,6 +3,7 @@
 /bazel-*
 /.ccls-cache
 /node_modules
+/out
 
 # C
 

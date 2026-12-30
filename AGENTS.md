@@ -61,6 +61,8 @@ make test        # bazel test --config=asan //...
 make format      # clang-format -i all .h/.c files
 make check       # clang-format --dry-run --Werror (runs in pre-commit hook)
 make benchmark   # bazel run //benchmarks:scheme (add CONFIG=release for real numbers)
+make native      # build everything without Bazel, into out/<config>/
+make native/test # ...and run every test
 ```
 
 `CONFIG` is a `.bazelrc` config: `asan` (the default — debug build with ASan +
@@ -69,6 +71,16 @@ work too, with neither. Run one test case on its own with
 `bazel test //tests:<name> --test_arg=<case>`.
 
 CI matrices over `asan` and `release`. Always keep both green.
+
+`native.mk` is a second build of the same targets with only GNU make, a C compiler, and SDL3. CI runs it on every pull
+request. It must never call Bazel. It finds sources by layout, so most changes need no edit there. Give it one when:
+
+- a `BUILD.bazel` gives a test another binary as `data`: add the binary at the end of `native.mk`, and the test to
+  `NO_SDL` if that binary opens windows;
+- an app reads files outside `lib/`, `lisp/`, `cartridges/`, `examples/`, or `tests/data/`: add the path to `DATA`;
+- a `BUILD.bazel` gains a `genrule`, or a Daybreak program with a debug map.
+
+Keep it working with make 3.81, which is what macOS ships.
 
 ---
 
@@ -230,6 +242,7 @@ subdirectory with its own `BUILD.bazel`.
 Guidelines:
 
 - The application's own `BUILD.bazel` owns its targets.
+- Keep to `src/*.c`, `include/`, `main.c`, and `tests/*.test.c`, which is where `native.mk` looks.
 - It may depend on `//:summa` freely.
 - It must still have zero external runtime dependencies — use or extend summa headers
   for any utility code the application needs.
