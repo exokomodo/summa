@@ -13,6 +13,7 @@ cc_library(
         "src/km_bundle.c",
         "src/km_jobs.c",
         "src/km_kernel.c",
+        "src/km_mesh.c",
         "src/km_raster.c",
         "src/km_spirv_impl.c",
         "src/km_summa_impl.c",
@@ -29,6 +30,7 @@ cc_library(
         "include/komodo/km_bundle.h",
         "include/komodo/km_jobs.h",
         "include/komodo/km_kernel.h",
+        "include/komodo/km_mesh.h",
         "include/komodo/km_raster.h",
         "include/komodo/km_texture.h",
         "include/komodo/km_ttf.h",
@@ -88,7 +90,10 @@ cc_binary(
     name = "komodo",
     srcs = ["main.c"],
     copts = SUMMA_COPTS,
-    data = ["cartridges/paint/main.scm"],
+    data = [
+        "cartridges/paint/main.scm",
+        "cartridges/scene3d/main.scm",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         ":core",
@@ -138,6 +143,18 @@ cc_test(
         "cartridges/paint/main.scm",
         "tests/data/test_mono.ttf",
     ],
+    deps = [
+        ":core",
+        ":scheme",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_mesh",
+    srcs = ["tests/komodo_mesh.test.c"],
+    copts = SUMMA_COPTS,
+    data = ["cartridges/scene3d/main.scm"],
     deps = [
         ":core",
         ":scheme",

@@ -21,6 +21,7 @@ bool km_engine_init(KmEngine* eng, uint32_t width, uint32_t height, uint64_t see
     km_ui_init(&eng->ui);
     km_texture_store_init(&eng->textures);
     km_font_store_init(&eng->fonts);
+    km_mesh_store_init(&eng->meshes);
     km_ui_bind_fonts(&eng->ui, &eng->fonts);
     km_audio_init(&eng->audio, KM_AUDIO_SAMPLE_RATE);
     if (!km_fb_init(&eng->fb, width, height)) {
@@ -41,6 +42,7 @@ void km_engine_free(KmEngine* eng) {
     km_fb_free(&eng->fb);
     km_font_store_free(&eng->fonts);
     km_texture_store_free(&eng->textures);
+    km_mesh_store_free(&eng->meshes);
     km_audio_free(&eng->audio);
     summa_dron_free(&eng->world_state);
     memset(eng, 0, sizeof(*eng));
@@ -82,7 +84,7 @@ void km_engine_end_step(KmEngine* eng, bool rasterize) {
     km_ui_end(&eng->ui);
     km_font_prepare_draw_list(&eng->fonts, &eng->textures, &eng->draw);
     if (rasterize) {
-        km_raster_draw_list_ex(&eng->fb, &eng->draw, &eng->textures, &eng->fonts);
+        km_raster_frame(&eng->fb, &eng->draw, &eng->textures, &eng->fonts, &eng->meshes);
     }
     km_input_begin_frame(&eng->input);
 }
@@ -215,7 +217,7 @@ bool km_engine_snapshot_png(KmEngine* eng, const char* path) {
     if (!eng || !path)
         return false;
     km_font_prepare_draw_list(&eng->fonts, &eng->textures, &eng->draw);
-    km_raster_draw_list_ex(&eng->fb, &eng->draw, &eng->textures, &eng->fonts);
+    km_raster_frame(&eng->fb, &eng->draw, &eng->textures, &eng->fonts, &eng->meshes);
     return km_png_write_file(&eng->fb, path);
 }
 

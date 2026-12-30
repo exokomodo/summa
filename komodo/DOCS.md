@@ -50,6 +50,7 @@ the same result.
     `(km/texture-set-pixel! tex-id x y r g b [a])`, `(km/texture-width tex-id)`, `(km/texture-height tex-id)`
   - `(km/texture tex-id x y w h [r g b [a]])`
   - `(km/sprite tex-id sx sy sw sh dx dy dw dh [rot flip-x flip-y r g b a])`
+- **3D Meshes**: see [3D Scenes](#3d-scenes)
 - **TrueType Fonts**:
   - `(km/load-font path pixel-height)`
   - `(km/text-font font-id str x y [r g b [a]])`
@@ -96,6 +97,59 @@ the same result.
   - `km_cartridge_add_library_path(cart, dir_path)` or `--lib-path DIR` registers `.sld` library search directories.
   - `km_cartridge_register_library(cart, parts, part_count, entries, entry_count)` exposes native host functions as an
     importable R7RS library `(parts...)`.
+
+## 3D Scenes
+
+Meshes are drawn with a depth buffer, under every 2D command of the frame and over `km/clear`, so 2D calls make the HUD
+wherever they come in `km-draw`. The window and `--headless --capture` show the same scene. Clips and `km/set-shader!`
+apply to 2D only. `komodo/cartridges/scene3d/main.scm` is a complete example:
+
+```scheme
+(define tri (km/create-mesh '(-1 0 0  1 0 0  0 2 0)           ; positions
+                            '(0 0 1  0 0 1  0 0 1)            ; normals
+                            '(255 80 80  80 255 80  80 80 255) ; colors
+                            '(0 1 2)))                         ; indices
+(define (km-draw)
+  (km/clear 170 190 210)
+  (km/camera! 0 1 5  0 0 -1  1.0)
+  (km/draw-mesh tri '(0 0 0))
+  (km/text "HUD" 10 10 2 255 255 255))
+```
+
+World space is right-handed with +Y up; one unit is best thought of as a meter. Angles are in radians. "Numbers" below
+means a flat list or vector. Any bad handle, index out of range, or number that is not finite raises an error.
+
+- **Meshes** (last until freed):
+  - `(km/create-mesh positions normals colors indices [uvs tex-id])` -> `mesh`. Each vertex has 3 position numbers, 3
+    normal numbers, 3 or 4 color numbers (0 to 255), and, if given, 2 texture coordinates. Each triangle has 3 indices,
+    in either winding: both sides are drawn. `(0 0)` is the top left of the texture, which repeats outside 0 to 1.
+  - `(km/mesh-set! mesh positions normals colors indices [uvs tex-id])` replaces everything in the mesh. Empty lists
+    leave a mesh that draws nothing.
+  - `(km/free-mesh! mesh)`. A mesh is read at the end of the frame, so one freed after it was drawn does not show.
+- **Camera and light** (set again every frame, before or after each other):
+  - `(km/camera! x y z dx dy dz fov [ux uy uz])` looks from a position along a direction, with a vertical field of view.
+    It has to come before the frame's first mesh. `ux uy uz` is what counts as up, `0 1 0` if left out.
+  - `(km/sun! dx dy dz [r g b])` gives the direction *toward* the sun and its color.
+  - `(km/ambient! r g b)` is the light that reaches every surface. A surface shows its color times ambient plus sun.
+  - `(km/haze! start end r g b)` blends surfaces into a color, from none at `start` to all of it at `end`. Off unless
+    called. Use the `km/clear` color to fade into the sky.
+- **Drawing**:
+  - `(km/draw-mesh mesh transform [r g b [a]])` draws one copy, its colors multiplied by the tint.
+  - `(km/draw-meshes mesh copies)` draws many in one call. `copies` is a list or vector of transforms, each optionally
+    followed, in the same list, by all four of `r g b a`. A list built once can be passed every frame; that is the
+    fastest way to draw things that do not move.
+  - A transform is 3, 6, 9, or 12 numbers: `x y z`, then `yaw pitch roll` (about Y, X, and Z), then `sx sy sz`; or the
+    12 numbers of a 3x4 matrix, row by row, with the position in the last column.
+
+Positions of the camera and copies keep double precision and are made relative to the camera before anything is
+rounded, so a world can be many thousands of kilometers wide: keep the numbers inside a mesh small and put the distance
+in the transform. Depth stays accurate from 1 cm in front of the camera, where surfaces are cut off, to the horizon.
+
+A copy is see-through when its tint, or any vertex color of its mesh, has alpha below 255. See-through copies are drawn
+after all solid ones, from far to near by their positions, and do not hide each other. Alpha in a texture counts only in
+a see-through copy; a tint alpha of 254 is enough to turn it on.
+
+`bazel run --config=release //benchmarks:komodo_mesh` reports the frame rate for 3,000 copies and 204,000 triangles.
 
 ## Paint Showcase Controls (`komodo/cartridges/paint/main.scm`)
 

@@ -12,7 +12,10 @@ load("//:defs.bzl", "SUMMA_COPTS")
     )
     for src in glob(
         ["*/main.c"],
-        exclude = ["bred_*/main.c"],
+        exclude = [
+            "bred_*/main.c",
+            "komodo_*/main.c",
+        ],
     )
 ]
 
@@ -24,5 +27,17 @@ cc_binary(
     deps = [
         "//bred:core",
         "//komodo:core",
+    ],
+)
+
+# Opens a window unless run with --headless.
+cc_binary(
+    name = "komodo_mesh",
+    srcs = ["komodo_mesh/main.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        "//komodo:core",
+        "//komodo:scheme",
+        "//komodo:sdl3",
     ],
 )

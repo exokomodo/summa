@@ -5,6 +5,7 @@
  * komodo/km_draw.h — Love2D / Raylib-inspired immediate 2D draw command list.
  */
 
+#include <komodo/km_mesh.h>
 #include <komodo/km_texture.h>
 #include <komodo/km_ttf.h>
 #include <komodo/km_types.h>
@@ -115,6 +116,7 @@ typedef struct KmDrawList {
     size_t          active_instance_cmd;
     KmRect          clip_stack[KM_DRAW_CLIP_STACK_CAP];
     size_t          clip_depth;
+    KmScene         scene; /* drawn after the clear and under every 2D command; clips do not apply to it */
 } KmDrawList;
 
 void km_draw_init(KmDrawList* dl);
@@ -144,8 +146,9 @@ void km_draw_instances_begin(KmDrawList* dl, KmTextureId tex, bool use_src_uv);
 void km_draw_instances_push(KmDrawList* dl, KmDrawInstance inst);
 void km_draw_instances_end(KmDrawList* dl);
 
-void        km_draw_push_clip(KmDrawList* dl, KmRect rect);
-void        km_draw_pop_clip(KmDrawList* dl);
+void km_draw_push_clip(KmDrawList* dl, KmRect rect);
+void km_draw_pop_clip(KmDrawList* dl);
+/* Appends the 2D commands only: a frame has one 3D scene, the one in `dst`. */
 bool        km_draw_list_append(KmDrawList* dst, const KmDrawList* src);
 const char* km_draw_instanced_vert_shader_scm(void);
 

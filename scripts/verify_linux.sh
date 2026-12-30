@@ -38,6 +38,7 @@ smoke_one() {
 run_gui_matrix() {
     local driver="$1"
     smoke_one "${driver}" ./bazel-bin/komodo/komodo paint --frames 3
+    smoke_one "${driver}" ./bazel-bin/komodo/komodo run komodo/cartridges/scene3d/main.scm --frames 3
     smoke_one "${driver}" ./bazel-bin/bred/bred --frames 3
     smoke_one "${driver}" ./bazel-bin/simplogic/simplogic --frames 3
     smoke_one "${driver}" ./bazel-bin/spitball/sandbox --frames 3

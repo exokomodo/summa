@@ -12,6 +12,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* What a frame with a camera starts from when it has no clear, to match the window. */
+#define KM_DEFAULT_CLEAR_COLOR ((KmColor){18, 20, 28, 255})
+
 typedef struct {
     uint32_t width;
     uint32_t height;
@@ -29,6 +32,13 @@ void km_raster_draw_list_ex(KmFramebuffer*        fb,
                             const KmDrawList*     dl,
                             const KmTextureStore* textures,
                             const KmFontStore*    fonts);
+/* Also draws the list's 3D scene. A frame with a camera is composed as the window does it: the color of the last
+ * clear, then the scene with a depth buffer, then every 2D command. */
+void km_raster_frame(KmFramebuffer*        fb,
+                     const KmDrawList*     dl,
+                     const KmTextureStore* textures,
+                     const KmFontStore*    fonts,
+                     const KmMeshStore*    meshes);
 
 bool km_png_encode(uint32_t width, uint32_t height, const uint8_t* rgba, uint8_t** out_bytes, size_t* out_len);
 bool km_png_decode(const uint8_t* png_bytes, size_t png_len, KmFramebuffer* out_fb);

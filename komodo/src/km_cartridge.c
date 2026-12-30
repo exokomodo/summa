@@ -2222,6 +2222,360 @@ km_ffi_sprite(const SummaSchemeEnvironment env, const SummaList args, void* ud, 
     return summa_success();
 }
 
+/* ── 3D meshes ── */
+
+/* Steps through a proper list or a vector; the length is checked up front, so a circular list is not one. */
+typedef struct {
+    const SummaSchemeValue* pair;
+    const SummaSchemeValue* items;
+    size_t                  left;
+} KmScmSeq;
+
+static bool km_scm_seq_open(const SummaSchemeValue* v, KmScmSeq* out) {
+    *out = (KmScmSeq){0};
+    if (v->type == SummaSchemeVectorType && v->value.vector.value) {
+        out->items = v->value.vector.value->value;
+        out->left  = v->value.vector.value->length;
+        return true;
+    }
+    out->pair = v;
+    return summa_scheme_is_proper_list(v, &out->left);
+}
+
+static const SummaSchemeValue* km_scm_seq_next(KmScmSeq* seq) {
+    if (seq->left == 0u)
+        return nullptr;
+    seq->left--;
+    if (seq->items)
+        return seq->items++;
+    const SummaSchemeValue* item = &seq->pair->value.pair->car;
+    seq->pair                    = &seq->pair->value.pair->cdr;
+    return item;
+}
+
+/* A number that is still finite as a float. */
+static bool km_scm_finite_float(SummaSchemeValue v, float* out) {
+    return km_scm_float(v, out) && isfinite(*out);
+}
+
+static bool km_scm_finite_vec3(const SummaList args, size_t start, KmVec3* out) {
+    return args->length >= start + 3u && km_scm_finite_float(args->value[start], &out->x) &&
+           km_scm_finite_float(args->value[start + 1u], &out->y) &&
+           km_scm_finite_float(args->value[start + 2u], &out->z);
+}
+
+/* 0, which names no mesh, for anything that is not the handle of a live one. */
+static KmMeshId km_scm_mesh(const KmCartridge* c, SummaSchemeValue v) {
+    int64_t id = 0;
+    if (!km_scm_int(v, &id) || id <= 0 || id > (int64_t)UINT32_MAX || !km_mesh_get(&c->engine->meshes, (KmMeshId)id))
+        return 0u;
+    return (KmMeshId)id;
+}
+
+/* Builds what follows the mesh handle in km/mesh-set!: (positions normals colors indices [uvs tex-id]). On an error
+ * returns false with the problem in `why`; otherwise the caller frees both arrays. */
+static bool km_scm_parse_mesh(const KmCartridge* c,
+                              const SummaList    args,
+                              size_t             start,
+                              KmMeshVertex**     out_vertices,
+                              size_t*            out_vertex_count,
+                              uint32_t**         out_indices,
+                              size_t*            out_index_count,
+                              KmTextureId*       out_texture,
+                              const char**       why) {
+    KmScmSeq   positions, normals, colors, indices, uvs = {0};
+    const bool has_uvs = args->length > start + 4u;
+    if (args->length != start + 4u && args->length != start + 6u) {
+        *why = "expects positions, normals, colors, indices, and optionally uvs and a tex-id";
+        return false;
+    }
+    if (!km_scm_seq_open(&args->value[start], &positions) || !km_scm_seq_open(&args->value[start + 1u], &normals) ||
+        !km_scm_seq_open(&args->value[start + 2u], &colors) || !km_scm_seq_open(&args->value[start + 3u], &indices) ||
+        (has_uvs && !km_scm_seq_open(&args->value[start + 4u], &uvs))) {
+        *why = "expects each part of the mesh to be a list or vector of numbers";
+        return false;
+    }
+    const size_t vertex_count = positions.left / 3u;
+    const size_t index_count  = indices.left;
+    const bool   has_alpha    = vertex_count > 0u && colors.left == vertex_count * 4u;
+    if (positions.left % 3u != 0u || normals.left != positions.left ||
+        (!has_alpha && colors.left != vertex_count * 3u) || (has_uvs && uvs.left != vertex_count * 2u)) {
+        *why = "expects 3 position, 3 normal, 3 or 4 color, and 2 uv numbers for every vertex";
+        return false;
+    }
+    if (index_count % 3u != 0u) {
+        *why = "expects 3 indices for every triangle";
+        return false;
+    }
+    int64_t texture = 0;
+    if (has_uvs && (!km_scm_int(args->value[start + 5u], &texture) || texture <= 0 || texture > KM_MAX_TEXTURES ||
+                    !km_texture_get(&c->engine->textures, (KmTextureId)texture))) {
+        *why = "expects the tex-id of a texture";
+        return false;
+    }
+
+    /* One extra so that an empty mesh does not ask for zero bytes. */
+    KmMeshVertex* vertices = calloc(vertex_count + 1u, sizeof(*vertices));
+    uint32_t*     idx      = calloc(index_count + 1u, sizeof(*idx));
+    if (!vertices || !idx)
+        *why = "out of memory";
+    for (size_t i = 0u; !*why && i < vertex_count; ++i) {
+        KmMeshVertex* v         = &vertices[i];
+        float* const  floats[8] = {&v->position.x,
+                                   &v->position.y,
+                                   &v->position.z,
+                                   &v->normal.x,
+                                   &v->normal.y,
+                                   &v->normal.z,
+                                   &v->uv.x,
+                                   &v->uv.y};
+        bool          ok        = true;
+        for (int k = 0; ok && k < (has_uvs ? 8 : 6); ++k)
+            ok = km_scm_finite_float(*km_scm_seq_next(k < 3 ? &positions : (k < 6 ? &normals : &uvs)), floats[k]);
+        v->color.a                = 255u;
+        uint8_t* const channel[4] = {&v->color.r, &v->color.g, &v->color.b, &v->color.a};
+        for (int k = 0; ok && k < (has_alpha ? 4 : 3); ++k)
+            ok = km_scm_u8(*km_scm_seq_next(&colors), channel[k]);
+        if (!ok)
+            *why = "expects finite numbers";
+    }
+    for (size_t i = 0u; !*why && i < index_count; ++i) {
+        double d = 0.0;
+        if (!km_scm_num(*km_scm_seq_next(&indices), &d) || !(d >= 0.0 && d < (double)vertex_count) || d != floor(d))
+            *why = "index out of range";
+        else
+            idx[i] = (uint32_t)d;
+    }
+    if (*why) {
+        free(vertices);
+        free(idx);
+        return false;
+    }
+    *out_vertices     = vertices;
+    *out_vertex_count = vertex_count;
+    *out_indices      = idx;
+    *out_index_count  = index_count;
+    *out_texture      = (KmTextureId)texture;
+    return true;
+}
+
+static SummaSchemeError km_mesh_error(KmCartridge* c, const char* fn_name, const char* why) {
+    snprintf(c->last_host_err, sizeof(c->last_host_err), "%.32s: %.200s", fn_name, why);
+    return summa_make_error(c->last_host_err);
+}
+
+static SummaSchemeError
+km_ffi_create_mesh(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge*  c            = ud;
+    KmMeshVertex* vertices     = nullptr;
+    uint32_t*     indices      = nullptr;
+    size_t        vertex_count = 0u, index_count = 0u;
+    KmTextureId   texture = 0u;
+    const char*   why     = nullptr;
+    if (!km_scm_parse_mesh(c, args, 0u, &vertices, &vertex_count, &indices, &index_count, &texture, &why))
+        return km_mesh_error(c, "km/create-mesh", why);
+    const KmMeshId id = km_mesh_create(&c->engine->meshes, vertices, vertex_count, indices, index_count, texture);
+    free(vertices);
+    free(indices);
+    if (id == 0u)
+        return km_mesh_error(c, "km/create-mesh", "out of memory or too many meshes");
+    *out = summa_make_scheme_integer((int64_t)id);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_mesh_set(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge*   c  = ud;
+    const KmMeshId id = args->length > 0u ? km_scm_mesh(c, args->value[0]) : 0u;
+    if (id == 0u)
+        return summa_make_error("km/mesh-set!: not a mesh");
+    KmMeshVertex* vertices     = nullptr;
+    uint32_t*     indices      = nullptr;
+    size_t        vertex_count = 0u, index_count = 0u;
+    KmTextureId   texture = 0u;
+    const char*   why     = nullptr;
+    if (!km_scm_parse_mesh(c, args, 1u, &vertices, &vertex_count, &indices, &index_count, &texture, &why))
+        return km_mesh_error(c, "km/mesh-set!", why);
+    const bool ok = km_mesh_set(&c->engine->meshes, id, vertices, vertex_count, indices, index_count, texture);
+    free(vertices);
+    free(indices);
+    if (!ok)
+        return summa_make_error("km/mesh-set!: out of memory");
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_free_mesh(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    if (args->length != 1u || !km_mesh_destroy(&c->engine->meshes, km_scm_mesh(c, args->value[0])))
+        return summa_make_error("km/free-mesh! expects (mesh)");
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_camera(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c = ud;
+    double       x = 0.0, y = 0.0, z = 0.0;
+    float        fov = 0.0f;
+    KmVec3       dir = {0};
+    KmVec3       up  = {0.0f, 1.0f, 0.0f};
+    if ((args->length != 7u && args->length != 10u) || !km_scm_num(args->value[0], &x) ||
+        !km_scm_num(args->value[1], &y) || !km_scm_num(args->value[2], &z) || !km_scm_finite_vec3(args, 3u, &dir) ||
+        !km_scm_float(args->value[6], &fov) || (args->length == 10u && !km_scm_finite_vec3(args, 7u, &up)) ||
+        !km_scene_set_camera(&c->engine->draw.scene, x, y, z, dir, up, fov)) {
+        return summa_make_error("km/camera! expects (x y z dx dy dz fov [ux uy uz]): finite, a direction that is not "
+                                "zero, and fov in radians between 0 and pi");
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_sun(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    KmVec3       dir = {0};
+    KmColor      col = {179, 179, 179, 255};
+    if ((args->length != 3u && args->length != 6u) || !km_scm_finite_vec3(args, 0u, &dir) ||
+        (args->length == 6u && !km_scm_parse_color(args, 3u, &col)) ||
+        !km_scene_set_sun(&c->engine->draw.scene, dir, col)) {
+        return summa_make_error("km/sun! expects (dx dy dz [r g b]) with a direction toward the sun that is not zero");
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_ambient(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c   = ud;
+    KmColor      col = {0};
+    if (args->length != 3u || !km_scm_parse_color(args, 0u, &col))
+        return summa_make_error("km/ambient! expects (r g b)");
+    km_scene_set_ambient(&c->engine->draw.scene, col);
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_haze(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge* c     = ud;
+    float        start = 0.0f, end = 0.0f;
+    KmColor      col = {0};
+    if (args->length != 5u || !km_scm_float(args->value[0], &start) || !km_scm_float(args->value[1], &end) ||
+        !km_scm_parse_color(args, 2u, &col) || !km_scene_set_haze(&c->engine->draw.scene, start, end, col)) {
+        return summa_make_error("km/haze! expects (start end r g b) with finite distances and 0 <= start < end");
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+/* A transform of 3, 6, 9, or 12 numbers, followed by r g b a when `tint` is not null and there are 4 more. */
+static bool km_scm_parse_transform(const SummaSchemeValue* v, KmTransform* out, KmColor* tint) {
+    KmScmSeq seq;
+    if (!km_scm_seq_open(v, &seq))
+        return false;
+    const bool   has_tint = tint && seq.left % 3u == 1u;
+    const size_t n        = has_tint && seq.left >= 4u ? seq.left - 4u : seq.left;
+    if (n != 3u && n != 6u && n != 9u && n != 12u)
+        return false;
+    double d[12];
+    float  f[12];
+    for (size_t i = 0u; i < n; ++i) {
+        if (!km_scm_num(*km_scm_seq_next(&seq), &d[i]) || !isfinite(d[i]))
+            return false;
+        /* Positions stay doubles; anything else has to fit a float. */
+        const bool is_position = n == 12u ? i % 4u == 3u : i < 3u;
+        f[i]                   = is_position ? 0.0f : (float)d[i];
+        if (!isfinite(f[i]))
+            return false;
+    }
+    if (has_tint) {
+        uint8_t* const channel[4] = {&tint->r, &tint->g, &tint->b, &tint->a};
+        for (int k = 0; k < 4; ++k) {
+            if (!km_scm_u8(*km_scm_seq_next(&seq), channel[k]))
+                return false;
+        }
+    }
+    if (n == 12u) {
+        *out = (KmTransform){
+            .basis = {{f[0], f[1], f[2]}, {f[4], f[5], f[6]}, {f[8], f[9], f[10]}},
+            .x     = d[3],
+            .y     = d[7],
+            .z     = d[11],
+        };
+    } else if (n == 3u) {
+        *out = (KmTransform){
+            .basis = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}}, .x = d[0], .y = d[1], .z = d[2]};
+    } else {
+        const bool scaled = n == 9u;
+        *out              = km_transform_euler(
+            d[0], d[1], d[2], f[3], f[4], f[5], scaled ? f[6] : 1.0f, scaled ? f[7] : 1.0f, scaled ? f[8] : 1.0f);
+    }
+    return true;
+}
+
+static SummaSchemeError
+km_ffi_draw_mesh(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge*   c  = ud;
+    const KmMeshId id = args->length > 0u ? km_scm_mesh(c, args->value[0]) : 0u;
+    if (id == 0u)
+        return summa_make_error("km/draw-mesh: not a mesh");
+    KmScene* scene = &c->engine->draw.scene;
+    if (!scene->has_camera)
+        return summa_make_error("km/draw-mesh: call km/camera! first in every frame");
+    KmTransform transform = {0};
+    KmColor     tint      = {255, 255, 255, 255};
+    if (args->length < 2u || !km_scm_parse_transform(&args->value[1], &transform, nullptr) ||
+        (args->length > 2u && !km_scm_parse_color(args, 2u, &tint))) {
+        return summa_make_error("km/draw-mesh expects (mesh transform [r g b [a]]) with a transform of 3, 6, 9, or 12 "
+                                "finite numbers");
+    }
+    if (!km_scene_draw(scene, id, &transform, tint))
+        return summa_make_error("km/draw-mesh: out of memory");
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_draw_meshes(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    KmCartridge*   c  = ud;
+    const KmMeshId id = args->length > 0u ? km_scm_mesh(c, args->value[0]) : 0u;
+    if (id == 0u)
+        return summa_make_error("km/draw-meshes: not a mesh");
+    KmScene* scene = &c->engine->draw.scene;
+    if (!scene->has_camera)
+        return summa_make_error("km/draw-meshes: call km/camera! first in every frame");
+    KmScmSeq copies;
+    if (args->length != 2u || !km_scm_seq_open(&args->value[1], &copies))
+        return summa_make_error("km/draw-meshes expects (mesh copies)");
+    const size_t before = scene->draw_count;
+    for (const SummaSchemeValue* v = km_scm_seq_next(&copies); v; v = km_scm_seq_next(&copies)) {
+        KmTransform transform = {0};
+        KmColor     tint      = {255, 255, 255, 255};
+        if (!km_scm_parse_transform(v, &transform, &tint)) {
+            scene->draw_count = before;
+            return summa_make_error("km/draw-meshes: each copy is a transform of 3, 6, 9, or 12 finite numbers, "
+                                    "optionally followed by r g b a");
+        }
+        if (!km_scene_draw(scene, id, &transform, tint)) {
+            scene->draw_count = before;
+            return summa_make_error("km/draw-meshes: out of memory");
+        }
+    }
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
 static SummaSchemeError
 km_ffi_load_font(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
     (void)env;
@@ -2456,6 +2810,15 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/texture-height", km_ffi_texture_height},
         {"km/texture", km_ffi_texture},
         {"km/sprite", km_ffi_sprite},
+        {"km/create-mesh", km_ffi_create_mesh},
+        {"km/mesh-set!", km_ffi_mesh_set},
+        {"km/free-mesh!", km_ffi_free_mesh},
+        {"km/camera!", km_ffi_camera},
+        {"km/sun!", km_ffi_sun},
+        {"km/ambient!", km_ffi_ambient},
+        {"km/haze!", km_ffi_haze},
+        {"km/draw-mesh", km_ffi_draw_mesh},
+        {"km/draw-meshes", km_ffi_draw_meshes},
         {"km/load-font", km_ffi_load_font},
         {"km/text-font", km_ffi_text_font},
         {"km/measure-text-font", km_ffi_measure_text_font},

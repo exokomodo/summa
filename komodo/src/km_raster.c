@@ -443,12 +443,322 @@ uint64_t km_fb_checksum(const KmFramebuffer* fb) {
     return h;
 }
 
-void km_raster_draw_list_ex(KmFramebuffer*        fb,
-                            const KmDrawList*     dl,
-                            const KmTextureStore* textures,
-                            const KmFontStore*    fonts) {
+/* ── 3D scene ── the software twin of the shaders in km_mesh.c. */
+
+enum {
+    KM_ATTR_COLOR = 0, /* r g b a, 0..1, lit */
+    KM_ATTR_UV    = 4,
+    KM_ATTR_REL   = 6, /* position relative to the camera */
+    KM_ATTR_COUNT = 9,
+};
+
+typedef struct {
+    double x; /* clip space; the clip w is the distance along the view */
+    double y;
+    double w;
+    double attr[KM_ATTR_COUNT];
+} KmClipVertex;
+
+typedef struct {
+    KmFramebuffer*   fb;
+    float*           depth; /* KM_CAMERA_NEAR / view distance; 0 is infinitely far */
+    const KmScene*   scene;
+    const KmTexture* tex;
+    bool             see_through;
+} KmMeshRaster;
+
+static KmClipVertex km_shade_vertex(const KmScene*        scene,
+                                    const float           clip_from_rel[16],
+                                    const KmMeshInstance* inst,
+                                    const double          cofactor[3][3],
+                                    const KmMeshVertex*   v) {
+    const double p[3] = {v->position.x, v->position.y, v->position.z};
+    const double n[3] = {v->normal.x, v->normal.y, v->normal.z};
+    double       rel[3];
+    double       world_n[3];
+    for (int r = 0; r < 3; ++r) {
+        rel[r] =
+            inst->rows[r][0] * p[0] + inst->rows[r][1] * p[1] + inst->rows[r][2] * p[2] + (double)inst->rows[r][3];
+        world_n[r] = cofactor[r][0] * n[0] + cofactor[r][1] * n[1] + cofactor[r][2] * n[2];
+    }
+    const double len = sqrt(world_n[0] * world_n[0] + world_n[1] * world_n[1] + world_n[2] * world_n[2]);
+    const double facing =
+        world_n[0] * scene->sun_dir.x + world_n[1] * scene->sun_dir.y + world_n[2] * scene->sun_dir.z;
+    const double lambert = facing > 0.0 ? facing / fmax(len, 1e-20) : 0.0;
+
+    const float* m = clip_from_rel;
+    return (KmClipVertex){
+        .x = m[0] * rel[0] + m[4] * rel[1] + m[8] * rel[2],
+        .y = m[1] * rel[0] + m[5] * rel[1] + m[9] * rel[2],
+        .w = m[3] * rel[0] + m[7] * rel[1] + m[11] * rel[2],
+        .attr =
+            {
+                (v->color.r * inst->tint.r) / 65025.0 * (scene->ambient.x + scene->sun_color.x * lambert),
+                (v->color.g * inst->tint.g) / 65025.0 * (scene->ambient.y + scene->sun_color.y * lambert),
+                (v->color.b * inst->tint.b) / 65025.0 * (scene->ambient.z + scene->sun_color.z * lambert),
+                (v->color.a * inst->tint.a) / 65025.0,
+                v->uv.x,
+                v->uv.y,
+                rel[0],
+                rel[1],
+                rel[2],
+            },
+    };
+}
+
+static int km_wrap_int(int v, int n) {
+    const int r = v % n;
+    return r < 0 ? r + n : r;
+}
+
+/* Repeats the texture outside 0..1, unlike km_sample_tex. */
+static void km_sample_tex_repeat(const KmTexture* tex, double u, double v, double out[4]) {
+    const double tx     = (u - floor(u)) * tex->width;
+    const double ty     = (v - floor(v)) * tex->height;
+    const bool   linear = tex->filter != KM_FILTER_NEAREST;
+    const double fx     = linear ? tx - 0.5 : tx;
+    const double fy     = linear ? ty - 0.5 : ty;
+    const int    x0     = (int)floor(fx);
+    const int    y0     = (int)floor(fy);
+    const double wx     = linear ? fx - x0 : 0.0;
+    const double wy     = linear ? fy - y0 : 0.0;
+    const double w[4]   = {(1.0 - wx) * (1.0 - wy), wx * (1.0 - wy), (1.0 - wx) * wy, wx * wy};
+    for (int c = 0; c < 4; ++c)
+        out[c] = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        if (w[i] == 0.0)
+            continue;
+        const size_t   x  = (size_t)km_wrap_int(x0 + (i & 1), (int)tex->width);
+        const size_t   y  = (size_t)km_wrap_int(y0 + (i >> 1), (int)tex->height);
+        const uint8_t* px = &tex->pixels[(y * tex->width + x) * 4u];
+        for (int c = 0; c < 4; ++c)
+            out[c] += w[i] * px[c] / 255.0;
+    }
+}
+
+static void km_shade_pixel(const KmMeshRaster* r, int x, int y, const double attr[KM_ATTR_COUNT]) {
+    double texel[4] = {1.0, 1.0, 1.0, 1.0};
+    if (r->tex)
+        km_sample_tex_repeat(r->tex, attr[KM_ATTR_UV], attr[KM_ATTR_UV + 1], texel);
+    const KmScene* s    = r->scene;
+    double         haze = 0.0;
+    if (s->has_haze) {
+        const double* rel  = &attr[KM_ATTR_REL];
+        const double  dist = sqrt(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]);
+        haze = fmin(fmax((dist - (double)s->haze_start) / ((double)s->haze_end - (double)s->haze_start), 0.0), 1.0);
+    }
+    const double haze_rgb[3] = {s->haze_color.x, s->haze_color.y, s->haze_color.z};
+    uint8_t      rgb[3];
+    for (int c = 0; c < 3; ++c) {
+        const double lit = fmin(texel[c] * attr[KM_ATTR_COLOR + c], 1.0);
+        rgb[c]           = km_clamp_u8_float((float)((lit + (haze_rgb[c] - lit) * haze) * 255.0));
+    }
+    const uint8_t a = r->see_through ? km_clamp_u8_float((float)(texel[3] * attr[KM_ATTR_COLOR + 3] * 255.0)) : 255u;
+    km_blend_pixel(r->fb, x, y, (KmColor){rgb[0], rgb[1], rgb[2], a});
+}
+
+/* Twice the signed area of a, b, p. Exactly negated when a and b swap, so triangles sharing an edge never both cover
+ * nor both miss a pixel. */
+static double km_edge(const double a[2], const double b[2], double px, double py) {
+    if (a[0] > b[0] || (a[0] == b[0] && a[1] > b[1]))
+        return -((a[0] - b[0]) * (py - b[1]) - (a[1] - b[1]) * (px - b[0]));
+    return (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+}
+
+/* All three corners are in front of the near plane. */
+static void km_raster_clip_triangle(const KmMeshRaster* r,
+                                    const KmClipVertex* v0,
+                                    const KmClipVertex* v1,
+                                    const KmClipVertex* v2) {
+    const KmClipVertex* v[3] = {v0, v1, v2};
+    const double        fw   = r->fb->width;
+    const double        fh   = r->fb->height;
+    double              s[3][2];
+    for (int i = 0; i < 3; ++i) {
+        s[i][0] = (v[i]->x / v[i]->w * 0.5 + 0.5) * fw;
+        s[i][1] = (0.5 - v[i]->y / v[i]->w * 0.5) * fh;
+        if (!isfinite(s[i][0]) || !isfinite(s[i][1]))
+            return;
+    }
+    double area = km_edge(s[0], s[1], s[2][0], s[2][1]);
+    if (area == 0.0 || !isfinite(area))
+        return;
+    int order[3] = {0, 1, 2};
+    if (area < 0.0) {
+        order[1] = 2;
+        order[2] = 1;
+        area     = -area;
+    }
+    const double* p[3] = {s[order[0]], s[order[1]], s[order[2]]};
+    const int     x0   = (int)fmin(fmax(floor(fmin(p[0][0], fmin(p[1][0], p[2][0]))), 0.0), fw);
+    const int     y0   = (int)fmin(fmax(floor(fmin(p[0][1], fmin(p[1][1], p[2][1]))), 0.0), fh);
+    const int     x1   = (int)fmin(fmax(ceil(fmax(p[0][0], fmax(p[1][0], p[2][0]))), 0.0), fw);
+    const int     y1   = (int)fmin(fmax(ceil(fmax(p[0][1], fmax(p[1][1], p[2][1]))), 0.0), fh);
+
+    /* Edge i is opposite corner i. A pixel exactly on an edge belongs to the triangle whose top or left edge it is. */
+    double iw[3];
+    bool   owns_edge[3];
+    for (int i = 0; i < 3; ++i) {
+        const double* a = p[(i + 1) % 3];
+        const double* b = p[(i + 2) % 3];
+        owns_edge[i]    = b[1] < a[1] || (b[1] == a[1] && b[0] > a[0]);
+        iw[i]           = 1.0 / v[order[i]]->w;
+    }
+    for (int y = y0; y < y1; ++y) {
+        const double py      = y + 0.5;
+        bool         entered = false;
+        for (int x = x0; x < x1; ++x) {
+            const double px   = x + 0.5;
+            const double e[3] = {
+                km_edge(p[1], p[2], px, py), km_edge(p[2], p[0], px, py), km_edge(p[0], p[1], px, py)};
+            bool inside = true;
+            for (int i = 0; i < 3; ++i)
+                inside = inside && (e[i] > 0.0 || (e[i] == 0.0 && owns_edge[i]));
+            if (!inside) {
+                if (entered)
+                    break;
+                continue;
+            }
+            entered              = true;
+            const double w0      = e[0] / area * iw[0];
+            const double w1      = e[1] / area * iw[1];
+            const double w2      = e[2] / area * iw[2];
+            const double inv_w   = w0 + w1 + w2;
+            const float  depth   = (float)(KM_CAMERA_NEAR * inv_w);
+            float*       nearest = &r->depth[(size_t)y * r->fb->width + (size_t)x];
+            if (!(depth > *nearest))
+                continue;
+            if (!r->see_through)
+                *nearest = depth;
+            double attr[KM_ATTR_COUNT];
+            for (int k = 0; k < KM_ATTR_COUNT; ++k)
+                attr[k] = (w0 * v[order[0]]->attr[k] + w1 * v[order[1]]->attr[k] + w2 * v[order[2]]->attr[k]) / inv_w;
+            km_shade_pixel(r, x, y, attr);
+        }
+    }
+}
+
+/* Where the edge from `in` to `out`, which is behind the near plane, crosses it. */
+static KmClipVertex km_clip_near(const KmClipVertex* in, const KmClipVertex* out) {
+    const double t   = (in->w - (double)KM_CAMERA_NEAR) / (in->w - out->w);
+    KmClipVertex mid = {
+        .x = in->x + (out->x - in->x) * t,
+        .y = in->y + (out->y - in->y) * t,
+        .w = KM_CAMERA_NEAR,
+    };
+    for (int k = 0; k < KM_ATTR_COUNT; ++k)
+        mid.attr[k] = in->attr[k] + (out->attr[k] - in->attr[k]) * t;
+    return mid;
+}
+
+static void km_raster_mesh_triangle(const KmMeshRaster* r, const KmClipVertex* const tri[3]) {
+    KmClipVertex poly[4];
+    int          n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const KmClipVertex* a    = tri[i];
+        const KmClipVertex* b    = tri[(i + 1) % 3];
+        const bool          a_in = a->w >= (double)KM_CAMERA_NEAR;
+        const bool          b_in = b->w >= (double)KM_CAMERA_NEAR;
+        if (a_in)
+            poly[n++] = *a;
+        if (a_in != b_in)
+            poly[n++] = a_in ? km_clip_near(a, b) : km_clip_near(b, a);
+    }
+    for (int i = 2; i < n; ++i)
+        km_raster_clip_triangle(r, &poly[0], &poly[i - 1], &poly[i]);
+}
+
+static void
+km_raster_scene(KmFramebuffer* fb, const KmScene* scene, const KmMeshStore* meshes, const KmTextureStore* textures) {
+    KmSceneFrame frame = {0};
+    if (!km_scene_build_frame(scene, meshes, &frame) || frame.instance_count == 0u) {
+        km_scene_frame_free(&frame);
+        return;
+    }
+    size_t max_vertices = 0u;
+    for (size_t b = 0u; b < frame.batch_count; ++b) {
+        const KmMesh* mesh = km_mesh_get(meshes, frame.batches[b].mesh);
+        if (mesh->vertex_count > max_vertices)
+            max_vertices = mesh->vertex_count;
+    }
+    float*        depth    = calloc((size_t)fb->width * (size_t)fb->height, sizeof(float));
+    KmClipVertex* vertices = malloc(max_vertices * sizeof(KmClipVertex));
+    if (depth && vertices) {
+        float clip_from_rel[16];
+        km_camera_matrix(&scene->camera, (float)fb->width / (float)fb->height, clip_from_rel);
+        for (size_t b = 0u; b < frame.batch_count; ++b) {
+            const KmMeshBatch* batch = &frame.batches[b];
+            const KmMesh*      mesh  = km_mesh_get(meshes, batch->mesh);
+            const KmTexture*   tex   = km_texture_get(textures, mesh->texture);
+            const KmMeshRaster r     = {
+                .fb          = fb,
+                .depth       = depth,
+                .scene       = scene,
+                .tex         = tex && tex->pixels ? tex : nullptr,
+                .see_through = batch->see_through,
+            };
+            for (size_t i = 0u; i < batch->count; ++i) {
+                const KmMeshInstance* inst = &frame.instances[batch->first + i];
+                double                cofactor[3][3];
+                for (int row = 0; row < 3; ++row) {
+                    const float* a = inst->rows[(row + 1) % 3];
+                    const float* c = inst->rows[(row + 2) % 3];
+                    for (int col = 0; col < 3; ++col) {
+                        const int j        = (col + 1) % 3;
+                        const int k        = (col + 2) % 3;
+                        cofactor[row][col] = (double)a[j] * c[k] - (double)a[k] * c[j];
+                    }
+                }
+                const double det = inst->rows[0][0] * cofactor[0][0] + inst->rows[0][1] * cofactor[0][1] +
+                                   inst->rows[0][2] * cofactor[0][2];
+                if (det < 0.0) {
+                    /* Mirrored: the cofactor matrix would turn normals inside out. */
+                    for (int k = 0; k < 9; ++k)
+                        cofactor[k / 3][k % 3] = -cofactor[k / 3][k % 3];
+                }
+                for (uint32_t k = 0u; k < mesh->vertex_count; ++k)
+                    vertices[k] = km_shade_vertex(scene, clip_from_rel, inst, cofactor, &mesh->vertices[k]);
+                for (uint32_t k = 0u; k < mesh->index_count; k += 3u) {
+                    const KmClipVertex* const tri[3] = {&vertices[mesh->indices[k]],
+                                                        &vertices[mesh->indices[k + 1u]],
+                                                        &vertices[mesh->indices[k + 2u]]};
+                    km_raster_mesh_triangle(&r, tri);
+                }
+            }
+        }
+    }
+    free(depth);
+    free(vertices);
+    km_scene_frame_free(&frame);
+}
+
+static void km_fb_fill(KmFramebuffer* fb, KmColor color) {
+    size_t npx = (size_t)fb->width * (size_t)fb->height;
+    for (size_t p = 0; p < npx; ++p) {
+        fb->pixels[p * 4u + 0] = color.r;
+        fb->pixels[p * 4u + 1] = color.g;
+        fb->pixels[p * 4u + 2] = color.b;
+        fb->pixels[p * 4u + 3] = color.a;
+    }
+}
+
+void km_raster_frame(KmFramebuffer*        fb,
+                     const KmDrawList*     dl,
+                     const KmTextureStore* textures,
+                     const KmFontStore*    fonts,
+                     const KmMeshStore*    meshes) {
     if (!fb || !fb->pixels || !dl)
         return;
+    const bool has_scene = meshes && dl->scene.has_camera;
+    if (has_scene) {
+        KmColor clear = KM_DEFAULT_CLEAR_COLOR;
+        for (size_t i = 0; i < dl->count; ++i) {
+            if (dl->cmds[i].kind == KM_CMD_CLEAR)
+                clear = dl->cmds[i].color;
+        }
+        km_fb_fill(fb, clear);
+        km_raster_scene(fb, &dl->scene, meshes, textures);
+    }
     bool      has_clip  = false;
     KmRect    clip_rect = {0, 0, (float)fb->width, (float)fb->height};
     KmClipBox clip      = km_make_clip_box(fb->width, fb->height, false, clip_rect);
@@ -456,16 +766,10 @@ void km_raster_draw_list_ex(KmFramebuffer*        fb,
     for (size_t i = 0; i < dl->count; ++i) {
         const KmDrawCmd* cmd = &dl->cmds[i];
         switch (cmd->kind) {
-        case KM_CMD_CLEAR: {
-            size_t npx = (size_t)fb->width * (size_t)fb->height;
-            for (size_t p = 0; p < npx; ++p) {
-                fb->pixels[p * 4u + 0] = cmd->color.r;
-                fb->pixels[p * 4u + 1] = cmd->color.g;
-                fb->pixels[p * 4u + 2] = cmd->color.b;
-                fb->pixels[p * 4u + 3] = cmd->color.a;
-            }
+        case KM_CMD_CLEAR:
+            if (!has_scene)
+                km_fb_fill(fb, cmd->color);
             break;
-        }
         case KM_CMD_CLIP:
             has_clip  = cmd->as.clip.enabled;
             clip_rect = cmd->as.clip.rect;
@@ -583,6 +887,13 @@ void km_raster_draw_list_ex(KmFramebuffer*        fb,
         }
         }
     }
+}
+
+void km_raster_draw_list_ex(KmFramebuffer*        fb,
+                            const KmDrawList*     dl,
+                            const KmTextureStore* textures,
+                            const KmFontStore*    fonts) {
+    km_raster_frame(fb, dl, textures, fonts, nullptr);
 }
 
 void km_raster_draw_list(KmFramebuffer* fb, const KmDrawList* dl) {

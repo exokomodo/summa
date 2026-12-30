@@ -958,6 +958,31 @@ static void test_font_dynamic_unicode_atlas_and_fallback_chain(void) {
     }
 }
 
+/* One of every 2D command, at coordinates a float holds exactly, so the pixels are the same on every platform. */
+static void draw_2d_scene(KmDrawList* dl) {
+    km_clear(dl, km_color_rgb(12, 16, 24));
+    km_draw_rect(dl, (KmRect){4.0f, 4.0f, 20.0f, 12.0f}, km_color_rgb(200, 80, 40));
+    km_draw_rect_lines(dl, (KmRect){28.0f, 4.0f, 20.0f, 12.0f}, 2.0f, km_color_rgba(80, 200, 40, 128));
+    km_draw_push_clip(dl, (KmRect){0.0f, 16.0f, 40.0f, 40.0f});
+    km_draw_circle(dl, 20.0f, 32.0f, 10.0f, km_color_rgba(40, 80, 200, 200));
+    km_draw_circle_lines(dl, 40.0f, 32.0f, 8.0f, 2.0f, km_color_rgb(250, 250, 90));
+    km_draw_pop_clip(dl);
+    km_draw_line(dl, 4.0f, 60.0f, 60.0f, 60.0f, 2.0f, km_color_rgb(255, 255, 255));
+    km_draw_triangle(dl, 44.0f, 20.0f, 60.0f, 20.0f, 52.0f, 52.0f, km_color_rgba(160, 40, 160, 180));
+    km_draw_text(dl, "KM 2D", 4.0f, 48.0f, 1.0f, km_color_rgb(230, 230, 230));
+}
+
+static void test_2d_capture_is_unchanged(void) {
+    KmEngine eng = {0};
+    SUMMA_TEST_ASSERT(km_engine_init(&eng, 64, 64, 1));
+    km_engine_begin_step(&eng, 1.0f / 60.0f);
+    draw_2d_scene(&eng.draw);
+    km_engine_end_step(&eng, true);
+    /* Recorded before 3D meshes were added. */
+    SUMMA_TEST_ASSERT_EQ(0x19c063813e83bbbfULL, km_fb_checksum(&eng.fb));
+    km_engine_free(&eng);
+}
+
 int main(int argc, char** argv) {
     summa_test_begin("komodo_core", argc, argv);
     SUMMA_TEST_RUN(test_rng_determinism);
@@ -972,5 +997,6 @@ int main(int argc, char** argv) {
     SUMMA_TEST_RUN(test_instanced_draw_parity_and_clip_append);
     SUMMA_TEST_RUN(test_zip_bundle_store_roundtrip);
     SUMMA_TEST_RUN(test_font_dynamic_unicode_atlas_and_fallback_chain);
+    SUMMA_TEST_RUN(test_2d_capture_is_unchanged);
     return summa_test_end();
 }
