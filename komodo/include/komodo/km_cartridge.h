@@ -176,6 +176,7 @@ bool km_cartridge_eval_capture(KmCartridge* cart,
                                size_t       stderr_cap,
                                char*        err_buf,
                                size_t       err_cap);
+/* Runs one frame: km-update as many times as km/speed! and km/step! ask for (once by default), then km-draw. */
 bool km_cartridge_step(KmCartridge* cart, float dt, bool rasterize, char* err_buf, size_t err_cap);
 /* Gives the cartridge a console, which the `~` key opens over the running game; off by default. Call it before
  * loading, so that the cartridge can replace `help` and `editor`. While it is open, km_cartridge_step pauses the game,
@@ -186,6 +187,9 @@ bool km_cartridge_console_is_open(const KmCartridge* cart);
 /* The console's log and the line being typed; "" without a console. Valid until the next step. */
 const char* km_cartridge_console_log(const KmCartridge* cart);
 const char* km_cartridge_console_line(const KmCartridge* cart);
+/* Evaluates a line as if it had been typed at the console, which need not be open: the result or error goes to the
+ * log. Unlike a typed line, a hook it breaks still fails the step. False on an error, or without a console. */
+bool km_cartridge_console_eval(KmCartridge* cart, const char* line, char* err_buf, size_t err_cap);
 /* True once the cartridge has called `exit` or `emergency-exit` while loading, from a lifecycle hook, or at the
  * console; `out_code` gets the requested process status. From then on km_cartridge_step calls no more hooks. */
 bool km_cartridge_exit_requested(const KmCartridge* cart, int* out_code);

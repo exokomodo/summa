@@ -60,14 +60,25 @@ void km_engine_resize(KmEngine* eng, uint32_t width, uint32_t height) {
     km_fb_resize(&eng->fb, width, height);
 }
 
+void km_engine_advance(KmEngine* eng) {
+    if (!eng)
+        return;
+    eng->frame++;
+    eng->elapsed += (double)eng->dt;
+}
+
 void km_engine_begin_step(KmEngine* eng, float dt) {
     if (!eng)
         return;
+    km_engine_begin_frame(eng, dt);
+    if (!eng->paused)
+        km_engine_advance(eng);
+}
+
+void km_engine_begin_frame(KmEngine* eng, float dt) {
+    if (!eng)
+        return;
     eng->dt = dt;
-    if (!eng->paused) {
-        eng->frame++;
-        eng->elapsed += (double)dt;
-    }
     km_draw_reset(&eng->draw);
     km_ui_set_pixel_scale(&eng->ui, eng->pixel_scale);
     km_ui_begin(&eng->ui, &eng->draw, &eng->input);
