@@ -49,6 +49,8 @@ cc_library(
     name = "scheme",
     srcs = [
         "src/km_cartridge.c",
+        "src/km_console.c",
+        "src/km_console.h",
         "src/km_mcp.c",
     ],
     hdrs = [
@@ -144,6 +146,17 @@ cc_test(
 cc_test(
     name = "komodo_jobs",
     srcs = ["tests/komodo_jobs.test.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        ":core",
+        ":scheme",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_console",
+    srcs = ["tests/komodo_console.test.c"],
     copts = SUMMA_COPTS,
     deps = [
         ":core",

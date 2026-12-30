@@ -1270,6 +1270,11 @@ static size_t km_ui_text_word_right(const char* buf, size_t len, size_t pos) {
     return pos;
 }
 
+void km_ui_focus(KmUiContext* ui, const char* id) {
+    if (ui)
+        ui->focus_id = km_ui_hash(id);
+}
+
 bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap) {
     if (!ui || !ui->dl || !ui->input || !buf || cap == 0)
         return false;

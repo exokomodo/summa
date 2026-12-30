@@ -14,6 +14,26 @@ down normally, and returns the status: `(exit)` and `(exit #t)` give 0, `(exit #
 A cartridge embedded in another host, or driven by `komodo mcp`, never ends the host process; the host reads the
 request with `km_cartridge_exit_requested(cart, &code)`, and `km_cartridge_step` calls no more hooks afterward.
 
+## Console
+
+In any cartridge started with `komodo run` or `komodo paint`, the `~` key (left of 1) opens a console over the game.
+Enter evaluates the line in the cartridge's global environment, so it can read and redefine anything the game defined.
+Results, printed output, and errors go to the log.
+
+- `~` or Escape closes it, and `(km/console-close!)` closes it from Scheme, returning `#f` if it was not open.
+- Up and Down recall earlier lines. Page Up and Page Down scroll the log. A half-typed line is still there after closing.
+- While it is open, `km-update` is not called, `(km/time)` and `(km/frame)` stand still, and the game gets no keys,
+  clicks, or text. `km-draw` still runs. A captured mouse is released until the console closes.
+- `(help)` lists the console's commands. `(editor)` says there is no editor, unless the cartridge defines `editor`.
+- An error at the console never stops the game. If a hook fails after a line has been evaluated, the console opens with
+  the error, so a bad redefinition can be fixed. `(exit)` does end the run, and a line that never finishes hangs it.
+- The key is the console's, so games do not see it, and `` ` `` and `~` cannot be typed. Write `(quasiquote ...)`.
+  With Ctrl, Alt, or Command held, the key goes to the game. The console copies text but does not paste it.
+
+A program that embeds cartridges calls `km_cartridge_enable_console(cart)` before loading to get the same console;
+without it the key is ordinary input. `--record` stores everything the console reads, so a recorded session replays to
+the same result.
+
 ## Core Bindings
 
 - **Engine**: `(km/width)`, `(km/height)`, `(km/frame)`, `(km/dt)`, `(km/time)`, `(km/seed)`

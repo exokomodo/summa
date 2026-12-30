@@ -138,6 +138,8 @@ bool km_ui_checkbox(KmUiContext* ui, const char* id, const char* label, bool* va
 bool km_ui_slider(KmUiContext* ui, const char* id, const char* label, float* value, float min_v, float max_v);
 bool km_ui_swatch(KmUiContext* ui, const char* id, const char* label, KmColor color, bool selected);
 bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap);
+/* Gives a widget the keyboard focus, as clicking it does. */
+void km_ui_focus(KmUiContext* ui, const char* id);
 bool km_ui_tabs(KmUiContext* ui, const char* id, const char* const* labels, size_t count, int* active_index);
 
 bool km_ui_is_pointer_over_ui(const KmUiContext* ui);
