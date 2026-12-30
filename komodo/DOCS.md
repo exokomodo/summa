@@ -94,6 +94,7 @@ the same result.
   - `(km/set-state! k v)`, `(km/host-call cmd [arg])`
   - `(import (summa dron))` reads and writes `.dron` and `.dronb` files. See `include/summa/dron/DOCS.md`.
 - **R7RS Library Hosting (C & CLI)**:
+  - `(import (komodo))` gives a library of the cartridge's own the `km/` bindings, which it cannot otherwise see.
   - `km_cartridge_add_library_path(cart, dir_path)` or `--lib-path DIR` registers `.sld` library search directories.
   - `km_cartridge_register_library(cart, parts, part_count, entries, entry_count)` exposes native host functions as an
     importable R7RS library `(parts...)`.
@@ -150,6 +151,135 @@ after all solid ones, from far to near by their positions, and do not hide each 
 a see-through copy; a tint alpha of 254 is enough to turn it on.
 
 `bazel run --config=release //benchmarks:komodo_mesh` reports the frame rate for 3,000 copies and 204,000 triangles.
+
+## Worlds
+
+`(import (komodo world))` gives a cartridge a grid world it can load, save, and hand to the editor. Cells are bytes in
+named layers. Entities have continuous positions, where `(2.5 3.5)` is the middle of cell `(2 3)`.
+
+```scheme
+(define w (make-world 64 64 '((ground . #\.) (height . #\0)))) ; each layer and the character that fills it
+(world-cell-set! w 'ground 3 4 (char->integer #\#))
+(world-add-entity! w 'goblin 10.5 8.5 0.0 90.0 '((hp . 10) (name . "Bob")))
+(world-save w "level.dron")
+```
+
+- **World**: `(make-world width height layers)`, `(world-load path)`, `(world-save w path)`, `(world->string w)`,
+  `(string->world text)`, `(world-width w)`, `(world-height w)`. A side is at most 32,768 cells. `.dron` paths are
+  text and `.dronb` paths are binary, as in `(summa dron)`.
+- **Cells**: `(world-cell w layer x y)` returns a byte, or `#f` outside the world. `(world-cell-set! w layer x y byte)`.
+  `(world-layer w layer)` is the layer's own bytevector, row by row, for loops that read many cells. Fetch it again each
+  frame, because loading replaces it, and call `(world-touch! w)` after writing to it.
+- **Entities**: `(world-entities w)` is a vector. `(world-entity w id)`, `(world-add-entity! w kind x y z angle props)`,
+  `(world-put-entity! w entity)`, `(world-remove-entity! w id)`. Read one with `entity-id`, `entity-kind`, `entity-x`,
+  `entity-y`, `entity-z`, `entity-angle`, `entity-props`, and `(entity-prop e name [default])`. Entities are not changed
+  in place: `(entity-with e 'x 2.5 'angle 90)` and `(entity-with-prop e 'hp 3)` return a copy to put back.
+- **Angles** are in degrees. 0 faces +x and 90 faces +y, which is down the map.
+- `(world-revision w)` grows with every change, so a game knows when to rebuild what it draws from the world.
+
+In a file, each row of a layer is a string with one character per cell. A cell's byte is its character's code, up to
+U+00FF.
+
+```lisp
+^World {
+  :width 6
+  :height 5
+  :layers {
+    :ground (
+      "######"
+      "#....#"
+      "#..~.#"
+      "#....#"
+      "######"
+    )
+  }
+  :entities (
+    {
+      :id 1
+      :kind goblin
+      :x 2.5
+      :y 1.5
+      :z 0.0
+      :angle 90.0
+      :props {
+        :hp 10
+        :name "Bob"
+      }
+    }
+  )
+}
+```
+
+A key the format does not define is an error, because saving would lose it. `:z`, `:angle`, `:props`, and `:entities`
+may be left out.
+
+## World Editor
+
+`(import (komodo editor))` edits any such world inside the game. Describe the world, then draw the editor from `km-draw`
+while it is open and leave the game's own update out. `komodo/cartridges/editor/main.scm` is a complete example.
+
+```scheme
+(define ed
+  (make-editor w
+    `((path . "level.dron")
+      (layers (ground tiles (#\. "Grass" 96 150 84) (#\# "Wall" 120 120 120)) ; character, label, color
+              (height heights #\0 #\9))                                      ; lowest and highest
+      (kinds (goblin "Goblin" (200 70 60)
+                     (hp number 10 0 100)              ; default, lowest, highest
+                     (name text "Bob")
+                     (mood choice calm angry asleep)   ; the first is the default
+                     (boss switch #f)))
+      (draw . ,draw-world)                             ; these three are for the fly view
+      (screen->world . ,screen->world)
+      (world->screen . ,world->screen))))
+
+(define (editor) (km/console-close!) (editor-open! ed)) ; the console's (editor) command
+(define (km-update dt) (unless (editor-open? ed) (update-game dt)))
+(define (km-draw) (if (editor-open? ed) (editor-draw! ed) (draw-game)))
+```
+
+Every layer named must be in the world. Erasing writes a layer's first tile, or its lowest height. A tile color can have
+an alpha, so an upper layer can show the ones under it. A height layer shows in the map view while it is selected.
+
+The map view needs no drawing code. The fly view needs three procedures, and the Fly tab does nothing without them. A
+camera is a list `(x y z yaw pitch)`, in cells and degrees, and pixels are window coordinates.
+
+- `(draw camera)` draws the world.
+- `(screen->world camera px py)` returns `(x y)` or `(x y z)`, or `#f` when nothing is under that pixel. The `z` becomes
+  the height of an entity placed there.
+- `(world->screen camera x y z)` returns `(px py)`, or `#f` when the point is behind the camera. It is given entity
+  heights, so if those are above the ground, add the ground's height here and return 0 for `z` above.
+
+| Input                          | Action                                                         |
+| ------------------------------ | -------------------------------------------------------------- |
+| `Tab`                          | Switch between the map and fly views                           |
+| Right or middle drag           | Pan the map, or look around                                    |
+| `W` `A` `S` `D`, arrows        | Pan the map, or fly where the camera looks. `Shift` is faster. |
+| `Q` `E`                        | Zoom the map, or fly down and up                               |
+| Wheel                          | Zoom at the pointer, or fly forward                            |
+| `F`                            | Show the whole world                                           |
+| `1` to `5`                     | Paint, erase, rectangle, raise, lower                          |
+| `6` `7` `8`                    | Select and move, place, rotate                                 |
+| `[` `]`                        | Brush size                                                     |
+| `G`                            | Snap to cells, and to 15 degrees when rotating                 |
+| `Ctrl`+`D`, `Delete`           | Duplicate or delete the selected entity                        |
+| `Ctrl`+`Z`, `Ctrl`+`Shift`+`Z` | Undo, redo                                                     |
+| `Ctrl`+`S`                     | Save                                                           |
+| `Escape`                       | Cancel the stroke or drag, or clear the selection              |
+
+`Command` works in place of `Ctrl`. Raising and lowering change a cell once per stroke, however often the brush passes.
+
+A `*` in the title marks unsaved changes. Closing the editor keeps them and the undo history. Loading is a step that undo
+takes back. Export writes text beside the file: `level.dron` for `level.dronb`, and `level-export.dron` for `level.dron`.
+
+- `(editor-open! ed)`, `(editor-close! ed)`, `(editor-open? ed)`, `(editor-draw! ed)`
+- `(editor-undo! ed)`, `(editor-redo! ed)`, `(editor-can-undo? ed)`, `(editor-can-redo? ed)`, `(editor-dirty? ed)`
+- `(editor-save! ed [path])`, `(editor-load! ed [path])`, and `(editor-export! ed [path])` return `#t`, or `#f` with the
+  reason in `(editor-message ed)`.
+- `(editor-world ed)`, `(editor-view ed)`, `(editor-camera ed)`, `(editor-tool ed)`, `(editor-selected ed)`,
+  `(editor-path ed)`
+
+Undo expects the world to change only through the editor while there are steps to undo.
 
 ## Paint Showcase Controls (`komodo/cartridges/paint/main.scm`)
 

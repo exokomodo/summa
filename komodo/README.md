@@ -12,6 +12,9 @@ and `SDL-Game-Engine`) into a Raylib/Love2D-style C23 + `summa/scheme` runtime.
   (`km_raster`), and DRON snapshots.
 - **`//komodo:scheme`**: Embedded `summa/scheme` cartridge host (`km/*` FFI bindings), live shader compilation via
   `summa/spirv`, generic `km/host-call` embedding hook, and stdio JSON-RPC 2.0 MCP server (`km_mcp`).
+- **`(komodo world)`** and **`(komodo editor)`**: Scheme libraries built into every cartridge, from `lisp/komodo/`. The
+  first holds, loads, and saves a grid world with entities. The second edits one inside the game. See
+  [DOCS.md](DOCS.md) and the example in `cartridges/editor/`.
 - **`//komodo:sdl3`**: SDL3 windowing, `SDL_AudioStream` output, and `SDL_GPUDevice` renderer compiling Scheme
   vertex/fragment shaders (including samplers and uniform buffers) into SPIR-V 1.3 or Metal Shading Language (`MSL`).
 - **`//komodo:komodo`**: CLI supporting `paint`, `run`, `mcp`, `--headless --seed --frames --capture --dump-dron`, and
@@ -33,6 +36,13 @@ bazel run //komodo:komodo -- paint
 
 # 3D scene with a HUD
 bazel run //komodo:komodo -- run "$PWD/komodo/cartridges/scene3d/main.scm"
+
+# World editor example (press E)
+bazel build //komodo:komodo
+bazel-bin/komodo/komodo run komodo/cartridges/editor/main.scm
+
+# Script time of the world editor on a large world
+bazel run --config=release //benchmarks:komodo_editor
 
 # Run headless tests
 bazel test //komodo/...

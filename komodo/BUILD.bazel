@@ -49,13 +49,37 @@ cc_library(
     ],
 )
 
+# Each line of a library becomes one C string, so no literal is longer than C allows.
+genrule(
+    name = "lisp",
+    srcs = [
+        "lisp/komodo/editor.sld",
+        "lisp/komodo/world.sld",
+    ],
+    outs = ["src/km_lisp.inc"],
+    cmd = r"""
+        embed() {
+            echo "static const char* const $$1[] = {"
+            sed -e 's/[\\"]/\\&/g' -e 's/.*/"&\\n",/' "$$2"
+            echo "nullptr};"
+        }
+        {
+            embed KM_LISP_WORLD $(location lisp/komodo/world.sld)
+            embed KM_LISP_EDITOR $(location lisp/komodo/editor.sld)
+        } > $@
+    """,
+)
+
 cc_library(
     name = "scheme",
     srcs = [
+        ":lisp",
         "src/km_cartridge.c",
         "src/km_console.c",
         "src/km_console.h",
         "src/km_mcp.c",
+        "src/km_world.c",
+        "src/km_world.h",
     ],
     hdrs = [
         "include/komodo/km_cartridge.h",
@@ -177,6 +201,18 @@ cc_test(
     name = "komodo_console",
     srcs = ["tests/komodo_console.test.c"],
     copts = SUMMA_COPTS,
+    deps = [
+        ":core",
+        ":scheme",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_editor",
+    srcs = ["tests/komodo_editor.test.c"],
+    copts = SUMMA_COPTS,
+    data = ["cartridges/editor/main.scm"],
     deps = [
         ":core",
         ":scheme",

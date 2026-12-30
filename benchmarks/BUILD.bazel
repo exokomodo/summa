@@ -19,7 +19,7 @@ load("//:defs.bzl", "SUMMA_COPTS")
     )
 ]
 
-# Benchmarks of the editor also link it.
+# Benchmarks of an application also link it.
 cc_binary(
     name = "bred_highlight",
     srcs = ["bred_highlight/main.c"],
@@ -39,5 +39,15 @@ cc_binary(
         "//komodo:core",
         "//komodo:scheme",
         "//komodo:sdl3",
+    ],
+)
+
+cc_binary(
+    name = "komodo_editor",
+    srcs = ["komodo_editor/main.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        "//komodo:core",
+        "//komodo:scheme",
     ],
 )
