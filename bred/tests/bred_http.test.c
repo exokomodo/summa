@@ -124,6 +124,9 @@ static void read_recorded(const char* name, char* out, size_t cap) {
 
 /* Starts the server and defines `base`, plus callbacks that record what happened. `scheme` is http or https. */
 static void start_server(HttpEnv* env, const char* scheme) {
+    char gate[320];
+    snprintf(gate, sizeof(gate), "(define gate \"%s/gate\")", TMP_DIR);
+    SUMMA_TEST_ASSERT(eval(env, gate));
     SUMMA_TEST_ASSERT(
         eval(env,
              "(import (bred http) (summa http) (summa json) (scheme time))"
@@ -144,7 +147,8 @@ static void start_server(HttpEnv* env, const char* scheme) {
              "         (lambda (s)"
              "           (sse-comment! s \"hello\")"
              "           (sse-send! s '((event . \"greet\") (data . \"one\\ntwo\") (id . \"7\")))"
-             "           (pause)"
+             "           (let wait ((tries 250))"
+             "             (if (and (> tries 0) (not (file-exists? gate))) (begin (pause) (wait (- tries 1)))))"
              "           (sse-send! s '((data . \"caf\\xE9;\")))"
              "           (sse-close! s))))"
              "      ((string=? (http-request-path req) \"/endless\")"
@@ -210,13 +214,15 @@ static void check_every_transfer(const char* scheme) {
         SUMMA_TEST_ASSERT(is_true(
             env, "(and (= 200 (field 'status done)) (equal? (bytevector 0 255 13 10 13 10 65) (field 'body done)))"));
 
-        /* SSE, one event at a time. */
+        /* SSE, one event at a time: the server holds the second until the gate file says the first was seen. */
         SUMMA_TEST_ASSERT(eval(env,
                                "(reset!) (http-stream \"GET\" (string-append base \"/sse\")"
                                " #:on-event on-event #:on-done on-done #:on-error on-error)"));
         SUMMA_TEST_ASSERT(update_until(env, "(= 1 (length events))"));
         SUMMA_TEST_ASSERT(is_true(env, "(not done)"));
+        SUMMA_TEST_ASSERT(eval(env, "(close-port (open-output-file gate))"));
         SUMMA_TEST_ASSERT(update_until(env, "(and done #t)"));
+        SUMMA_TEST_ASSERT(eval(env, "(delete-file gate)"));
         SUMMA_TEST_ASSERT(is_true(env,
                                   "(equal? events '(((event . \"message\") (data . \"caf\\xE9;\") (id . \"7\"))"
                                   " ((event . \"greet\") (data . \"one\\ntwo\") (id . \"7\"))))"));
