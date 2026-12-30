@@ -182,6 +182,21 @@ bazel run --config=release //benchmarks:worker_pool
 make benchmark CONFIG=release
 ```
 
+### Without Bazel
+
+`make native` builds the same targets with only make (3.81 or later), a C compiler and SDL3, and `make native/test`
+runs the same tests. Programs land in `build/native/<CONFIG>/`, laid out like `bazel-bin/`.
+
+```sh
+make native                  # Build everything into build/native/asan/
+make native/test             # Build and run every test
+make native CONFIG=release   # The same two configs as the Bazel build
+make native SDL=0            # Leave out what needs a window, and with it SDL3
+make native SDL_PREFIX=/opt  # Use the SDL3 in /opt/include and /opt/lib
+
+./build/native/release/bred/bred
+```
+
 ## License
 
 MIT No Attribution

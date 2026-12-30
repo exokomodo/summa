@@ -72,6 +72,47 @@ jobs:
           name: summa-examples
           path: dist/*
 
+  native:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        config: [asan, release]
+        sdl: [1]
+        include:
+          # Without SDL3 installed.
+          - os: ubuntu-latest
+            config: release
+            sdl: 0
+    name: native (${{ matrix.os }}, ${{ matrix.config }}, SDL=${{ matrix.sdl }})
+    env:
+      CONFIG: ${{ matrix.config }}
+      SDL: ${{ matrix.sdl }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Homebrew
+        if: matrix.sdl == 1
+        uses: Homebrew/actions/setup-homebrew@main
+
+      - name: Install SDL3
+        if: matrix.sdl == 1
+        run: brew install sdl3
+
+      # /usr/bin/make is GNU make 3.81 on macOS.
+      - name: Check versions
+        run: |
+          /usr/bin/make --version
+          cc --version
+
+      - name: Build
+        run: /usr/bin/make native
+
+      - name: Test
+        run: /usr/bin/make native/test
+
   linux-gui-smoke:
     runs-on: ubuntu-latest
     name: ci (Linux X11 + Wayland GUI Smoke)

@@ -114,6 +114,17 @@ install/all: ## Build (if missing) & symlink both release and *-debug apps into 
 
 install-all: install/all
 
+# As many jobs as there are processors, unless make was given -j.
+NATIVE = $(MAKE) -f native.mk CONFIG=$(CONFIG) $(if $(filter -j%,$(MAKEFLAGS)),,-j$(shell getconf _NPROCESSORS_ONLN))
+
+.PHONY: native
+native: ## Build all targets without Bazel (SDL=0 leaves out what needs a window)
+	$(NATIVE)
+
+.PHONY: native/test
+native/test: ## Build and run all tests without Bazel
+	$(NATIVE) -k test
+
 .PHONY: test
 test: ## Build and run all tests
 	bazel test --config=$(CONFIG) //...

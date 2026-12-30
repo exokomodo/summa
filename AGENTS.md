@@ -58,6 +58,7 @@ git/hooks/              # Dev hooks (install via make setup/hooks)
 make setup       # Install tools (bazelisk, clang-format) + git hooks (run once)
 make build       # bazel build --config=asan //...
 make test        # bazel test --config=asan //...
+make native      # the same build without Bazel, from native.mk (native/test runs the tests)
 make format      # clang-format -i all .h/.c files
 make check       # clang-format --dry-run --Werror (runs in pre-commit hook)
 make benchmark   # bazel run //benchmarks:scheme (add CONFIG=release for real numbers)
@@ -68,7 +69,11 @@ UBSan) or `release` (`-c opt`). Plain `bazel build //...` / `bazel test //...`
 work too, with neither. Run one test case on its own with
 `bazel test //tests:<name> --test_arg=<case>`.
 
-CI matrices over `asan` and `release`. Always keep both green.
+CI matrices over `asan` and `release`, for Bazel and for `make native`. Always keep all of them green.
+
+`native.mk` finds sources, tests, examples, benchmarks and `<app>/main.c` by name, so most changes need nothing there.
+It does need a matching change when a `BUILD.bazel` gains something names cannot tell it: a generated source, a define,
+a compiler flag, or a program not named after its directory.
 
 ---
 
