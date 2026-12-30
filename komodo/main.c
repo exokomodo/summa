@@ -1,5 +1,6 @@
 #include <SDL3/SDL.h>
 #include <komodo/km_cartridge.h>
+#include <komodo/km_dron_cli.h>
 #include <komodo/km_engine.h>
 #include <komodo/km_mcp.h>
 #include <komodo/km_sdl3.h>
@@ -75,6 +76,7 @@ static void print_usage(void) {
     printf("  komodo run <cartridge.scm> [options]\n");
     printf("  komodo paint [options]\n");
     printf("  komodo mcp [--cartridge <file.scm>] [--seed N] [--width W] [--height H]\n");
+    printf("  komodo dron <in> [out]\n");
     printf("Options:\n");
     printf("  --headless       Run without opening an SDL3 window\n");
     printf("  --seed N         Deterministic RNG seed (default: 1)\n");
@@ -87,6 +89,7 @@ static void print_usage(void) {
     printf("  --record FILE    Record frame inputs to DRON file\n");
     printf("  --replay FILE    Replay frame inputs from DRON file\n");
     printf("  --lib-path DIR   Add an R7RS .sld library search directory (repeatable)\n");
+    printf("While a cartridge runs, ~ opens a Scheme console in it.\n");
 }
 
 static bool load_paint_cartridge(KmCartridge* cart, char* err, size_t err_cap) {
@@ -110,10 +113,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const char* cmd      = argv[1];
-    bool        is_paint = (strcmp(cmd, "paint") == 0);
-    bool        is_run   = (strcmp(cmd, "run") == 0);
-    bool        is_mcp   = (strcmp(cmd, "mcp") == 0);
+    const char* cmd = argv[1];
+    if (strcmp(cmd, "dron") == 0) {
+        return km_dron_cli(argc - 2, argv + 2, stdout, stderr);
+    }
+    bool is_paint = (strcmp(cmd, "paint") == 0);
+    bool is_run   = (strcmp(cmd, "run") == 0);
+    bool is_mcp   = (strcmp(cmd, "mcp") == 0);
     if (!is_paint && !is_run && !is_mcp) {
         print_usage();
         return 1;
@@ -206,6 +212,12 @@ int main(int argc, char** argv) {
     }
     for (size_t i = 0; i < lib_path_count; ++i) {
         km_cartridge_add_library_path(cart, lib_paths[i]);
+    }
+    if (!is_mcp && !km_cartridge_enable_console(cart)) {
+        fprintf(stderr, "Failed to create the console: out of memory\n");
+        km_cartridge_destroy(cart);
+        km_engine_free(&engine);
+        return 1;
     }
 
     char err[256] = {0};

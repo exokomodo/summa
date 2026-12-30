@@ -127,8 +127,12 @@ bool km_cartridge_register_binding(
     KmCartridge* cart, const char* const* lib_name_parts, size_t part_count, KmSchemeRegisterFn fn, bool has_prelude);
 
 KmEngine* km_cartridge_engine(KmCartridge* cart);
-bool      km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf, size_t err_cap);
-bool      km_cartridge_load_file(KmCartridge* cart, const char* path, char* err_buf, size_t err_cap);
+/* Gives the cartridge a Scheme console on the ~ key; see km_console.h. Off unless a host asks for it, because some
+ * hosts type ~ themselves. */
+bool              km_cartridge_enable_console(KmCartridge* cart);
+struct KmConsole* km_cartridge_console(KmCartridge* cart); /* nullptr when not enabled */
+bool              km_cartridge_load_cstr(KmCartridge* cart, const char* source, char* err_buf, size_t err_cap);
+bool              km_cartridge_load_file(KmCartridge* cart, const char* path, char* err_buf, size_t err_cap);
 /* Reads the whole file before evaluating any of it, and does not call km-init. On an error, puts back the top-level
  * definitions the file had changed and sets `out_line` to where the failing top-level form starts. */
 bool km_cartridge_load_file_atomic(

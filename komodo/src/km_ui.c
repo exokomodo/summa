@@ -1629,6 +1629,11 @@ bool km_ui_tabs(KmUiContext* ui, const char* id, const char* const* labels, size
     return changed;
 }
 
+void km_ui_focus(KmUiContext* ui, const char* id) {
+    if (ui)
+        ui->focus_id = km_ui_hash(id);
+}
+
 bool km_ui_is_pointer_over_ui(const KmUiContext* ui) {
     return ui ? ui->pointer_consumed : false;
 }

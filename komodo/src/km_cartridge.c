@@ -1,4 +1,5 @@
 #include <komodo/km_cartridge.h>
+#include <komodo/km_console.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -7,6 +8,8 @@
 #include <summa/dron/dron.h>
 #define SUMMA_SCHEME_IMPLEMENTATION
 #include <summa/scheme/scheme.h>
+#define SUMMA_DRON_SCHEME_IMPLEMENTATION
+#include <summa/dron/dron_scheme.h>
 /* hash_map instantiates hash_set, which scheme.h already does here, so no other TU can host it. */
 #define SUMMA_HASH_MAP_IMPLEMENTATION
 #include <summa/hash_map/hash_map.h>
@@ -41,6 +44,7 @@ struct KmCartridge {
     bool                   host_locked;
     bool                   exited;
     int                    exit_code;
+    KmConsole*             console;
 };
 
 static char* km_cstr_dup(const char* s) {
@@ -496,8 +500,12 @@ km_ffi_mouse_capture(const SummaSchemeEnvironment env, const SummaList args, voi
     KmCartridge* c = ud;
     if (args->length != 1)
         return summa_make_error("km/mouse-capture! expects (captured?)");
-    c->engine->mouse_captured = summa_scheme_truthy(&args->value[0]);
-    *out                      = summa_make_scheme_boolean(c->engine->mouse_captured);
+    const bool captured = summa_scheme_truthy(&args->value[0]);
+    if (km_console_is_open(c->console))
+        km_console_set_mouse_captured(c->console, captured);
+    else
+        c->engine->mouse_captured = captured;
+    *out = summa_make_scheme_boolean(captured);
     return summa_success();
 }
 
@@ -506,7 +514,54 @@ km_ffi_mouse_captured(const SummaSchemeEnvironment env, const SummaList args, vo
     (void)env;
     (void)args;
     KmCartridge* c = ud;
-    *out           = summa_make_scheme_boolean(c->engine->mouse_captured);
+    *out           = summa_make_scheme_boolean(km_console_is_open(c->console) ? km_console_mouse_captured(c->console)
+                                                                              : c->engine->mouse_captured);
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_console_close(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    *out           = summa_make_scheme_boolean(km_console_close(c->console));
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_console_open_p(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    *out           = summa_make_scheme_boolean(km_console_is_open(c->console));
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_console_help(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    km_console_log(c->console,
+                   KM_CONSOLE_INFO,
+                   "Type Scheme and press Enter. It runs inside this game, so you can read and change\n"
+                   "anything the game defined: (km/frame), (define n 3), (set! some-variable 5)\n"
+                   "  (editor)             opens this game's editor, if it has one\n"
+                   "  (km/console-close!)  closes the console\n"
+                   "Up and Down bring back earlier lines. Page Up, Page Down, and the wheel scroll.\n"
+                   "~ and Escape close the console. The ` key does too, so write (quasiquote ...) in full.");
+    *out = summa_scheme_unspecified();
+    return summa_success();
+}
+
+static SummaSchemeError
+km_ffi_console_no_editor(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    KmCartridge* c = ud;
+    km_console_log(
+        c->console, KM_CONSOLE_INFO, "This game has no editor. A game adds one with (define (editor) ...).");
+    *out = summa_scheme_unspecified();
     return summa_success();
 }
 
@@ -1014,6 +1069,16 @@ km_ffi_ui_pointer_over(const SummaSchemeEnvironment env, const SummaList args, v
     (void)args;
     KmCartridge* c = ud;
     *out           = summa_make_scheme_boolean(km_ui_is_pointer_over_ui(&c->engine->ui));
+    return summa_success();
+}
+
+/* True while a text input has the keyboard, so that a cartridge can hold back its own shortcuts. */
+static SummaSchemeError
+km_ffi_ui_text_focused(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    (void)args;
+    const KmUiContext* const ui = &((KmCartridge*)ud)->engine->ui;
+    *out                        = summa_make_scheme_boolean(ui->focus_id != 0u && ui->focus_id == ui->text_edit_id);
     return summa_success();
 }
 
@@ -2125,6 +2190,59 @@ km_ffi_texture_set_pixel(const SummaSchemeEnvironment env, const SummaList args,
     return summa_success();
 }
 
+/* Draws part of a grid of bytes into the top left of a texture, one texel for every `step` cells, coloring each cell
+ * by its byte. Texels outside the grid become clear. */
+static SummaSchemeError
+km_ffi_texture_blit_grid(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
+    (void)env;
+    enum {
+        PALETTE_BYTES = 256 * 4,
+        MAX_STEP      = 1 << 20
+    };
+    KmCartridge* const c  = ud;
+    int64_t            id = 0, w = 0, h = 0, grid_w = 0, x0 = 0, y0 = 0, step = 0;
+    if (args->length != 9 || !km_scm_int(args->value[0], &id) || !km_scm_int(args->value[1], &w) ||
+        !km_scm_int(args->value[2], &h) || args->value[3].type != SummaSchemeBytevectorType ||
+        !km_scm_int(args->value[4], &grid_w) || !km_scm_int(args->value[5], &x0) || !km_scm_int(args->value[6], &y0) ||
+        !km_scm_int(args->value[7], &step) || args->value[8].type != SummaSchemeBytevectorType) {
+        return summa_make_error(
+            "km/texture-blit-grid! expects (tex-id w h grid-bytevector grid-width x y step palette-bytevector)");
+    }
+    const SummaSchemeBytevectorData grid    = args->value[3].value.bytevector.value;
+    const SummaSchemeBytevectorData palette = args->value[8].value.bytevector.value;
+    const KmTexture* const          t       = km_texture_get(&c->engine->textures, (KmTextureId)id);
+    if (id <= 0 || !t)
+        return summa_make_error("km/texture-blit-grid!: no such texture");
+    if (w <= 0 || h <= 0 || w > (int64_t)t->width || h > (int64_t)t->height)
+        return summa_make_error("km/texture-blit-grid!: w and h must fit inside the texture");
+    if (grid_w <= 0 || grid->length % (size_t)grid_w != 0u)
+        return summa_make_error("km/texture-blit-grid!: the grid must be whole rows of grid-width cells");
+    if (palette->length != PALETTE_BYTES)
+        return summa_make_error("km/texture-blit-grid!: the palette must be 256 colors of 4 bytes (r g b a)");
+    if (step < 1 || step > MAX_STEP || llabs(x0) > INT32_MAX || llabs(y0) > INT32_MAX)
+        return summa_make_error("km/texture-blit-grid!: x, y, or step is out of range");
+
+    uint8_t* const rgba = calloc((size_t)w * (size_t)h, 4u);
+    if (!rgba)
+        return summa_make_error("km/texture-blit-grid!: out of memory");
+    const int64_t grid_h = (int64_t)(grid->length / (size_t)grid_w);
+    for (int64_t ty = 0; ty < h; ++ty) {
+        const int64_t gy = y0 + ty * step;
+        if (gy < 0 || gy >= grid_h)
+            continue;
+        for (int64_t tx = 0; tx < w; ++tx) {
+            const int64_t gx = x0 + tx * step;
+            if (gx >= 0 && gx < grid_w)
+                memcpy(rgba + (ty * w + tx) * 4, palette->data + 4u * grid->data[gy * grid_w + gx], 4u);
+        }
+    }
+    const bool ok =
+        km_texture_update_rgba(&c->engine->textures, (KmTextureId)id, 0u, 0u, (uint32_t)w, (uint32_t)h, rgba);
+    free(rgba);
+    *out = summa_make_scheme_boolean(ok);
+    return summa_success();
+}
+
 static SummaSchemeError
 km_ffi_texture_width(const SummaSchemeEnvironment env, const SummaList args, void* ud, SummaSchemeValue* out) {
     (void)env;
@@ -2389,6 +2507,8 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/mouse-released?", km_ffi_mouse_released},
         {"km/mouse-capture!", km_ffi_mouse_capture},
         {"km/mouse-captured?", km_ffi_mouse_captured},
+        {"km/console-close!", km_ffi_console_close},
+        {"km/console-open?", km_ffi_console_open_p},
         {"km/key-down?", km_ffi_key_down},
         {"km/key-pressed?", km_ffi_key_pressed},
         {"km/key-released?", km_ffi_key_released},
@@ -2417,6 +2537,7 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/ui-text-input", km_ffi_ui_text_input},
         {"km/ui-tabs", km_ffi_ui_tabs},
         {"km/ui-pointer-over?", km_ffi_ui_pointer_over},
+        {"km/ui-text-focused?", km_ffi_ui_text_focused},
         {"km/ui-theme-presets", km_ffi_ui_theme_presets},
         {"km/ui-theme-preset!", km_ffi_ui_theme_preset},
         {"km/ui-set-theme!", km_ffi_ui_set_theme},
@@ -2433,6 +2554,7 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
         {"km/load-texture", km_ffi_load_texture},
         {"km/create-texture", km_ffi_create_texture},
         {"km/texture-set-pixel!", km_ffi_texture_set_pixel},
+        {"km/texture-blit-grid!", km_ffi_texture_blit_grid},
         {"km/texture-width", km_ffi_texture_width},
         {"km/texture-height", km_ffi_texture_height},
         {"km/texture", km_ffi_texture},
@@ -2450,12 +2572,31 @@ KmCartridge* km_cartridge_create(KmEngine* engine) {
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
         summa_scheme_environment_define_native(cart->env, NATIVES[i].name, NATIVES[i].fn, cart);
     }
+    /* A library sees only what it imports, so the same calls are also the library (komodo). */
+    const SummaSchemeLibRegistry reg = summa_scheme_env_get_registry(cart->env);
+    const SummaSchemeEnvironment lib =
+        summa_scheme_environment_make_with_capacity(nullptr, sizeof(NATIVES) / sizeof(NATIVES[0]));
+    for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); ++i) {
+        if (strncmp(NATIVES[i].name, "km/", 3u) == 0)
+            summa_scheme_environment_define_native(lib, NATIVES[i].name, NATIVES[i].fn, cart);
+    }
+    lib->immutable            = true;
+    SummaSchemeValue lib_name = summa_scheme_pair_make(summa_make_scheme_symbol("komodo"), summa_make_scheme_null());
+    summa_scheme_lib_registry_put(reg, &lib_name, lib, nullptr);
+    summa_scheme_value_free(&lib_name);
+    summa_scheme_environment_release(lib);
+    if (!km_cartridge_register_binding(
+            cart, (const char* const[]){"summa", "dron"}, 2u, summa_dron_scheme_register, false)) {
+        km_cartridge_destroy(cart);
+        return nullptr;
+    }
     return cart;
 }
 
 void km_cartridge_destroy(KmCartridge* cart) {
     if (!cart)
         return;
+    km_console_destroy(cart->console);
     free(cart->custom_vert_scm);
     free(cart->custom_frag_scm);
     if (cart->env) {
@@ -2473,6 +2614,28 @@ void km_cartridge_destroy(KmCartridge* cart) {
 
 KmEngine* km_cartridge_engine(KmCartridge* cart) {
     return cart ? cart->engine : nullptr;
+}
+
+bool km_cartridge_enable_console(KmCartridge* cart) {
+    if (!cart)
+        return false;
+    if (cart->console)
+        return true;
+    cart->console = km_console_create(cart);
+    if (!cart->console)
+        return false;
+    /* A cartridge that already has these keeps its own, and one that defines them later replaces them. */
+    static const KmNativeReg DEFAULTS[] = {{"help", km_ffi_console_help}, {"editor", km_ffi_console_no_editor}};
+    for (size_t i = 0; i < sizeof(DEFAULTS) / sizeof(DEFAULTS[0]); ++i) {
+        SummaSchemeBinding existing = {};
+        if (summa_scheme_environment_get_name(cart->env, summa_scheme_symbol_intern(DEFAULTS[i].name), &existing).had)
+            summa_scheme_environment_define_native(cart->env, DEFAULTS[i].name, DEFAULTS[i].fn, cart);
+    }
+    return true;
+}
+
+KmConsole* km_cartridge_console(KmCartridge* cart) {
+    return cart ? cart->console : nullptr;
 }
 
 void km_cartridge_set_host_dispatch(KmCartridge* cart, KmHostDispatchFn fn, void* userdata) {
@@ -3144,6 +3307,9 @@ bool km_cartridge_step(KmCartridge* cart, float dt, bool rasterize, char* err_bu
         km_set_err(err_buf, err_cap, "invalid cartridge");
         return false;
     }
+    KmConsole* const con = cart->console;
+    if (con)
+        km_console_begin_step(con);
     km_engine_begin_step(cart->engine, dt);
     bool ok = true;
     if (!cart->engine->paused) {
@@ -3152,7 +3318,11 @@ bool km_cartridge_step(KmCartridge* cart, float dt, bool rasterize, char* err_bu
     if (ok) {
         ok = km_call_optional_proc(cart, cart->sym_draw, false, 0.0, err_buf, err_cap);
     }
+    if (con && km_console_draw(con))
+        km_latch_exit(cart);
     km_engine_end_step(cart->engine, rasterize);
+    if (con)
+        km_console_end_step(con);
     return ok;
 }
 

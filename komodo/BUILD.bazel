@@ -3,6 +3,13 @@ load("//:defs.bzl", "SUMMA_COPTS")
 
 exports_files(["tests/data/test_mono.ttf"])
 
+# Scheme libraries for cartridges: (komodo world), (komodo editor). Pass komodo/lib to --lib-path.
+filegroup(
+    name = "lib",
+    srcs = glob(["lib/**/*.sld"]),
+    visibility = ["//visibility:public"],
+)
+
 cc_library(
     name = "core",
     srcs = [
@@ -49,10 +56,14 @@ cc_library(
     name = "scheme",
     srcs = [
         "src/km_cartridge.c",
+        "src/km_console.c",
+        "src/km_dron_cli.c",
         "src/km_mcp.c",
     ],
     hdrs = [
         "include/komodo/km_cartridge.h",
+        "include/komodo/km_console.h",
+        "include/komodo/km_dron_cli.h",
         "include/komodo/km_mcp.h",
     ],
     copts = SUMMA_COPTS,
@@ -84,7 +95,11 @@ cc_binary(
     name = "komodo",
     srcs = ["main.c"],
     copts = SUMMA_COPTS,
-    data = ["cartridges/paint/main.scm"],
+    data = [
+        "cartridges/editor/main.scm",
+        "cartridges/paint/main.scm",
+        ":lib",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         ":core",
@@ -134,6 +149,43 @@ cc_test(
         "cartridges/paint/main.scm",
         "tests/data/test_mono.ttf",
     ],
+    deps = [
+        ":core",
+        ":scheme",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_console",
+    srcs = ["tests/komodo_console.test.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        ":core",
+        ":scheme",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_dron_cli",
+    srcs = ["tests/komodo_dron_cli.test.c"],
+    copts = SUMMA_COPTS,
+    deps = [
+        ":core",
+        ":scheme",
+        "//:summa",
+    ],
+)
+
+cc_test(
+    name = "komodo_editor",
+    srcs = ["tests/komodo_editor.test.c"],
+    copts = SUMMA_COPTS,
+    data = [
+        "cartridges/editor/main.scm",
+        ":lib",
+    ] + glob(["tests/*.scm"]),
     deps = [
         ":core",
         ":scheme",

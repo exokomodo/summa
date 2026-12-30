@@ -140,6 +140,8 @@ bool km_ui_swatch(KmUiContext* ui, const char* id, const char* label, KmColor co
 bool km_ui_text_input(KmUiContext* ui, const char* id, char* buf, size_t cap);
 bool km_ui_tabs(KmUiContext* ui, const char* id, const char* const* labels, size_t count, int* active_index);
 
+/* Gives the text input `id` the keyboard, as clicking it would. */
+void km_ui_focus(KmUiContext* ui, const char* id);
 bool km_ui_is_pointer_over_ui(const KmUiContext* ui);
 
 #endif /* KOMODO_KM_UI_H */
