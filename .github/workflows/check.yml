@@ -41,3 +41,7 @@ jobs:
       - name: Check Markdown
         run: |
           make check/markdown
+
+      - name: Check generated SQLite bindings
+        run: |
+          make check/sqlite

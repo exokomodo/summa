@@ -64,6 +64,7 @@ cc_library(
         "//:summa",
         "//komodo:core",
         "//komodo:scheme",
+        "//sqlite:scheme",
         "//terminal:kernel",
     ],
 )

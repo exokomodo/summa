@@ -71,7 +71,7 @@ build: ## Build all targets (library is header-only; builds tests, examples and 
 	bazel build --config=$(CONFIG) //...
 
 .PHONY: check
-check: check/c check/markdown ## Check formatting
+check: check/c check/markdown check/sqlite ## Check formatting and generated files
 
 .PHONY: check/c
 check/c: ## Check formatting for C
@@ -80,6 +80,10 @@ check/c: ## Check formatting for C
 .PHONY: check/markdown
 check/markdown: ## Check formatting for markdown
 	npm run lint:markdown
+
+.PHONY: check/sqlite
+check/sqlite: ## Check that the generated SQLite bindings are current
+	python3 sqlite/update.py --check
 
 .PHONY: clean
 clean: ## Remove build artifacts

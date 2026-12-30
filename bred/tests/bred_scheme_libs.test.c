@@ -79,6 +79,9 @@ static const LibCase LIBS[] = {
     {"(summa semver)", "(semver-satisfies? \"1.2.3\" \"^1.0.0\")"},
     {"(summa sql)",
      "(let ((db (sql-open \":memory:\"))) (sql-exec! db \"CREATE TABLE t (id INTEGER);\") (sql-close! db) #t)"},
+    {"(summa sqlite)",
+     "(let* ((db (sqlite3-open \":memory:\")) (q (car (sqlite3-prepare-v2 db \"SELECT 6 * 7\"))))"
+     "  (sqlite3-step q) (= (sqlite3-column-int q 0) 42))"},
     {"(summa stats)", "(= (stats-mean '(1 2 3)) 2)"},
     {"(summa tar)", "(not (tar-path-safe? \"../escape\"))"},
     {"(summa template)", "(equal? (template-render \"Hi {{n}}\" '((\"n\" . \"ada\"))) \"Hi ada\")"},

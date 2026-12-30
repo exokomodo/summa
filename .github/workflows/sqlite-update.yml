@@ -1,0 +1,71 @@
+name: Update SQLite
+
+on:
+  schedule:
+  - cron: '17 6 * * *'
+  workflow_dispatch:
+
+# Everything goes through SQLITE_UPDATE_TOKEN. GitHub holds the checks of a pull request
+# opened with the built-in token until someone approves them, so it would never merge itself.
+permissions: {}
+
+concurrency:
+  group: sqlite-update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the token
+        env:
+          TOKEN: ${{ secrets.SQLITE_UPDATE_TOKEN }}
+        run: |
+          if [ -z "${TOKEN}" ]; then
+            echo "::error::The SQLITE_UPDATE_TOKEN secret is missing. Create a fine-grained personal access token for ${GITHUB_REPOSITORY} with read and write access to Contents and Pull requests, then run: gh secret set SQLITE_UPDATE_TOKEN --repo ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.SQLITE_UPDATE_TOKEN }}
+
+      - name: Vendor the current release
+        run: python3 sqlite/update.py
+
+      - name: Open a pull request that merges when its checks pass
+        env:
+          GH_TOKEN: ${{ secrets.SQLITE_UPDATE_TOKEN }}
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            exit 0
+          fi
+          version="$(sed -n 's/^#define SQLITE_VERSION  *"\(.*\)".*/\1/p' sqlite/vendor/sqlite3.h)"
+          branch="update/sqlite-${version}"
+
+          # In any state, so that closing one by hand declines that version. Forks can use the same branch name.
+          existing="$(gh pr list --head "${branch}" --state all --json isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not)) | length')"
+          if [ "${existing}" -gt 0 ]; then
+            echo "::notice::SQLite ${version} already has a pull request from ${branch}"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "${branch}"
+          git add sqlite
+          git commit -s -m "sqlite: update to ${version}"
+          git push --force origin "${branch}"
+          gh pr create --base main --head "${branch}" \
+            --title "sqlite: update to ${version}" \
+            --body "Vendors [SQLite ${version}](https://sqlite.org/releaselog/${version//./_}.html) and regenerates \`(summa sqlite)\`. Merges when the required checks pass."
+          gh pr merge "${branch}" --auto --squash
+
+          gh pr list --state open --limit 100 --json number,headRefName,isCrossRepository \
+            --jq '.[] | select((.isCrossRepository | not) and (.headRefName | startswith("update/sqlite-"))) | "\(.number) \(.headRefName)"' |
+            while read -r number head; do
+              if [ "${head}" != "${branch}" ]; then
+                gh pr close "${number}" --delete-branch --comment "Replaced by SQLite ${version}."
+              fi
+            done

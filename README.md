@@ -81,6 +81,12 @@ Zero external dependencies — only standard C23:
 | `yaml/`        | YAML 1.2 Core Schema DOM parser, anchors/aliases, block scalars, multi-doc emitter, and Scheme bindings       |
 | `zip/`         | Zero-dependency PKZIP archive reader and writer (`STORE` + `DEFLATE`)                                         |
 
+## SQLite (`sqlite/`)
+
+The one vendored dependency: the SQLite amalgamation, kept current by a scheduled workflow, with generated
+`(summa sqlite)` Scheme bindings to its C API. Nothing in `include/summa/` uses it, and `sql/` above is a separate,
+zero-dependency engine. See [`sqlite/README.md`](sqlite/README.md).
+
 ## Applications
 
 Hardware-facing GUI apps depend on `@sdl3//:sdl3` exclusively for windowing, input, and SDL3 GPU
